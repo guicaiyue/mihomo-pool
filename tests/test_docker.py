@@ -145,6 +145,47 @@ class TestWorkflows(unittest.TestCase):
         self.assertIn("docker push", src)
 
 
+NODE24_MIN_MAJOR = {
+    # GitHub 从 2025 年底起把 node20 的 action 强制塞进 node24 跑，Annotations 一直警告、
+    # 将来会直接不跑。这张表是「已经原生用 node24」的最低大版本，每个数字都按该 tag 的
+    # action.yml `runs.using` 核过（actions/checkout v4=node20 v5=node24；setup-python
+    # v5=node20 v6=node24；setup-node v4=node20 v5=node24；setup-buildx-action
+    # v3=node20 v4=node24；build-push-action v6=node20 v7=node24）。
+    "actions/checkout": 5,
+    "actions/setup-python": 6,
+    "actions/setup-node": 5,
+    "docker/setup-buildx-action": 4,
+    "docker/build-push-action": 7,
+}
+
+
+class TestWorkflowRuntimes(unittest.TestCase):
+    """workflow 里每个第三方 action 都得跑在 node24 上，不然迟早整套 CI 停摆。"""
+
+    def steps(self, path):
+        doc = yaml.safe_load(read(path))
+        for job in doc["jobs"].values():
+            for step in job["steps"]:
+                if step.get("uses"):
+                    yield path, step["uses"]
+
+    def test_all_actions_run_on_node24(self):
+        seen = set()
+        for path in (CI, DOCKER_CI):
+            for path, uses in self.steps(path):
+                name, _, ref = uses.partition("@")
+                where = "%s: %s" % (os.path.basename(path), uses)
+                self.assertIn(name, NODE24_MIN_MAJOR, "新加的 action 没登记运行时：" + where)
+                match = re.match(r"^v(\d+)(\.\d+)*$", ref)
+                self.assertIsNotNone(match, "action 版本要写 vN 或 vN.N.N：" + where)
+                self.assertGreaterEqual(
+                    int(match.group(1)), NODE24_MIN_MAJOR[name],
+                    "该 action 从 v%d 起才原生跑 node24：%s" % (NODE24_MIN_MAJOR[name], where))
+                seen.add(name)
+        # 表里登记过、但 workflow 里已经不用了的，顺手清掉，别让表自己发霉
+        self.assertEqual(seen, set(NODE24_MIN_MAJOR), "NODE24_MIN_MAJOR 与实际使用的 action 不一致")
+
+
 class TestReadmeDocumentsDocker(unittest.TestCase):
     def test_has_docker_section(self):
         readme = read(README)
