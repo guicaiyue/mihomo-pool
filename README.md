@@ -198,6 +198,22 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 - 禁止：彩色主色、渐变、发光、毛玻璃、6px 圆角、emoji 图标、页面自己写颜色（切主题会停在旧色）。
 - 主题切换在右上角（auto → light → dark，存 `localStorage.mpool_scheme`）；首帧由 `<head>` 内联脚本定色，不闪。
 
+## 同一台机器跑第二个实例
+
+`deploy.sh` 是按「一台机器一个 pool」写的：控制器与本地节点端口都是固定的。要在同一台机器
+再起一个（演练、试订阅、对比版本），`.env` 里这五处必须都改，否则第二个实例起不来：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MPOOL_PORT` | 8006 | 面板端口 |
+| `MPOOL_CONTROLLER` | 127.0.0.1:9090 | mihomo 控制器 |
+| `MPOOL_LOCAL_PORT` | 7893 | 本地直连 mixed |
+| `MPOOL_LOCAL_VLESS_PORT` | 17990 | 本地 vmess |
+| `MPOOL_CFWS_PORT` | 8443 | CF-WS 桥接（装了 sing-box 时） |
+| `MPOOL_IPQ_PORT` | 7894 | 纯度探测口（仅 127.0.0.1） |
+
+（端口条目的范围不用改：两个实例各建自己的条目就行，但**不要给两个实例分配同一个端口**。）
+
 ## 注意
 
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。

@@ -47,6 +47,22 @@ EOF
 fi
 ./bin/sing-box version | head -1
 
+echo "[2.8/3] geo databases (GEOSITE/GEOIP 规则用；缺了会让带 GEOSITE 的订阅整份加载失败)"
+mkdir -p runtime
+for f in geoip.metadb geosite.dat; do
+  if [ -s "runtime/$f" ]; then
+    echo "  runtime/$f 已存在，跳过"
+    continue
+  fi
+  echo "  下载 $f ..."
+  curl -sL -m 600 -o "runtime/$f" \
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$f" || true
+  if [ ! -s "runtime/$f" ]; then
+    echo "  !! $f 没下下来：离线环境请手动放到 runtime/，否则带 GEOSITE 规则的订阅会让 mihomo 400" >&2
+    rm -f "runtime/$f"
+  fi
+done
+
 echo "[3/3] start"
 if [ ! -f .env ]; then
   printf 'MPOOL_PORT=8006\nMPOOL_TOKEN=changeme\nMPOOL_CONTROLLER=127.0.0.1:9090\nMPOOL_PORT_RANGE=20000-20999\nMPOOL_LOCAL_PORT=7893\nMPOOL_LOCAL_VLESS_PORT=17990\nMPOOL_CFWS_PORT=8443\nMPOOL_IPQ_PORT=7894\n' > .env
