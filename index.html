@@ -245,7 +245,11 @@
               <label class="f">备注<input id="pe-note" placeholder="可选"></label>
             </div>
             <div>
-              <label class="f">成员节点（可多选）<select id="pe-members" multiple size="10"></select></label>
+              <label class="f">成员节点（可多选）
+                <input id="pe-filter" placeholder="筛选：国家 / 关键词，回车=全选当前结果" style="margin-bottom:6px" oninput="renderMemberOptions()" onkeydown="if(event.key==='Enter'){event.preventDefault();selectVisibleMembers()}">
+                <select id="pe-members" multiple size="10"></select>
+                <span class="muted" id="pe-selcount" style="font-size:11px"></span>
+              </label>
               <label class="f" id="pe-users-wrap">sticky 账号（每行一条：<code>账号</code> 或 <code>账号=节点</code>）
                 <textarea id="pe-users" placeholder="acct-1=节点A&#10;acct-2"></textarea>
               </label>
@@ -727,14 +731,41 @@ async function loadPortEntries(){
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。';
   $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」。':'还没有条目，去「端口」页建一条。';
 }
+// 301 个节点塞进一个原生多选框根本没法用：加一层筛选，选择状态单独存，
+// 筛选只影响「看得见哪些」，不影响「已经选了哪些」。
+let PE_SELECTED=new Set();
+function visiblePortNodes(){
+  const q=($('#pe-filter')?.value||'').trim().toLowerCase();
+  if(!q)return PORT_NODES;
+  return PORT_NODES.filter(n=>String(n.name).toLowerCase().includes(q));
+}
+function renderMemberOptions(){
+  const sel=$('#pe-members');
+  if(!sel)return;
+  const rows=visiblePortNodes();
+  sel.innerHTML=rows.map(n=>`<option value="${esc(n.name)}"${PE_SELECTED.has(n.name)?' selected':''}>${esc(n.name)}${n.disabled?'（已禁用）':''}</option>`).join('');
+  const cnt=$('#pe-selcount');
+  if(cnt)cnt.textContent=`已选 ${PE_SELECTED.size} 个${rows.length!==PORT_NODES.length?` · 当前筛选 ${rows.length} 个`:''}`;
+}
+function selectVisibleMembers(){
+  visiblePortNodes().forEach(n=>PE_SELECTED.add(n.name));
+  renderMemberOptions();
+}
+function resetMemberSelection(){
+  PE_SELECTED=new Set();
+  const f=$('#pe-filter'); if(f)f.value='';
+  renderMemberOptions();
+}
+function setMemberSelection(names){
+  PE_SELECTED=new Set(names||[]);
+  renderMemberOptions();
+}
+
 async function loadPortNodes(){
   // 端口条目按真实节点名指派成员；合并视图的代表名会把别名吞掉，这里必须 dedupe=0。
   const d=await api('/api/v1/nodes?dedupe=0');
   PORT_NODES=d.nodes||[];
-  const sel=$('#pe-members');
-  const keep=new Set([...sel.selectedOptions].map(o=>o.value));
-  sel.innerHTML=PORT_NODES.map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?'（已禁用）':''}</option>`).join('');
-  [...sel.options].forEach(o=>{o.selected=keep.has(o.value)});
+  renderMemberOptions();
   const via=$('#pe-via');const cur=via.value;
   via.innerHTML='<option value="">（自动：成员第二个）</option>'+PORT_NODES.filter(n=>!n.disabled).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
   via.value=cur;
@@ -749,7 +780,7 @@ function resetPortForm(){
   $('#port-form-title').textContent='新建条目';
   $('#pe-port').value='';$('#pe-port').disabled=false;
   $('#pe-name').value='';$('#pe-note').value='';$('#pe-mode').value='random';
-  [...$('#pe-members').options].forEach(o=>{o.selected=false});
+  resetMemberSelection();
   $('#pe-users').value='';$('#pe-via').value='';$('#pe-msg').textContent='';
   syncPortForm();
 }
@@ -760,7 +791,7 @@ function editPortEntry(port){
   $('#pe-port').value=String(port);$('#pe-port').disabled=true;
   $('#pe-name').value=e.name||'';$('#pe-note').value=e.note||'';$('#pe-mode').value=e.mode;
   const want=new Set(e.members||[]);
-  [...$('#pe-members').options].forEach(o=>{o.selected=want.has(o.value)});
+  setMemberSelection([...want]);
   $('#pe-users').value=Object.entries(e.users||{}).map(([a,n])=>n?(a+'='+n):a).join('\n');
   $('#pe-via').value=e.via||'';
   syncPortForm();
@@ -777,7 +808,7 @@ function parsePortUsers(text){
 }
 async function savePortEntry(){
   const port=parseInt($('#pe-port').value,10);
-  const members=[...$('#pe-members').selectedOptions].map(o=>o.value);
+  const members=PORT_NODES.filter(n=>PE_SELECTED.has(n.name)).map(n=>n.name);
   const mode=$('#pe-mode').value;
   if(!Number.isFinite(port))return toast('先填端口',1);
   if(!members.length)return toast('至少选一个成员节点',1);
