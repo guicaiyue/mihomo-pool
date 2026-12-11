@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """mihomo-pool management API + panel."""
 import datetime
+import ipaddress
 import json
 import os
 import subprocess
@@ -176,7 +177,7 @@ def public_ip():
             req = urllib.request.Request(url, headers={"User-Agent": "mihomo-pool"})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 ip = resp.read().decode("utf-8", "replace").strip()
-            if ip and all(c.isdigit() or c in ".:" for c in ip):
+            if ip and mgr_mod.looks_like_ip(ip):
                 PUBLIC_IP_CACHE.update(ip=ip, ts=now)
                 return ip
             errors.append("%s -> %r" % (url, ip[:40]))

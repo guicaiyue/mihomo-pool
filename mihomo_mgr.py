@@ -5,6 +5,7 @@
 ``configs/ports.conf`` 的 ``range``（默认 20000-20999）里开，数量不随节点数增长。
 """
 import hashlib
+import ipaddress
 import traceback
 import json
 import os
@@ -41,6 +42,19 @@ GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
 BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible"}
 DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
+
+def looks_like_ip(value):
+    """是不是一个 IP（v4 或 v6 都算）。
+
+    别再用 `all(c.isdigit() or c in ".:")` 手写判断：IPv6 里带 a-f，
+    `2403:27c0:c03:1::71` 会被判成「不是 IP」，探测结果被丢掉。
+    """
+    try:
+        ipaddress.ip_address(str(value).strip())
+    except (ValueError, TypeError):
+        return False
+    return True
+
 # 内核看护：面板自己起的 mihomo 退出后没人管，运行态会一直「看起来是绿的」。
 # 自动测速线程每秒醒一次，内部限频去探控制口；真没了就拉起来。
 SUPERVISE_INTERVAL_S = 5.0
@@ -666,7 +680,7 @@ class Pool:
             return {"ok": False, "port": port, "ms": ms, "error": reason,
                     "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
         ms = int((time.time() - started) * 1000)
-        if not ip or not all(c.isdigit() or c in ".:" for c in ip):
+        if not ip or not looks_like_ip(ip):
             return {"ok": False, "port": port, "ms": ms, "error": "回包不是 IP: %r" % ip[:40],
                     "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
         return {"ok": True, "port": port, "ip": ip, "ms": ms,
@@ -798,7 +812,7 @@ class Pool:
             opener.addheaders = [("User-Agent", "mihomo-pool")]
             with opener.open(req, timeout=8) as resp:
                 ip = resp.read().decode("utf-8", "replace").strip()
-                if ip and sum(c.isdigit() or c == "." or c == ":" for c in ip) == len(ip):
+                if ip and looks_like_ip(ip):
                     return ip
                 return None
         except Exception:
