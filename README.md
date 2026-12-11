@@ -100,6 +100,8 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、存活成员数、跳过原因、sticky/specify 的账号密码）。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。
+- `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
+- `POST /api/v1/chains/apply {"pairs":[{"target":"节点A","transit":"节点B"}]}`：按推荐批量建链式条目，端口取范围内空闲的第一个；建完照样用 `portentries/probe` 打真实延迟。
 - `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。
 - `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
 - `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。

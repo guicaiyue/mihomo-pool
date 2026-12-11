@@ -218,6 +218,18 @@
             </table>
           </div>
           <div class="muted narrow-only" style="font-size:11px;margin-top:6px">窄屏下这张表可左右滑动，编辑/连接/停用/删除在最右侧。</div>
+        </div>
+        <div class="box">
+          <h3>链式推荐</h3>
+          <div class="row">
+            <button class="btn gray" onclick="loadChainSuggest()">给超时 / 慢节点找中转</button>
+            <button class="btn" onclick="applyChainPlans()">全部自动试并建条目</button>
+            <span class="muted" style="font-size:12px" id="chain-hint">估算只用来排序；建完会自动 probe，通不过的候选会被删掉、换下一个。</span>
+          </div>
+          <div class="tbl">
+            <table><thead><tr><th>目标节点</th><th>类型</th><th>当前位置</th><th>首选中转（估算）</th><th>其他候选</th><th class="act"></th></tr></thead>
+              <tbody id="chain-body"><tr><td colspan="6" class="muted">还没算过，点上面的按钮</td></tr></tbody></table>
+          </div>
           <div class="hint" id="ports-hint"></div>
         </div>
         <div class="box" id="ports-creds" style="display:none">
@@ -463,7 +475,7 @@ function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 // 行内动作统一走委托：值放在 data-* 里，不拼进 onclick 的字符串字面量。
 // 拼字符串那种写法即使过了 esc，也只是「碰巧安全」——值一旦进 JS 上下文，
 // HTML 转义管不到 JS 的引号规则。
-document.addEventListener('click',e=>{
+document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b)return;
   const act=b.dataset.act;
   if(act==='src-toggle')toggleSource(b.dataset.id,b.dataset.en==='1'?0:1);
@@ -472,7 +484,13 @@ document.addEventListener('click',e=>{
   else if(act==='pe-edit')editPortEntry(Number(b.dataset.port));
   else if(act==='pe-toggle')toggleEntry(Number(b.dataset.port),b.dataset.en==='1');
   else if(act==='pe-remove')removeEntry(Number(b.dataset.port),b.dataset.name||'');
+  else if(act==='chain-one'){
+    const t=CHAIN_SUGGEST[+b.dataset.i];
+    if(t)applyChainPlans(t);
+    return;
+  }
   else if(act==='pe-probe'){
+    const port=Number(b.dataset.port);
     try{
       toast('正在经 :'+port+' 打一次请求…');
       const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
@@ -723,6 +741,37 @@ function entryState(e){
   if(e.skip_reason)return '<span class="badge warn">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
   return '<span class="badge on">运行中</span>';
+}
+let CHAIN_SUGGEST=[];
+async function loadChainSuggest(){
+  try{
+    const d=await api('/api/v1/chains/suggest?limit=12');
+    CHAIN_SUGGEST=d.targets||[];
+    const rows=CHAIN_SUGGEST.map((t,i)=>{
+      const c0=t.candidates[0]||{};
+      const rest=t.candidates.slice(1).map(c=>esc(c.transit)+' ≈'+c.est_ms+'ms').join(' · ')||'—';
+      const kind=t.kind==='timeout'?'<span class="badge warn">超时</span>':'<span class="badge">慢 '+t.target_delay_ms+'ms</span>';
+      const geo=esc((t.target_geo||[]).join(', '))+(t.geo_source&&t.geo_source.startsWith('region')?'（按名字估）':'');
+      return `<tr><td class="name">${esc(t.target)}</td><td>${kind}</td><td class="geo">${geo}</td>`
+        +`<td>${c0.transit?esc(c0.transit):'<span class="muted">无</span>'} <span class="muted">≈${c0.est_ms||'—'}ms</span></td>`
+        +`<td class="muted" style="font-size:11px">${rest}</td>`
+        +`<td class="act"><button class="btn mini gray" data-act="chain-one" data-i="${i}">建这条</button></td></tr>`;
+    }).join('');
+    $('#chain-body').innerHTML=rows||'<tr><td colspan="6" class="muted">没有需要救的节点（全部在门限内）</td></tr>';
+    $('#chain-hint').textContent=`活着的中转 ${d.alive} 个；待救 ${CHAIN_SUGGEST.length} 个（超时优先）。`;
+  }catch(e){toast(e.message,1)}
+}
+async function applyChainPlans(only){
+  const plan=(only!=null?[only]:CHAIN_SUGGEST).filter(Boolean).map(t=>({target:t.target,candidates:(t.candidates||[]).map(c=>c.transit)}));
+  if(!plan.length)return toast('先点「找中转」',1);
+  toast('正在逐条建条目并实测，失败的会自动换候选…');
+  try{
+    const d=await api('/api/v1/chains/apply',{method:'POST',body:JSON.stringify({plans:plan,name_prefix:'链式',try_each:true})});
+    const ok=(d.results||[]).filter(r=>r.ok);
+    const bad=(d.results||[]).filter(r=>!r.ok);
+    toast(`建成 ${ok.length} 条，救不回 ${bad.length} 条`);
+    loadPortEntries();loadChainSuggest();
+  }catch(e){toast(e.message,1)}
 }
 function entryRows(list,withAct){
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">还没有端口条目，先在下面建一条</td></tr>';

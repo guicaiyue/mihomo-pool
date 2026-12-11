@@ -511,6 +511,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "source": POOL.source_meta, "runtime_ok": POOL.runtime_ok, "last_error": POOL.last_error, "history": history})
         if path == "/api/v1/sources":
             return self._json(200, {"ok": True, "sources": POOL.sources_view()})
+        if path == "/api/v1/chains/suggest":
+            limit = (query.get("limit") or ["10"])[0]
+            res = POOL.suggest_chains(limit=int(limit) if str(limit).isdigit() else 10)
+            return self._json(200, {"ok": True, **res})
         return self._error(404, "not found")
 
     def _route_post(self, path, query):
@@ -541,6 +545,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/portentries/save":
             body = self._json_body()
             res = POOL.save_port_entry(body)
+            return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/chains/apply":
+            body = self._json_body()
+            plans = body.get("plans")
+            if isinstance(plans, list) and plans:
+                res = POOL.apply_chain_plans(
+                    plans, str(body.get("name_prefix") or "链式"),
+                    try_each=bool(body.get("try_each", True)))
+                return self._json(200, {"ok": True, **res})
+            pairs = body.get("pairs")
+            if not isinstance(pairs, list) or not pairs:
+                return self._error(400, "plans 或 pairs 至少给一个")
+            res = POOL.create_chain_entries(pairs, str(body.get("name_prefix") or "链式"))
             return self._json(200, {"ok": True, **res})
         if path == "/api/v1/portentries/probe":
             body = self._json_body()

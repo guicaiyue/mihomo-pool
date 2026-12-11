@@ -1943,3 +1943,96 @@ class TestCoreSupervision(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class TestChainSuggest(unittest.TestCase):
+    """链式推荐：用地理距离 + 中转延迟给慢节点/超时节点排序候选。"""
+
+    def _pool(self):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.log = lambda s: None
+        p.node_list = []
+        p.last_delays = {}
+        p.node_quality = {}
+        p.port_entries = []
+        p.port_range = (20000, 20009)
+        p._lock = __import__("threading").RLock()
+        return p
+
+    def test_haversine_basics(self):
+        hk = (22.3, 114.2)
+        self.assertAlmostEqual(m.haversine_km(hk, hk), 0.0, places=3)
+        self.assertGreater(m.haversine_km(hk, (23.7, 121.0)), 600)   # HK → 台北
+        self.assertLess(m.haversine_km(hk, (23.7, 121.0)), 900)
+        self.assertGreater(m.haversine_km(hk, (39.0, -98.0)), 11000)  # HK → 美国中部
+
+    def test_region_hint_from_name(self):
+        self.assertEqual(m.name_region_hint("AE-slow"), "AE")
+        self.assertEqual(m.name_region_hint("JP-Tokyo-h-623111625-xgrr"), "JP")
+        self.assertEqual(m.name_region_hint("CN_Test"), "CN")
+        self.assertEqual(m.name_region_hint("Residential & Quality"), "")
+        self.assertEqual(m.name_region_hint(""), "")
+
+    def test_node_geo_prefers_measured_then_region(self):
+        p = self._pool()
+        p.node_quality = {
+            "US-New York-h-1": {"lat": 40.71, "lon": -74.0},
+        }
+        geo, src = p.node_geo("US-New York-h-1")
+        self.assertEqual(src, "measured")
+        self.assertAlmostEqual(geo[0], 40.71)
+        geo, src = p.node_geo("AE-slow")
+        self.assertEqual(src, "region:AE")
+        geo, src = p.node_geo("Residential & Quality")
+        self.assertIsNone(geo)
+        self.assertEqual(src, "")
+
+    def test_suggest_lists_timeouts_first_and_skips_useless_chains(self):
+        p = self._pool()
+        p.node_list = ["HK-fast", "AE-slow", "US-slow", "HK-gain"]
+        p.last_delays = {"HK-fast": 300, "AE-slow": "x", "US-slow": "x", "HK-gain": 900}
+        p.node_quality = {"HK-fast": {"lat": 22.3, "lon": 114.2}}
+        res = p.suggest_chains(limit=10)
+        targets = [t["target"] for t in res["targets"]]
+        self.assertEqual(targets[:2], ["AE-slow", "US-slow"], "超时的先列")
+        self.assertIn("HK-gain", targets, "900ms 的节点链式能变快，应该给候选")
+        for t in res["targets"]:
+            self.assertTrue(t["candidates"])
+            ests = [c["est_ms"] for c in t["candidates"]]
+            self.assertEqual(ests, sorted(ests), "候选按估算延迟升序")
+
+    def test_slow_node_without_gain_is_not_suggested(self):
+        p = self._pool()
+        p.node_list = ["HK-fast", "US-far"]
+        p.last_delays = {"HK-fast": 120, "US-far": 700}
+        p.node_quality = {"HK-fast": {"lat": 22.3, "lon": 114.2},
+                          "US-far": {"lat": 39.0, "lon": -98.0}}
+        res = p.suggest_chains(limit=10)
+        # HK→US 约 12000km ≈ 120ms，估 120+120+60=300 < 700，所以会给；把中转延迟抬高再试
+        self.assertTrue(any(t["target"] == "US-far" for t in res["targets"]))
+        p.last_delays = {"HK-fast": 800, "US-far": 700}
+        res2 = p.suggest_chains(limit=10)
+        self.assertFalse(any(t["target"] == "US-far" for t in res2["targets"]),
+                         "链式只会更慢时不推荐")
+
+    def test_create_chain_entries_uses_free_ports_in_range(self):
+        p = self._pool()
+        p.port_entries = [{"port": 20000}]
+        created = []
+
+        def fake_save(patch):
+            created.append(patch)
+            p.port_entries.append({"port": patch["port"]})
+            return {"entry": patch}
+
+        p.save_port_entry = fake_save
+        res = p.create_chain_entries([
+            {"target": "AE-slow", "transit": "HK-fast"},
+            {"target": "", "transit": "HK-fast"},
+        ])
+        self.assertEqual([c["port"] for c in res["created"]], [20001])
+        self.assertEqual(res["created"][0]["transit"], "HK-fast")
+        self.assertEqual(created[0]["mode"], "chain")
+        self.assertEqual(created[0]["members"], ["AE-slow"])
+        self.assertEqual(len(res["failed"]), 1)
