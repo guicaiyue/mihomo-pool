@@ -534,6 +534,10 @@ class Handler(BaseHTTPRequestHandler):
             body = self._json_body()
             res = POOL.save_port_entry(body)
             return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/portentries/probe":
+            body = self._json_body()
+            res = POOL.probe_port_entry(body.get("port"))
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/portentries/remove":
             body = self._json_body()
             res = POOL.remove_port_entry(body.get("port"))

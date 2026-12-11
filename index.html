@@ -472,7 +472,15 @@ document.addEventListener('click',e=>{
   else if(act==='pe-edit')editPortEntry(Number(b.dataset.port));
   else if(act==='pe-toggle')toggleEntry(Number(b.dataset.port),b.dataset.en==='1');
   else if(act==='pe-remove')removeEntry(Number(b.dataset.port),b.dataset.name||'');
-  else if(act==='pe-creds')showCreds(Number(b.dataset.port));
+  else if(act==='pe-probe'){
+    try{
+      toast('正在经 :'+port+' 打一次请求…');
+      const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
+      toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
+    }catch(e){toast(e.message,1)}
+    return;
+  }
+  if(act==='pe-creds')showCreds(Number(b.dataset.port));
   else if(act==='alias'){
     const tr=document.getElementById('alias-'+b.dataset.i);
     if(tr)tr.classList.toggle('open');
@@ -719,7 +727,7 @@ function entryRows(list,withAct){
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">还没有端口条目，先在下面建一条</td></tr>';
   return list.map(e=>{
     const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
-    const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
+    const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-probe" data-port="${e.port}">测通</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
     return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
   }).join('');
 }
