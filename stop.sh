@@ -8,6 +8,15 @@ if [ -z "$PORT" ] && [ -f .env ]; then
 fi
 PORT="${PORT:-8006}"
 
+# 面板交给 systemd 管时（.systemd-unit 由 deploy/install-unit.sh 写），必须用
+# systemctl stop：只 kill 面板进程的话 Restart=always 会把它立刻拉回来。
+if [ -f .systemd-unit ]; then
+  UNIT=$(head -1 .systemd-unit)
+  if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+    systemctl --user stop "$UNIT" && echo "stopped via systemd: $UNIT"
+  fi
+fi
+
 PIDS=$(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -u)
 for pid in $PIDS; do kill "$pid" 2>/dev/null; done
 pkill -f "bin/mihomo -d .*mihomo-pool/runtime" 2>/dev/null

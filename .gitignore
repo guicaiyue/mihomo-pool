@@ -9,3 +9,6 @@ nohup.out
 *.log
 # 二开本地副产物（截图、临时配置），不进仓库
 .local/
+
+# deploy/install-unit.sh 写的 unit 名（本机运行时产物）
+.systemd-unit

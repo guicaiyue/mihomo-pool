@@ -18,5 +18,16 @@ if [ -x "$SUBCONV" ] && ! ss -tln 2>/dev/null | grep -q ":25500 "; then
   (cd "$(dirname "$SUBCONV")" && setsid nohup ./subconverter >> "$OLDPWD/runtime/subconverter.log" 2>&1 &)
   echo "started subconverter (127.0.0.1:25500)"
 fi
+# 装过 systemd unit（deploy/install-unit.sh 会写 .systemd-unit）就交给 systemd：
+# 直接 nohup 起的进程没人守护，而且会留在当前命令的 cgroup 里——那条命令的会话
+# 一结束，面板和内核被一起收掉，还不会自己回来（2026-12-11 线上实测）。
+if [ -f .systemd-unit ]; then
+  UNIT=$(head -1 .systemd-unit)
+  if systemctl --user start "$UNIT" 2>/dev/null; then
+    echo "started via systemd: $UNIT（日志: journalctl --user -u $UNIT -f）"
+    exit 0
+  fi
+  echo "systemd 里起不来 $UNIT，回退到直接起面板" >&2
+fi
 setsid nohup .venv/bin/python server.py >> runtime/service.log 2>&1 &
 echo "started mihomo-pool pid=$!"
