@@ -234,6 +234,44 @@ journalctl --user -u mihomo-pool -f       # 面板日志（内核日志仍在 ru
 - 注销登录后要它继续跑：`sudo loginctl enable-linger $(id -u)`（安装脚本会检查并提示）。
 - 卸载：`systemctl --user disable --now mihomo-pool && rm -f ~/.config/systemd/user/mihomo-pool.service .systemd-unit`。
 
+## 用 Docker 部署
+
+镜像里自带面板、mihomo 内核与 geo 库（`geoip.metadb` / `geosite.dat`），一个容器就是一台 pool；
+运行态（端口条目、内核日志、secret）在 `runtime/`，来源与端口范围在 `configs/`，两者挂卷留在宿主机上。
+
+```bash
+cp .env.example .env && $EDITOR .env   # 至少改 MPOOL_TOKEN，compose 会把它当变量源
+docker compose up -d --build           # 首次构建要下内核与 geo 库
+docker compose logs -f                 # 面板日志（内核日志仍在 runtime/mihomo.log）
+docker compose down                    # 停；runtime/ 与 configs/ 不删
+```
+
+不想用 compose，等价的一条命令：
+
+```bash
+docker build -t mihomo-pool:local .
+docker run -d --name mihomo-pool --restart unless-stopped --network host \
+  -e MPOOL_TOKEN=<自己的 token> \
+  -v "$PWD/runtime:/app/runtime" -v "$PWD/configs:/app/configs" \
+  mihomo-pool:local
+# 面板 http://<服务器IP>:8006/
+```
+
+- **配置走环境变量**：面板先读根目录 `.env`、再用真实环境变量覆盖，所以 `docker run -e MPOOL_TOKEN=...`
+  直接生效，不必往镜像里塞 `.env`（`.dockerignore` 明确排除 `.env`，别把线上 token 打进镜像）。
+- **默认 host 网络**：端口条目是运行期动态开的（默认 20000-20999），逐个 publish 上千个端口既没必要
+  也会把 iptables 撑坏；host 网络上面板直接听 8006，容器里绑 `127.0.0.1` 的控制器（9090）与探测口
+  也仍只在本机可达。macOS/Windows 或不想用 host 网络时，改成 `ports:` 只映射面板端口与你实际用的出口端口段。
+- **换内核版本**：`--build-arg MIHOMO_VERSION=v1.19.34`（compose 里改 `args`）。
+- **被墙环境构建**：内核与 geo 库在构建期从 GitHub 取，直连会被 reset，用前缀跳过：
+  `docker build --build-arg GITHUB_PROXY=https://gh-proxy.com/ .`。
+- geo 库放在镜像的 `/app/geo`、由入口脚本在启动时补进 `runtime/`：`runtime` 一挂卷就会盖掉镜像里的文件，
+  那时若订阅带 `GEOSITE` 规则，整份配置会 400（见下面「注意」第一条）。卷里已有同名文件时不覆盖。
+
+镜像发布：打 `v*` tag 时 CI 构建并推 Docker Hub（`<DOCKERHUB_USERNAME>/mihomo-pool:<sha>`、`:latest`），
+PR 改到镜像相关文件时只构建不推。推送要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`；
+没配就只构建、日志里告警，不会让 tag 构建失败。
+
 ## 同一台机器跑第二个实例
 
 `deploy.sh` 是按「一台机器一个 pool」写的：控制器与本地节点端口都是固定的。要在同一台机器

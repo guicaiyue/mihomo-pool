@@ -1,0 +1,17 @@
+# 镜像里只放代码与前端资源。清单式忽略：这些进镜像只有坏处（泄密或体积）。
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.local
+runtime
+configs
+bin
+tmp
+node_modules
+.env
+.env.example
+docs
+tests
+tools

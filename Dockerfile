@@ -1,0 +1,55 @@
+# mihomo-pool 面板镜像：面板（python）+ mihomo 内核 + geo 数据库，一个容器把池子跑起来。
+#
+# 三条硬约定（有门禁在测试里盯着，见 tests/test_docker.py）：
+# 1. geo 库放 `/app/geo`，**不能**放 `/app/runtime`——那个目录要挂卷，卷会盖掉镜像内容；
+#    容器启动时由 `deploy/docker-entrypoint.sh` 补进 runtime，且只补不覆盖。
+# 2. 内核与 geo 库在构建期下载并校验：运行期再下会变成「容器起来了但内核起不来」。
+# 3. 基础镜像 python:3.12-alpine：本机 Docker 走 registry 镜像（daocloud/1panel/rat.dev），
+#    alpine 系能拉、Debian 系不稳定（story 那边同样的经验）。
+FROM python:3.12-alpine
+
+ARG MIHOMO_VERSION=v1.19.34
+ARG MIHOMO_BASE=https://github.com/MetaCubeX/mihomo/releases/download
+ARG GEO_BASE=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
+# 被墙环境构建时用镜像前缀（本机实测直连 GitHub release 会 exit 35/56）：
+#   docker build --build-arg GITHUB_PROXY=https://gh-proxy.com/ .
+ARG GITHUB_PROXY=
+
+RUN apk add --no-cache ca-certificates tzdata curl \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo "Asia/Shanghai" > /etc/timezone
+
+WORKDIR /app
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# 内核：官方 release 的 linux-amd64-compatible 包（静态、体积小）。
+RUN set -eux; \
+    mkdir -p /app/bin; \
+    url="${GITHUB_PROXY}${MIHOMO_BASE}/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"; \
+    curl -fsSL --retry 3 -o /tmp/mihomo.gz "$url"; \
+    gunzip -c /tmp/mihomo.gz > /app/bin/mihomo; \
+    chmod 755 /app/bin/mihomo; \
+    rm -f /tmp/mihomo.gz; \
+    /app/bin/mihomo -v
+
+# geo 库：落到 /app/geo（不在卷里），由入口脚本在容器启动时补进 runtime。
+RUN set -eux; \
+    mkdir -p /app/geo /app/runtime; \
+    for f in geoip.metadb geosite.dat; do \
+      curl -fsSL --retry 3 -o "/app/geo/$f" "${GITHUB_PROXY}${GEO_BASE}/$f"; \
+      test -s "/app/geo/$f"; \
+    done
+
+COPY . /app
+RUN chmod +x /app/deploy/docker-entrypoint.sh /app/start.sh /app/stop.sh /app/deploy.sh
+
+EXPOSE 8006
+VOLUME ["/app/runtime", "/app/configs"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${MPOOL_PORT:-8006}/health" || exit 1
+
+ENTRYPOINT ["/app/deploy/docker-entrypoint.sh"]
+CMD ["python", "-u", "server.py"]

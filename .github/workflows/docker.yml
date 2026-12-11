@@ -1,0 +1,83 @@
+name: docker
+
+# 镜像：打 v* tag 构建并推 Docker Hub；PR 改到镜像相关文件时只构建不推（验 Dockerfile 还能用）。
+#
+# 推镜像要仓库 secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（Docker Hub 的 access token）。
+# 没配也不报错：tag 上照常构建、跳过推送并在日志里告警。镜像名默认
+# <DOCKERHUB_USERNAME>/mihomo-pool，可用仓库变量 DOCKER_IMAGE 覆盖（比如换成别的 registry）。
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - requirements.txt
+      - docker-compose.yml
+      - deploy/docker-entrypoint.sh
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 镜像名与标签
+        id: meta
+        env:
+          DOCKER_IMAGE: ${{ vars.DOCKER_IMAGE }}
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          name="${DOCKER_IMAGE:-${DH_USER:-xirizhi}/mihomo-pool}"
+          {
+            echo "image=$name"
+            echo "sha=${GITHUB_SHA::12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 构建
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 冒烟：镜像里内核能跑、geo 库在、面板能 import
+        run: |
+          set -eux
+          img="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}"
+          docker run --rm "$img" /app/bin/mihomo -v
+          docker run --rm "$img" sh -c 'test -s /app/geo/geoip.metadb && test -s /app/geo/geosite.dat'
+          docker run --rm -e MPOOL_TOKEN=smoke "$img" \
+            python -c "import server; print('panel import ok', server.ENV.get('MPOOL_TOKEN'))"
+          # .env 绝不能进镜像（里面有线上 token）
+          docker run --rm "$img" sh -c 'test ! -e /app/.env'
+
+      - name: 推送（仅 v* tag；缺 secret 时只告警不失败）
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DH_TOKEN:-}" ] || [ -z "${DH_USER:-}" ]; then
+            echo "::warning::构建通过但未推镜像：仓库缺 secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN"
+            exit 0
+          fi
+          echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+          img="${{ steps.meta.outputs.image }}"
+          docker push "$img:${{ steps.meta.outputs.sha }}"
+          docker push "$img:latest"
