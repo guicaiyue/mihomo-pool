@@ -157,7 +157,7 @@
               <th data-k="delay_ms" onclick="setSort('delay_ms')" style="cursor:pointer">延迟</th>
               <th data-k="ip" onclick="setSort('ip')" style="cursor:pointer">出口 IP</th>
               <th class="col-geo" data-k="geo" onclick="setSort('geo')" style="cursor:pointer">地理位置</th>
-              <th class="col-tags" data-k="tags" onclick="setSort('tags')" style="cursor:pointer">标签</th>
+              <th class="col-tags" data-k="tags" onclick="setSort('tags')" style="cursor:pointer">标签</th><th class="col-path">最短路径</th>
               <th class="col-qscore" data-k="qscore" onclick="setSort('qscore')" style="cursor:pointer">纯度</th>
               <th data-k="match" onclick="setSort('match')" style="cursor:pointer">关键词</th>
               <th data-k="available" onclick="setSort('available')" style="cursor:pointer">可用</th>
@@ -555,6 +555,12 @@ function qcell(q){
   return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`;
 }
 // 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限。
+function pathCell(n){
+  const p=n.path||[];
+  if(p.length<=1)return '<span class="muted">直连</span>';
+  const hops=p.slice(1).map(x=>esc(x.split('-').slice(0,2).join('-'))).join(' → ');
+  return `<span class="badge" title="${esc(p.join(' → '))}">经 ${hops}</span>`;
+}
 function availCell(n,max){
   const a=n.availability||(n.available?'ok':(n.disabled?'disabled':(n.tested?'timeout':'untested')));
   if(a==='ok')return '<span class="badge on">可用</span>';
@@ -644,7 +650,7 @@ async function loadNodes(){
     const geo=geoTxt?`<span title="${esc(geoTxt)}">${esc(geoTxt)}</span>`:'<span class="muted">—</span>';
     const ip=n.ip?esc(n.ip):'<span class="muted">—</span>';
     const tags=(n.tags&&n.tags.length)?n.tags.map(t=>`<span class="badge">${esc(tagText(t))}</span>`).join(' '):'<span class="muted">—</span>';
-    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
+    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
     const detail=multi
       ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="10" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
       :'';

@@ -2232,7 +2232,13 @@ class Pool:
                 chain_name = group + "-CHAIN"
                 chained = dict(src)
                 chained["name"] = chain_name
-                chained["dialer-proxy"] = eff(item["via"])
+                # 落点节点自己也有最短路径时，把这条链接在它后面：
+                # [落点, 自动中转…] + [手写 via] → 最多 AUTO_PATH_MAX_HOPS 跳。
+                path = self.resolve_path(members[0])
+                via_eff = eff(item["via"])
+                if via_eff not in path:
+                    path = path + [via_eff]
+                chained["dialer-proxy"] = path[1] if len(path) > 1 else item["via"]
                 proxies.append(chained)
                 groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
