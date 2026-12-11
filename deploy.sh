@@ -55,8 +55,10 @@ fi
 ./start.sh
 sleep 3
 
-PORT="${MPOOL_PORT:-8006}"
-IP=$(curl -s -m 5 http://api.ipify.org || echo "<服务器IP>")
+PORT=""
+[ -f .env ] && PORT=$(sed -n 's/^MPOOL_PORT=//p' .env | tr -d '\"'"'" | head -1)
+PORT="${MPOOL_PORT:-${PORT:-8006}}"
+IP=$(curl -s -m 5 https://ifconfig.me/ip || curl -s -m 5 https://ipinfo.io/ip || echo "<服务器IP>")
 echo
 echo "部署完成："
 echo "  面板:     http://$IP:$PORT/          (Token 在 .env)"

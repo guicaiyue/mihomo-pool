@@ -1,7 +1,14 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
-if ss -tln 2>/dev/null | grep -q ":${MPOOL_PORT:-8006} "; then
-  echo "mihomo-pool already listening on ${MPOOL_PORT:-8006}"
+# 端口从 .env 读：面板端口在 .env 里改是文档写明的用法，
+# 只认 shell 变量的话，start 会在错误的端口上判断「已经在跑」，stop 则找不到进程。
+PORT="${MPOOL_PORT:-}"
+if [ -z "$PORT" ] && [ -f .env ]; then
+  PORT=$(sed -n 's/^MPOOL_PORT=//p' .env | tr -d '\"'"'" | head -1)
+fi
+PORT="${PORT:-8006}"
+if ss -tln 2>/dev/null | grep -q ":$PORT "; then
+  echo "mihomo-pool already listening on $PORT"
   exit 0
 fi
 mkdir -p configs/history runtime

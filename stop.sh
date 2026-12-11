@@ -1,6 +1,13 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
-PORT="${MPOOL_PORT:-8006}"
+# 端口从 .env 读：面板端口在 .env 里改是文档写明的用法，
+# 只认 shell 变量的话，start 会在错误的端口上判断「已经在跑」，stop 则找不到进程。
+PORT="${MPOOL_PORT:-}"
+if [ -z "$PORT" ] && [ -f .env ]; then
+  PORT=$(sed -n 's/^MPOOL_PORT=//p' .env | tr -d '\"'"'" | head -1)
+fi
+PORT="${PORT:-8006}"
+
 PIDS=$(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -u)
 for pid in $PIDS; do kill "$pid" 2>/dev/null; done
 pkill -f "bin/mihomo -d .*mihomo-pool/runtime" 2>/dev/null
