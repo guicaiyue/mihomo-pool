@@ -115,7 +115,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s
 POST /api/v1/config/import_url | import_path 两种导入（叠加为来源，同源更新不新增）
 GET  /api/v1/sources                         来源列表（节点数/存活数/启用状态）
@@ -125,8 +125,18 @@ POST /api/v1/reload                          重新注入并热重载
 POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 ```
 
-## 门限与关键词
+## 内核看护（面板是内核的父进程）
 
+`start.sh` 只起面板，mihomo 内核是面板自己拉起的子进程。内核被外部杀掉、崩溃或重启机器后的那一段，原来的行为是：**面板继续报 `runtime_ok: true`**，只有 `mihomo_pid: null` 露马脚，日志里每 30 秒一行 `connection refused`，用户看到的却是一个"正常"的面板（2026-12-11 实测：内核 22:48:33 退出，`/api/v1/status` 到 23:00 仍报绿）。
+
+现在的行为：
+
+- `GET /api/v1/status` 每次都探一次控制口：`core_alive` 是这次探测的结果，`runtime_ok` = 上次加载成功 **且** 内核此刻还在应答。内核没了就回 `runtime_ok: false` + `last_error`（如 `内核未运行（127.0.0.1:9090 连不上）`）。
+- 后台线程每 5 秒看护一次：内核应答消失就重新拉起 mihomo 并重新载入 `runtime/config.yaml`，日志写 `core lost: ...` / `core restarted: mihomo pid=N，已重新载入 config.yaml`。
+- 重启失败按指数退避（10s → 20s → 40s → … 上限 5 分钟一次），不会每 30 秒刷一行日志。没导入过配置时不看护（内核本来就不该在）。
+- 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
+
+## 门限与关键词
 - **门限**：只有测速延迟 ≤ `max_ms`（默认 500ms）的节点才算可用；pick 的稳定性与条目存活统计都按它算。
 - **节点页的「可用」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用」。
 - **节点页的「关键词」列**：显示节点名是否命中当前关键词（空关键词时显示「—」），与可用性无关；旧版这一列误叫「门限」。

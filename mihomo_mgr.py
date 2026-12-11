@@ -41,6 +41,22 @@ GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
 BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible"}
 DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
+# 内核看护：面板自己起的 mihomo 退出后没人管，运行态会一直「看起来是绿的」。
+# 自动测速线程每秒醒一次，内部限频去探控制口；真没了就拉起来。
+SUPERVISE_INTERVAL_S = 5.0
+SUPERVISE_RETRY_MIN_S = 10
+SUPERVISE_RETRY_MAX_S = 300
+# 连不上内核时自动测速按指数退避，别每 30s 往日志里刷一行。
+AUTO_RETRY_MIN_S = 30
+AUTO_RETRY_MAX_S = 300
+
+
+def backoff_delay(attempt, base_s, cap_s):
+    """第 attempt 次（从 1 开始）连续失败后等多久再试。"""
+    attempt = max(1, int(attempt))
+    return min(int(cap_s), int(base_s) * (2 ** (attempt - 1)))
+
+
 DEFAULT_SETTINGS = {
     "max_ms": 500,
     "keywords": "",
@@ -241,8 +257,8 @@ class Controller:
         except ValueError:
             return raw
 
-    def version(self):
-        return self._req("GET", "/version")
+    def version(self, timeout=None):
+        return self._req("GET", "/version", timeout=timeout)
 
     def load_config(self, path):
         return self._req("PUT", "/configs?force=true", {"path": os.path.abspath(path)}, timeout=15.0)
@@ -368,6 +384,12 @@ class Pool:
         self._load_ipq()
         self.proc = None
         self.runtime_ok = False
+        # 成功加载过一次运行配置，才谈得上「看护」：没导入配置时内核本来就不该在。
+        self._ever_ok = False
+        self._next_supervise = 0.0
+        self._supervise_fail = 0
+        self._core_retry_at = 0.0
+        self._auto_fail = 0
         self.last_error = ""
         self.source_meta = self._scan_source_meta()
         self.sources = self._load_sources()
@@ -2040,6 +2062,7 @@ class Pool:
                         self.node_types[n] = doc_types[n]
                 self.cache.clear()
                 self.runtime_ok = True
+                self._ever_ok = True
                 self._ensure_autotest()
                 self.log(
                     "reload ok: %d nodes, %d port entries, skipped=%d, removed inbounds=%s dropped_listeners=%d"
@@ -2121,6 +2144,76 @@ class Pool:
             time.sleep(0.25)
         raise ControllerError("mihomo controller %s 未在 20s 内就绪" % self.controller_addr)
 
+    def core_alive(self, probe_timeout=1.5):
+        """内核是否还在应答控制口。
+
+        面板是「看起来绿」还是「其实能用」，就靠这一句话——status 每次都会
+        探一次，所以超时给得很短，连不上就当死了，不做长时间等待。
+        """
+        try:
+            self.ctrl.version(timeout=probe_timeout)
+            return True
+        except ControllerError:
+            return False
+
+    def runtime_healthy(self):
+        """对外的一个判据：上次加载成功 **且** 内核现在还在应答。"""
+        return bool(self.runtime_ok and self.core_alive())
+
+    def _core_lost(self):
+        """内核没了但运行态还挂着：把绿牌摘掉，别让人以为还能用。
+
+        只在真加载成功过（_ever_ok）之后才动运行态——否则「没导入配置」会被
+        误报成「内核挂了」。
+        """
+        if not self.runtime_ok:
+            return
+        self.runtime_ok = False
+        self.last_error = "内核未运行（%s 连不上）" % self.controller_addr
+        self.log("core lost: %s" % self.last_error)
+
+    def _supervise(self):
+        """内核死了就拉起来。自动测速线程每秒调一次，内部自己限频。
+
+        面板是内核的父进程（start.sh 只起面板），内核退出后面板既不会重启它，
+        也没人告诉用户——2026-12-11 实测：内核 22:48:33 退出，面板继续报
+        runtime_ok=true，控制口到 23:00 还在刷 connection refused。
+        """
+        now = time.monotonic()
+        if now < self._next_supervise:
+            return
+        self._next_supervise = now + SUPERVISE_INTERVAL_S
+        if self.core_alive():
+            if self._supervise_fail:
+                self.log("core back: 内核恢复应答（此前连续失败 %d 次）" % self._supervise_fail)
+            self._supervise_fail = 0
+            self._core_retry_at = 0.0
+            return
+        if not self._ever_ok or not os.path.exists(self.runtime_path):
+            return
+        self._core_lost()
+        if now < self._core_retry_at:
+            return
+        try:
+            self.ensure_running()
+            self.ctrl.load_config(self.runtime_path)
+            with self._lock:
+                self.runtime_ok = True
+                self.last_error = ""
+            self._supervise_fail = 0
+            self._core_retry_at = 0.0
+            self.log(
+                "core restarted: mihomo pid=%s，已重新载入 %s"
+                % (self.proc.pid if self.proc else "?", os.path.basename(self.runtime_path))
+            )
+        except Exception as exc:
+            self._supervise_fail += 1
+            wait = backoff_delay(self._supervise_fail, SUPERVISE_RETRY_MIN_S, SUPERVISE_RETRY_MAX_S)
+            self._core_retry_at = now + wait
+            self.log(
+                "core restart failed (%d): %s；%ds 后重试" % (self._supervise_fail, exc, wait)
+            )
+
     def _mihomo_log_tail(self):
         path = os.path.join(self.runtime_dir, "mihomo.log")
         try:
@@ -2200,6 +2293,11 @@ class Pool:
 
     def _auto_loop(self):
         while not self._auto_stop.wait(1.0):
+            # 看护先于测速：内核没了要先把它拉回来，测速才有意义。
+            try:
+                self._supervise()
+            except Exception as exc:  # 看护自己出错不该把线程打死
+                self.log("supervise error: %s" % exc)
             try:
                 period = int(self.settings.get("auto_test_s") or 0)
                 if period <= 0 or not self.runtime_ok:
@@ -2211,14 +2309,18 @@ class Pool:
                 res = self.refresh_delays()
                 ok = [v for v in res.values() if isinstance(v, int)]
                 self.last_auto_test = {"ts": time.time(), "total": len(self.node_list), "ok": len(ok)}
+                self._auto_fail = 0
                 self.log(
                     "auto-test: %d/%d ok%s"
                     % (len(ok), len(self.node_list), (" best=%dms" % min(ok)) if ok else "")
                 )
             except Exception as exc:
+                # 连不上内核时别每 30s 刷一行：指数退避，稳态最多 5 分钟一条。
+                self._auto_fail += 1
+                wait = backoff_delay(self._auto_fail, AUTO_RETRY_MIN_S, AUTO_RETRY_MAX_S)
                 self.last_auto_test = {"ts": time.time(), "error": str(exc)}
-                self._next_auto = time.time() + 30
-                self.log("auto-test error: %s" % exc)
+                self._next_auto = time.time() + wait
+                self.log("auto-test error（连续 %d 次，%ds 后重试）: %s" % (self._auto_fail, wait, exc))
 
     def stop_autotest(self):
         self._auto_stop.set()
@@ -2535,8 +2637,20 @@ class Pool:
 
     def status(self):
         first, last = self.port_range
+        # 一次探测同时给出「内核在不在」和版本号：status 是判断能不能用的入口，
+        # 不能只报上次 reload 的结果（2026-12-11：内核已退出，status 仍报
+        # runtime_ok=true、last_error=""，只有 mihomo_pid=null 露出马脚）。
+        version = ""
+        try:
+            version = (self.ctrl.version(timeout=1.5) or {}).get("version", "")
+            core_alive = True
+        except ControllerError:
+            core_alive = False
+        if not core_alive:
+            self._core_lost()
         st = {
-            "runtime_ok": self.runtime_ok,
+            "runtime_ok": bool(self.runtime_ok and core_alive),
+            "core_alive": core_alive,
             "last_error": self.last_error,
             "mihomo_pid": self.proc.pid if self.proc and self.proc.poll() is None else None,
             "controller": self.controller_addr,
@@ -2547,10 +2661,7 @@ class Pool:
             "settings": dict(self.settings),
             "source": self.source_meta,
             "cache_fresh": len(self._visible_delays()),
+            "mihomo_version": version,
         }
-        try:
-            st["mihomo_version"] = self.ctrl.version().get("version", "")
-        except ControllerError:
-            st["mihomo_version"] = ""
         return st
 

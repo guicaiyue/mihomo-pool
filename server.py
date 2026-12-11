@@ -421,7 +421,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 return None
             if path == "/health":
-                return self._json(200, {"ok": True, "runtime_ok": POOL.runtime_ok, "nodes": len(POOL.node_list), "ts": int(time.time())})
+                # 监控拿这个端点判断「能不能用」，所以要和 status 一个口径：
+                # runtime_ok 只说明上次加载成功，内核此刻死没死要看 runtime_healthy()。
+                healthy = getattr(POOL, "runtime_healthy", None)
+                run_ok = healthy() if callable(healthy) else POOL.runtime_ok
+                return self._json(200, {"ok": True, "runtime_ok": run_ok, "nodes": len(POOL.node_list), "ts": int(time.time())})
             if path.startswith("/static/"):
                 return self._static(path)
             if not path.startswith("/api/"):
