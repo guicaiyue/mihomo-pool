@@ -1264,6 +1264,40 @@ class TestMultiSource(unittest.TestCase):
             self.assertEqual(len(p.sources), 1)
             self.assertEqual(r1["source"]["id"], r2["source"]["id"])
 
+    def test_same_basename_different_urls_are_separate_sources(self):
+        # 两个订阅都叫 clash，但地址不同：各占一条，id 不能撞。
+        # 旧行为靠「同名就加 -2」，改名重导会换钥匙；现在按 URL 身份派生后缀。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            u1 = "https://x.example/sub/KEY1/clash"
+            u2 = "https://x.example/pure/KEY2/clash"
+            r1 = p.add_source(self._cfg("a-01", prefix="a"), "clash", url=u1)
+            r2 = p.add_source(self._cfg("b-01", prefix="b"), "clash", url=u2)
+            self.assertEqual(r1["action"], "added")
+            self.assertEqual(r2["action"], "added")
+            self.assertEqual(len(p.sources), 2)
+            ids = {r1["source"]["id"], r2["source"]["id"]}
+            self.assertEqual(len(ids), 2)
+            self.assertTrue(r2["source"]["id"].startswith("clash-"))
+
+    def test_rename_does_not_change_source_id(self):
+        # 同一地址重导、只是名字变了：仍然是那条来源，id 不变（历史与端口指派才跟得住）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            url = "https://x.example/a/clash"
+            r1 = p.add_source(self._cfg("a-01", prefix="a"), "clash", url=url)
+            r2 = p.add_source(self._cfg("a-02", prefix="a"), "renamed.yaml", url=url)
+            self.assertEqual(r2["action"], "updated")
+            self.assertEqual(r1["source"]["id"], r2["source"]["id"])
+
+    def test_looks_like_clash_rejects_non_clash(self):
+        html = b"<!DOCTYPE html><html><body>challenge</body></html>"
+        base64_sub = b"c3R1ZmY="  # 随便一段 base64，不是 YAML
+        self.assertFalse(m.Pool.looks_like_clash(html))
+        self.assertFalse(m.Pool.looks_like_clash(base64_sub))
+        self.assertFalse(m.Pool.looks_like_clash(b"mixed-port: 7890\n"))
+        self.assertTrue(m.Pool.looks_like_clash(self._cfg("hk-01")))
+
     def test_identical_content_updates_not_duplicates(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)

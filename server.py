@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +47,33 @@ HUB_PORTS = tuple(
 ) or (7890, 7891, 7892)
 BIN = os.path.join(ROOT, ENV.get("MPOOL_BIN") or "bin/mihomo")
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
+# 订阅站常挂 WAF：不带 Clash UA 会拿到 403 或 HTML 挑战页（实测这个订阅就是）。
+FETCH_HEADERS = {
+    "User-Agent": "clash.meta/mihomo-pool",
+    "Accept": "*/*",
+}
+# 可选：内容不是 Clash 配置时交给 subconverter 转换（base64 订阅、分享链接等）。
+SUBCONVERTER = (ENV.get("MPOOL_SUBCONVERTER") or "").rstrip("/")
+_CONVERT_HINT = (
+    "这份内容不是 Clash 配置（可能是 base64 订阅、分享链接，或订阅站返回了 HTML 挑战页）。"
+    " 配 MPOOL_SUBCONVERTER=<subconverter 地址> 后会自动转换；未配置时请换一个直出 Clash 的订阅地址。")
+
+
+def _convert_or_explain(data, url):
+    """不是 Clash 配置时把原始 URL 交给 subconverter 转；转不了返回 None。"""
+    if not SUBCONVERTER:
+        return None
+    try:
+        query = urllib.parse.urlencode({"target": "clash", "url": url})
+        req = urllib.request.Request(
+            "%s/sub?%s" % (SUBCONVERTER, query), headers=FETCH_HEADERS)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            out = resp.read(MAX_IMPORT_BYTES + 1)
+    except Exception:  # noqa: BLE001 - 转换失败按「没转成」处理
+        return None
+    if len(out) > MAX_IMPORT_BYTES or not mgr_mod.Pool.looks_like_clash(out):
+        return None
+    return out
 
 
 def panel_version():
@@ -250,6 +278,48 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code, msg):
         self._json(code, {"ok": False, "error": str(msg)})
 
+    # 面板自带的静态资源（自托管字体）。只认 static/ 下这几个扩展名，
+    # 防止把任意路径读出去；字体走长缓存，换版本时改文件名即可。
+    STATIC_TYPES = {
+        ".woff2": "font/woff2",
+        ".woff": "font/woff",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+    }
+
+    def _static(self, path):
+        rel = urllib.parse.unquote(path[len("/static/"):])
+        root = os.path.join(ROOT, "static")
+        # realpath 而不是 abspath：abspath 只做字符串规范化，
+        # static/ 里放一个指向 /etc/passwd 的符号链接就能读出去（实测过）。
+        full = os.path.realpath(os.path.join(root, rel))
+        root_real = os.path.realpath(root)
+        if full != root_real and not full.startswith(root_real + os.sep):
+            return self._error(404, "not found")
+        ext = os.path.splitext(full)[1].lower()
+        ctype = self.STATIC_TYPES.get(ext)
+        if not ctype or not os.path.isfile(full):
+            return self._error(404, "not found")
+        with open(full, "rb") as fh:
+            body = fh.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # 字体是版本化的二进制，长缓存；CSS/JS 跟着仓库改，必须每次回源，
+        # 否则二开时改了样式、浏览器还捧着三天前的旧文件（真踩过）。
+        if ext in (".woff2", ".woff"):
+            self.send_header("Cache-Control", "public, max-age=604800")
+        else:
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return None
+
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -342,6 +412,8 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             if path == "/health":
                 return self._json(200, {"ok": True, "runtime_ok": POOL.runtime_ok, "nodes": len(POOL.node_list), "ts": int(time.time())})
+            if path.startswith("/static/"):
+                return self._static(path)
             if not path.startswith("/api/"):
                 return self._error(404, "not found")
             if not self._authed(query):
@@ -469,34 +541,26 @@ class Handler(BaseHTTPRequestHandler):
             port = body.get("port")
             res = POOL.bind_port(node, int(port) if port not in (None, "") else None)
             return self._json(200, {"ok": True, **res})
-        if path == "/api/v1/config/upload":
-            name = (query.get("name") or ["upload.yaml"])[0]
-            data = self._body()
-            if not data:
-                return self._error(400, "请求体为空")
-            res = POOL.add_source(data, name)
-            reload_res = POOL.reload()
-            return self._json(200, {"ok": True, **res, "reload": reload_res})
-        if path == "/api/v1/config/paste":
-            body = self._json_body()
-            content = str(body.get("content") or "")
-            if not content.strip():
-                return self._error(400, "内容为空")
-            name = str(body.get("name") or "paste.yaml")
-            res = POOL.add_source(content.encode("utf-8"), name)
-            reload_res = POOL.reload()
-            return self._json(200, {"ok": True, **res, "reload": reload_res})
         if path == "/api/v1/config/import_url":
             body = self._json_body()
             url = str(body.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
                 return self._error(400, "URL 需为 http(s)")
-            req = urllib.request.Request(url, headers={"User-Agent": "clash.meta/mihomo-pool"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read(MAX_IMPORT_BYTES + 1)
+            try:
+                req = urllib.request.Request(url, headers=FETCH_HEADERS)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = resp.read(MAX_IMPORT_BYTES + 1)
+            except urllib.error.HTTPError as exc:
+                return self._error(400, "订阅拉取失败：HTTP %s（%s）" % (exc.code, url))
+            except Exception as exc:  # noqa: BLE001 - 网络错误一律给可读原因
+                return self._error(400, "订阅拉取失败：%s" % exc)
             if len(data) > MAX_IMPORT_BYTES:
                 return self._error(400, "配置超过 10MB")
             name = os.path.basename(urllib.parse.urlsplit(url).path) or "subscription.yaml"
+            if not mgr_mod.Pool.looks_like_clash(data):
+                data = _convert_or_explain(data, url)
+                if data is None:
+                    return self._error(400, _CONVERT_HINT)
             res = POOL.add_source(data, name, url=url)
             reload_res = POOL.reload()
             return self._json(200, {"ok": True, **res, "reload": reload_res})
@@ -509,6 +573,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = fh.read(MAX_IMPORT_BYTES + 1)
             if len(data) > MAX_IMPORT_BYTES:
                 return self._error(400, "配置超过 10MB")
+            if not mgr_mod.Pool.looks_like_clash(data):
+                return self._error(
+                    400, "这个文件不是 Clash 配置（拿到的是 HTML 或别的格式）；"
+                         "本地文件请先转成 Clash YAML，或把内容挂成 URL 交给 subconverter。")
             res = POOL.add_source(data, os.path.basename(fp))
             reload_res = POOL.reload()
             return self._json(200, {"ok": True, **res, "reload": reload_res})
