@@ -2036,3 +2036,74 @@ class TestChainSuggest(unittest.TestCase):
         self.assertEqual(created[0]["mode"], "chain")
         self.assertEqual(created[0]["members"], ["AE-slow"])
         self.assertEqual(len(res["failed"]), 1)
+
+
+class TestNodeBestPath(unittest.TestCase):
+    """每节点最短路径：直连优先、超时找中转、链式可拼接、深度受限。"""
+
+    def _pool(self):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["max_ms"] = 500
+        p.log = lambda s: None
+        p.node_list = []
+        p.last_delays = {}
+        p.node_quality = {}
+        p._lock = __import__("threading").RLock()
+        return p
+
+    def test_fast_node_paths_to_itself(self):
+        p = self._pool()
+        p.node_list = ["HK-fast"]
+        p.last_delays = {"HK-fast": 200}
+        self.assertEqual(p.resolve_path("HK-fast"), ["HK-fast"])
+
+    def test_timeout_node_picks_nearest_alive_transit(self):
+        p = self._pool()
+        p.node_list = ["HK-fast", "JP-fast", "US-dead"]
+        p.last_delays = {"HK-fast": 200, "JP-fast": 400, "US-dead": "x"}
+        p.node_quality = {"US-dead": {"lat": 39.0, "lon": -98.0}}
+        path = p.resolve_path("US-dead")
+        self.assertEqual(path[0], "US-dead")
+        self.assertEqual(len(path), 2, "一跳中转")
+        self.assertEqual(path[1], "HK-fast", "延迟更低的中转优先（估算含距离）")
+
+    def test_no_alive_transit_falls_back_to_direct(self):
+        p = self._pool()
+        p.node_list = ["AE-dead"]
+        p.last_delays = {"AE-dead": "x"}
+        self.assertEqual(p.resolve_path("AE-dead"), ["AE-dead"])
+
+    def test_chain_of_chains_composes_and_is_capped(self):
+        p = self._pool()
+        p.node_list = ["A", "B", "C", "D"]
+        # A 超时、B 超时、C 健康：A 的路径会经 B 再经 C（两跳），D 不再追加
+        p.last_delays = {"A": "x", "B": "x", "C": 120, "D": "x"}
+        p.node_quality = {"A": {"lat": 22.3, "lon": 114.2}, "B": {"lat": 23.7, "lon": 121.0},
+                          "C": {"lat": 35.0, "lon": 139.0}, "D": {"lat": -25.0, "lon": 134.0}}
+        path = p.resolve_path("A")
+        self.assertEqual(path[0], "A")
+        self.assertLessEqual(len(path), m.AUTO_PATH_MAX_HOPS)
+        self.assertTrue(all(isinstance(x, str) for x in path))
+
+    def test_path_proxy_synthesis_sets_dialer(self):
+        p = self._pool()
+        p.node_list = ["HK-fast", "US-dead"]
+        p.last_delays = {"HK-fast": 200, "US-dead": "x"}
+        proxies = [{"name": "HK-fast", "type": "ss", "server": "1.1.1.1"},
+                   {"name": "US-dead", "type": "ss", "server": "2.2.2.2"}]
+        by_name = {x["name"]: x for x in proxies}
+        cache = {}
+        name = p._ensure_path_proxy("US-dead", proxies, by_name, cache)
+        self.assertTrue(name and name.startswith("AUTO-"))
+        synth = [x for x in proxies if x["name"] == name][0]
+        self.assertEqual(synth["dialer-proxy"], "HK-fast")
+        self.assertEqual(synth["server"], "2.2.2.2", "落点是 US-dead，出口 IP 由它决定")
+
+    def test_fast_node_uses_no_synthetic_proxy(self):
+        p = self._pool()
+        p.node_list = ["HK-fast"]
+        p.last_delays = {"HK-fast": 200}
+        proxies = [{"name": "HK-fast", "type": "ss", "server": "1.1.1.1"}]
+        by_name = {"HK-fast": proxies[0]}
+        self.assertEqual(p._ensure_path_proxy("HK-fast", proxies, by_name, {}), "HK-fast")

@@ -14,7 +14,10 @@ on:
       - .dockerignore
       - requirements.txt
       - docker-compose.yml
-      - deploy/docker-entrypoint.sh
+      - deploy/**
+      - server.py
+      - mihomo_mgr.py
+      - tests/fixtures/**
       - .github/workflows/docker.yml
   workflow_dispatch:
 
@@ -55,16 +58,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: 冒烟：镜像里内核能跑、geo 库在、面板能 import
+      # 光查文件、或跑到容器里 import 一下 server，都证明不了镜像能用：
+      # 真的当服务跑一遍（起面板 → 导订阅 → 内核起 → listener 在听 → 自检 healthy）。
+      - name: 冒烟：把镜像真的跑起来
         run: |
           set -eux
           img="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}"
           docker run --rm "$img" /app/bin/mihomo -v
-          docker run --rm "$img" sh -c 'test -s /app/geo/geoip.metadb && test -s /app/geo/geosite.dat'
-          docker run --rm -e MPOOL_TOKEN=smoke "$img" \
-            python -c "import server; print('panel import ok', server.ENV.get('MPOOL_TOKEN'))"
-          # .env 绝不能进镜像（里面有线上 token）
-          docker run --rm "$img" sh -c 'test ! -e /app/.env'
+          ./deploy/docker-smoke.sh "$img"
 
       - name: 推送（仅 v* tag；缺 secret 时只告警不失败）
         if: startsWith(github.ref, 'refs/tags/v')

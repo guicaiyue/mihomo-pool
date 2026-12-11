@@ -1,0 +1,133 @@
+#!/bin/sh
+# 镜像冒烟：把镜像真的当服务跑起来，走一遍「起得来 + 能干活」。
+#
+# 为什么不能只查文件：`tests/test_docker.py` 那套只认文件里写了什么，证明不了镜像能跑。
+# 真会出事的都是运行时那几环——入口脚本、geo 补进卷、内核在容器里能不能起、
+# listener 能不能开出来、HEALTHCHECK 的命令自己通不通。任何一环断，
+# 文件层面全绿、容器一起就废。
+#
+# 用法：
+#   deploy/docker-smoke.sh [镜像]        # 默认 mihomo-pool:smoke
+#   SMOKE_PORT=18076 deploy/docker-smoke.sh xirizhi/mihomo-pool:latest
+#
+# 只用 18076→8006 一个映射，不碰宿主机上的生产面板（8006）。
+set -eu
+
+IMAGE=${1:-mihomo-pool:smoke}
+NAME=${SMOKE_NAME:-mpool-smoke}
+PORT=${SMOKE_PORT:-18076}
+TOKEN=${SMOKE_TOKEN:-smoke-token-abc123}
+SUB=${SMOKE_SUB:-tests/fixtures/smoke-sub.yaml}
+BASE="http://127.0.0.1:$PORT"
+AUTH="Authorization: Bearer $TOKEN"
+
+say() { echo "  $*"; }
+
+logs() { docker logs "$NAME" 2>&1 | tail -40 || true; }
+
+fail() {
+    echo "::error::docker 冒烟失败：$*" >&2
+    # 容器自己是死是活比日志先看：起不来时日志常常是空的
+    docker inspect --format '容器状态：{{.State.Status}} exit={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME" >&2 2>/dev/null || true
+    echo "--- 面板日志（尾 40 行）---" >&2
+    logs >&2
+    exit 1
+}
+
+# 取 JSON 里一个字段，支持点号路径（镜像和宿主机都不保证有 jq，python3 两边都有）
+json_get() {
+    python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for part in sys.argv[1].split("."):
+    d = d.get(part) if isinstance(d, dict) else None
+print(d)
+' "$1"
+}
+
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+# 1. 起容器：面板必须自己起来，不靠宿主机任何东西
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" -p "$PORT:8006" -e "MPOOL_TOKEN=$TOKEN" "$IMAGE" >/dev/null
+say "容器起来了：$IMAGE → 127.0.0.1:$PORT"
+
+# 2. /health 要自己 200（HEALTHCHECK 判的就是这条，写错了容器永远 unhealthy）
+i=0
+while :; do
+    code=$(curl -s -o /tmp/smoke-health.json -w '%{http_code}' --max-time 3 "$BASE/health" || true)
+    [ "$code" = "200" ] && break
+    i=$((i + 1))
+    [ "$i" -ge 60 ] && fail "60s 内面板没有 /health 200（最后 code=$code）"
+    sleep 1
+done
+say "/health 200（等了 ${i}s）"
+
+# 3. 不只是 200：进程活着但内部状态坏掉也是假绿
+health=$(cat /tmp/smoke-health.json)
+echo "$health" | grep -q '"ok": true' || fail "/health 没回 ok：$health"
+
+# 4. geo 库必须已经从镜像补进 runtime 卷（订阅带 GEOSITE 时缺了整份配置 400）
+docker exec "$NAME" sh -c 'test -s /app/runtime/geoip.metadb && test -s /app/runtime/geosite.dat' \
+    || fail "入口脚本没把 geo 库补进 /app/runtime"
+say "geo 库已补进 runtime"
+
+# 5. .env 绝不能进镜像（里面有线上 token）
+docker exec "$NAME" sh -c 'test ! -e /app/.env' || fail "镜像里有 .env"
+
+# 6. 导一份订阅：这一步才会起内核，是「镜像能不能干活」的关键
+docker cp "$SUB" "$NAME:/tmp/sub.yaml" >/dev/null
+code=$(curl -s -o /tmp/smoke-import.json -w '%{http_code}' --max-time 90 \
+    -X POST "$BASE/api/v1/config/import_path" -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"path":"/tmp/sub.yaml","name":"smoke"}' || true)
+[ "$code" = "200" ] || fail "导入订阅失败：HTTP $code $(cat /tmp/smoke-import.json 2>/dev/null)"
+
+i=0
+while :; do
+    status=$(curl -s --max-time 5 "$BASE/api/v1/status" -H "$AUTH" || true)
+    run_ok=$(echo "$status" | json_get status.runtime_ok || echo "")
+    core_ok=$(echo "$status" | json_get status.core_alive || echo "")
+    [ "$run_ok" = "True" ] && [ "$core_ok" = "True" ] && break
+    i=$((i + 1))
+    [ "$i" -ge 30 ] && fail "30s 内内核没起来：runtime_ok=$run_ok core_alive=$core_ok"
+    sleep 1
+done
+say "导订阅后内核在跑：runtime_ok=true core_alive=true（等了 ${i}s）"
+
+# 7. 开一条端口条目：listener 真绑上了才算「能干活」
+code=$(curl -s -o /tmp/smoke-entry.json -w '%{http_code}' --max-time 30 \
+    -X POST "$BASE/api/v1/portentries/save" -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"port":20000,"name":"smoke","mode":"random","members":["SMOKE-HK","SMOKE-JP"],"enabled":true}' || true)
+[ "$code" = "200" ] || fail "保存端口条目失败：HTTP $code $(cat /tmp/smoke-entry.json 2>/dev/null)"
+
+# 在容器里自己连自己：能 connect 上就说明内核真开了这个口
+i=0
+while :; do
+    if docker exec "$NAME" python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(("127.0.0.1", 20000)) == 0 else 1)' 2>/dev/null; then
+        break
+    fi
+    i=$((i + 1))
+    [ "$i" -ge 20 ] && fail "端口条目 20000 的 listener 20s 内没在听"
+    sleep 1
+done
+say "端口条目 20000 的 listener 在听（等了 ${i}s）"
+
+# 8. 容器自检得是 healthy：HEALTHCHECK 命令本身写错，这里会红
+i=0
+while :; do
+    hs=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME")
+    [ "$hs" = "healthy" ] && break
+    [ "$hs" = "unhealthy" ] && fail "容器被判为 unhealthy（HEALTHCHECK 自己不通）"
+    i=$((i + 1))
+    [ "$i" -ge 90 ] && fail "90s 内容器没变成 healthy，当前：$hs"
+    sleep 1
+done
+say "容器自检 healthy"
+
+# 9. 起来之后面板日志里不该有整份配置加载失败
+if logs | grep -qiE 'level=error.*(config|geosite|geoip)'; then
+    fail "面板/内核日志里有配置或 geo 相关报错"
+fi
+
+echo "镜像冒烟通过：$IMAGE"
