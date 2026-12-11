@@ -354,3 +354,10 @@ pre{
   main{padding:16px}
   .grid2{grid-template-columns:1fr}
 }
+@media(max-width:860px){
+  /* 端口条目表：窄屏先丢「模式」「成员」两列（都能在编辑表单里看到），
+     把位置留给端口/名称/状态/动作，别让动作按钮被横滚挤出屏幕。 */
+  .tbl .col-mode,.tbl .col-members{display:none}
+}
+.narrow-only{display:none}
+@media(max-width:860px){ .narrow-only{display:block} }
