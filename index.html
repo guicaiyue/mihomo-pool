@@ -476,7 +476,8 @@ document.addEventListener('click',e=>{
     try{
       toast('正在经 :'+port+' 打一次请求…');
       const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
-      toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
+      const who=r.user?(' · 账号 '+r.user):'';
+      toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'+who):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
     }catch(e){toast(e.message,1)}
     return;
   }

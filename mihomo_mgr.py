@@ -593,13 +593,42 @@ class Pool:
                 raise
             return {"entry": dict(entry), "applied": applied}
 
-    def probe_port_entry(self, port, timeout_s=12):
+    def _probe_credentials(self, entry):
+        """测通该用哪个账号：random / chain 的 listener 不认证，sticky / specify 认证。
+
+        mihomo 的 listener 一旦写了 users，没有凭据的请求就只会拿到 407。所以测通
+        不能只连端口，得拿条目自己的账号：sticky 用条目里第一个已有账号（listener
+        的 users 就是这些键），specify 的用户名由端口 + 节点名派生，取 listener 里
+        第一个（与 _entry_plan 的成员表对齐，跳过被禁用/带逗号的成员）。
+        """
+        mode = entry.get("mode")
+        if mode == "sticky":
+            users = dict(entry.get("users") or {})
+            if not users:
+                return {}
+            acct = next(iter(users))
+            return {"user": acct, "password": self._entry_password(entry["port"], acct)}
+        if mode == "specify":
+            port = int(entry["port"])
+            members = [n for n in (entry.get("members") or []) if "," not in str(n)]
+            plan, _ = self._entry_plan()
+            for item in plan:
+                if item["port"] == port:
+                    members = item["members"]
+                    break
+            if not members:
+                return {}
+            user = self._specify_users(port, members)[0]["username"]
+            return {"user": user, "password": self._entry_password(port, user)}
+        return {}
+
+    def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         """从本机经这条端口条目发一次请求，回出口 IP 与耗时。
 
         「条目在听」不等于「条目能用」：成员可能全超时、凭据可能配错、链式的
         via 可能挂了。面板给一个「测通」按钮，答案只能来自真打一次。
-        走 127.0.0.1:<port> 的 mixed 口，用 http（不带凭据的条目直接通；带凭据的
-        条目要传 username/password）。
+        走 127.0.0.1:<port> 的 mixed 口；sticky / specify 的 listener 要账号密码，
+        没显式给就按条目自己的账号带上（_probe_credentials），否则永远只会拿到 407。
         """
         port = self._require_port(port)
         entry = self._find_entry(port)
@@ -607,9 +636,21 @@ class Pool:
             raise PoolError("没有端口 %d 的条目" % port)
         if not entry.get("enabled", True):
             raise PoolError("端口 %d 的条目已停用" % port)
+        creds = self._probe_credentials(entry)
+        if user is not None:
+            user = str(user)
+            creds = {"user": user,
+                     "password": str(password) if password is not None
+                     else self._entry_password(port, user)}
+        proxy = "http://127.0.0.1:%d" % port
+        if creds:
+            proxy = "http://%s:%s@127.0.0.1:%d" % (
+                urllib.parse.quote(creds["user"], safe=""),
+                urllib.parse.quote(creds["password"], safe=""),
+                port,
+            )
         url = "https://ifconfig.me/ip"
         started = time.time()
-        proxy = "http://127.0.0.1:%d" % port
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         req = urllib.request.Request(url, headers={"User-Agent": "mihomo-pool"})
@@ -617,13 +658,20 @@ class Pool:
             with opener.open(req, timeout=timeout_s) as resp:
                 ip = resp.read().decode("utf-8", "replace").strip()
         except Exception as exc:  # noqa: BLE001 - 超时/连接失败都给可读原因
-            return {"ok": False, "port": port, "ms": int((time.time() - started) * 1000),
-                    "error": "%s: %s" % (type(exc).__name__, exc)}
+            ms = int((time.time() - started) * 1000)
+            reason = "%s: %s" % (type(exc).__name__, exc)
+            if "407" in reason:
+                reason = ("条目要账号密码，认证没过（%s）" % reason) if creds else (
+                    "条目要账号密码，但条目里还没有账号可用")
+            return {"ok": False, "port": port, "ms": ms, "error": reason,
+                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
         ms = int((time.time() - started) * 1000)
         if not ip or not all(c.isdigit() or c in ".:" for c in ip):
-            return {"ok": False, "port": port, "ms": ms, "error": "回包不是 IP: %r" % ip[:40]}
+            return {"ok": False, "port": port, "ms": ms, "error": "回包不是 IP: %r" % ip[:40],
+                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
         return {"ok": True, "port": port, "ip": ip, "ms": ms,
-                "mode": entry.get("mode"), "name": entry.get("name") or ""}
+                "mode": entry.get("mode"), "name": entry.get("name") or "",
+                "user": (creds or {}).get("user", "")}
 
     def remove_port_entry(self, port):
         with self._lock:
