@@ -22,6 +22,8 @@ COMPOSE = os.path.join(ROOT, "docker-compose.yml")
 CI = os.path.join(ROOT, ".github", "workflows", "ci.yml")
 DOCKER_CI = os.path.join(ROOT, ".github", "workflows", "docker.yml")
 README = os.path.join(ROOT, "README.md")
+SMOKE = os.path.join(ROOT, "deploy", "docker-smoke.sh")
+SMOKE_SUB = os.path.join(ROOT, "tests", "fixtures", "smoke-sub.yaml")
 GEO_FILES = ["geoip.metadb", "geosite.dat"]
 
 
@@ -193,6 +195,71 @@ class TestReadmeDocumentsDocker(unittest.TestCase):
         self.assertIn("docker compose up", readme)
         # 坑要写给人看：geo 库与卷的关系、token 怎么给
         self.assertIn("MPOOL_TOKEN", readme)
+
+
+class TestDockerSmoke(unittest.TestCase):
+    """镜像可以被 grep 得很漂亮、一跑就废——上面那几组只认文件里写了什么。
+
+    `deploy/docker-smoke.sh` 是唯一会真把镜像启动起来的东西（CI 的 docker workflow 调它），
+    所以它自己也得钉住：少验一环就等于那一环没人管。
+    """
+
+    def test_script_is_runnable(self):
+        self.assertTrue(os.path.exists(SMOKE), "缺 deploy/docker-smoke.sh")
+        self.assertTrue(os.access(SMOKE, os.X_OK), "冒烟脚本要可执行（chmod +x）")
+        self.assertTrue(read(SMOKE).startswith("#!/bin/sh"))
+
+    def test_script_actually_boots_the_panel(self):
+        src = read(SMOKE)
+        # 起容器，且映射到一个不占宿主机 8006 的端口：CI 与本机都能跑
+        self.assertIn("docker run -d", src)
+        self.assertIn('"$PORT:8006"', src)
+        self.assertIn("/health", src)
+        # 只求 /health 回 200 不够：面板活着但内部坏掉也是假绿
+        self.assertIn('"ok": true', src)
+        # 内核要真被订阅拉起来
+        self.assertIn("/api/v1/config/import_path", src)
+        self.assertIn("core_alive", src)
+
+    def test_script_proves_the_listener_and_healthcheck(self):
+        src = read(SMOKE)
+        # 「端口条目存成功」不等于「内核把这个口开出来了」，要在容器里真连一次
+        self.assertIn("/api/v1/portentries/save", src)
+        self.assertIn("connect_ex", src)
+        # HEALTHCHECK 的命令自己通不通，只有看容器自检状态才知道
+        self.assertIn("State.Health.Status", src)
+
+    def test_script_cleans_up_and_fails_loudly(self):
+        src = read(SMOKE)
+        self.assertIn("docker rm -f", src)
+        self.assertIn("trap cleanup EXIT", src)
+        # 失败要能定位：带上容器状态与面板日志，别只留一个 exit 1
+        self.assertIn("exit 1", src)
+        self.assertIn(".State.ExitCode", src)
+        self.assertIn("docker logs", src)
+        # .env 有线上 token，绝不能进镜像
+        self.assertIn("/app/.env", src)
+
+    def test_fixture_and_members_agree(self):
+        doc = yaml.safe_load(read(SMOKE_SUB))
+        names = {p["name"] for p in doc["proxies"]}
+        self.assertGreaterEqual(len(names), 2, "冒烟订阅至少要有两个节点")
+        match = re.search(r'"members":\s*\[([^\]]*)\]', read(SMOKE))
+        self.assertIsNotNone(match, "冒烟脚本里没有端口条目的 members")
+        used = set(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertTrue(used, "冒烟脚本的 members 是空的")
+        self.assertLessEqual(used, names, "冒烟脚本引用了订阅里没有的节点：%s" % sorted(used - names))
+
+    def test_workflow_runs_the_smoke_on_the_built_image(self):
+        doc = yaml.safe_load(read(DOCKER_CI))
+        steps = doc["jobs"]["build"]["steps"]
+        runs = "\n".join(str(s.get("run", "")) for s in steps)
+        self.assertIn("deploy/docker-smoke.sh", runs)
+        # 面板代码改了也得跑镜像冒烟，否则「文件全绿、容器一跑就废」还会回来
+        on = doc[True] if True in doc else doc["on"]
+        paths = on["pull_request"]["paths"]
+        for needle in ["server.py", "mihomo_mgr.py", "deploy/**"]:
+            self.assertIn(needle, paths, "docker workflow 的 paths 少了 %s" % needle)
 
 
 if __name__ == "__main__":
