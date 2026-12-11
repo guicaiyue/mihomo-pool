@@ -44,14 +44,23 @@ curl "http://<IP>:8006/api/v1/pick?key=账号ID" -H "X-Token: <token>"
 ```bash
 ./start.sh          # 首次会自动建 venv；服务起在 8006
 # 打开面板 http://127.0.0.1:8006/ ，Token 见 .env
-# 「导入」页用四种方式之一导入 Clash/mihomo 配置 → 自动重载
+# 「导入」页两种方式：URL 订阅、文件挂载（填服务器上的路径）→ 自动重载
 # 可以导入多份，按来源叠加；同一订阅重复导入是更新而不是新增
 ./stop.sh           # 连同 mihomo 子进程一起停
 ```
 
 配置导入后自动做两件事：剔除用户配置里的入站声明（`port/mixed-port/socks-port/listeners`，源文件保留不动），注入 HUB-FIXED/HUB-ROTATE/HUB-ASSIGN 三个选择组和全部监听端口，然后热重载（`PUT /configs?force=true`）。每次导入留档到 `configs/history/`，可一键恢复。
 
-### 多来源叠加与分组
+### 只有两种导入方式，其他格式交给 subconverter
+
+导入只剩 **URL** 与 **文件挂载（填路径）** 两种；面板上的粘贴框与文件上传已删除。
+
+- **URL 抓取固定带 Clash UA**。订阅站常挂 WAF：同一个地址用 `curl` 拿 403/HTML 挑战页，带 Clash UA 才返回配置。
+- **内容不是 Clash 配置时不硬解析**：HTML 挑战页、base64 订阅、v2ray/ss 分享链接会返回「这个文件不是 Clash 配置…」并且不写进合并结果。
+- **可选接 subconverter**：把二进制放到 `bin/subconverter/subconverter/subconverter`（`./start.sh` 会自动起它，监听 127.0.0.1:25500），在 `.env` 填 `MPOOL_SUBCONVERTER=http://127.0.0.1:25500`。之后 base64 订阅与分享链接会自动转成 Clash 配置再导入。
+- **来源 id 按身份派生**：同名但地址不同的订阅各占一条；同一地址改名字重导仍是更新，id 不变。
+
+## 多来源叠加与分组
 
 导入不再整体替换，而是**按来源叠加**：每个配置文件/订阅单独存一份（`configs/sources/<id>.yaml`，索引 `configs/sources.json`），合并结果写回 `configs/source.yaml` 供 mihomo 加载。
 
