@@ -1,6 +1,7 @@
 import os
 import sys
 import threading
+import shutil
 import tempfile
 import unittest
 
@@ -1290,8 +1291,11 @@ class TestPortModel(unittest.TestCase):
     def test_status_reports_range_and_enabled_entry_count(self):
         p = self._pool(entries=[self._entry(20001, "random", ["a"]),
                                 self._entry(20002, "random", ["a"], enabled=False)])
-        p.ctrl = type("C", (), {"version": lambda self: {"version": "1.19.33"}})()
+        # status 会带 timeout 探一次内核活下去（见 TestCoreSupervision），桩要接住它。
+        p.ctrl = type("C", (), {"version": lambda self, timeout=None: {"version": "1.19.33"}})()
         st = p.status()
+        self.assertTrue(st["core_alive"])
+        self.assertEqual(st["mihomo_version"], "1.19.33")
         self.assertEqual((st["port_range"]["first"], st["port_range"]["last"]), (20000, 20999))
         self.assertEqual(st["port_entries"], 1)
         self.assertNotIn("hub_ports", st)
@@ -1675,6 +1679,152 @@ class TestMultiSource(unittest.TestCase):
         c = {"name": "x", "type": "ss", "server": "2.2.2.2", "port": 443}
         self.assertEqual(m.Pool.node_fingerprint(a), m.Pool.node_fingerprint(b))
         self.assertNotEqual(m.Pool.node_fingerprint(a), m.Pool.node_fingerprint(c))
+
+
+class TestCoreSupervision(unittest.TestCase):
+    """内核退出后面板不许继续报绿，而且自己得把它拉回来。
+
+    2026-12-11 实测：内核 22:48:33 退出，/api/v1/status 仍回
+    runtime_ok=true、last_error=""（只有 mihomo_pid=null 露马脚），
+    控制口到 23:00 还在每 30s 刷一行 connection refused。
+    """
+
+    def _pool(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090",
+                   mixed_port=7893, ipq_port=7894)
+        p.log = lambda msg: None
+        return p
+
+    def _dead(self, timeout=None):
+        raise m.ControllerError("controller GET /version 失败: Connection refused")
+
+    def _alive(self, timeout=None):
+        return {"version": "1.19.0", "meta": True}
+
+    def test_status_not_ok_when_core_dead(self):
+        p = self._pool()
+        p.runtime_ok = True
+        p._ever_ok = True
+        p.ctrl.version = self._dead
+        st = p.status()
+        self.assertFalse(st["core_alive"])
+        self.assertFalse(st["runtime_ok"])
+        self.assertIn("内核", st["last_error"])
+        self.assertEqual(st["mihomo_version"], "")
+        # 运行态被摘掉，写接口才会给出「运行时未就绪」而不是超时。
+        self.assertFalse(p.runtime_ok)
+
+    def test_status_ok_when_core_alive(self):
+        p = self._pool()
+        p.runtime_ok = True
+        p._ever_ok = True
+        p.ctrl.version = self._alive
+        st = p.status()
+        self.assertTrue(st["core_alive"])
+        self.assertTrue(st["runtime_ok"])
+        self.assertEqual(st["last_error"], "")
+        self.assertEqual(st["mihomo_version"], "1.19.0")
+
+    def test_fresh_install_is_not_reported_as_core_lost(self):
+        p = self._pool()          # 从没加载成功过，runtime_ok=False
+        p.ctrl.version = self._alive
+        st = p.status()
+        self.assertTrue(st["core_alive"])
+        self.assertFalse(st["runtime_ok"])
+        self.assertEqual(st["last_error"], "")
+
+    def test_status_probes_core_once(self):
+        p = self._pool()
+        p._ever_ok = True
+        p.runtime_ok = True
+        calls = []
+
+        def count(timeout=None):
+            calls.append(timeout)
+            return {"version": "1.19.0"}
+
+        p.ctrl.version = count
+        p.status()
+        self.assertEqual(len(calls), 1)
+
+    def test_supervise_restarts_dead_core_and_reloads(self):
+        p = self._pool()
+        p._ever_ok = True
+        p.runtime_ok = True
+        with open(p.runtime_path, "w", encoding="utf-8") as fh:
+            fh.write("mixed-port: 7893\n")
+        p.ctrl.version = self._dead
+        started, loaded = [], []
+        p.ensure_running = lambda: started.append(1)
+        p.ctrl.load_config = lambda path: loaded.append(path)
+        p._supervise()
+        self.assertEqual(started, [1])
+        self.assertEqual(loaded, [p.runtime_path])
+        self.assertTrue(p.runtime_ok)
+        self.assertEqual(p.last_error, "")
+
+    def test_supervise_backs_off_after_failed_restart(self):
+        p = self._pool()
+        p._ever_ok = True
+        p.runtime_ok = True
+        with open(p.runtime_path, "w", encoding="utf-8") as fh:
+            fh.write("mixed-port: 7893\n")
+        p.ctrl.version = self._dead
+        tries = []
+
+        def boom():
+            tries.append(1)
+            raise m.ControllerError("mihomo 启动即退出(code=1)")
+
+        p.ensure_running = boom
+        p._supervise()                     # 第 1 次失败，进入退避
+        self.assertEqual(len(tries), 1)
+        self.assertEqual(p._supervise_fail, 1)
+        p._next_supervise = 0.0            # 绕开 5s 的探活限频
+        p._supervise()                     # 还在退避窗口里，不该再试
+        self.assertEqual(len(tries), 1)
+        p._core_retry_at = 0.0             # 退避到期
+        p._next_supervise = 0.0
+        p._supervise()
+        self.assertEqual(len(tries), 2)
+        self.assertEqual(p._supervise_fail, 2)
+
+    def test_supervise_does_not_start_core_without_loaded_config(self):
+        p = self._pool()                   # 没导入过配置，内核本来就不该在
+        p.ctrl.version = self._dead
+        started = []
+        p.ensure_running = lambda: started.append(1)
+        p._supervise()
+        self.assertEqual(started, [])
+        self.assertFalse(p.runtime_ok)
+        self.assertEqual(p.last_error, "")
+
+    def test_supervise_probes_at_most_once_per_interval(self):
+        p = self._pool()
+        p._ever_ok = True
+        p.runtime_ok = True
+        calls = []
+
+        def alive(timeout=None):
+            calls.append(1)
+            return {"version": "1.19.0"}
+
+        p.ctrl.version = alive
+        p._supervise()
+        p._supervise()
+        p._supervise()
+        self.assertEqual(len(calls), 1)
+
+    def test_backoff_delay_grows_and_caps(self):
+        self.assertEqual(m.backoff_delay(1, 30, 300), 30)
+        self.assertEqual(m.backoff_delay(2, 30, 300), 60)
+        self.assertEqual(m.backoff_delay(3, 30, 300), 120)
+        self.assertEqual(m.backoff_delay(4, 30, 300), 240)
+        self.assertEqual(m.backoff_delay(5, 30, 300), 300)
+        self.assertEqual(m.backoff_delay(9, 30, 300), 300)
+        self.assertEqual(m.backoff_delay(0, 30, 300), 30)
 
 
 if __name__ == "__main__":

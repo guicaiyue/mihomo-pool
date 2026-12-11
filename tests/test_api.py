@@ -170,6 +170,21 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(data["ok"])
 
+    def test_health_reports_core_death(self):
+        # /health 是监控的判断依据：内核退出后必须回 runtime_ok=false，
+        # 不能只重复上次 reload 的结果。
+        class DeadPool(FakePool):
+            def runtime_healthy(self):
+                return False
+
+        old_pool, srv.POOL = srv.POOL, DeadPool()
+        try:
+            code, data = self.req("/health", token=None)
+        finally:
+            srv.POOL = old_pool
+        self.assertEqual(code, 200)
+        self.assertFalse(data["runtime_ok"])
+
     def test_auth_accepts_correct_token(self):
         # 面板登录门禁靠这个端点：对了才放行，错了要明确 401。
         code, data = self.req("/api/v1/auth")

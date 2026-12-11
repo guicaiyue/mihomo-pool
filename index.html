@@ -495,7 +495,9 @@ async function refresh(){
     $('#ver').textContent=s.mihomo_version?('mihomo '+s.mihomo_version):'';
     const pv=s.panel_version;
     $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';
-    $('#c-run').innerHTML=s.runtime_ok?'<span class="ok">运行中</span>':'<span class="err">未就绪</span>';
+    // 内核没了和「还没导配置」要分开说：前者面板会自己拉回来，后者要人去导入。
+    $('#c-run').innerHTML=s.runtime_ok?'<span class="ok">运行中</span>'
+      :(s.core_alive===false?'<span class="err">内核已退出·自动重启中</span>':'<span class="err">未就绪</span>');
     $('#c-run').title=s.last_error||'';
     $('#c-nodes').textContent=s.node_count;
     $('#c-entries').textContent=s.port_entries??0;
