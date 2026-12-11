@@ -7,3 +7,4 @@ pkill -f "bin/mihomo -d .*mihomo-pool/runtime" 2>/dev/null
 sleep 1
 echo "stopped mihomo-pool"
 pkill -f "sing-box run -c .*mihomo-pool/runtime" 2>/dev/null
+pkill -f "bin/subconverter/.*/subconverter" 2>/dev/null
