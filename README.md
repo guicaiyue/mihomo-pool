@@ -208,6 +208,24 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 - 禁止：彩色主色、渐变、发光、毛玻璃、6px 圆角、emoji 图标、页面自己写颜色（切主题会停在旧色）。
 - 主题切换在右上角（auto → light → dark，存 `localStorage.mpool_scheme`）；首帧由 `<head>` 内联脚本定色，不闪。
 
+## 用 systemd 守护（推荐）
+
+`start.sh` 只是 `setsid nohup` 起一个后台进程：面板既没有守护，又**留在当前命令的 cgroup 里**。从终端会话、脚本或 agent 命令里起的实例，那条命令的会话一结束（systemd transient scope，`KillMode=control-group`），面板和内核会被一起收掉，而且不会自己回来——2026-12-11 线上就是这个状态：面板与内核同一个 `dsh-subprocess-*.scope`，机器上既没有 systemd unit 也没有 cron，只能靠人发现、人重启。
+
+交给 systemd 之后至少面板这一层有人管了：退出即拉起（`Restart=always`，5 秒后重试），重启机器、注销登录后也按 `enable` 状态自己起来。内核是面板的子进程，停服务时整组收掉（`KillMode=control-group`），不会留一个还听着 20000+ 端口的孤儿 mihomo。
+
+```bash
+./deploy/install-unit.sh                  # 装成 mihomo-pool.service 并 enable --now
+systemctl --user status mihomo-pool       # 状态
+journalctl --user -u mihomo-pool -f       # 面板日志（内核日志仍在 runtime/mihomo.log）
+./deploy/install-unit.sh --print          # 只打印渲染出来的 unit，不安装
+```
+
+- 装了之后 `./start.sh` / `./stop.sh` 自动转给 `systemctl --user start|stop`（读项目根目录的 `.systemd-unit`），原来的用法不用改；**停服务必须走 `stop.sh` 或 `systemctl --user stop`**，只 `kill` 面板进程会被 `Restart=always` 立刻拉回来。
+- 第二个实例：`./deploy/install-unit.sh --dir /path/to/second --name mihomo-pool-2`，五个端口按下一节改。
+- 注销登录后要它继续跑：`sudo loginctl enable-linger $(id -u)`（安装脚本会检查并提示）。
+- 卸载：`systemctl --user disable --now mihomo-pool && rm -f ~/.config/systemd/user/mihomo-pool.service .systemd-unit`。
+
 ## 同一台机器跑第二个实例
 
 `deploy.sh` 是按「一台机器一个 pool」写的：控制器与本地节点端口都是固定的。要在同一台机器

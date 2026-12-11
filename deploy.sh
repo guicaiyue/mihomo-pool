@@ -82,3 +82,4 @@ echo "  节点订阅: http://$IP:$PORT/local-node.yaml   (clash 配置→新建�
 echo "  端口条目: 面板「端口」页新建，端口只允许 ${MPOOL_PORT_RANGE:-20000-20999}（改 configs/ports.conf 的 range）"
 echo "  测试:     curl -x http://$IP:${MPOOL_LOCAL_PORT:-7893} http://api.ipify.org"
 echo "            （走代理出口请用端口条目里建的端口，不再有 7890/7891/7892）"
+echo "  守护:     ./deploy/install-unit.sh   (交给 systemd，面板退出自动拉起；只 nohup 起的进程没人管)"
