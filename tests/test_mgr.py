@@ -663,6 +663,180 @@ class TestSettings(unittest.TestCase):
             self.assertIsInstance(json.load(open(p.settings_path)), dict)
 
 
+class TestNodesView(unittest.TestCase):
+    """节点页：出口 IP 字段、按 IP 去重、标签与可用判据。"""
+
+    def _pool(self, nodes=("a", "b"), delays=None, quality=None, disabled=()):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.node_list = list(nodes)
+        p.node_types = {n: "ss" for n in nodes}
+        p.last_delays = {}
+        p.node_quality = {k: dict(v) for k, v in (quality or {}).items()}
+        p.disabled_nodes = set(disabled)
+        p.sources = []
+        p.cache = m.DelayCache()
+        for name, delay in (delays or {}).items():
+            p.cache.put(name, delay)
+        return p
+
+    def _by_name(self, view):
+        return {n["name"]: n for n in view}
+
+    @staticmethod
+    def _q(ip, score=80, hosting=False, mobile=False, proxy=False,
+           pc_type="", country="NL", city="Amsterdam", isp="ISP", asn="AS1"):
+        return {"ip": ip, "score": score, "hosting": hosting, "mobile": mobile,
+                "proxy": proxy, "pc_type": pc_type, "country": country,
+                "city": city, "isp": isp, "as": asn}
+
+    def test_dedupe_merges_same_exit_ip(self):
+        p = self._pool(
+            nodes=("slow", "fast"),
+            delays={"slow": 300, "fast": 100},
+            quality={"slow": self._q("1.2.3.4", score=40),
+                     "fast": self._q("1.2.3.4", score=90)},
+        )
+        view = p.nodes_view()
+        self.assertEqual(len(view), 1)
+        row = view[0]
+        self.assertEqual(row["aliases"], 2)
+        self.assertEqual(row["names"], ["fast", "slow"])
+        self.assertEqual(row["name"], "fast")
+        self.assertEqual(row["delay_ms"], 100)
+        self.assertEqual(row["ip"], "1.2.3.4")
+        self.assertEqual(row["quality"]["score"], 90)
+
+    def test_dedupe_off_lists_every_node(self):
+        p = self._pool(
+            nodes=("a", "b"),
+            delays={"a": 100, "b": 300},
+            quality={"a": self._q("1.2.3.4"), "b": self._q("1.2.3.4")},
+        )
+        view = p.nodes_view(dedupe=False)
+        self.assertEqual(len(view), 2)
+        self.assertEqual([r["name"] for r in view], ["a", "b"])
+        self.assertTrue(all(r["aliases"] == 1 for r in view))
+        self.assertTrue(all(r["names"] == [r["name"]] for r in view))
+
+    def test_nodes_without_ip_are_not_merged(self):
+        p = self._pool(nodes=("a", "b", "c"), delays={"a": 100, "b": 200})
+        view = p.nodes_view()
+        self.assertEqual(len(view), 3)
+        self.assertEqual(sorted(r["name"] for r in view), ["a", "b", "c"])
+        self.assertTrue(all(r["aliases"] == 1 for r in view))
+        self.assertTrue(all(r["ip"] == "" for r in view))
+        self.assertTrue(all(r["tags"] == [] for r in view))
+
+    def test_no_ip_node_kept_apart_from_same_ip_group(self):
+        p = self._pool(
+            nodes=("a", "b", "noip"),
+            delays={"a": 100, "b": 200},
+            quality={"a": self._q("1.2.3.4"), "b": self._q("1.2.3.4")},
+        )
+        view = p.nodes_view()
+        self.assertEqual(len(view), 2)
+        merged = next(r for r in view if r["aliases"] == 2)
+        self.assertEqual(merged["ip"], "1.2.3.4")
+        lonely = next(r for r in view if r["aliases"] == 1)
+        self.assertEqual((lonely["name"], lonely["ip"]), ("noip", ""))
+
+    def test_tags_hosting_and_residential_are_exclusive(self):
+        p = self._pool(
+            nodes=("host", "home", "mobile", "vpn", "tor"),
+            delays={n: 100 for n in ("host", "home", "mobile", "vpn", "tor")},
+            quality={
+                "host": self._q("1.1.1.1", hosting=True, pc_type="HTTPS"),
+                "home": self._q("2.2.2.2", hosting=False, pc_type="Business"),
+                "mobile": self._q("3.3.3.3", hosting=False, mobile=True, pc_type="Mobile"),
+                "vpn": self._q("4.4.4.4", hosting=False, proxy=True, pc_type="VPN"),
+                "tor": self._q("5.5.5.5", hosting=False, pc_type="Tor"),
+            },
+        )
+        view = self._by_name(p.nodes_view(dedupe=False))
+        self.assertIn("hosting", view["host"]["tags"])
+        self.assertNotIn("residential", view["host"]["tags"])
+        self.assertIn("residential", view["home"]["tags"])
+        self.assertNotIn("hosting", view["home"]["tags"])
+        self.assertIn("mobile", view["mobile"]["tags"])
+        self.assertIn("proxy", view["vpn"]["tags"])
+        self.assertIn("tor", view["tor"]["tags"])
+
+    def test_availability_ok_timeout_untested_disabled(self):
+        p = self._pool(nodes=("ok", "timeout", "slow", "untested"),
+                       delays={"ok": 100, "timeout": None, "slow": 900},
+                       disabled=("off",))
+        p.node_quality = {"off": self._q("9.9.9.9")}
+        view = self._by_name(p.nodes_view())
+        self.assertTrue(view["ok"]["available"])
+        self.assertEqual(view["ok"]["availability"], "ok")
+        self.assertFalse(view["timeout"]["available"])
+        self.assertEqual(view["timeout"]["availability"], "timeout")
+        self.assertFalse(view["slow"]["available"])
+        self.assertEqual(view["slow"]["availability"], "timeout")
+        self.assertFalse(view["untested"]["available"])
+        self.assertEqual(view["untested"]["availability"], "untested")
+        self.assertFalse(view["off"]["available"])
+        self.assertEqual(view["off"]["availability"], "disabled")
+        self.assertTrue(view["off"]["disabled"])
+
+    def test_keyword_match_and_availability_are_independent(self):
+        p = self._pool(nodes=("香港 01", "US-fast"),
+                       delays={"香港 01": None, "US-fast": 100},
+                       quality={"香港 01": self._q("1.1.1.1"),
+                                "US-fast": self._q("2.2.2.2")})
+        p.settings["keywords"] = "香港"
+        view = self._by_name(p.nodes_view(dedupe=False))
+        self.assertTrue(view["香港 01"]["match"])
+        self.assertFalse(view["香港 01"]["available"])
+        self.assertFalse(view["US-fast"]["match"])
+        self.assertTrue(view["US-fast"]["available"])
+        # 兼容字段名保留，面板只是不再把它叫「门限」。
+        self.assertIn("match", view["US-fast"])
+
+    def test_default_order_available_then_score_then_delay(self):
+        p = self._pool(
+            nodes=("a", "b", "c", "d"),
+            delays={"a": 100, "b": 120, "c": 900},
+            quality={
+                "a": self._q("1.1.1.1", score=70),
+                "b": self._q("2.2.2.2", score=90),
+                "c": self._q("3.3.3.3", score=95),
+            },
+        )
+        self.assertEqual([r["name"] for r in p.nodes_view()], ["b", "a", "c", "d"])
+
+    def test_dedupe_disabled_only_when_every_alias_disabled(self):
+        p = self._pool(
+            nodes=("a", "b"),
+            delays={"a": 100},
+            quality={"a": self._q("1.2.3.4"), "b": self._q("1.2.3.4")},
+            disabled=("b",),
+        )
+        row = p.nodes_view()[0]
+        self.assertEqual(row["aliases"], 2)
+        self.assertFalse(row["disabled"])
+        self.assertTrue(row["available"])
+        p.disabled_nodes = {"a", "b"}
+        row = p.nodes_view()[0]
+        self.assertTrue(row["disabled"])
+        self.assertFalse(row["available"])
+        self.assertEqual(row["availability"], "disabled")
+
+    def test_dedupe_prefers_enabled_alias_when_delay_is_tied(self):
+        # 两个别名都没测出延迟时，代表名要优先取启用的那个；
+        # 否则合并行会顶着禁用节点的名字、却不带「已禁用」标记。
+        p = self._pool(
+            nodes=("b", "a"),
+            quality={"a": self._q("1.2.3.4"), "b": self._q("1.2.3.4")},
+            disabled=("b",),
+        )
+        row = p.nodes_view()[0]
+        self.assertEqual(row["name"], "a")
+        self.assertFalse(row["disabled"])
+        self.assertEqual(row["aliases"], 2)
+
+
 class TestPortModel(unittest.TestCase):
     """端口范围 + 端口条目：存储、生成、pick。"""
 

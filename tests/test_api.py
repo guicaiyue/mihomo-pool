@@ -30,7 +30,10 @@ class FakePool:
                 "cache_fresh": 2, "port_entries": 1,
                 "port_range": {"first": 20000, "last": 20999, "source": "default"}}
 
-    def nodes_view(self, keywords=""):
+    nodes_kwargs = {}
+
+    def nodes_view(self, keywords="", dedupe=True):
+        FakePool.nodes_kwargs = {"keywords": keywords, "dedupe": dedupe}
         return [{"name": n, "type": "ss", "delay_ms": 100, "match": True} for n in self.node_list]
 
     def port_entries_view(self):
@@ -182,6 +185,21 @@ class TestApi(unittest.TestCase):
     def test_auth_rejects_missing_token(self):
         code, data = self.req("/api/v1/auth", token=None)
         self.assertEqual(code, 401)
+
+    def test_nodes_dedupe_defaults_on_and_can_be_turned_off(self):
+        # 默认视图按出口 IP 合并；面板关掉开关时走 dedupe=0 拿逐节点视图。
+        code, data = self.req("/api/v1/nodes")
+        self.assertEqual(code, 200)
+        self.assertEqual(FakePool.nodes_kwargs, {"keywords": "", "dedupe": True})
+        self.assertEqual(len(data["nodes"]), 2)
+
+        code, _ = self.req("/api/v1/nodes?dedupe=0")
+        self.assertEqual(code, 200)
+        self.assertEqual(FakePool.nodes_kwargs, {"keywords": "", "dedupe": False})
+
+        code, _ = self.req("/api/v1/nodes?keywords=hk&dedupe=1")
+        self.assertEqual(code, 200)
+        self.assertEqual(FakePool.nodes_kwargs, {"keywords": "hk", "dedupe": True})
 
     def test_api_requires_token(self):
         code, _ = self.req("/api/v1/status", token=None)

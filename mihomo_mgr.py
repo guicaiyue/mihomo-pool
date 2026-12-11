@@ -167,6 +167,40 @@ def keywords_match(name, keywords):
     return any(k in low for k in kws)
 
 
+def quality_tags(q):
+    """把出口 IP 探测结果收敛成面板标签。
+
+    机房与家宽互斥：hosting 为真只给 hosting，否则给 residential；
+    mobile / proxy / tor 可以和它们共存。没有探测结果时返回空数组。
+    """
+    if not isinstance(q, dict):
+        return []
+    pc = str(q.get("pc_type") or "").strip().lower()
+    tags = ["hosting" if q.get("hosting") else "residential"]
+    if q.get("mobile") or pc == "mobile":
+        tags.append("mobile")
+    if q.get("proxy") or pc in ("vpn", "socks", "proxy"):
+        tags.append("proxy")
+    if q.get("tor") or pc == "tor":
+        tags.append("tor")
+    return tags
+
+
+def node_availability(delay_ms, max_ms, disabled=False, tested=False):
+    """可用性判据只有一条：未禁用、延迟存在且 ≤ max_ms。
+
+    返回值第二项是面板直接显示的原因：
+    ok / timeout（超时或超过门限）/ untested（没测过）/ disabled（已停用）。
+    """
+    if disabled:
+        return False, "disabled"
+    if not isinstance(delay_ms, int):
+        return False, "timeout" if tested else "untested"
+    if delay_ms <= int(max_ms):
+        return True, "ok"
+    return False, "timeout"
+
+
 def stable_index(key, n):
     if n <= 0:
         raise PoolError("没有可用节点")
@@ -2239,41 +2273,141 @@ class Pool:
                 out.setdefault(name, src.get("name") or src.get("id") or "")
         return out
 
-    def nodes_view(self, keywords=""):
+    def nodes_view(self, keywords="", dedupe=True):
+        """节点列表：带上出口 IP 探测结果，默认按出口 IP 合并成一行。
+
+        没有 IP 的节点（未探测/超时）各自保留一行——「都没 IP」不是同一个出口，
+        把它们并成一行会凭空造出一个不存在的别名组。
+        """
         fresh = self.cache.fresh(self.settings["ttl_s"]) or self.cache.all()
         kw = keywords if keywords else self.settings["keywords"]
+        max_ms = int(self.settings.get("max_ms") or 500)
         src_map = self.node_source_map()
-        out = []
-        for name in self.node_list:
-            out.append(
-                {
-                    "name": name,
-                    "type": self.node_types.get(name, ""),
-                    "delay_ms": fresh.get(name),
-                    "tested": name in fresh,
-                    "quality": self.node_quality.get(name),
-                    "disabled": False,
-                    "source": src_map.get(name, ""),
-                    "match": keywords_match(name, kw),
-                }
-            )
+        disabled = set(getattr(self, "disabled_nodes", None) or ())
         # 被禁用的节点也要列出来，否则面板上再也找不到「重新启用」的入口。
-        # 它们不在 node_list 里，也不属于任何端口条目。
-        active = set(self.node_list)
-        for name in sorted(getattr(self, "disabled_nodes", set()) - active):
-            out.append(
-                {
-                    "name": name,
-                    "type": self.node_types.get(name, ""),
-                    "delay_ms": None,
-                    "tested": False,
-                    "quality": None,
-                    "disabled": True,
-                    "source": src_map.get(name, ""),
-                    "match": keywords_match(name, kw),
-                }
-            )
+        # 它们不在 node_list 里；并进同一份名单再统一去重，避免禁用行与启用行
+        # 各走一套逻辑、同一个出口 IP 被拆成两行。
+        names = list(self.node_list) + sorted(disabled - set(self.node_list))
+        rows = []
+        for name in names:
+            q = self.node_quality.get(name)
+            if not isinstance(q, dict):
+                q = None
+            delay = fresh.get(name)
+            is_disabled = name in disabled
+            tested = name in fresh
+            source = src_map.get(name, "")
+            row = {
+                "name": name,
+                "names": [name],
+                "aliases": 1,
+                "type": self.node_types.get(name, ""),
+                "delay_ms": delay,
+                "tested": tested,
+                "quality": q,
+                "disabled": is_disabled,
+                "source": source,
+                "sources": [source] if source else [],
+                "match": keywords_match(name, kw),
+                "ip": str((q or {}).get("ip") or ""),
+                "country": str((q or {}).get("country") or ""),
+                "city": str((q or {}).get("city") or ""),
+                "isp": str((q or {}).get("isp") or ""),
+                "as": str((q or {}).get("as") or ""),
+                "tags": quality_tags(q),
+            }
+            row["available"], row["availability"] = node_availability(
+                delay, max_ms, is_disabled, tested)
+            rows.append(row)
+        if dedupe:
+            rows = self._dedupe_rows(rows)
+        # 默认顺序：可用优先 → 纯度降序 → 延迟升序。面板不再自己重排，
+        # 免得同一份数据在 API 与界面上有两种顺序。
+        rows.sort(key=self._node_row_key)
+        return rows
+
+    @staticmethod
+    def _delay_rank(row):
+        delay = row.get("delay_ms")
+        return (0, delay) if isinstance(delay, int) else (1, 0)
+
+    def _merge_rows(self, ip, group):
+        """同一出口 IP 的多行合并成一行：名字取延迟最低的，延迟取组内最优。"""
+        ordered = sorted(
+            group,
+            key=lambda r: (self._delay_rank(r), r["disabled"], str(r.get("name") or "")),
+        )
+        best = ordered[0]
+        delays = [r["delay_ms"] for r in group if isinstance(r["delay_ms"], int)]
+        sources = []
+        for row in ordered:
+            for src in row.get("sources") or ([row.get("source")] if row.get("source") else []):
+                if src and src not in sources:
+                    sources.append(src)
+        all_disabled = all(r["disabled"] for r in group)
+        states = {r["availability"] for r in group}
+        if any(r["available"] for r in group):
+            available, availability = True, "ok"
+        elif all_disabled:
+            available, availability = False, "disabled"
+        elif "timeout" in states:
+            available, availability = False, "timeout"
+        else:
+            available, availability = False, "untested"
+        names = [r["name"] for r in ordered]
+        return {
+            "name": best["name"],
+            "names": names,
+            "aliases": len(names),
+            "type": best["type"],
+            "delay_ms": min(delays) if delays else None,
+            "tested": any(r["tested"] for r in group),
+            "quality": best["quality"],
+            "disabled": all_disabled,
+            "source": best["source"],
+            "sources": sources,
+            "match": any(r["match"] for r in group),
+            "ip": ip,
+            "country": best["country"],
+            "city": best["city"],
+            "isp": best["isp"],
+            "as": best["as"],
+            "tags": best["tags"],
+            "available": available,
+            "availability": availability,
+        }
+
+    def _dedupe_rows(self, rows):
+        groups = {}
+        order = []
+        out = [r for r in rows if not r.get("ip")]
+        for row in rows:
+            ip = row.get("ip") or ""
+            if not ip:
+                continue
+            if ip not in groups:
+                groups[ip] = []
+                order.append(ip)
+            groups[ip].append(row)
+        for ip in order:
+            group = groups[ip]
+            out.append(group[0] if len(group) == 1 else self._merge_rows(ip, group))
         return out
+
+    @staticmethod
+    def _node_row_key(row):
+        quality = row.get("quality") if isinstance(row.get("quality"), dict) else {}
+        score = quality.get("score")
+        score = float(score) if isinstance(score, (int, float)) else -1.0
+        delay = row.get("delay_ms")
+        has_delay = isinstance(delay, int)
+        return (
+            0 if row.get("available") else 1,
+            -score,
+            0 if has_delay else 1,
+            delay if has_delay else 0,
+            str(row.get("name") or ""),
+        )
 
     def export_config(self, names, filename="mihomo-pool-export"):
         """Build a standalone config containing only the selected nodes.
