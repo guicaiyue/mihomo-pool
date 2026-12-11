@@ -948,8 +948,8 @@ async function buildApi(){
 `# 端口条目：列表 + 范围（一个端口一条 listener）
 curl "${b}/api/v1/portentries" -H "X-Token: ${t}"
 
-# 取一个随机出口（不给 port 时用第一个可用条目）
-curl "${b}/api/v1/pick?keywords=香港,家庭&max_ms=500" -H "X-Token: ${t}"
+# 取一个随机出口（不给 port 时用第一个可用条目；成员由条目决定，不再有 keywords/max_ms 过滤）
+curl "${b}/api/v1/pick" -H "X-Token: ${t}"
 # -> {"ok":true,"port":${port},"node":"HK-01","user":"","proxy_url":"http://${location.hostname}:${port}"}
 
 # 指定端口 + 账号（sticky 条目：同一账号恒定同一节点；返回带凭据的 proxy_url）
@@ -961,6 +961,12 @@ curl "${b}/api/v1/nodes" -H "X-Token: ${t}"
 curl -X POST "${b}/api/v1/nodes/test" -H "X-Token: ${t}" -d '{}'
 # 改设置
 curl -X POST "${b}/api/v1/settings" -H "X-Token: ${t}" -d '{"max_ms":500,"keywords":"香港,家庭","auto_test_s":300}'
+
+# 端口条目：新建/改一条（端口就是身份，越界 409）、停用、删除
+curl -X POST "${b}/api/v1/portentries/save" -H "X-Token: ${t}" \
+  -d '{"port":${port},"name":"香港池","mode":"random","members":["节点A","节点B"]}'
+curl -X POST "${b}/api/v1/portentries/toggle" -H "X-Token: ${t}" -d '{"port":${port},"enabled":false}'
+curl -X POST "${b}/api/v1/portentries/remove" -H "X-Token: ${t}" -d '{"port":${port}}'
 
 ━━ 出口端口用法（${ip} 是本服务器地址；端口用上面条目里的端口）━━
 # curl 走代理（仅服务器本机/同机服务可用；公网原始端口被平台封锁，家里请用「本地节点」页的 CF 节点）
