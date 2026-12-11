@@ -1,0 +1,69 @@
+name: Docker image
+
+# 只有打 v* tag、或手动勾了 publish 才构建镜像；推 master 与 PR 一律不构建。
+# 与 story 的做法一致：main/master 是集成线，tag 才是发布。
+#
+# 没有 DOCKERHUB_TOKEN 时**只构建不推送**（fork 与首次配置都能用），
+# 这样至少证明 Dockerfile 还能用；要推就配两个 secret：
+#   DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '构建并推送镜像（相当于打 tag 的效果）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Decide whether to push
+        id: decide
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::没有 DOCKERHUB_TOKEN，本次只构建不推送"
+          fi
+
+      - name: Login to Docker Hub
+        if: steps.decide.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ steps.decide.outputs.push == 'true' }}
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME || 'local' }}/mihomo-pool:${{ github.sha }}
+            ${{ secrets.DOCKERHUB_USERNAME || 'local' }}/mihomo-pool:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

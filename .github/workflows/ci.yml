@@ -1,0 +1,64 @@
+name: CI
+
+# 这个仓库的门禁一直是本机手动跑的三条命令；CI 只是把它们搬到每次 PR 上，
+# 目的只有一个：别人（或机器人）提的 PR 在合并前必须真的绿过。
+#
+# 注意 bin/ 在 .gitignore 里：不先把内核下载下来，`test_generated_config_passes_mihomo_t`
+# 会 skip —— SKIP 不算通过，所以这里必须显式下载。
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install python deps
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet pyyaml
+
+      - name: Fetch mihomo kernel (bin/ 不进仓库，缺了内核用例会 skip)
+        env:
+          MIHOMO_VERSION: ${{ vars.MIHOMO_VERSION || 'v1.19.34' }}
+        run: |
+          set -eu
+          mkdir -p bin
+          url="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"
+          curl -fsSL --retry 3 -o /tmp/mihomo.gz "$url"
+          gunzip -c /tmp/mihomo.gz > bin/mihomo
+          chmod 755 bin/mihomo
+          ./bin/mihomo -v
+
+      - name: Tests
+        run: .venv/bin/python tests/run_all.py
+
+      - name: UI audit
+        run: node tools/ui-audit.mjs
+
+      - name: Contrast check
+        run: node tools/contrast-check.mjs

@@ -20,16 +20,23 @@ ENV = {}
 
 
 def load_env():
+    """.env 文件 + 真实环境变量。
+
+    文件先读、环境变量后覆盖：这样 docker run -e MPOOL_TOKEN=... 能直接用，
+    不必再往容器里挂一个 .env；本地跑仍然靠 .env。
+    """
     path = os.path.join(ROOT, ".env")
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, val = line.partition("=")
-            ENV[key.strip()] = val.strip().strip('"').strip("'")
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                ENV[key.strip()] = val.strip().strip('"').strip("'")
+    for key, val in os.environ.items():
+        if key.startswith("MPOOL_"):
+            ENV[key] = val
 
 
 load_env()
