@@ -93,6 +93,8 @@ COUNTRY_CENTROID = {
 # 光纤往返约 100km/ms；再给每条链加一个固定握手开销（中转要再拨一次上游）。
 KM_PER_MS = 100.0
 CHAIN_OVERHEAD_MS = 60.0
+# 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
+AUTO_PATH_MAX_HOPS = 3
 
 
 def haversine_km(a, b):
@@ -2042,6 +2044,87 @@ class Pool:
             out.append({"username": user, "node": node})
         return out
 
+    # ── 每节点的最短路径（自动链式） ─────────────────────────────────────────
+    def resolve_path(self, name, _seen=None, _depth=0):
+        """给一个节点算「最短路径」，返回 [节点, 中转, …]（第一个是落点，后面是拨号链）。
+
+        - 直连延迟 ≤ 门限 → 就是它自己，一条直连。
+        - 否则在健康节点里找中转：估算 = 延迟(中转) + 大圆距离/100km/ms + 握手开销，
+          取最小；中转自己若也是链式，就接着拼（深度上限 3，再多只会更慢）。
+        - 成环、超深、没有可用中转 → 返回 [name]（直连），让上层按实际情况处理。
+        """
+        _seen = set() if _seen is None else _seen
+        settings = getattr(self, "settings", None) or {}
+        max_ms = int(settings.get("max_ms") or 500)
+        delays = getattr(self, "last_delays", None) or {}
+        delay = delays.get(name)
+        if isinstance(delay, int) and delay <= max_ms:
+            return [name]
+        if name in _seen or _depth >= AUTO_PATH_MAX_HOPS - 1:
+            return [name]
+        _seen = _seen | {name}
+        geo, _src = self.node_geo(name)
+        if geo is None:
+            return [name]
+        best = None
+        for cand in (getattr(self, "node_list", None) or []):
+            if cand == name or cand in _seen:
+                continue
+            cd = delays.get(cand)
+            if not isinstance(cd, int) or cd > max_ms:
+                continue  # 中转本身必须是健康的
+            cgeo, _ = self.node_geo(cand)
+            if cgeo is None:
+                continue
+            est = cd + haversine_km(cgeo, geo) / KM_PER_MS + CHAIN_OVERHEAD_MS
+            if best is None or est < best[0]:
+                best = (est, cand)
+        if best is None:
+            return [name]
+        sub = self.resolve_path(best[1], _seen, _depth + 1)
+        return [name] + sub
+
+    def node_paths(self):
+        """所有节点的最短路径（节点页展示用）。"""
+        out = {}
+        for name in self.node_list:
+            path = self.resolve_path(name)
+            out[name] = path if len(path) > 1 else []
+        return out
+
+    def _path_key(self, path):
+        return "AUTO-" + hashlib.sha1("|".join(path).encode("utf-8")).hexdigest()[:10]
+
+    def _ensure_path_proxy(self, name, proxies, by_name, cache, depth=0):
+        """把「节点 + 它的最短路径」变成配置里能用的代理名，必要时合成链式代理。
+
+        拼装规则（mihomo：`dialer-proxy: X` 表示「我的连接经 X 拨出去」）：
+        落点节点 N 经中转 T → 复制 N 的字段 + dialer-proxy: T。
+        中转 T 自己若也是链式，就先把 T 的链式代理合成好，再让 N 指向它——
+        这就是「链式拼链式」：两段各自的最短路径接在一起。
+        """
+        path = self.resolve_path(name)
+        if len(path) <= 1:
+            return name if name in by_name else None
+        key = self._path_key(path)
+        if key in cache:
+            return cache[key]
+        target = path[0]
+        src = by_name.get(target)
+        if src is None:
+            return None
+        dialer = path[1]
+        if depth < AUTO_PATH_MAX_HOPS:
+            dialer_name = self._ensure_path_proxy(dialer, proxies, by_name, cache, depth + 1) or dialer
+        else:
+            dialer_name = dialer
+        proxy = dict(src)
+        proxy["name"] = key
+        proxy["dialer-proxy"] = dialer_name
+        proxies.append(proxy)
+        cache[key] = key
+        return key
+
     def _entry_plan(self, names=None):
         """把 port_entries 解析成可生成的条目；不可用的逐条记原因。"""
         names = set(self.node_list if names is None else names)
@@ -2126,6 +2209,12 @@ class Pool:
             if isinstance(g, dict) and g.get("name") == GROUP_PROBE:
                 g["proxies"] = list(names) + ["DIRECT"]
         listeners = self._probe_listener() + self._local_listeners()
+        # 每个成员节点按它的最短路径换成实际用的代理名（自动链式对使用者透明）。
+        by_name = {p.get("name"): p for p in proxies if isinstance(p, dict) and p.get("name")}
+        path_cache = {}
+        def eff(n):
+            return self._ensure_path_proxy(n, proxies, by_name, path_cache) or n
+
         top_rules = []
         made = []
         for item in plan:
@@ -2143,21 +2232,21 @@ class Pool:
                 chain_name = group + "-CHAIN"
                 chained = dict(src)
                 chained["name"] = chain_name
-                chained["dialer-proxy"] = item["via"]
+                chained["dialer-proxy"] = eff(item["via"])
                 proxies.append(chained)
                 groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
             elif mode == "random":
                 groups.append({
                     "name": group, "type": "load-balance",
-                    "strategy": "round-robin", "proxies": list(members),
+                    "strategy": "round-robin", "proxies": [eff(m) for m in members],
                 })
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
             elif mode == "sticky":
                 groups.append({
                     "name": group, "type": "load-balance",
                     "strategy": "consistent-hashing", "hash-key": "in-user",
-                    "proxies": list(members),
+                    "proxies": [eff(m) for m in members],
                 })
                 users = [
                     {"username": acct, "password": self._entry_password(port, acct)}
@@ -2173,12 +2262,12 @@ class Pool:
                 listeners.append(listener)
                 for acct, node in item["users"].items():
                     if node in members and "," not in node:
-                        top_rules.append("IN-USER,%s,%s" % (acct, node))
+                        top_rules.append("IN-USER,%s,%s" % (acct, eff(node)))
                 top_rules.append("IN-PORT,%d,%s" % (port, group))
             elif mode == "specify":
                 groups.append({
                     "name": group, "type": "load-balance",
-                    "strategy": "round-robin", "proxies": list(members),
+                    "strategy": "round-robin", "proxies": [eff(m) for m in members],
                 })
                 users = []
                 for pair in self._specify_users(port, members):
@@ -2186,7 +2275,7 @@ class Pool:
                         "username": pair["username"],
                         "password": self._entry_password(port, pair["username"]),
                     })
-                    top_rules.append("IN-USER,%s,%s" % (pair["username"], pair["node"]))
+                    top_rules.append("IN-USER,%s,%s" % (pair["username"], eff(pair["node"])))
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "users": users})
                 top_rules.append("IN-PORT,%d,%s" % (port, group))
             made.append(item)
@@ -2763,6 +2852,8 @@ class Pool:
                 "isp": str((q or {}).get("isp") or ""),
                 "as": str((q or {}).get("as") or ""),
                 "tags": quality_tags(q),
+                # 最短路径：空数组 = 直连；[节点, 中转, …] = 自动链式（端口默认就走它）
+                "path": (lambda p: p if len(p) > 1 else [])(self.resolve_path(name)),
             }
             row["available"], row["availability"] = node_availability(
                 delay, max_ms, is_disabled, tested)
