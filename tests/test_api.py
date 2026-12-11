@@ -22,51 +22,67 @@ class FakePool:
     last_error = ""
     node_list = ["a", "b"]
     source_meta = {"name": "s.yaml", "size": 3, "sha256": "x", "imported_at": "t"}
+    port_range = (20000, 20999)
 
     def status(self):
-        return {"runtime_ok": True, "node_count": 2, "settings": dict(m.DEFAULT_SETTINGS), "mihomo_version": "1.0", "cache_fresh": 2, "node_ports": 2}
+        return {"runtime_ok": True, "node_count": 2,
+                "settings": dict(m.DEFAULT_SETTINGS), "mihomo_version": "1.0",
+                "cache_fresh": 2, "port_entries": 1,
+                "port_range": {"first": 20000, "last": 20999, "source": "default"}}
 
     def nodes_view(self, keywords=""):
-        return [{"name": n, "type": "ss", "delay_ms": 100, "listener_port": 17901, "match": True} for n in self.node_list]
+        return [{"name": n, "type": "ss", "delay_ms": 100, "match": True} for n in self.node_list]
 
-    def hub_exits(self):
-        return [{"port": 7890, "group": "HUB-FIXED", "node": "a", "error": "",
-                 "kind": "shared"},
-                {"port": 7891, "group": "HUB-ROTATE", "node": "b", "error": "",
-                 "kind": "shared"},
-                {"port": 17901, "group": "", "node": "c", "error": "",
-                 "kind": "node"}]
+    def port_entries_view(self):
+        return {
+            "range": {"first": 20000, "last": 20999, "source": "default"},
+            "entries": [{
+                "port": 20001, "name": "香港池", "mode": "random",
+                "members": ["a", "b"], "users": {}, "via": "", "note": "",
+                "enabled": True, "group": "POOL-20001", "members_active": ["a", "b"],
+                "dropped_members": [], "skip_reason": "", "alive": 2,
+                "listener_ok": True, "now": "", "credentials": [],
+            }],
+            "skipped": [],
+        }
 
-    def set_hub_node(self, port, node):
-        if node not in self.node_list:
-            raise m.PoolError("未知节点: %s" % node)
-        return {"port": int(port), "group": "HUB-FIXED", "node": node}
+    def save_port_entry(self, patch):
+        port = int(patch.get("port") or 0)
+        if not 20000 <= port <= 20999:
+            raise m.PoolError("端口 %d 不在允许范围 20000-20999 内" % port)
+        return {"entry": {"port": port, "mode": patch.get("mode") or "random"},
+                "applied": {"applied": False}}
 
-    def pick(self, keywords="", max_ms=None, key=None):
+    def remove_port_entry(self, port):
+        if int(port) != 20001:
+            raise m.PoolError("没有端口 %s 的条目" % port)
+        return {"removed": 20001, "applied": {"applied": False}}
+
+    def toggle_port_entry(self, port, enabled):
+        if int(port) != 20001:
+            raise m.PoolError("没有端口 %s 的条目" % port)
+        return {"port": 20001, "enabled": bool(enabled), "applied": {"applied": False}}
+
+    def pick(self, keywords="", max_ms=None, key=None, port=None):
         if keywords == "nowhere":
             raise m.PoolError("门限内没有可用出口")
+        port = int(port) if port not in (None, "") else None
+        if port not in (None, 20001):
+            raise m.PoolError("没有端口 %s 的条目" % port)
         if key == "acc":
-            return {"node": "b", "port": 7892, "sticky": True}
-        return {"node": "a", "port": 17901, "sticky": False}
-
-    def set_fixed(self, node):
-        if node not in self.node_list:
-            raise m.PoolError("未知节点: %s" % node)
-        return node
+            return {"node": "b", "port": 20001, "user": "acc", "password": "pw-1",
+                    "mode": "sticky", "sticky": True}
+        return {"node": "a", "port": 20001, "user": "", "password": "",
+                "mode": "random", "sticky": False}
 
     def refresh_delays(self):
         return {"a": 100}
-
-    def rotate_now(self, keywords=None, max_ms=None):
-        return None if keywords == "nowhere" else "a"
-
-    listen_max = 32
 
     def update_settings(self, patch):
         raise m.PoolError("max_ms 需在 50-10000 之间")
 
     def reload(self):
-        return {"nodes": 2, "node_ports": 2}
+        return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
 
     def set_node_disabled(self, name, disabled):
         if name not in self.node_list:
@@ -200,27 +216,70 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(data["node"], "a")
         self.assertFalse(data["sticky"])
-        self.assertTrue(data["proxy_url"].endswith(":17901"))
+        self.assertEqual(data["port"], 20001)
+        self.assertTrue(data["proxy_url"].endswith(":20001"))
 
-    def test_hub_exits_lists_port_to_node(self):
-        code, data = self.req("/api/v1/hub-exits")
+    def test_pick_with_port_and_key_is_sticky_with_credentials(self):
+        code, data = self.req("/api/v1/pick?port=20001&key=acc")
         self.assertEqual(code, 200)
-        self.assertTrue(data["ok"])
-        self.assertEqual([e["port"] for e in data["exits"]], [7890, 7891, 17901])
-        self.assertEqual([e["node"] for e in data["exits"]], ["a", "b", "c"])
+        self.assertTrue(data["sticky"])
+        self.assertEqual(data["port"], 20001)
+        self.assertEqual(data["user"], "acc")
+        self.assertEqual(data["password"], "pw-1")
+        # 凭据要能直接喂给 curl -x：user:pass@host:port
+        self.assertIn("acc:pw-1@", data["proxy_url"])
 
-    def test_hub_node_sets_a_shared_port(self):
-        code, data = self.req("/api/v1/hub-node", "POST",
-                              json.dumps({"port": 7890, "node": "b"}))
-        self.assertEqual(code, 200)
-        self.assertTrue(data["ok"])
-        self.assertEqual((data["port"], data["node"]), (7890, "b"))
-
-    def test_hub_node_rejects_an_unknown_node(self):
-        code, data = self.req("/api/v1/hub-node", "POST",
-                              json.dumps({"port": 7890, "node": "nope"}))
+    def test_pick_unknown_port_maps_409(self):
+        code, data = self.req("/api/v1/pick?port=20099")
         self.assertEqual(code, 409)
-        self.assertIn("未知节点", data["error"])
+        self.assertIn("20099", data["error"])
+
+    def test_pick_no_candidate_conflict(self):
+        code, data = self.req("/api/v1/pick?keywords=nowhere")
+        self.assertEqual(code, 409)
+        self.assertFalse(data["ok"])
+
+    def test_portentries_list_includes_range_and_status(self):
+        code, data = self.req("/api/v1/portentries")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual((data["range"]["first"], data["range"]["last"]), (20000, 20999))
+        self.assertEqual(data["entries"][0]["port"], 20001)
+        self.assertEqual(data["entries"][0]["group"], "POOL-20001")
+        self.assertTrue(data["entries"][0]["listener_ok"])
+
+    def test_portentries_save_rejects_out_of_range_409(self):
+        code, data = self.req("/api/v1/portentries/save", "POST",
+                              json.dumps({"port": 18999, "mode": "random",
+                                          "members": ["a"]}))
+        self.assertEqual(code, 409)
+        self.assertIn("20000-20999", data["error"])
+        code, data = self.req("/api/v1/portentries/save", "POST",
+                              json.dumps({"port": 20001, "mode": "random",
+                                          "members": ["a"]}))
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+
+    def test_portentries_toggle_and_remove(self):
+        code, data = self.req("/api/v1/portentries/toggle", "POST",
+                              json.dumps({"port": 20001, "enabled": False}))
+        self.assertEqual(code, 200)
+        self.assertFalse(data["enabled"])
+        code, data = self.req("/api/v1/portentries/remove", "POST",
+                              json.dumps({"port": 20001}))
+        self.assertEqual(code, 200)
+        self.assertEqual(data["removed"], 20001)
+        code, _ = self.req("/api/v1/portentries/remove", "POST",
+                           json.dumps({"port": 20099}))
+        self.assertEqual(code, 409)
+
+    def test_retired_endpoints_are_gone(self):
+        # 共享出口与逐节点端口已退场：这些入口必须是 404，而不是还能改运行态。
+        for path in ("/api/v1/hub-exits", "/api/v1/hub-node", "/api/v1/fixed",
+                     "/api/v1/rotate", "/api/v1/ports/bind"):
+            method = "GET" if path.endswith("hub-exits") else "POST"
+            code, _ = self.req(path, method, json.dumps({"node": "a", "port": 20001}))
+            self.assertEqual(code, 404, path)
 
     def test_node_disable_toggles_and_reloads(self):
         code, data = self.req("/api/v1/nodes/disable", "POST",
@@ -246,26 +305,9 @@ class TestApi(unittest.TestCase):
                               json.dumps({"node": "nope", "disabled": True}))
         self.assertEqual(code, 409)
 
-    def test_pick_with_key_is_sticky_7892(self):
-        code, data = self.req("/api/v1/pick?key=acc")
-        self.assertEqual(code, 200)
-        self.assertTrue(data["sticky"])
-        self.assertEqual(data["port"], 7892)
-
     def test_pick_no_candidate_conflict(self):
         code, data = self.req("/api/v1/pick?keywords=nowhere")
         self.assertEqual(code, 409)
-        self.assertFalse(data["ok"])
-
-    def test_fixed_validates_node(self):
-        code, data = self.req("/api/v1/fixed", "POST", json.dumps({"node": "a"}))
-        self.assertEqual((code, data["ok"]), (200, True))
-        code, _ = self.req("/api/v1/fixed", "POST", json.dumps({"node": "zzz"}))
-        self.assertEqual(code, 409)
-
-    def test_rotate_no_candidate_is_200_ok_false(self):
-        code, data = self.req("/api/v1/rotate", "POST", json.dumps({"keywords": "nowhere"}))
-        self.assertEqual(code, 200)
         self.assertFalse(data["ok"])
 
     def test_settings_error_maps_409(self):

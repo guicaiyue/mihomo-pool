@@ -38,13 +38,7 @@ HOST = "0.0.0.0"
 PORT = int(ENV.get("MPOOL_PORT") or "8006")
 TOKEN = ENV.get("MPOOL_TOKEN") or ""
 CONTROLLER = ENV.get("MPOOL_CONTROLLER") or "127.0.0.1:9090"
-LISTEN_BASE = int(ENV.get("MPOOL_LISTEN_BASE") or "17901")
-LISTEN_MAX = int(ENV.get("MPOOL_LISTEN_MAX") or "32")
-HUB_PORTS = tuple(
-    int(x)
-    for x in (ENV.get("MPOOL_HUB_PORTS") or "7890,7891,7892").split(",")
-    if x.strip().isdigit()
-) or (7890, 7891, 7892)
+PORT_RANGE = (ENV.get("MPOOL_PORT_RANGE") or "").strip()
 BIN = os.path.join(ROOT, ENV.get("MPOOL_BIN") or "bin/mihomo")
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 # 订阅站常挂 WAF：不带 Clash UA 会拿到 403 或 HTML 挑战页（实测这个订阅就是）。
@@ -129,14 +123,12 @@ POOL = mgr_mod.Pool(
     root=ROOT,
     bin_path=BIN,
     controller_addr=CONTROLLER,
-    listen_base=LISTEN_BASE,
-    listen_max=LISTEN_MAX,
-    hub_ports=HUB_PORTS,
     log=log,
     mixed_port=int(ENV.get("MPOOL_LOCAL_PORT") or "7893"),
     vless_port=int(ENV.get("MPOOL_LOCAL_VLESS_PORT") or "17990"),
     cfws_port=int(ENV.get("MPOOL_CFWS_PORT") or "8443"),
     ipq_port=int(ENV.get("MPOOL_IPQ_PORT") or "7894"),
+    port_range=PORT_RANGE or None,
 )
 
 
@@ -212,23 +204,13 @@ def local_view(headers):
     name = POOL.node_display_name(ip)
     links = {}
     if domain:
-        b_fixed, b_rotate, b_assign = POOL.cfws_bridge_ports()
         links["cf"] = vmess_link(name + "-CF", domain, 443, loc["uuid"], net="ws", host=domain, path=loc["path"], tls="tls")
-        links["cf_fixed"] = vmess_link(name + "-CF-固定", POOL.cf_domain_for(b_fixed), 443, loc["uuid"], net="ws", host=POOL.cf_domain_for(b_fixed), path=loc["path"] + "-fixed", tls="tls")
-        links["cf_rotate"] = vmess_link(name + "-CF-轮换", POOL.cf_domain_for(b_rotate), 443, loc["uuid"], net="ws", host=POOL.cf_domain_for(b_rotate), path=loc["path"] + "-rotate", tls="tls")
-        links["cf_assign"] = vmess_link(name + "-CF-分配", POOL.cf_domain_for(b_assign), 443, loc["uuid"], net="ws", host=POOL.cf_domain_for(b_assign), path=loc["path"] + "-assign", tls="tls")
     links["direct"] = vmess_link(name + "-直连IP", ip or "<服务器公网IP>", loc["vless_port"], loc["uuid"])
     snippet_lines = []
     if domain:
-        b_fixed, b_rotate, b_assign = POOL.cfws_bridge_ports()
         snippet_lines.append(
             "- name: \"%s-CF(推荐)\"\n  type: vmess\n  server: %s\n  port: 443\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true\n  network: ws\n  tls: true\n  servername: %s\n  client-fingerprint: chrome\n  ws-opts:\n    path: %s" % (name, domain, loc["uuid"], domain, loc["path"])
         )
-        for suffix, kind, bport in (("-CF-固定", "fixed", b_fixed), ("-CF-轮换", "rotate", b_rotate), ("-CF-分配", "assign", b_assign)):
-            d = POOL.cf_domain_for(bport)
-            snippet_lines.append(
-                "- name: \"%s%s\"\n  type: vmess\n  server: %s\n  port: 443\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true\n  network: ws\n  tls: true\n  servername: %s\n  client-fingerprint: chrome\n  ws-opts:\n    path: %s-%s" % (name, suffix, d, loc["uuid"], d, loc["path"], kind)
-            )
     snippet_lines.append(
         "- name: \"%s-直连IP\"\n  type: vmess\n  server: %s\n  port: %s\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true" % (name, ip or "<服务器公网IP>", loc["vless_port"], loc["uuid"])
     )
@@ -243,7 +225,7 @@ def local_view(headers):
         "subscription_url": "%s/local-node.yaml" % origin,
         "vmess_urls": links,
         "snippets": {"clash": "\n".join(snippet_lines)},
-        "note": "CF=经平台域名 WebSocket（公网端口未放行时用它）；-CF-固定/-CF-轮换/-CF-分配=桥接到 Hub 三个出口端口；直连IP=需平台放行原始端口",
+        "note": "CF=经平台域名 WebSocket（公网端口未放行时用它）；直连IP=需平台放行原始端口。出口都是本机 DIRECT。",
     }
 
 
@@ -457,15 +439,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/nodes":
             keywords = (query.get("keywords") or [""])[0]
             return self._json(200, {"ok": True, "nodes": POOL.nodes_view(keywords)})
-        if path == "/api/v1/hub-exits":
-            return self._json(200, {"ok": True, "exits": POOL.hub_exits()})
+        if path == "/api/v1/portentries":
+            return self._json(200, {"ok": True, **POOL.port_entries_view()})
         if path == "/api/v1/pick" or path == "/api/v1/assign":
             keywords = (query.get("keywords") or [""])[0]
             max_ms = (query.get("max_ms") or [""])[0]
             key = (query.get("key") or [""])[0]
-            res = POOL.pick(keywords=keywords, max_ms=int(max_ms) if max_ms.isdigit() else None, key=key or None)
+            port = (query.get("port") or [""])[0]
+            res = POOL.pick(keywords=keywords, max_ms=int(max_ms) if max_ms.isdigit() else None,
+                            key=key or None, port=port or None)
             host = announce_host(self.headers)
-            res["proxy_url"] = "http://%s:%s" % (host, res["port"])
+            auth = ""
+            if res.get("user"):
+                auth = "%s:%s@" % (urllib.parse.quote(str(res["user"]), safe=""),
+                                   urllib.parse.quote(str(res.get("password") or ""), safe=""))
+            res["proxy_url"] = "http://%s%s:%s" % (auth, host, res["port"])
             return self._json(200, {"ok": True, **res})
         if path == "/api/v1/settings":
             return self._json(200, {"ok": True, "settings": POOL.settings})
@@ -503,43 +491,24 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             return self._json(200, {"ok": True, "node": node, "disabled": disabled,
                                     "reload": reload_res})
-        if path == "/api/v1/rotate":
-            body = self._json_body()
-            node = POOL.rotate_now(keywords=body.get("keywords"), max_ms=body.get("max_ms"))
-            if node is None:
-                return self._json(200, {"ok": False, "error": "门限内没有可用节点"})
-            return self._json(200, {"ok": True, "node": node})
-        if path == "/api/v1/fixed":
-            body = self._json_body()
-            node = POOL.set_fixed(str(body.get("node") or ""))
-            return self._json(200, {"ok": True, "node": node})
-        if path == "/api/v1/hub-node":
-            body = self._json_body()
-            res = POOL.set_hub_node(body.get("port"), str(body.get("node") or ""))
-            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/settings":
             body = self._json_body()
-            before = POOL.listen_max
             settings = POOL.update_settings(body)
-            # 端口数变了要重载才会重新分配逐节点端口，否则新配额要等下一次
-            # 手动重载才生效，面板上的端口数看起来「改了没反应」。
-            if POOL.listen_max != before:
-                try:
-                    reload_res = POOL.reload()
-                except Exception as exc:
-                    return self._json(200, {"ok": False, "settings": settings,
-                                            "error": "端口数已保存但重载失败: %s" % exc})
-                return self._json(200, {"ok": True, "settings": settings,
-                                        "reload": reload_res})
             return self._json(200, {"ok": True, "settings": settings})
+        if path == "/api/v1/portentries/save":
+            body = self._json_body()
+            res = POOL.save_port_entry(body)
+            return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/portentries/remove":
+            body = self._json_body()
+            res = POOL.remove_port_entry(body.get("port"))
+            return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/portentries/toggle":
+            body = self._json_body()
+            res = POOL.toggle_port_entry(body.get("port"), bool(body.get("enabled", True)))
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/reload":
             res = POOL.reload()
-            return self._json(200, {"ok": True, **res})
-        if path == "/api/v1/ports/bind":
-            body = self._json_body()
-            node = str(body.get("node") or "")
-            port = body.get("port")
-            res = POOL.bind_port(node, int(port) if port not in (None, "") else None)
             return self._json(200, {"ok": True, **res})
         if path == "/api/v1/config/import_url":
             body = self._json_body()
@@ -671,7 +640,8 @@ def main():
     threading.Thread(target=_up, name="startup", daemon=True).start()
     threading.Thread(target=save_local_node_file, name="localnode", daemon=True).start()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    log("mihomo-pool serving on %s:%d (controller %s, node ports %d..%d)" % (HOST, PORT, CONTROLLER, LISTEN_BASE, LISTEN_BASE + LISTEN_MAX - 1))
+    log("mihomo-pool serving on %s:%d (controller %s, ports %d-%d)"
+        % (HOST, PORT, CONTROLLER, POOL.port_range[0], POOL.port_range[1]))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

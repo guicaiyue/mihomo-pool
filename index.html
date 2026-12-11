@@ -46,6 +46,10 @@
         <svg viewBox="0 0 24 24"><path d="M12 3v11"/><path d="M8 10.5l4 4 4-4"/><path d="M4 17v2.5A1.5 1.5 0 0 0 5.5 21h13A1.5 1.5 0 0 0 20 19.5V17"/></svg>
         <span>导入</span>
       </button>
+      <button data-p="ports" title="端口">
+        <svg viewBox="0 0 24 24"><path d="M9 3v6M15 3v6"/><path d="M6 9h12v3a6 6 0 0 1-12 0V9z"/><path d="M12 18v3"/></svg>
+        <span>端口</span>
+      </button>
       <button data-p="settings" title="设置">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6L18 18M18 6l-1.4 1.4M7.4 16.6L6 18"/></svg>
         <span>设置</span>
@@ -85,23 +89,30 @@
       <div class="page act" id="p-home">
         <div class="page-head">
           <h1>概览</h1>
-          <div class="sub">三个共享出口端口的实时状态与门限内可用节点</div>
+          <div class="sub">端口条目（一个端口一条 listener）与门限内可用节点</div>
         </div>
         <div class="cards">
           <div class="card"><div class="k">运行状态</div><div class="v small" id="c-run">—</div></div>
-          <div class="card"><div class="k">节点数 / 已映射端口</div><div class="v" id="c-nodes">—</div></div>
-          <div class="card"><div class="k" id="t-fixed">固定出口</div><div class="v small" id="c-fixed">—</div><div class="pick"><select id="pick-0" onchange="pickHubNode(0,this)"></select></div></div>
-          <div class="card"><div class="k" id="t-rotate">轮换出口</div><div class="v small" id="c-rotate">—</div><div class="pick"><select id="pick-1" onchange="pickHubNode(1,this)"></select></div><div class="hint muted" style="font-size:11px;margin-top:6px">定时轮换会覆盖手动选择</div></div>
-          <div class="card"><div class="k" id="t-assign">分配出口</div><div class="v small" id="c-assign">—</div><div class="pick"><select id="pick-2" onchange="pickHubNode(2,this)"></select></div></div>
+          <div class="card"><div class="k">节点数</div><div class="v" id="c-nodes">—</div></div>
+          <div class="card"><div class="k">端口条目</div><div class="v" id="c-entries">—</div></div>
           <div class="card"><div class="k">门限内可用（缓存）</div><div class="v" id="c-fresh">—</div></div>
           <div class="card"><div class="k">后台自动测速</div><div class="v small" id="c-auto">—</div></div>
         </div>
         <div class="row">
           <button class="btn" onclick="testAll()">测速全部</button>
-          <button class="btn gray" onclick="rotateNow()">立即轮换</button>
           <button class="btn gray" onclick="doReload()">重载配置</button>
           <button class="btn gray" onclick="refresh()">刷新</button>
           <span id="home-msg" class="muted"></span>
+        </div>
+        <div class="box">
+          <h3>端口条目</h3>
+          <div class="tbl">
+            <table>
+              <thead><tr><th>端口</th><th>名称</th><th>模式</th><th>成员</th><th>状态</th></tr></thead>
+              <tbody id="home-entries"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="hint" id="home-entries-hint"></div>
         </div>
         <div class="box" id="src-box" style="display:none">
           <h3>当前配置</h3><div id="src-info" class="muted" style="font-size:13px"></div>
@@ -112,7 +123,7 @@
       <div class="page" id="p-nodes">
         <div class="page-head">
           <h1>节点</h1>
-          <div class="sub">延迟、纯度与逐节点端口；勾选后可批量启停或拆分配置</div>
+          <div class="sub">延迟、纯度与来源；勾选后可批量启停或拆分配置</div>
         </div>
         <div class="row">
           <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
@@ -142,11 +153,10 @@
               <th class="col-type" data-k="type" onclick="setSort('type')" style="cursor:pointer">类型</th>
               <th data-k="delay_ms" onclick="setSort('delay_ms')" style="cursor:pointer">延迟</th>
               <th class="col-qscore" data-k="qscore" onclick="setSort('qscore')" style="cursor:pointer">纯度</th>
-              <th data-k="listener_port" onclick="setSort('listener_port')" style="cursor:pointer">端口</th>
               <th data-k="match" onclick="setSort('match')" style="cursor:pointer">门限</th>
               <th></th>
             </tr></thead>
-            <tbody id="nodes-body"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+            <tbody id="nodes-body"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -187,38 +197,102 @@
         </div>
       </div>
 
+      <div class="page" id="p-ports">
+        <div class="page-head">
+          <h1>端口</h1>
+          <div class="sub">一个端口 = 一条端口条目；端口只能开在允许范围 <span id="port-range">20000-20999</span> 内（改 configs/ports.conf 的 range，重启生效）</div>
+        </div>
+        <div class="box">
+          <h3>条目列表</h3>
+          <div class="tbl">
+            <table>
+              <thead><tr><th>端口</th><th>名称</th><th>模式</th><th>成员</th><th>状态</th><th></th></tr></thead>
+              <tbody id="ports-body"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="hint" id="ports-hint"></div>
+        </div>
+        <div class="box" id="ports-creds" style="display:none">
+          <h3>连接信息</h3>
+          <pre id="ports-creds-pre"></pre>
+          <div class="row" style="margin:12px 0 0">
+            <button class="btn gray mini" onclick="copyText($('#ports-creds-pre').textContent)">复制</button>
+            <span class="muted" style="font-size:12px">带账号的地址可直接喂给 <code>curl -x</code> / 程序代理设置</span>
+          </div>
+        </div>
+        <div class="box" id="port-form-box">
+          <h3 id="port-form-title">新建条目</h3>
+          <div class="grid2">
+            <div>
+              <label class="f">端口（<span id="port-range-2">20000-20999</span>）<input type="number" id="pe-port" placeholder="20001"></label>
+              <label class="f">名称（显示用）<input id="pe-name" placeholder="香港池"></label>
+              <label class="f">模式
+                <select id="pe-mode" onchange="syncPortForm()">
+                  <option value="random">random · 池内随机（轮询）</option>
+                  <option value="sticky">sticky · 按账号粘性</option>
+                  <option value="specify">specify · 按用户名指定节点</option>
+                  <option value="chain">chain · 链式（落点经 via 中转）</option>
+                </select>
+              </label>
+              <label class="f">备注<input id="pe-note" placeholder="可选"></label>
+            </div>
+            <div>
+              <label class="f">成员节点（可多选）<select id="pe-members" multiple size="10"></select></label>
+              <label class="f" id="pe-users-wrap">sticky 账号（每行一条：<code>账号</code> 或 <code>账号=节点</code>）
+                <textarea id="pe-users" placeholder="acct-1=节点A&#10;acct-2"></textarea>
+              </label>
+              <label class="f" id="pe-via-wrap">chain via（中转节点 / 不选则用成员第二个）
+                <select id="pe-via"><option value="">（自动：成员第二个）</option></select>
+              </label>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:0">
+            <button class="btn" onclick="savePortEntry()">保存条目</button>
+            <button class="btn gray" onclick="resetPortForm()">取消编辑</button>
+            <span id="pe-msg" class="muted"></span>
+          </div>
+        </div>
+        <div class="box">
+          <h3>四种模式</h3>
+          <div class="hint" style="margin-top:0;font-size:13px;line-height:1.9">
+            <b>random</b>：一个 listener 绑一个轮询组，请求依次落到成员节点，不需要账号。<br>
+            <b>sticky</b>：同一个端口上按账号做一致性哈希，同一账号恒定同一节点；账号密码由服务端派生，面板「连接信息」里可复制。<br>
+            <b>specify</b>：每个成员一个用户名，用不同用户名打同一个端口就能指定节点；不认识的用户名走该端口的池组兜底。<br>
+            <b>chain</b>：落点节点（第一个成员）经 via 中转，出口是落点节点的 IP。
+          </div>
+        </div>
+      </div>
+
       <div class="page" id="p-settings">
         <div class="page-head">
           <h1>设置</h1>
-          <div class="sub">轮换、门限、测速与端口数量</div>
+          <div class="sub">门限、测速与探测源；端口范围在 configs/ports.conf</div>
         </div>
         <div class="box">
-          <h3>轮换与门限</h3>
+          <h3>门限与测速</h3>
           <div class="grid2">
             <label class="f">本地节点名称（默认=服务器IP，用于 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
-            <label class="f">门限 max_ms（延迟上限，7891 轮换与 API 分配都只挑 ≤ 该值的节点）<input type="number" id="s-max" min="50" max="10000"></label>
-            <label class="f">轮换间隔 interval_s（7891 每隔多少秒随机换一个出口）<input type="number" id="s-int" min="5" max="86400"></label>
+            <label class="f">门限 max_ms（延迟上限；pick 与端口条目的存活统计只认 ≤ 该值的节点）<input type="number" id="s-max" min="50" max="10000"></label>
             <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港）<input id="s-kw" placeholder="家庭,香港"></label>
             <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
             <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
-            <label class="f">IP 质量检测（对有端口的节点查 ip-api 免费源，纯度高的优先分配端口）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
-            <label class="f">逐节点端口数量 listen_max（默认 32，节点多时可调大；0=沿用 .env 的 MPOOL_LISTEN_MAX）<input type="number" id="s-lmax" min="0" max="512" placeholder="32"></label>
+            <label class="f">IP 质量检测（对节点查 ip-api 免费源，纯度高的优先）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
             <label class="f">测速 URL<input id="s-url"></label>
+            <label class="f">端口范围（只读，来自 configs/ports.conf 的 range）<input id="s-range" readonly></label>
           </div>
           <div class="row" style="margin-bottom:0"><button class="btn" onclick="saveSettings()">保存设置</button><span id="set-msg" class="muted"></span></div>
         </div>
         <div class="box">
           <h3>说明</h3>
           <div class="hint" style="margin-top:0;font-size:13px;line-height:1.9">
-            7890 固定出口：在「节点」页点「设为固定」，重载后自动恢复。<br>
-            7891 动态轮换：每 interval_s 秒在「关键词命中 + 延迟 ≤ max_ms」的节点里随机换一个。<br>
-            7892 分配出口：调用 API 传入 key（如账号 ID），同一 key 稳定映射到同一节点。<br>
-            17901+ 逐节点端口：每个节点一个独享端口，供 CPA/Hub 按端口绑定账号（自动发现前 10 个）。<br>
-            自动测速：服务器后台每 auto_test_s 秒自动测全部节点并更新缓存，7891 轮换 / 7892 分配 / API 挑选都会自动避开超时节点。<br>
-            后台独立性：轮换与自动测速都在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>），校验通过才进入，Token 错误会当场提示，通过后保存在浏览器本地、刷新免输，右上角「退出」可清除。<br>
+            端口条目：在「端口」页建一条（端口、模式、成员），保存后立即生成 listener 并热重载。<br>
+            random 轮询 / sticky 按账号粘性 / specify 按用户名指定节点 / chain 经 via 中转；四种都不需要额外进程。<br>
+            端口只在 configs/ports.conf 的 range（默认 20000-20999）里开，越界保存直接 409，不会悄悄夹回。<br>
+            条目存在 runtime/port_entries.json，重载与重启沿用；停用条目只是不生成 listener，配置保留。<br>
+            自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；pick 与存活统计都会避开超时节点。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
-            纯度分：每轮测速后对有端口的节点探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5；分配端口时按「纯度高优先、同纯度延迟低优先」排序。<br>
-            端口可在 .env 用 MPOOL_HUB_PORTS=7890,7891,7892 自定义（改后重启服务生效）。
+            纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。<br>
+            后台独立性：自动测速在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>）。
           </div>
         </div>
       </div>
@@ -383,6 +457,10 @@ document.addEventListener('click',e=>{
   if(act==='src-toggle')toggleSource(b.dataset.id,b.dataset.en==='1'?0:1);
   else if(act==='src-remove')removeSource(b.dataset.id,b.dataset.name);
   else if(act==='hist-restore')restore(b.dataset.file);
+  else if(act==='pe-edit')editPortEntry(Number(b.dataset.port));
+  else if(act==='pe-toggle')toggleEntry(Number(b.dataset.port),b.dataset.en==='1');
+  else if(act==='pe-remove')removeEntry(Number(b.dataset.port),b.dataset.name||'');
+  else if(act==='pe-creds')showCreds(Number(b.dataset.port));
 });
 document.getElementById('nav').addEventListener('click',e=>{
   const b=e.target.closest('button');if(!b)return;
@@ -390,6 +468,7 @@ document.getElementById('nav').addEventListener('click',e=>{
   document.querySelectorAll('.page').forEach(p=>p.classList.toggle('act',p.id==='p-'+b.dataset.p));
   if(b.dataset.p==='nodes'){loadSources();loadNodes().catch(()=>{});}
   if(b.dataset.p==='import'){loadHistory();loadSources();}
+  if(b.dataset.p==='ports'){loadPortNodes().then(()=>loadPortEntries()).catch(()=>{});}
   if(b.dataset.p==='local')loadLocal();
 });
 let STATUS={};
@@ -402,14 +481,8 @@ async function refresh(){
     $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';
     $('#c-run').innerHTML=s.runtime_ok?'<span class="ok">运行中</span>':'<span class="err">未就绪</span>';
     $('#c-run').title=s.last_error||'';
-    $('#c-nodes').textContent=s.node_count+' / '+s.node_ports;
-    const hp=Array.isArray(s.hub_ports)&&s.hub_ports.length===3?s.hub_ports:[7890,7891,7892];
-    $('#t-fixed').textContent=hp[0]+' 固定出口';
-    $('#t-rotate').textContent=hp[1]+' 轮换出口';
-    $('#t-assign').textContent=hp[2]+' 分配出口';
-    $('#c-fixed').textContent=s.fixed_now||'（DIRECT 默认）';
-    $('#c-rotate').textContent=s.rotate_now||'—';
-    $('#c-assign').textContent=s.assign_now||'—';
+    $('#c-nodes').textContent=s.node_count;
+    $('#c-entries').textContent=s.port_entries??0;
     $('#c-fresh').textContent=s.cache_fresh;
     const at=s.last_auto_test;
     $('#c-auto').textContent=(STATUS.settings&&STATUS.settings.auto_test_s===0)&&!at?'已关闭（设置里可开）':(at?(at.error?('上次出错: '+at.error):(`上次 ${new Date(at.ts*1000).toLocaleTimeString()} · ${at.ok}/${at.total} 可用`)):'等待首轮…');
@@ -417,8 +490,10 @@ async function refresh(){
     if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
     $('#src-err').textContent=s.last_error||'';
     const st=await api('/api/v1/settings');const x=st.settings;
-    $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-int').value=x.interval_s;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);$('#s-lmax').value=(x.listen_max??0);
-    fillHubPickers();
+    $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);
+    const pr=s.port_range||{};
+    $('#s-range').value=(pr.first&&pr.last)?(pr.first+'-'+pr.last):'';
+    loadPortEntries().catch(()=>{});
     buildApi();
   }catch(e){toast('加载失败: '+e.message,1)}
 }
@@ -435,7 +510,7 @@ function setSort(k){
   renderNodesHead();loadNodes().catch(()=>{});
 }
 function renderNodesHead(){
-  const map={name:'节点',type:'类型',delay_ms:'延迟',qscore:'纯度',listener_port:'端口',match:'门限'};
+  const map={name:'节点',type:'类型',delay_ms:'延迟',qscore:'纯度',match:'门限'};
   document.querySelectorAll('#nodes-head th').forEach(th=>{
     const k=th.dataset.k;if(!k)return;
     let t=map[k]||'';
@@ -491,12 +566,10 @@ async function loadNodes(){
     const toggleBtn=n.disabled
       ? `<button class="btn mini gray" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="0">启用</button>`
       : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="1">禁用</button>`;
-    const fixedBtn=n.disabled?'':`<button class="btn mini gray" onclick="setFixed(this)" data-n="${esc(n.name)}">设为固定</button><button class="btn mini gray col-pin" onclick="pinPort(this)" data-n="${esc(n.name)}" data-p="${n.listener_port??''}">钉端口</button>`;
-    const pinChip=n.pinned?' <span class="badge plain">钉住</span>':'';
     const ck=`<input type="checkbox" class="node-ck" data-n="${esc(n.name)}" ${SELECTED.has(n.name)?'checked':''} onchange="toggleSel(this)">`;
     const rowCls=[n.disabled?'node-disabled':'',SELECTED.has(n.name)?'sel':''].filter(Boolean).join(' ');
-    return `<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.listener_port??'—'}${pinChip}</td><td>${n.match?'<span class="badge on">命中</span>':'<span class="badge plain">—</span>'}</td><td class="act">${fixedBtn}${toggleBtn}</td></tr>`;
-  }).join(''):'<tr><td colspan="8" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
+    return `<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.match?'<span class="badge on">命中</span>':'<span class="badge plain">—</span>'}</td><td class="act">${toggleBtn}</td></tr>`;
+  }).join(''):'<tr><td colspan="7" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
   syncSelAll();
 }
 // 勾选状态按节点名保存，不随筛选变化：筛一遍挑几个、再筛一遍挑几个，
@@ -546,15 +619,12 @@ async function exportSelected(){
     toast('已导出 '+d.count+' 个节点 → '+d.filename);
   }catch(e){toast(e.message,1)}
 }
-async function setFixed(btn){
-  try{const d=await api('/api/v1/fixed',{method:'POST',body:JSON.stringify({node:btn.dataset.n})});toast('固定出口 → '+d.node);refresh()}catch(e){toast(e.message,1)}
-}
-// 禁用/启用单个节点。禁用后该节点从运行配置里剔除：不再是可选出口、不占
-// 每节点端口、不参与轮换与分配；重新启用会把它加回来。两者都要重建运行配置，
+// 禁用/启用单个节点。禁用后该节点从运行配置里剔除：不再是可选出口、
+// 也不属于任何端口条目；重新启用会把它加回来。两者都要重建运行配置，
 // 服务端在 /api/v1/nodes/disable 里处理并 reload，这里只需刷新列表。
 async function toggleNode(btn){
   const n=btn.dataset.n, disable=btn.dataset.d==='1';
-  if(disable && !confirm('禁用节点「'+n+'」？\n禁用后它不再是可选出口、不占端口、不参与轮换与分配，但配置里保留，随时可重新启用。'))return;
+  if(disable && !confirm('禁用节点「'+n+'」？\n禁用后它不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。'))return;
   btn.disabled=true;
   try{
     await api('/api/v1/nodes/disable',{method:'POST',body:JSON.stringify({node:n,disabled:disable})});
@@ -562,50 +632,128 @@ async function toggleNode(btn){
     loadNodes();refresh();
   }catch(e){toast(e.message,1);btn.disabled=false}
 }
-// 三个共享出口端口的节点选择器。端口来自 status.hub_ports，节点来自节点表，
-// 所以订阅换了、端口改了都不用改前端。
-async function fillHubPickers(){
-  const hp=Array.isArray(STATUS.hub_ports)&&STATUS.hub_ports.length===3?STATUS.hub_ports:[7890,7891,7892];
-  const now=[STATUS.fixed_now,STATUS.rotate_now,STATUS.assign_now];
-  let nodes=[];
-  try{const d=await api('/api/v1/nodes');nodes=(d.nodes||[]).map(n=>n.name);}catch(e){}
-  hp.forEach((port,i)=>{
-    const sel=$('#pick-'+i);if(!sel)return;
-    const cur=now[i]||'';
-    sel.innerHTML=['<option value="">（未选 / 跟随默认）</option>']
-      .concat(nodes.map(n=>'<option value="'+esc(n)+'"'+(n===cur?' selected':'')+'>'+esc(n)+'</option>'))
-      .join('');
-    sel.dataset.port=String(port);
-    sel.title='把 '+port+' 切换到指定节点';
+// ── 端口条目 ───────────────────────────────────────────────────────────────
+// 端口是条目的身份：列表按端口排，编辑时端口不可改（要换端口就新建一条）。
+// 成员、账号、via 都从服务端拿，前端只负责拼请求。
+let PORTENTRIES=[],PORTMETA={first:20000,last:20999,source:'default'},PORT_NODES=[],EDIT_PORT=null;
+function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
+function entryState(e){
+  if(!e.enabled)return '<span class="badge off">已停用</span>';
+  if(e.skip_reason)return '<span class="badge warn">'+esc(e.skip_reason)+'</span>';
+  if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
+  return '<span class="badge on">运行中</span>';
+}
+function entryRows(list,withAct){
+  if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">还没有端口条目，先在下面建一条</td></tr>';
+  return list.map(e=>{
+    const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
+    const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
+    return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td>${esc(modeText(e.mode))}</td><td>${members}</td><td>${entryState(e)}</td>${act}</tr>`;
+  }).join('');
+}
+async function loadPortEntries(){
+  const d=await api('/api/v1/portentries');
+  PORTENTRIES=d.entries||[];PORTMETA=d.range||PORTMETA;
+  $('#port-range').textContent=PORTMETA.first+'-'+PORTMETA.last;
+  $('#port-range-2').textContent=PORTMETA.first+'-'+PORTMETA.last;
+  $('#ports-body').innerHTML=entryRows(PORTENTRIES,true);
+  $('#home-entries').innerHTML=entryRows(PORTENTRIES,false);
+  $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」。':'还没有条目，去「端口」页建一条。';
+}
+async function loadPortNodes(){
+  const d=await api('/api/v1/nodes');
+  PORT_NODES=d.nodes||[];
+  const sel=$('#pe-members');
+  const keep=new Set([...sel.selectedOptions].map(o=>o.value));
+  sel.innerHTML=PORT_NODES.map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?'（已禁用）':''}</option>`).join('');
+  [...sel.options].forEach(o=>{o.selected=keep.has(o.value)});
+  const via=$('#pe-via');const cur=via.value;
+  via.innerHTML='<option value="">（自动：成员第二个）</option>'+PORT_NODES.filter(n=>!n.disabled).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
+  via.value=cur;
+}
+function syncPortForm(){
+  const m=$('#pe-mode').value;
+  $('#pe-users-wrap').style.display=m==='sticky'?'flex':'none';
+  $('#pe-via-wrap').style.display=m==='chain'?'flex':'none';
+}
+function resetPortForm(){
+  EDIT_PORT=null;
+  $('#port-form-title').textContent='新建条目';
+  $('#pe-port').value='';$('#pe-port').disabled=false;
+  $('#pe-name').value='';$('#pe-note').value='';$('#pe-mode').value='random';
+  [...$('#pe-members').options].forEach(o=>{o.selected=false});
+  $('#pe-users').value='';$('#pe-via').value='';$('#pe-msg').textContent='';
+  syncPortForm();
+}
+function editPortEntry(port){
+  const e=PORTENTRIES.find(x=>x.port===port);if(!e)return;
+  EDIT_PORT=port;
+  $('#port-form-title').textContent='编辑端口 '+port;
+  $('#pe-port').value=String(port);$('#pe-port').disabled=true;
+  $('#pe-name').value=e.name||'';$('#pe-note').value=e.note||'';$('#pe-mode').value=e.mode;
+  const want=new Set(e.members||[]);
+  [...$('#pe-members').options].forEach(o=>{o.selected=want.has(o.value)});
+  $('#pe-users').value=Object.entries(e.users||{}).map(([a,n])=>n?(a+'='+n):a).join('\n');
+  $('#pe-via').value=e.via||'';
+  syncPortForm();
+  $('#port-form-box').scrollIntoView({block:'start',behavior:'smooth'});
+}
+function parsePortUsers(text){
+  const out={};
+  String(text||'').split(/\n+/).forEach(line=>{
+    line=line.trim();if(!line)return;
+    const i=line.indexOf('=');
+    if(i<0){out[line]=''}else{const a=line.slice(0,i).trim(),n=line.slice(i+1).trim();if(a)out[a]=n;}
   });
+  return out;
 }
-async function pickHubNode(i,sel){
-  const port=Number(sel.dataset.port||0),node=sel.value;
-  if(!port||!node)return;
-  sel.disabled=true;
+async function savePortEntry(){
+  const port=parseInt($('#pe-port').value,10);
+  const members=[...$('#pe-members').selectedOptions].map(o=>o.value);
+  const mode=$('#pe-mode').value;
+  if(!Number.isFinite(port))return toast('先填端口',1);
+  if(!members.length)return toast('至少选一个成员节点',1);
+  const cur=PORTENTRIES.find(e=>e.port===port);
+  const body={port,name:$('#pe-name').value.trim(),mode,members,
+              note:$('#pe-note').value.trim(),users:{},via:'',enabled:cur?cur.enabled:true};
+  if(mode==='sticky')body.users=parsePortUsers($('#pe-users').value);
+  if(mode==='chain')body.via=$('#pe-via').value;
+  $('#pe-msg').textContent='保存中…';
   try{
-    const d=await api('/api/v1/hub-node',{method:'POST',body:JSON.stringify({port,node})});
-    toast(port+' → '+d.node);refresh();
-  }catch(e){toast(e.message,1);sel.value=nowSel(i)}
-  finally{sel.disabled=false}
+    await api('/api/v1/portentries/save',{method:'POST',body:JSON.stringify(body)});
+    toast('已保存端口 '+port);$('#pe-msg').textContent='';
+    resetPortForm();await loadPortEntries();refresh();
+  }catch(e){$('#pe-msg').textContent='';toast(e.message,1)}
 }
-function nowSel(i){return [STATUS.fixed_now,STATUS.rotate_now,STATUS.assign_now][i]||''}
-async function pinPort(btn){
-  const n=btn.dataset.n;
-  const lo=STATUS.listen_base||17901,hi=lo+(STATUS.listen_max||32)-1;
-  const v=prompt('把「'+n+'」钉到哪个端口？('+lo+'-'+hi+'，留空=解除钉住)',btn.dataset.p||'');
-  if(v===null)return;
-  try{const d=await api('/api/v1/ports/bind',{method:'POST',body:JSON.stringify({node:n,port:v.trim()?parseInt(v.trim(),10):null})});
-    toast(v.trim()?('已钉住 '+n+' → :'+d.port):('已解除 '+n+' 的钉住'));loadNodes()}catch(e){toast(e.message,1)}
+async function toggleEntry(port,enable){
+  try{await api('/api/v1/portentries/toggle',{method:'POST',body:JSON.stringify({port,enabled:!!enable})});
+    toast((enable?'已启用端口 ':'已停用端口 ')+port);loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+}
+async function removeEntry(port,name){
+  if(!confirm('删除端口 '+port+' 的条目「'+name+'」？\n删除后这条 listener 立即消失，正在连它的客户端会断。'))return;
+  try{await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
+    toast('已删除端口 '+port);if(EDIT_PORT===port)resetPortForm();loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+}
+function showCreds(port){
+  const e=PORTENTRIES.find(x=>x.port===port);if(!e)return;
+  const host=location.hostname;
+  const lines=[`# ${e.port} · ${e.name||''} · ${modeText(e.mode)}`];
+  if(e.credentials&&e.credentials.length){
+    e.credentials.forEach(c=>{lines.push(`http://${c.user}:${c.password}@${host}:${e.port}  # ${c.node||''}`)});
+  }else{
+    lines.push(`http://${host}:${e.port}  # 无需认证`);
+  }
+  if(e.via)lines.push(`# via: ${e.via}`);
+  $('#ports-creds-pre').textContent=lines.join('\n');
+  $('#ports-creds').style.display='block';
+  $('#ports-creds').scrollIntoView({block:'start',behavior:'smooth'});
 }
 async function testAll(){
   try{const d=await api('/api/v1/nodes/test',{method:'POST',body:'{}'});toast('测速完成，成功 '+d.count+' 个');loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
-async function rotateNow(){
-  try{const d=await api('/api/v1/rotate',{method:'POST',body:'{}'});toast(d.ok?('已轮换 → '+d.node):d.error,!d.ok);refresh()}catch(e){toast(e.message,1)}
-}
 async function doReload(){
-  try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});toast(`重载成功：${d.nodes} 节点 / ${d.node_ports} 端口`);refresh()}catch(e){toast('重载失败: '+e.message,1)}
+  try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});toast(`重载成功：${d.nodes} 节点 / ${d.port_entries??0} 个端口条目`);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
 async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
@@ -665,7 +813,7 @@ async function loadHistory(){
 }
 async function restore(f){try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});toast('已恢复：'+d.reload.nodes+' 节点');refresh()}catch(e){toast(e.message,1)}}
 async function saveSettings(){
-  try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,interval_s:+$('#s-int').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,listen_max:+$('#s-lmax').value})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
+  try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
 }
 async function loadLocal(){
   try{
@@ -695,42 +843,40 @@ function updMerge(){
 function copyText(t){navigator.clipboard.writeText(t).then(()=>toast('已复制')).catch(()=>toast('复制失败',1))}
 async function buildApi(){
   const b=location.origin,t=token()||'<token>';
-  let ip=location.hostname;
+  let ip=location.hostname,port=20001;
   try{const r=await fetch('/api/v1/local',{headers:{'X-Token':token()}});if(r.ok){const l=await r.json();if(l.local&&l.local.public_ip)ip=l.local.public_ip}}catch(e){}
+  try{const r=await fetch('/api/v1/portentries',{headers:{'X-Token':token()}});if(r.ok){const p=await r.json();const first=(p.entries||[]).find(e=>e.enabled)||(p.entries||[])[0];if(first)port=first.port}}catch(e){}
   $('#api-snippets').textContent=
-`# 取一个门限内随机出口（每次调用都可能不同）
+`# 端口条目：列表 + 范围（一个端口一条 listener）
+curl "${b}/api/v1/portentries" -H "X-Token: ${t}"
+
+# 取一个随机出口（不给 port 时用第一个可用条目）
 curl "${b}/api/v1/pick?keywords=香港,家庭&max_ms=500" -H "X-Token: ${t}"
-# -> {"ok":true,"node":"HK-01","port":17903,"proxy_url":"http://${location.hostname}:17903"}
+# -> {"ok":true,"port":${port},"node":"HK-01","user":"","proxy_url":"http://${location.hostname}:${port}"}
 
-# 按 key 粘性分配（同一账号永远同一个出口，走 7892）
-curl "${b}/api/v1/pick?key=account-42&keywords=香港" -H "X-Token: ${t}"
-
-# 面向 Hub/CPA：账号绑定式出口（7892 或逐节点端口 17901+）
-#   Hub 自动发现 127.0.0.1:17901-17910 即可看到逐节点端口
+# 指定端口 + 账号（sticky 条目：同一账号恒定同一节点；返回带凭据的 proxy_url）
+curl "${b}/api/v1/pick?port=${port}&key=account-42" -H "X-Token: ${t}"
 
 # 全部节点 + 延迟
 curl "${b}/api/v1/nodes" -H "X-Token: ${t}"
 # 立即测速
 curl -X POST "${b}/api/v1/nodes/test" -H "X-Token: ${t}" -d '{}'
-# 设置固定出口 / 立即轮换
-curl -X POST "${b}/api/v1/fixed" -H "X-Token: ${t}" -d '{"node":"HK-01"}'
-curl -X POST "${b}/api/v1/rotate" -H "X-Token: ${t}" -d '{}'
-# 修改设置
-curl -X POST "${b}/api/v1/settings" -H "X-Token: ${t}" -d '{"max_ms":500,"interval_s":300,"keywords":"香港,家庭","auto_test_s":300}'
+# 改设置
+curl -X POST "${b}/api/v1/settings" -H "X-Token: ${t}" -d '{"max_ms":500,"keywords":"香港,家庭","auto_test_s":300}'
 
-━━ 出口端口用法（下面的 ${ip} 是本服务器真实地址；7890=固定 7891=轮换 7892=分配）━━
-# curl 走代理（注意：仅服务器本机/同机服务可用；公网原始端口被平台封锁，家里请用「本地节点」页的 CF 节点）
-curl -x http://${ip}:7890 https://api.ipify.org        # 固定出口
-curl -x http://${ip}:7891 https://api.ipify.org        # 轮换出口（每 interval_s 秒自动换）
+━━ 出口端口用法（${ip} 是本服务器地址；端口用上面条目里的端口）━━
+# curl 走代理（仅服务器本机/同机服务可用；公网原始端口被平台封锁，家里请用「本地节点」页的 CF 节点）
+curl -x http://${ip}:${port} https://api.ipify.org
+# 带账号的条目（sticky / specify）：用 pick 返回的 user:password
+curl -x "http://账号:密码@${ip}:${port}" https://api.ipify.org
 # python requests
-requests.get("https://api.ipify.org", proxies={"http":"http://${ip}:7890","https":"http://${ip}:7890"})
+requests.get("https://api.ipify.org", proxies={"http":"http://${ip}:${port}","https":"http://${ip}:${port}"})
 # 环境变量（git / pip / npm 等命令行工具通用）
-export http_proxy=http://${ip}:7890 https_proxy=http://${ip}:7890
-# 7892：先按账号取粘性端口（同 key 恒定），也可直接用 7892 本身
-curl "${b}/api/v1/pick?key=账号ID" -H "X-Token: ${t}"   # 返回该账号专属节点与端口`;
+export http_proxy=http://${ip}:${port} https_proxy=http://${ip}:${port}`;
 }
 // 初始加载由 boot() 负责（先验 token 再拉数据）；这里只准备静态内容，
 // 未登录就发请求会在控制台留下一串 401。
+syncPortForm();
 if(localStorage.getItem('mpool_token'))loadHistory();
 </script>
 </body>

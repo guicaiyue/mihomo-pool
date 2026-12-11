@@ -66,9 +66,14 @@ class TestInject(unittest.TestCase):
         p.controller_addr = "127.0.0.1:9090"
         p.secret = "sec"
         p.settings = dict(m.DEFAULT_SETTINGS)
-        p.hub_ports = (7890, 7891, 7892)
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.port_entries = []
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.node_list = []
         p.ipq_port = 7894
-        p.port_pins = {}
         p.last_delays = {}
         p.node_quality = {}
         p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893, "vless_port": 17990, "cfws_port": 8443, "cf_base": "example.live"}
@@ -110,104 +115,14 @@ class TestInject(unittest.TestCase):
         self.assertEqual(order[2:4], ["unknown-node", "zz"])
         self.assertEqual(order[-1], "dead")
 
-    def test_remap_ports_to_alive(self):
-        import yaml as _yaml
+    def test_singbox_config_keeps_only_the_direct_cf_inbound(self):
+        # 共享出口退场后，CF-固定/轮换/分配三条桥没有终点了，不能留成连不上的节点。
         p = TestInject._fake_pool(self)
-        d = tempfile.mkdtemp()
-        p.runtime_path = os.path.join(d, "config.yaml")
-        p.runtime_dir = d
-        with open(p.runtime_path, "w", encoding="utf-8") as fh:
-            _yaml.safe_dump({"proxies": [], "listeners": []}, fh)
-        p.listen_base = 17901
-        p.listen_max = 32
-        p.port_map = {"dead-a": 17901, "alive-b": 17902, "dead-c": 17903, "dead-d": 17904}
-
-        class C:
-            def __init__(self):
-                self.loaded = []
-                self.sel = {}
-            def load_config(self, path):
-                self.loaded.append(path)
-            def selected(self, g):
-                return self.sel.get(g, "dead-x")
-            def select(self, g, n):
-                self.sel[g] = n
-        p.ctrl = C()
-        p.log = lambda s: None
-        alive = {"alive-b": 100, "new-1": 120, "new-2": 200, "new-3": 300}
-        p._remap_ports_to_alive(alive)
-        self.assertEqual(sorted(p.port_map.values()), [17901, 17902, 17903, 17904])
-        self.assertEqual(p.port_map["alive-b"], 17902)
-        self.assertNotIn("dead-a", p.port_map)
-        self.assertEqual({p.port_map[n] for n in ("new-1", "new-2", "new-3")}, {17901, 17903, 17904})
-        self.assertEqual(len(p.ctrl.loaded), 1)
-        doc = _yaml.safe_load(open(p.runtime_path, encoding="utf-8"))
-        by_port = {l["port"]: l["proxy"] for l in doc["listeners"] if l["name"].startswith("HUB-E")}
-        self.assertEqual(by_port[17902], "alive-b")
-        self.assertNotIn("dead-a", by_port.values())
-
-    def test_remap_expands_pool_and_trims_dead(self):
-        p = TestInject._fake_pool(self)
-        p.listen_base = 17901
-        p.listen_max = 4
-        p.port_map = {"dead-a": 17901, "dead-b": 17902, "dead-c": 17903, "dead-d": 17904}
-
-        class C:
-            def selected(self, g):
-                return "x-dead"
-            def select(self, g, n):
-                pass
-            def load_config(self, path):
-                pass
-        p.ctrl = C()
-        p.log = lambda s: None
-        p.runtime_path = os.path.join(tempfile.mkdtemp(), "config.yaml")
-        with open(p.runtime_path, "w", encoding="utf-8") as fh:
-            __import__("yaml").safe_dump({"proxies": [], "listeners": []}, fh)
-        alive = {"n%d" % i: 100 + i for i in range(10)}
-        p._remap_ports_to_alive(alive)
-        self.assertEqual(len(p.port_map), 4)
-        self.assertEqual(set(p.port_map.values()), {17901, 17902, 17903, 17904})
-        self.assertTrue(all(n in alive for n in p.port_map))
-        best = sorted(alive, key=alive.get)[:4]
-        self.assertEqual(set(p.port_map), set(best))
-
-    def test_singbox_config_hub_bridges(self):
-        p = TestInject._fake_pool(self)
-        p.hub_ports = (7890, 7891, 7892)
         cfg = p._singbox_config()
-        self.assertEqual([i["tag"] for i in cfg["inbounds"]], ["cfws-in", "cfws-fixed", "cfws-rotate", "cfws-assign"])
-        self.assertEqual([i["listen_port"] for i in cfg["inbounds"]], [8443, 8444, 8445, 8446])
-        self.assertEqual(
-            [i["transport"]["path"] for i in cfg["inbounds"]],
-            ["/ws-x", "/ws-x-fixed", "/ws-x-rotate", "/ws-x-assign"],
-        )
-        out = {o["tag"]: o for o in cfg["outbounds"]}
-        self.assertEqual((out["hub-fixed"]["server_port"], out["hub-rotate"]["server_port"], out["hub-assign"]["server_port"]), (7890, 7891, 7892))
-        self.assertEqual(cfg["route"]["rules"][0], {"inbound": "cfws-fixed", "outbound": "hub-fixed"})
-
-    def test_reselect_alive_defaults(self):
-        class C:
-            def __init__(self):
-                self.sel = {"HUB-FIXED": "dead-1", "HUB-ROTATE": "dead-2", "HUB-ASSIGN": "dead-3"}
-                self.calls = []
-            def selected(self, g):
-                return self.sel[g]
-            def select(self, g, n):
-                self.calls.append((g, n))
-                self.sel[g] = n
-        p = TestInject._fake_pool(self)
-        p.ctrl = C()
-        p.log = lambda s: None
-        alive = {"a": 100, "b": 200}
-        p._reselect_alive_defaults(alive)
-        self.assertEqual(p.ctrl.sel["HUB-FIXED"], "a")
-        self.assertIn(p.ctrl.sel["HUB-ROTATE"], alive)
-        self.assertEqual(p.ctrl.sel["HUB-ASSIGN"], sorted(alive)[m.stable_index("default", 2)])
-        p.ctrl.calls.clear()
-        p.ctrl.sel.update({"HUB-FIXED": "b", "HUB-ROTATE": "a", "HUB-ASSIGN": "b"})
-        p._reselect_alive_defaults(alive)
-        self.assertEqual(p.ctrl.calls, [])
+        self.assertEqual([i["tag"] for i in cfg["inbounds"]], ["cfws-in"])
+        self.assertEqual([i["listen_port"] for i in cfg["inbounds"]], [8443])
+        self.assertEqual([o["tag"] for o in cfg["outbounds"]], ["direct"])
+        self.assertNotIn("route", cfg)
 
     def test_ipq_score(self):
         self.assertEqual(m.ipq_score({}), (100, "住宅"))
@@ -244,11 +159,11 @@ class TestInject(unittest.TestCase):
 
     def test_probe_listener(self):
         p = TestInject._fake_pool(self)
-        by_name = {l["name"]: l for l in p._hub_listeners()}
+        by_name = {l["name"]: l for l in p._probe_listener()}
         self.assertEqual(by_name["HUB-IN-PROBE"]["port"], 7894)
         self.assertEqual(by_name["HUB-IN-PROBE"]["proxy"], m.GROUP_PROBE)
         self.assertEqual(by_name["HUB-IN-PROBE"]["listen"], "127.0.0.1")
-        self.assertNotIn("listen", by_name["HUB-IN-7890"])
+        self.assertNotIn("HUB-IN-7890", by_name)
 
     def test_ipq_probe_without_port(self):
         import threading as _th
@@ -258,7 +173,6 @@ class TestInject(unittest.TestCase):
             p._lock = _th.RLock()
             p.node_list = ["port-a", "grp-b", "dead-c"]
             p.last_delays = {"port-a": 50, "grp-b": 80, "dead-c": "x"}
-            p.port_map = {"port-a": 17901}
             p._ipq_path = os.path.join(d, "ipq.json")
             p._ipq_cache = {"ips": {}, "node_ip": {}}
             selects = []
@@ -268,7 +182,8 @@ class TestInject(unittest.TestCase):
                     selects.append((group, name))
 
             p.ctrl = FakeCtrl()
-            pips = {"17901": "1.1.1.1", "7894": "2.2.2.2"}
+            # 没有逐节点端口了，所有节点都经探测口量出口 IP。
+            pips = {"7894": "2.2.2.2"}
             p._exit_ip_via_port = lambda port: pips.get(str(port))
             p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "Residential ISP %s" % ip[-1]} for ip in ips}
             p._ipq_query_ipapi = lambda ip: None
@@ -277,8 +192,8 @@ class TestInject(unittest.TestCase):
             res = p.check_ip_quality()
             self.assertEqual(res["checked"], 2)
             self.assertEqual(res["probed"], 2)
-            self.assertEqual(selects, [(m.GROUP_PROBE, "grp-b")])
-            self.assertEqual(p.node_quality["port-a"]["ip"], "1.1.1.1")
+            self.assertEqual(sorted(selects), sorted([(m.GROUP_PROBE, "grp-b"), (m.GROUP_PROBE, "port-a")]))
+            self.assertEqual(p.node_quality["port-a"]["ip"], "2.2.2.2")
             self.assertEqual(p.node_quality["grp-b"]["ip"], "2.2.2.2")
             self.assertNotIn("dead-c", p.node_quality)
             selects.clear()
@@ -328,74 +243,6 @@ class TestInject(unittest.TestCase):
             ["fast-clean", "mid-clean", "fast-proxy", "slow-clean"],
         )
 
-    def test_phase2_honors_pins(self):
-        p = TestInject._fake_pool(self)
-        p.listen_base, p.listen_max = 17901, 4
-        p.port_pins = {"b": 17903}
-        p.last_delays = {"a": 100, "b": 900, "c": 200, "d": 300, "e": 400}
-        p.node_quality = {}
-        doc = {"proxy-groups": []}
-        port_map = p._phase2_doc(doc, ["a", "b", "c", "d", "e"])
-        self.assertEqual(port_map["b"], 17903)  # 钉住优先
-        self.assertEqual(sorted(port_map.values()), [17901, 17902, 17903, 17904])
-        by_port = {l["port"]: l["proxy"] for l in doc["listeners"] if l["name"].startswith("HUB-E")}
-        self.assertEqual(by_port[17903], "b")
-        self.assertEqual(len(by_port), 4)
-
-    def test_remap_refill_prefers_pin(self):
-        p = TestInject._fake_pool(self)
-        p.listen_base, p.listen_max = 17901, 2
-        p.port_map = {"a": 17901, "b": 17902}
-        p.port_pins = {"c": 17902}
-        p.last_delays = {"a": 100, "c": 50}
-        p.node_quality = {}
-        p._reselect_alive_defaults = lambda alive: None
-        doc = {"listeners": []}
-        with tempfile.TemporaryDirectory() as d:
-            p.runtime_path = os.path.join(d, "config.yaml")
-            with open(p.runtime_path, "w", encoding="utf-8") as fh:
-                fh.write("listeners: []\n")
-
-            class FakeCtrl:
-                def load_config(self, path):
-                    FakeCtrl.loads += 1
-            FakeCtrl.loads = 0
-            p.ctrl = FakeCtrl()
-            p._remap_ports_to_alive({"a": 100, "c": 50})
-        self.assertEqual(p.port_map, {"a": 17901, "c": 17902})  # b 死后 c 依钉住拿回 17902
-
-    def test_bind_port(self):
-        import threading as _th
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p._lock = _th.RLock()
-            p.listen_base, p.listen_max = 17901, 4
-            p.node_list = ["a", "b", "c"]
-            p.port_map = {"a": 17901, "b": 17902}
-            p.port_pins = {}
-            p._pins_path = os.path.join(d, "pins.json")
-            p.runtime_path = os.path.join(d, "config.yaml")
-            with open(p.runtime_path, "w", encoding="utf-8") as fh:
-                fh.write("listeners: []\n")
-
-            class FakeCtrl:
-                def load_config(self, path):
-                    pass
-            p.ctrl = FakeCtrl()
-            res = p.bind_port("c", 17904)
-            self.assertEqual((res["pinned"], p.port_map["c"]), (True, 17904))
-            self.assertEqual(p._load_pins().get("c"), 17904)
-            with self.assertRaises(m.PoolError):
-                p.bind_port("c", 17901)  # 被 a 占用
-            with self.assertRaises(m.PoolError):
-                p.bind_port("a", 17905)  # 超范围
-            with self.assertRaises(m.PoolError):
-                p.bind_port("nope", 17903)  # 节点不存在
-            res = p.bind_port("c", None)
-            # 解绑只解除钉住，节点保留当前端口直到下次重排/重载
-            self.assertEqual((res["pinned"], p.port_map.get("c")), (False, 17904))
-            self.assertNotIn("c", p._load_pins())
-
     def test_update_ipq_enabled(self):
         with tempfile.TemporaryDirectory() as d:
             p = TestSettings._pool(self, d)
@@ -422,22 +269,13 @@ class TestInject(unittest.TestCase):
             names,
             [
                 "1.2.3.4-CF(推荐)",
-                "1.2.3.4-CF-固定",
-                "1.2.3.4-CF-轮换",
-                "1.2.3.4-CF-分配",
                 "1.2.3.4-直连IP",
             ],
         )
         cf = doc["proxies"][0]
         self.assertEqual((cf["server"], cf["port"], cf["network"], cf["tls"]), ("8443-example.live", 443, "ws", True))
         self.assertEqual(cf["ws-opts"]["path"], "/ws-x")
-        self.assertEqual((doc["proxies"][1]["server"], doc["proxies"][1]["port"]), ("8444-example.live", 8444))
-        self.assertEqual(doc["proxies"][1]["ws-opts"]["path"], "/ws-x-fixed")
-        self.assertEqual((doc["proxies"][2]["server"], doc["proxies"][2]["port"]), ("8445-example.live", 8445))
-        self.assertEqual(doc["proxies"][2]["ws-opts"]["path"], "/ws-x-rotate")
-        self.assertEqual((doc["proxies"][3]["server"], doc["proxies"][3]["port"]), ("8446-example.live", 8446))
-        self.assertEqual(doc["proxies"][3]["ws-opts"]["path"], "/ws-x-assign")
-        direct = doc["proxies"][4]
+        direct = doc["proxies"][1]
         self.assertEqual((direct["server"], direct["port"]), ("1.2.3.4", 17990))
         self.assertEqual(doc["rules"], ["MATCH,PROXY"])
         self.assertEqual(doc["proxy-groups"][0]["proxies"], names)
@@ -458,7 +296,7 @@ rules:
 """
         doc = _yaml.safe_load(p.merged_yaml(their, "1.2.3.4", p.cf_domain()))
         names = [n["name"] for n in doc["proxies"]]
-        self.assertEqual(len(names), 6)
+        self.assertEqual(len(names), 3)
         self.assertIn("1.2.3.4-CF(推荐)", names)
         self.assertIn("1.2.3.4-直连IP", names)
         sel = {g["name"]: g["proxies"] for g in doc["proxy-groups"]}
@@ -466,7 +304,7 @@ rules:
         self.assertIn("1.2.3.4-直连IP", sel["其他手动"])
         self.assertEqual(len(sel["自动测速"]), 1)
         again = _yaml.safe_load(p.merged_yaml(p.merged_yaml(their, "1.2.3.4", p.cf_domain()), "1.2.3.4", p.cf_domain()))
-        self.assertEqual(len(again["proxies"]), 6)
+        self.assertEqual(len(again["proxies"]), 3)
 
     def test_merged_yaml_rejects_base64_sub(self):
         p = self._fake_pool()
@@ -490,14 +328,11 @@ rules:
         self.assertEqual(doc["external-controller"], "127.0.0.1:9090")
         self.assertEqual(doc["secret"], "sec")
         ports = [l["port"] for l in doc["listeners"]]
-        self.assertEqual(ports[:3], [7890, 7891, 7892])
-        self.assertIn(7893, ports)
-        self.assertIn(17990, ports)
+        self.assertEqual(ports, [7894, 7893, 17990])
         gnames = {g["name"] for g in doc["proxy-groups"]}
-        self.assertTrue({"HUB-FIXED", "HUB-ROTATE", "HUB-ASSIGN", "PROXY"} <= gnames)
-        for g in doc["proxy-groups"]:
-            if g["name"].startswith("HUB-"):
-                self.assertEqual(g["proxies"], ["DIRECT"])
+        self.assertEqual(gnames, {"HUB-PROBE", "PROXY"})
+        probe = next(g for g in doc["proxy-groups"] if g["name"] == "HUB-PROBE")
+        self.assertEqual(probe["proxies"], ["DIRECT"])
 
     def test_phase1_idempotent_groups(self):
         p = self._fake_pool()
@@ -507,35 +342,40 @@ rules:
         p._phase1_doc(doc)
         self.assertEqual(len(doc["proxy-groups"]), n)
 
-    def test_phase2_maps_ports_and_cap(self):
-        doc = self._doc()
+    def test_phase2_without_entries_keeps_only_local_and_probe(self):
         p = self._fake_pool()
-        p.listen_base = 17901
-        p.listen_max = 1
-        port_map = p._phase2_doc(doc, ["🇭🇰 香港 01", "home-01"])
-        self.assertEqual(port_map, {"🇭🇰 香港 01": 17901})
+        p.node_list = ["🇭🇰 香港 01", "home-01"]
+        doc = self._doc()
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["🇭🇰 香港 01", "home-01"])
+        self.assertEqual(stats["port_entries"], 0)
+        self.assertEqual(stats["skipped_entries"], [])
         listeners = {l["name"]: l for l in doc["listeners"]}
-        self.assertEqual(listeners["HUB-E01"]["port"], 17901)
-        self.assertEqual(listeners["HUB-E01"]["proxy"], "🇭🇰 香港 01")
-        self.assertNotIn("HUB-E02", listeners)
-        self.assertEqual(listeners["HUB-IN-LOCAL"]["proxy"], "DIRECT")
-        for g in doc["proxy-groups"]:
-            if g["name"] == "HUB-ROTATE":
-                self.assertEqual(g["proxies"], ["🇭🇰 香港 01", "home-01", "DIRECT"])
+        self.assertEqual(set(listeners), {"HUB-IN-PROBE", "HUB-IN-LOCAL", "HUB-IN-LOCAL-VMESS"})
+        probe = next(g for g in doc["proxy-groups"] if g["name"] == "HUB-PROBE")
+        self.assertEqual(probe["proxies"], ["🇭🇰 香港 01", "home-01", "DIRECT"])
+        self.assertFalse([g for g in doc["proxy-groups"] if g["name"].startswith("POOL-")])
 
     def test_dump_roundtrip_unicode(self):
         doc = self._doc()
         p = self._fake_pool()
-        p.listen_base = 17901
-        p.listen_max = 8
-        p._phase2_doc(doc, ["🇭🇰 香港 01", "home-01"])
+        p.node_list = ["🇭🇰 香港 01", "home-01"]
+        p.port_entries = [{
+            "port": 20001, "name": "香港池", "mode": "random",
+            "members": ["🇭🇰 香港 01", "home-01"], "users": {}, "via": "",
+            "note": "", "enabled": True,
+        }]
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "c.yaml")
+            p._phase1_doc(doc)
+            p._phase2_doc(doc, p.node_list)
             m.Pool._dump(doc, path)
             import yaml
             back = yaml.safe_load(open(path, encoding="utf-8"))
             names = {l["name"]: l for l in back["listeners"]}
-            self.assertEqual(names["HUB-E02"]["proxy"], "home-01")
+            self.assertEqual(names["PORT-20001"]["proxy"], "POOL-20001")
+            group = next(g for g in back["proxy-groups"] if g["name"] == "POOL-20001")
+            self.assertEqual(group["proxies"], ["🇭🇰 香港 01", "home-01"])
 
 
 class TestImport(unittest.TestCase):
@@ -734,8 +574,6 @@ class TestNodeDisable(unittest.TestCase):
             p = self._pool(d)
             p.node_list = ["a", "c"]
             p.node_types = {"a": "ss", "c": "ss"}
-            p.port_map = {"a": 17901}
-            p.port_pins = {}
             p.node_quality = {}
             p.cache = m.DelayCache()
             p.settings = dict(m.DEFAULT_SETTINGS)
@@ -743,9 +581,8 @@ class TestNodeDisable(unittest.TestCase):
             view = {n["name"]: n for n in p.nodes_view()}
             self.assertIn("b", view)
             self.assertTrue(view["b"]["disabled"])
-            self.assertIsNone(view["b"]["listener_port"])
             self.assertFalse(view["a"]["disabled"])
-            self.assertEqual(view["a"]["listener_port"], 17901)
+            self.assertNotIn("listener_port", view["a"])
 
 
 class TestSettings(unittest.TestCase):
@@ -759,55 +596,18 @@ class TestSettings(unittest.TestCase):
     def test_update_and_validation(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
-            s = p.update_settings({"max_ms": 800, "interval_s": 60, "keywords": "香港,家庭"})
-            self.assertEqual((s["max_ms"], s["interval_s"]), (800, 60))
+            s = p.update_settings({"max_ms": 800, "keywords": "香港,家庭"})
+            self.assertEqual((s["max_ms"], s["keywords"]), (800, "香港,家庭"))
             self.assertTrue(os.path.exists(p.settings_path))
             with self.assertRaises(m.PoolError):
                 p.update_settings({"max_ms": 10})
             with self.assertRaises(m.PoolError):
                 p.update_settings({"test_url": "ftp://x"})
-
-    def test_listen_max_defaults_to_env_value(self):
-        # 0 = 沿用 env；没设过就是 DEFAULT_SETTINGS 里的 0。
-        with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d)
-            p.env_listen_max = 32
-            p.listen_max = 32
-            p._apply_listen_max()
-            self.assertEqual(p.listen_max, 32)
-
-    def test_listen_max_setting_overrides_env(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d)
-            p.env_listen_max = 32
-            p.listen_max = 32
-            s = p.update_settings({"listen_max": 64})
-            self.assertEqual(s["listen_max"], 64)
-            self.assertEqual(p.listen_max, 64)
-
-    def test_listen_max_zero_falls_back_to_env(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d)
-            p.env_listen_max = 48
-            p.listen_max = 48
-            p.update_settings({"listen_max": 100})
-            self.assertEqual(p.listen_max, 100)
-            p.update_settings({"listen_max": 0})
-            self.assertEqual(p.listen_max, 48)
-
-    def test_listen_max_bounds(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d)
-            p.env_listen_max = 32
-            p.listen_max = 32
-            for bad in (-1, m.LISTEN_MAX_LIMIT + 1, "abc"):
-                with self.assertRaises(m.PoolError):
-                    p.update_settings({"listen_max": bad})
-            # 边界值本身可用
-            self.assertEqual(p.update_settings({"listen_max": 1})["listen_max"], 1)
-            self.assertEqual(
-                p.update_settings({"listen_max": m.LISTEN_MAX_LIMIT})["listen_max"],
-                m.LISTEN_MAX_LIMIT)
+            # 轮换 / 逐节点端口的设置项已退场：传了也不该再写进 settings。
+            p.update_settings({"interval_s": 60, "fixed_node": "a", "listen_max": 64})
+            self.assertNotIn("interval_s", p.settings)
+            self.assertNotIn("fixed_node", p.settings)
+            self.assertNotIn("listen_max", p.settings)
 
     def test_update_auto_test_s(self):
         with tempfile.TemporaryDirectory() as d:
@@ -820,100 +620,10 @@ class TestSettings(unittest.TestCase):
             with self.assertRaises(m.PoolError):
                 p.update_settings({"auto_test_s": -1})
 
-    def test_custom_hub_ports_in_listeners(self):
-        p = TestInject._fake_pool(self)
-        p.hub_ports = (18000, 18001, 18002)
-        doc = TestInject._doc(self)
-        p._phase1_doc(doc)
-        listeners = {l["name"]: l for l in doc["listeners"]}
-        self.assertEqual(listeners["HUB-IN-18000"]["port"], 18000)
-        self.assertEqual(listeners["HUB-IN-18000"]["proxy"], "HUB-FIXED")
-        self.assertEqual(listeners["HUB-IN-18001"]["proxy"], "HUB-ROTATE")
-        self.assertEqual(listeners["HUB-IN-18002"]["proxy"], "HUB-ASSIGN")
-
-    def test_port_assignment_survives_a_reload(self):
-        """节点专属口必须跨重载保持不变。
-
-        分配原本按质量（上次测速延迟）排序，而延迟每次重启都会变，于是
-        17926 可能从节点 A 换到节点 B——指向它的槽位就会悄悄换出口。
-        这里钉住：上次的分配被持久化并在下一次重载时优先沿用。
-        """
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p.listen_base = 17901
-            p.listen_max = 32
-            p.node_list = ["a", "b", "c"]
-            p.port_pins = {}
-            p.port_assignments = {"a": 17901, "b": 17902, "c": 17903}
-            p.last_delays = {"a": 300, "b": 100, "c": 200}
-            doc = TestInject._doc(self)
-            port_map = p._phase2_doc(doc, ["a", "b", "c"])
-            self.assertEqual(port_map, {"a": 17901, "b": 17902, "c": 17903},
-                             "重载应沿用上次分配，而不是按延迟重排")
-
-    def test_a_new_node_takes_a_free_port(self):
-        """已有分配不变，新节点拿一个空闲端口，不挤掉别人。"""
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p.listen_base = 17901
-            p.listen_max = 32
-            p.node_list = ["a", "b", "new"]
-            p.port_pins = {}
-            p.port_assignments = {"a": 17901, "b": 17902}
-            p.last_delays = {}
-            doc = TestInject._doc(self)
-            port_map = p._phase2_doc(doc, ["a", "b", "new"])
-            self.assertEqual(port_map["a"], 17901)
-            self.assertEqual(port_map["b"], 17902)
-            self.assertEqual(port_map["new"], 17903, "新节点应拿第一个空闲端口")
-
-    def test_a_removed_node_frees_its_port(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p.listen_base = 17901
-            p.listen_max = 32
-            p.node_list = ["a"]
-            p.port_pins = {}
-            p.port_assignments = {"a": 17901, "gone": 17902}
-            p.last_delays = {}
-            doc = TestInject._doc(self)
-            port_map = p._phase2_doc(doc, ["a"])
-            self.assertEqual(port_map, {"a": 17901})
-            self.assertNotIn("gone", port_map)
-
-    def test_explicit_pins_win_over_stored_assignment(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p.listen_base = 17901
-            p.listen_max = 32
-            p.node_list = ["a", "b"]
-            p.port_pins = {"a": 17905}
-            p.port_assignments = {"a": 17901, "b": 17902}
-            p.last_delays = {}
-            doc = TestInject._doc(self)
-            port_map = p._phase2_doc(doc, ["a", "b"])
-            self.assertEqual(port_map["a"], 17905, "手动钉住的端口优先")
-            self.assertEqual(port_map["b"], 17902, "其余沿用上次分配")
-
-    def test_assignments_round_trip_on_disk(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p._assignments_path = os.path.join(d, "port_assignments.json")
-            p._save_assignments({"a": 17901, "b": 17902})
-            self.assertEqual(p._load_assignments(), {"a": 17901, "b": 17902})
-
-    def test_missing_assignment_file_loads_empty(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = TestInject._fake_pool(self)
-            p._assignments_path = os.path.join(d, "port_assignments.json")
-            self.assertEqual(p._load_assignments(), {})
-
-
     def test_nodes_view_tested_flag(self):
         p = TestInject._fake_pool(self)
         p.node_list = ["a", "b", "c"]
         p.node_types = {}
-        p.port_map = {}
         p.cache = m.DelayCache()
         p.cache.put("a", 123)
         p.cache.put("b", None)
@@ -924,13 +634,13 @@ class TestSettings(unittest.TestCase):
         self.assertTrue(view["b"]["tested"])
         self.assertIsNone(view["c"]["delay_ms"])
         self.assertFalse(view["c"]["tested"])
+        self.assertNotIn("listener_port", view["a"])
 
     def test_nodes_view_stale_fallback(self):
         import time as _t
         p = TestInject._fake_pool(self)
         p.node_list = ["a", "b"]
         p.node_types = {}
-        p.port_map = {}
         p.cache = m.DelayCache()
         p.cache.put("a", 200)
         with p.cache._lock:
@@ -953,145 +663,500 @@ class TestSettings(unittest.TestCase):
             self.assertIsInstance(json.load(open(p.settings_path)), dict)
 
 
-class TestSetHubNode(unittest.TestCase):
-    """手动把某个共享出口端口指到指定节点。"""
+class TestPortModel(unittest.TestCase):
+    """端口范围 + 端口条目：存储、生成、pick。"""
 
-    def _pool(self, nodes=("a", "b"), fail=False):
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _pool(self, d=None, entries=None, nodes=("a", "b", "c")):
         p = m.Pool.__new__(m.Pool)
-        p.hub_ports = (7890, 7891, 7892)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
         p.node_list = list(nodes)
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 8443, "cf_base": ""}
+        p.disabled_nodes = set()
+        p.port_entries = [dict(e) for e in (entries or [])]
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = {}
+        p.node_quality = {}
         p.settings = dict(m.DEFAULT_SETTINGS)
         p.log = lambda s: None
-        p.save_settings = lambda: None
         p._lock = threading.RLock()
-        p.calls = []
-
-        class Ctrl:
-            def select(self, group, node):
-                if fail:
-                    raise m.ControllerError("boom")
-                p.calls.append((group, node))
-
-        p.ctrl = Ctrl()
+        p.cache = m.DelayCache()
+        p._auto_stop = threading.Event()
+        p._auto_thread = None
+        p._next_auto = 0.0
+        if d:
+            p.runtime_dir = d
+            p.cfg_dir = os.path.join(d, "configs")
+            os.makedirs(p.cfg_dir, exist_ok=True)
+            p._entries_path = os.path.join(d, "port_entries.json")
+            p.port_conf_path = os.path.join(p.cfg_dir, "ports.conf")
+            p.runtime_path = os.path.join(d, "config.yaml")
         return p
 
-    def test_each_shared_port_maps_to_its_group(self):
-        p = self._pool()
-        self.assertEqual(p.set_hub_node(7890, "a")["group"], "HUB-FIXED")
-        self.assertEqual(p.set_hub_node(7891, "b")["group"], "HUB-ROTATE")
-        self.assertEqual(p.set_hub_node(7892, "a")["group"], "HUB-ASSIGN")
-        self.assertEqual(p.calls, [("HUB-FIXED", "a"), ("HUB-ROTATE", "b"),
-                                   ("HUB-ASSIGN", "a")])
+    @staticmethod
+    def _entry(port, mode="random", members=("a", "b"), **kw):
+        entry = {
+            "port": port, "name": "entry-%d" % port, "mode": mode,
+            "members": list(members), "users": {}, "via": "", "note": "", "enabled": True,
+        }
+        entry.update(kw)
+        return entry
 
-    def test_fixed_port_remembers_the_choice_for_reload(self):
-        p = self._pool()
-        p.set_hub_node(7890, "b")
-        self.assertEqual(p.settings["fixed_node"], "b")
+    @staticmethod
+    def _doc(names=("a", "b", "c")):
+        proxies = [
+            {"name": n, "type": "ss", "server": "%s.example.com" % n,
+             "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+            for n in names
+        ]
+        return {
+            "proxies": proxies,
+            "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": list(names)}],
+            "rules": ["MATCH,PROXY"],
+        }
 
-    def test_rotating_port_does_not_persist_a_default(self):
-        p = self._pool()
-        p.set_hub_node(7891, "b")
-        self.assertEqual(p.settings["fixed_node"], "")
+    # ---- 端口范围 ----
 
-    def test_unknown_node_is_rejected(self):
-        p = self._pool()
+    def test_port_range_defaults_to_20000_20999(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self.assertEqual(p._load_port_range(), ((20000, 20999), "default"))
+            self.assertTrue(p.port_in_range(20000))
+            self.assertTrue(p.port_in_range(20999))
+            self.assertFalse(p.port_in_range(19999))
+            self.assertFalse(p.port_in_range(21000))
+
+    def test_port_range_file_overrides_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            with open(p.port_conf_path, "w", encoding="utf-8") as fh:
+                fh.write("# 端口区\nrange = 21000-21999\n")
+            self.assertEqual(p._load_port_range(), ((21000, 21999), "file"))
+
+    def test_port_range_env_used_when_no_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self.assertEqual(p._load_port_range("23000-23999"), ((23000, 23999), "env"))
+
+    def test_broken_port_range_is_an_error_not_a_silent_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            for bad in ("range = 2000-3000\n", "range = 30000-29999\n", "range = abc\n",
+                        "range = 20000\n"):
+                with open(p.port_conf_path, "w", encoding="utf-8") as fh:
+                    fh.write(bad)
+                with self.assertRaises(m.ConfigError):
+                    p._load_port_range()
+
+    # ---- 存储 ----
+
+    def test_save_in_range_persists_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            res = p.save_port_entry({
+                "port": 20001, "name": "香港池", "mode": "random",
+                "members": ["a", "b"], "note": "测试",
+            })
+            self.assertEqual(res["entry"]["port"], 20001)
+            self.assertTrue(res["entry"]["enabled"])
+            q = self._pool(d, nodes=("a", "b"))
+            q.port_entries = q._load_port_entries()
+            self.assertEqual(len(q.port_entries), 1)
+            self.assertEqual(q.port_entries[0]["name"], "香港池")
+            self.assertEqual(q.port_entries[0]["members"], ["a", "b"])
+
+    def test_save_out_of_range_is_conflict_with_the_range_in_the_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            for bad in (19999, 21000, 7890, 17901):
+                with self.assertRaises(m.PoolError) as ctx:
+                    p.save_port_entry({"port": bad, "members": ["a"]})
+                self.assertIn("20000-20999", str(ctx.exception))
+            self.assertEqual(p.port_entries, [])
+
+    def test_save_rejects_bad_mode_empty_members_and_unknown_nodes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "magic", "members": ["a"]})
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "random", "members": []})
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "random", "members": ["nope"]})
+            with self.assertRaises((m.PoolError, ValueError)):
+                p.save_port_entry({"port": "abc", "members": ["a"]})
+
+    def test_chain_requires_a_different_via(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b", "c"))
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"]})
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"], "via": "a"})
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"], "via": "nope"})
+            # members[1] 当默认 via
+            res = p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a", "b"]})
+            self.assertEqual(res["entry"]["via"], "b")
+
+    def test_update_toggle_and_remove(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            p.save_port_entry({"port": 20001, "mode": "random", "members": ["a"],
+                               "name": "first"})
+            p.save_port_entry({"port": 20001, "mode": "random", "members": ["a", "b"],
+                               "name": "renamed"})
+            self.assertEqual(len(p.port_entries), 1)
+            self.assertEqual(p.port_entries[0]["name"], "renamed")
+            self.assertEqual(p.port_entries[0]["members"], ["a", "b"])
+            res = p.toggle_port_entry(20001, False)
+            self.assertFalse(res["enabled"])
+            self.assertFalse(p.port_entries[0]["enabled"])
+            with self.assertRaises(m.PoolError):
+                p.toggle_port_entry(20002, False)
+            res = p.remove_port_entry(20001)
+            self.assertEqual(res["removed"], 20001)
+            self.assertEqual(p.port_entries, [])
+            with self.assertRaises(m.PoolError):
+                p.remove_port_entry(20001)
+
+    # ---- 生成 ----
+
+    def test_random_generates_round_robin_group_and_proxy_listener(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a", "b"])])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a", "b", "c"])
+        self.assertEqual(stats["port_entries"], 1)
+        group = next(g for g in doc["proxy-groups"] if g["name"] == "POOL-20001")
+        self.assertEqual((group["type"], group["strategy"]), ("load-balance", "round-robin"))
+        self.assertEqual(group["proxies"], ["a", "b"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20001")
+        self.assertEqual((listener["port"], listener["proxy"]), (20001, "POOL-20001"))
+        self.assertNotIn("users", listener)
+        self.assertEqual(doc["rules"][-1], "MATCH,PROXY")
+
+    def test_sticky_generates_consistent_hashing_users_and_rules(self):
+        p = self._pool(entries=[self._entry(
+            20002, "sticky", ["a", "b"], users={"acct-1": "a"})])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        group = next(g for g in doc["proxy-groups"] if g["name"] == "POOL-20002")
+        self.assertEqual((group["type"], group["strategy"], group["hash-key"]),
+                         ("load-balance", "consistent-hashing", "in-user"))
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20002")
+        # listener 写 proxy 会绕过 IN-USER（实测），账号→节点就对不上了；
+        # 所以 sticky 不写 proxy，用 IN-USER 钉账号，组做兜底。
+        self.assertNotIn("proxy", listener)
+        self.assertEqual(listener["users"][0]["username"], "acct-1")
+        self.assertEqual(listener["users"][0]["password"], p._entry_password(20002, "acct-1"))
+        self.assertEqual(doc["rules"][0], "IN-USER,acct-1,a")
+        self.assertIn("IN-PORT,20002,POOL-20002", doc["rules"])
+
+    def test_specify_generates_per_node_users_and_in_port_fallback(self):
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20003")
+        # listener 不能写 proxy：写了就绕过 IN-USER 规则，用户名就分不出节点了。
+        self.assertNotIn("proxy", listener)
+        users = {u["username"]: u for u in listener["users"]}
+        self.assertEqual(len(users), 2)
+        pairs = m.Pool._specify_users(20003, ["a", "b"])
+        by_node = {pair["node"]: pair["username"] for pair in pairs}
+        self.assertEqual(set(users), set(by_node.values()))
+        for pair in pairs:
+            self.assertEqual(users[pair["username"]]["password"],
+                             p._entry_password(20003, pair["username"]))
+            self.assertIn("IN-USER,%s,%s" % (pair["username"], pair["node"]), doc["rules"])
+        self.assertIn("IN-PORT,20003,POOL-20003", doc["rules"])
+        self.assertEqual(doc["rules"][-1], "MATCH,PROXY")
+
+    def test_chain_generates_a_dialer_proxy_copy(self):
+        p = self._pool(entries=[self._entry(20004, "chain", ["a", "b"], via="c")])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        chain = next(x for x in doc["proxies"] if x["name"] == "POOL-20004-CHAIN")
+        self.assertEqual(chain["server"], "a.example.com")
+        self.assertEqual(chain["dialer-proxy"], "c")
+        self.assertEqual(chain["password"], "x")
+        group = next(g for g in doc["proxy-groups"] if g["name"] == "POOL-20004")
+        self.assertEqual(group["proxies"], ["POOL-20004-CHAIN", "DIRECT"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20004")
+        self.assertEqual(listener["proxy"], "POOL-20004")
+
+    def test_disabled_members_are_dropped_and_empty_entries_skipped(self):
+        p = self._pool(entries=[
+            self._entry(20001, "random", ["a", "b"]),
+            self._entry(20002, "random", ["c"]),
+        ], nodes=("a", "b"))
+        p.disabled_nodes = {"b", "c"}
+        doc = self._doc(("a",))
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a"])
+        group = next(g for g in doc["proxy-groups"] if g["name"] == "POOL-20001")
+        self.assertEqual(group["proxies"], ["a"])
+        self.assertNotIn("PORT-20002", {l["name"] for l in doc["listeners"]})
+        self.assertEqual(stats["skipped_entries"],
+                         [{"port": 20002, "reason": "成员都被禁用或不可用"}])
+
+    def test_specify_skips_member_names_with_commas(self):
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "x,y"])], nodes=("a", "x,y"))
+        doc = self._doc(("a", "x,y"))
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a", "x,y"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20003")
+        self.assertEqual(len(listener["users"]), 1)
+        self.assertFalse(any(r.endswith(",x,y") for r in doc["rules"]))
+        self.assertEqual(stats["port_entries"], 1)
+
+    def test_disabled_entry_is_not_generated(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"], enabled=False)])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a", "b", "c"])
+        self.assertEqual(stats["port_entries"], 0)
+        self.assertNotIn("PORT-20001", {l["name"] for l in doc["listeners"]})
+
+    def test_specify_usernames_change_with_port_not_with_entry_order(self):
+        # 用户名用端口做前缀：新增一个更小的端口条目不会改掉已有用户名。
+        before = m.Pool._specify_users(20009, ["a"])
+        p = self._pool(entries=[self._entry(20001, "random", ["a"]),
+                                self._entry(20009, "specify", ["a"])])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20009")
+        self.assertEqual(listener["users"][0]["username"], before[0]["username"])
+        self.assertIn("u20009-", before[0]["username"])
+
+    # ---- pick ----
+
+    def test_pick_defaults_to_the_first_enabled_entry(self):
+        p = self._pool(entries=[
+            self._entry(20001, "random", ["a"], enabled=False),
+            self._entry(20003, "random", ["a", "b"]),
+        ])
+        res = p.pick()
+        self.assertEqual(res["port"], 20003)
+        self.assertFalse(res["sticky"])
+
+    def test_pick_is_stable_per_key(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a", "b", "c"])])
+        r1 = p.pick(key="acct-42")
+        r2 = p.pick(key="acct-42")
+        self.assertEqual(r1["node"], r2["node"])
+        self.assertEqual(r1["node"], ["a", "b", "c"][m.stable_index("acct-42", 3)])
+        self.assertEqual(r1["user"], "")
+        self.assertEqual(r1["password"], "")
+        self.assertTrue(r1["sticky"])
+
+    def test_pick_unknown_port_is_a_conflict(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"])])
         with self.assertRaises(m.PoolError):
-            p.set_hub_node(7890, "nope")
-
-    def test_port_outside_the_hub_set_is_rejected(self):
-        p = self._pool()
+            p.pick(port=20099)
         with self.assertRaises(m.PoolError):
-            p.set_hub_node(17901, "a")
+            p.pick(port="abc")
+
+    def test_pick_specify_returns_the_nodes_username_and_password(self):
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
+        res = p.pick(port=20003, key="user-1")
+        pairs = {pair["node"]: pair["username"] for pair in m.Pool._specify_users(20003, ["a", "b"])}
+        self.assertEqual(res["user"], pairs[res["node"]])
+        self.assertEqual(res["password"], p._entry_password(20003, res["user"]))
+        self.assertGreater(len(res["password"]), 10)
+
+    def test_pick_sticky_provisions_a_new_account(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d=d, entries=[
+                self._entry(20002, "sticky", ["a", "b"]),
+            ])
+            res = p.pick(port=20002, key="acct-9")
+            self.assertEqual(res["user"], "acct-9")
+            self.assertEqual(res["password"], p._entry_password(20002, "acct-9"))
+            self.assertEqual(p.port_entries[0]["users"]["acct-9"], res["node"])
+            # 第二次同 key 仍同节点
+            again = p.pick(port=20002, key="acct-9")
+            self.assertEqual((again["node"], again["user"]), (res["node"], "acct-9"))
+
+    def test_pick_sticky_without_accounts_explains(self):
+        p = self._pool(entries=[self._entry(20002, "sticky", ["a"])])
+        with self.assertRaises(m.PoolError) as ctx:
+            p.pick(port=20002)
+        self.assertIn("账号", str(ctx.exception))
+
+    def test_pick_chain_lands_on_members_zero(self):
+        p = self._pool(entries=[self._entry(20004, "chain", ["a", "b"], via="c")])
+        res = p.pick(port=20004, key="whatever")
+        self.assertEqual(res["node"], "a")
+        self.assertEqual(res["user"], "")
+
+    def test_sticky_rejects_comma_in_account_name(self):
+        p = self._pool(entries=[self._entry(20002, "sticky", ["a"])])
         with self.assertRaises(m.PoolError):
-            p.set_hub_node("x", "a")
+            p.pick(port=20002, key="a,b")
+        with self.assertRaises(m.PoolError):
+            p.pick(port=20002, key="a\x01b")
 
-    def test_controller_error_propagates(self):
-        p = self._pool(fail=True)
-        with self.assertRaises(m.ControllerError):
-            p.set_hub_node(7890, "a")
+    def test_save_rejects_account_pointing_outside_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b", "c"))
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20002, "mode": "sticky", "members": ["a"],
+                                   "users": {"acct-1": "c"}})
+            with self.assertRaises(m.PoolError):
+                p.save_port_entry({"port": 20002, "mode": "sticky", "members": ["a"],
+                                   "users": {"a,b": "a"}})
 
-    def test_port_may_arrive_as_a_string(self):
-        p = self._pool()
-        self.assertEqual(p.set_hub_node("7892", "b")["port"], 7892)
+    def test_entries_file_sorts_and_dedupes_by_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            with open(p._entries_path, "w", encoding="utf-8") as fh:
+                fh.write('{"entries":[{"port":20002,"members":["a"]},'
+                         '{"port":20001,"members":["a"]},'
+                         '{"port":20002,"members":["b"]}]}')
+            loaded = p._load_port_entries()
+            self.assertEqual([e["port"] for e in loaded], [20001, 20002])
+            self.assertEqual(loaded[1]["members"], ["a"])
 
-
-class TestHubExits(unittest.TestCase):
-    """端口 → 当前节点名：hub 靠它把槽位别名换成真实出口节点。"""
-
-    def _pool(self, selected=None, runtime_ok=True, raises=None, port_map=None):
-        p = m.Pool.__new__(m.Pool)
-        p.hub_ports = (7890, 7891, 7892)
-        p.runtime_ok = runtime_ok
-        p.port_map = dict(port_map or {})
+    def test_view_reports_group_status_skip_and_credentials(self):
+        p = self._pool(entries=[
+            self._entry(20001, "random", ["a", "b"]),
+            self._entry(20003, "specify", ["a", "b"]),
+            self._entry(20999, "random", ["a"]),
+        ])
+        p.port_range = (20000, 20998)  # 让 20999 越界，模拟改小范围后的旧条目
+        p.runtime_ok = True
 
         class Ctrl:
-            def selected(self, group):
-                if raises:
-                    raise m.ControllerError("boom")
-                return (selected or {}).get(group, "")
+            def proxies(self):
+                return {"POOL-20001": {"type": "LoadBalance", "all": ["a", "b"]}}
 
         p.ctrl = Ctrl()
-        return p
+        p.cache.put("a", 100)
+        view = p.port_entries_view()
+        by_port = {e["port"]: e for e in view["entries"]}
+        self.assertTrue(by_port[20001]["listener_ok"])
+        self.assertEqual(by_port[20001]["alive"], 1)
+        self.assertFalse(by_port[20003]["listener_ok"])
+        self.assertEqual(len(by_port[20003]["credentials"]), 2)
+        self.assertIn("20999", {str(x["port"]) for x in view["skipped"]})
+        self.assertIn("范围", [x["reason"] for x in view["skipped"] if x["port"] == 20999][0])
 
-    def test_maps_each_hub_port_to_its_group_node(self):
-        p = self._pool({"HUB-FIXED": "新加坡01", "HUB-ROTATE": "香港03",
-                        "HUB-ASSIGN": "澳门05"})
-        exits = p.hub_exits()
-        self.assertEqual([e["port"] for e in exits], [7890, 7891, 7892])
-        self.assertEqual([e["group"] for e in exits],
-                         ["HUB-FIXED", "HUB-ROTATE", "HUB-ASSIGN"])
-        self.assertEqual([e["node"] for e in exits],
-                         ["新加坡01", "香港03", "澳门05"])
-        self.assertEqual([e["error"] for e in exits], ["", "", ""])
+    def test_apply_rebuilds_from_source_without_piling_up_rules(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, entries=[self._entry(20003, "specify", ["a", "b"])])
+            p.source_path = os.path.join(d, "source.yaml")
+            p.runtime_path = os.path.join(d, "config.yaml")
+            p.runtime_ok = True
+            with open(p.source_path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(self._doc(), fh)
 
-    def test_runtime_down_reports_error_and_no_node(self):
-        p = self._pool(runtime_ok=False)
-        exits = p.hub_exits()
-        self.assertEqual(len(exits), 3)
-        self.assertTrue(all(e["node"] == "" for e in exits))
-        self.assertTrue(all(e["error"] for e in exits))
+            class Ctrl:
+                def __init__(self):
+                    self.loaded = []
 
-    def test_controller_error_is_isolated_per_port(self):
-        p = self._pool(raises=True)
-        exits = p.hub_exits()
-        self.assertEqual(len(exits), 3)
-        self.assertTrue(all(e["node"] == "" for e in exits))
-        self.assertTrue(all("boom" in e["error"] for e in exits))
+                def load_config(self, path):
+                    self.loaded.append(path)
 
-    def test_custom_hub_ports_are_followed(self):
-        p = self._pool({"HUB-FIXED": "a"})
-        p.hub_ports = (18000, 18001)
-        exits = p.hub_exits()
-        self.assertEqual([e["port"] for e in exits], [18000, 18001])
-        self.assertEqual([e["group"] for e in exits], ["HUB-FIXED", "HUB-ROTATE"])
+            p.ctrl = Ctrl()
+            p.apply_port_entries()
+            first = yaml.safe_load(open(p.runtime_path, encoding="utf-8"))
+            n1 = len(first["rules"])
+            p.apply_port_entries()
+            second = yaml.safe_load(open(p.runtime_path, encoding="utf-8"))
+            self.assertEqual(len(second["rules"]), n1)
+            self.assertEqual(sum(1 for r in second["rules"] if r.startswith("IN-USER,")), 2)
+            self.assertEqual(len(p.ctrl.loaded), 2)
 
-    def test_per_node_ports_are_included_with_their_node(self):
-        """节点专属口也要出现在映射里：槽位指向它时才有名字可显示。"""
-        p = self._pool({"HUB-FIXED": "a"},
-                       port_map={"直连-菲律宾": 17926, "直连-日本": 17902})
-        exits = p.hub_exits()
-        by_port = {e["port"]: e for e in exits}
-        self.assertEqual(by_port[17926]["node"], "直连-菲律宾")
-        self.assertEqual(by_port[17926]["kind"], "node")
-        self.assertEqual(by_port[17902]["node"], "直连-日本")
-        # 共享出口仍然在，且标记为 shared
-        self.assertEqual(by_port[7890]["kind"], "shared")
+    def test_apply_is_a_noop_before_the_first_reload(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"])])
+        p.runtime_ok = False
+        self.assertEqual(p.apply_port_entries()["applied"], False)
 
-    def test_per_node_ports_sort_by_port_number(self):
-        p = self._pool(port_map={"c": 17903, "a": 17901, "b": 17902})
-        node_ports = [e["port"] for e in p.hub_exits() if e["kind"] == "node"]
-        self.assertEqual(node_ports, [17901, 17902, 17903])
+    def test_save_rolls_back_when_runtime_apply_fails(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            p.source_path = os.path.join(d, "source.yaml")
+            p.runtime_path = os.path.join(d, "config.yaml")
+            p.runtime_ok = True
+            with open(p.source_path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(self._doc(), fh)
 
-    def test_runtime_down_still_lists_per_node_ports(self):
-        """运行时未就绪时，节点专属口的绑定是静态的，照样能报出来。"""
-        p = self._pool(runtime_ok=False, port_map={"直连-菲律宾": 17926})
-        exits = p.hub_exits()
-        shared = [e for e in exits if e["kind"] == "shared"]
-        nodes = [e for e in exits if e["kind"] == "node"]
-        self.assertTrue(all(e["error"] for e in shared))
-        self.assertEqual(nodes[0]["node"], "直连-菲律宾")
-        self.assertEqual(nodes[0]["error"], "")
+            class Ctrl:
+                def load_config(self, path):
+                    raise m.ControllerError("boom")
 
+            p.ctrl = Ctrl()
+            with self.assertRaises(m.ControllerError):
+                p.save_port_entry({"port": 20001, "members": ["a"]})
+            self.assertEqual(p.port_entries, [])
+            q = self._pool(d, nodes=("a", "b"))
+            q.port_entries = q._load_port_entries()
+            self.assertEqual(q.port_entries, [])
+
+    def test_status_reports_range_and_enabled_entry_count(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"]),
+                                self._entry(20002, "random", ["a"], enabled=False)])
+        p.ctrl = type("C", (), {"version": lambda self: {"version": "1.19.33"}})()
+        st = p.status()
+        self.assertEqual((st["port_range"]["first"], st["port_range"]["last"]), (20000, 20999))
+        self.assertEqual(st["port_entries"], 1)
+        self.assertNotIn("hub_ports", st)
+        self.assertNotIn("node_ports", st)
+
+    def test_generated_listeners_do_not_use_retired_ports(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"])])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        ports = {l["port"] for l in doc["listeners"]}
+        for retired in (7890, 7891, 7892, 17901, 17902):
+            self.assertNotIn(retired, ports)
+        self.assertTrue({7893, 17990, 7894} <= ports)
+        names = {g["name"] for g in doc["proxy-groups"]}
+        self.assertFalse({"HUB-FIXED", "HUB-ROTATE", "HUB-ASSIGN"} & names)
+        self.assertIn("HUB-PROBE", names)
+
+    def test_generated_config_passes_mihomo_t(self):
+        binary = os.path.join(self.ROOT, "bin", "mihomo")
+        if not os.access(binary, os.X_OK):
+            self.skipTest("没有 bin/mihomo")
+        p = self._pool(entries=[
+            self._entry(20001, "random", ["a", "b"]),
+            self._entry(20002, "sticky", ["a", "b"], users={"acct-1": "a"}),
+            self._entry(20003, "specify", ["a", "b"]),
+            self._entry(20004, "chain", ["a", "b"], via="c"),
+        ])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.yaml")
+            m.Pool._dump(doc, path)
+            proc = __import__("subprocess").run(
+                [binary, "-t", "-f", path, "-d", d],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertIn("test is successful", proc.stdout + proc.stderr)
 
 
 class TestExportConfig(unittest.TestCase):

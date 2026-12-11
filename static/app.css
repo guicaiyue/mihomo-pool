@@ -187,6 +187,8 @@ select{
   background-position:calc(100% - 14px) 14px,calc(100% - 9px) 14px;
   background-size:5px 5px,5px 5px;background-repeat:no-repeat;
 }
+/* 多选（端口条目的成员）：下拉箭头没有意义，展开成固定高度的列表 */
+select[multiple]{height:auto;min-height:168px;padding:8px 12px;background-image:none;line-height:1.7}
 textarea{width:100%;height:auto;min-height:110px;padding:8px 12px;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6}
 input::placeholder,textarea::placeholder{color:var(--placeholder);opacity:1}
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--ink-3)}
@@ -258,7 +260,6 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
 }
 @media(max-width:860px){
   .tbl .col-qscore{display:none}
-  .tbl td.act .col-pin{display:none}  /* 钉端口是次要操作，窄屏隐；禁用(col-toggle)要留着 */
 }
 .tbl td.act .btn{margin-left:6px}
 table{width:100%;border-collapse:separate;border-spacing:0}
