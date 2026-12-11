@@ -734,16 +734,29 @@ async function loadPortEntries(){
 // 301 个节点塞进一个原生多选框根本没法用：加一层筛选，选择状态单独存，
 // 筛选只影响「看得见哪些」，不影响「已经选了哪些」。
 let PE_SELECTED=new Set();
+function memberTagText(n){
+  const t=(n.tags||[]).map(x=>({hosting:'机房',residential:'家宽',mobile:'移动',proxy:'代理',tor:'Tor'}[x]||x));
+  return t.join('/');
+}
+function memberOptionText(n){
+  const delay=n.delay_ms==null?'未测':(n.delay_ms+'ms');
+  const tag=memberTagText(n);
+  return `${n.name}${n.disabled?'（已禁用）':''} · ${delay}${tag?' · '+tag:''}`;
+}
 function visiblePortNodes(){
   const q=($('#pe-filter')?.value||'').trim().toLowerCase();
   if(!q)return PORT_NODES;
-  return PORT_NODES.filter(n=>String(n.name).toLowerCase().includes(q));
+  // 按名字、标签（家宽/机房）、出口 IP 都能筛：301 个节点只按名字找太窄了。
+  return PORT_NODES.filter(n=>{
+    const hay=[n.name, memberTagText(n), n.ip||'', n.country||'', n.city||''].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
 }
 function renderMemberOptions(){
   const sel=$('#pe-members');
   if(!sel)return;
   const rows=visiblePortNodes();
-  sel.innerHTML=rows.map(n=>`<option value="${esc(n.name)}"${PE_SELECTED.has(n.name)?' selected':''}>${esc(n.name)}${n.disabled?'（已禁用）':''}</option>`).join('');
+  sel.innerHTML=rows.map(n=>`<option value="${esc(n.name)}"${PE_SELECTED.has(n.name)?' selected':''}>${esc(memberOptionText(n))}</option>`).join('');
   const cnt=$('#pe-selcount');
   if(cnt)cnt.textContent=`已选 ${PE_SELECTED.size} 个${rows.length!==PORT_NODES.length?` · 当前筛选 ${rows.length} 个`:''}`;
 }
