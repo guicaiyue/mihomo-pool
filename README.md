@@ -246,5 +246,5 @@ journalctl --user -u mihomo-pool -f       # 面板日志（内核日志仍在 ru
 
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。
 - 运行时配置 `runtime/config.yaml` 是生成的，别手改；`configs/source.yaml` 也是合并产物，改来源请用面板或 `configs/sources/` 下的单文件。
-- 日志：`runtime/service.log`（服务）+ `runtime/mihomo.log`（内核）。
+- 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。
