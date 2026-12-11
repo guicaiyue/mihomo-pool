@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 modules = ["test_mgr", "test_api", "test_controller", "test_systemd", "test_docs",
-           "test_env", "test_docker"]
+           "test_env", "test_docker", "test_panel_js"]
 loader = unittest.TestLoader()
 suite = unittest.TestSuite()
 for name in modules:

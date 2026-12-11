@@ -65,6 +65,55 @@ AUTO_RETRY_MIN_S = 30
 AUTO_RETRY_MAX_S = 300
 
 
+# 国家/地区质心（粗，够用来估 RTT）。节点名字里通常带地区前缀（AE-slow、JP-fiber…），
+# 拿不到实测地理时用它兜底；键是两位码，值是该国大致中心点。
+COUNTRY_CENTROID = {
+    "AE": (24.0, 54.0), "AR": (-34.0, -64.0), "AT": (47.5, 14.5), "AU": (-25.0, 134.0),
+    "BE": (50.8, 4.5), "BG": (42.7, 25.5), "BO": (-17.0, -65.0), "BR": (-10.0, -55.0),
+    "CA": (56.0, -106.0), "CH": (46.8, 8.2), "CL": (-33.0, -70.0), "CN": (35.0, 105.0),
+    "CO": (4.0, -73.0), "CZ": (49.8, 15.5), "DE": (51.0, 10.0), "DK": (56.0, 10.0),
+    "EE": (58.6, 25.0), "EG": (27.0, 30.0), "ES": (40.0, -4.0), "FI": (64.0, 26.0),
+    "FR": (46.0, 2.0), "GB": (54.0, -2.0), "GE": (42.0, 43.5), "GR": (39.0, 22.0),
+    "HK": (22.3, 114.2), "HR": (45.1, 15.2), "HU": (47.0, 19.5), "ID": (-2.0, 118.0),
+    "IE": (53.0, -8.0), "IL": (31.5, 34.9), "IN": (21.0, 78.0), "IR": (32.0, 53.0),
+    "IT": (42.8, 12.5), "JP": (36.2, 138.3), "KE": (0.0, 37.9), "KH": (12.6, 104.9),
+    "KR": (36.5, 127.9), "KZ": (48.0, 67.0), "LA": (19.9, 102.5), "LK": (7.9, 80.8),
+    "LT": (55.2, 23.9), "LU": (49.8, 6.1), "LV": (56.9, 24.6), "MA": (32.0, -6.0),
+    "MD": (47.4, 28.4), "MM": (19.8, 96.1), "MN": (46.9, 103.8), "MX": (23.6, -102.6),
+    "MY": (4.2, 102.0), "NG": (9.1, 8.7), "NL": (52.2, 5.3), "NO": (61.0, 8.5),
+    "NP": (28.4, 84.1), "NZ": (-41.0, 174.0), "PA": (8.5, -80.8), "PE": (-10.0, -76.0),
+    "PH": (12.9, 121.8), "PK": (30.4, 69.3), "PL": (52.0, 19.4), "PT": (39.6, -8.0),
+    "PY": (-23.4, -58.4), "QA": (25.3, 51.2), "RO": (45.9, 24.9), "RS": (44.0, 21.0),
+    "RU": (61.5, 105.0), "SA": (24.0, 45.0), "SE": (62.0, 15.0), "SG": (1.35, 103.8),
+    "SI": (46.1, 14.8), "SK": (48.7, 19.7), "TH": (15.0, 101.0), "TR": (39.0, 35.0),
+    "TW": (23.7, 121.0), "UA": (49.0, 32.0), "US": (39.0, -98.0), "UY": (-33.0, -56.0),
+    "UZ": (41.4, 64.6), "VE": (8.0, -66.0), "VN": (16.0, 108.0), "ZA": (-29.0, 24.0),
+}
+
+# 光纤往返约 100km/ms；再给每条链加一个固定握手开销（中转要再拨一次上游）。
+KM_PER_MS = 100.0
+CHAIN_OVERHEAD_MS = 60.0
+
+
+def haversine_km(a, b):
+    """两点大圆距离（km）。a/b 都是 (lat, lon)。"""
+    from math import asin, cos, radians, sin, sqrt
+    lat1, lon1 = radians(a[0]), radians(a[1])
+    lat2, lon2 = radians(b[0]), radians(b[1])
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    h = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
+    return 2 * 6371.0 * asin(sqrt(min(1.0, h)))
+
+
+def name_region_hint(name):
+    """从节点名里猜地区码：`AE-slow`、`JP-Tokyo-h-…`、`HK-Central-h-…` 都取头两段。"""
+    token = str(name or "").strip()
+    if not token:
+        return ""
+    head = token.split("-")[0].split("_")[0].strip().upper()
+    return head if head in COUNTRY_CENTROID else ""
+
+
 def backoff_delay(attempt, base_s, cap_s):
     """第 attempt 次（从 1 开始）连续失败后等多久再试。"""
     attempt = max(1, int(attempt))
@@ -636,6 +685,151 @@ class Pool:
             return {"user": user, "password": self._entry_password(port, user)}
         return {}
 
+    def node_geo(self, name):
+        """节点地理坐标：实测出口 IP 的经纬度优先，其次按名字里的地区码取国家质心。"""
+        q = self.node_quality.get(name) if isinstance(getattr(self, "node_quality", None), dict) else None
+        if isinstance(q, dict):
+            lat, lon = q.get("lat"), q.get("lon")
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                return (float(lat), float(lon)), "measured"
+        code = name_region_hint(name)
+        if code:
+            return COUNTRY_CENTROID[code], "region:" + code
+        return None, ""
+
+    def suggest_chains(self, limit=10, target_ms=None):
+        """给「超时 / 慢」的节点挑中转，估一条最快能通的链。
+
+        判据（都能量出来，不靠感觉）：
+        - 中转只能是**当前有延迟**的节点（实测活着），延迟越低越好；
+        - 目标节点的位置优先用实测出口 IP 的经纬度，没有就按名字里的地区码取国家质心；
+        - 估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 固定握手开销；
+        - 同一个目标只给前 3 个中转，估算值只是排序依据，真实值必须 probe。
+        """
+        max_ms = int(target_ms or self.settings.get("max_ms") or 500)
+        alive = []
+        for name in self.node_list:
+            delay = self.last_delays.get(name)
+            if isinstance(delay, int):
+                alive.append((name, delay))
+        alive.sort(key=lambda x: x[1])
+        if not alive:
+            return {"targets": [], "alive": 0}
+        out = []
+        for name in self.node_list:
+            delay = self.last_delays.get(name)
+            delay = delay if isinstance(delay, int) else None
+            if isinstance(delay, int) and delay <= max_ms:
+                continue  # 本来就够快，不需要救
+            geo, geo_src = self.node_geo(name)
+            if geo is None:
+                continue  # 连位置都猜不出来就不硬推荐，免得给个没意义的数
+            cands = []
+            for tname, tdelay in alive[:20]:
+                if tname == name:
+                    continue
+                tgeo, _ = self.node_geo(tname)
+                if tgeo is None:
+                    continue
+                km = haversine_km(tgeo, geo)
+                est = tdelay + km / KM_PER_MS + CHAIN_OVERHEAD_MS
+                cands.append({"transit": tname, "transit_ms": tdelay,
+                              "distance_km": round(km), "est_ms": round(est)})
+            cands.sort(key=lambda c: c["est_ms"])
+            if not cands:
+                continue
+            best = cands[0]
+            kind = "timeout" if delay is None else "slow"
+            if kind == "slow" and best["est_ms"] >= delay:
+                # 本来就能通、链式只会更慢：不推荐（省得把「能用的」换成「更慢的」）
+                continue
+            out.append({
+                "target": name,
+                "kind": kind,
+                "target_delay_ms": delay,
+                "gain_ms": (delay - best["est_ms"]) if kind == "slow" else None,
+                "target_geo": [round(geo[0], 2), round(geo[1], 2)],
+                "geo_source": geo_src,
+                "candidates": cands[:3],
+            })
+        # 超时的先列（它们最需要救），其次是「链式能变快」的慢节点，按预估收益降序
+        out.sort(key=lambda t: (0 if t["kind"] == "timeout" else 1,
+                                -(t["gain_ms"] if isinstance(t.get("gain_ms"), int) else 0),
+                                t["target"]))
+        return {"targets": out[:limit], "alive": len(alive), "max_ms": max_ms}
+
+    def apply_chain_plans(self, plans, name_prefix="链式", try_each=True):
+        """按计划批量建链式条目，并可**逐个实测**：失败就删掉换下一个候选。
+
+        为什么必须实测：地理距离只是排序，中转能不能把流量带到落地节点，取决于那条
+        链路本身。2026-12-12 实测：AU-slow 经 JP 中转通、经更近的 ID 中转不通——
+        估算模型给不出这个答案，只能打一次。
+        """
+        results = []
+        for plan in plans or []:
+            target = str((plan or {}).get("target") or "").strip()
+            cands = [str(x).strip() for x in ((plan or {}).get("candidates") or []) if str(x).strip()]
+            if not target or not cands:
+                results.append({"target": target, "ok": False, "error": "target/candidates 都要给"})
+                continue
+            outcome = None
+            for transit in (cands if try_each else cands[:1]):
+                res = self.create_chain_entries([{"target": target, "transit": transit}],
+                                                name_prefix=name_prefix)
+                if not res["created"]:
+                    outcome = {"target": target, "ok": False, "transit": transit,
+                               "error": (res["failed"] or [{}])[0].get("error", "建条目失败")}
+                    continue
+                port = res["created"][0]["port"]
+                probe = self.probe_port_entry(port)
+                if probe.get("ok"):
+                    outcome = {"target": target, "ok": True, "port": port, "transit": transit,
+                               "ip": probe.get("ip"), "ms": probe.get("ms")}
+                    break
+                # 这条链不通：删掉条目，换下一个候选（不留一堆死在范围里的端口）
+                try:
+                    self.remove_port_entry(port)
+                except Exception:  # noqa: BLE001 - 删不掉也不该让整轮失败
+                    pass
+                outcome = {"target": target, "ok": False, "transit": transit,
+                           "error": probe.get("error") or "probe 失败"}
+            results.append(outcome or {"target": target, "ok": False, "error": "没有候选"})
+        return {"results": results,
+                "ok_count": sum(1 for r in results if r.get("ok")),
+                "fail_count": sum(1 for r in results if not r.get("ok"))}
+
+    def create_chain_entries(self, pairs, name_prefix="链式"):
+        """按 [{"target": ..., "transit": ...}] 批量建链式条目，端口取范围内空闲的第一个。
+
+        只建条目、不 probe：真实延迟由调用方逐条 probe（估算值不写进配置）。
+        """
+        created, failed = [], []
+        with self._lock:
+            used = {e["port"] for e in self.port_entries}
+            first, last = self.port_range
+            free = iter([p for p in range(first, last + 1) if p not in used])
+        for item in pairs or []:
+            target = str((item or {}).get("target") or "").strip()
+            transit = str((item or {}).get("transit") or "").strip()
+            if not target or not transit:
+                failed.append({"target": target, "transit": transit, "error": "target/transit 都要给"})
+                continue
+            port = next(free, None)
+            if port is None:
+                failed.append({"target": target, "error": "端口范围已用满"})
+                break
+            try:
+                res = self.save_port_entry({
+                    "port": port, "name": "%s-%s" % (name_prefix, target[:20]),
+                    "mode": "chain", "members": [target], "via": transit,
+                    "note": "链式推荐创建",
+                })
+                created.append({"port": port, "target": target, "transit": transit,
+                                "entry": res.get("entry")})
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                failed.append({"target": target, "error": str(exc)})
+        return {"created": created, "failed": failed}
+
     def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         """从本机经这条端口条目发一次请求，回出口 IP 与耗时。
 
@@ -821,7 +1015,7 @@ class Pool:
     def _ipq_query(self, ips):
         if not ips:
             return {}
-        fields = "query,proxy,hosting,mobile,isp,as,country,city"
+        fields = "query,proxy,hosting,mobile,isp,as,country,city,lat,lon"
         req = urllib.request.Request(
             "http://ip-api.com/batch?fields=%s" % fields,
             data=json.dumps(ips).encode("utf-8"),
@@ -1003,6 +1197,8 @@ class Pool:
                     "as": str(info.get("as") or "")[:40],
                     "country": str(info.get("country") or ""),
                     "city": str(info.get("city") or "")[:40],
+                    "lat": info.get("lat") if isinstance(info.get("lat"), (int, float)) else None,
+                    "lon": info.get("lon") if isinstance(info.get("lon"), (int, float)) else None,
                     "proxy": bool(info.get("proxy") or info.get("is_proxy_ipapis") or info.get("is_vpn") or info.get("is_tor")),
                     "hosting": bool(info.get("hosting") or info.get("is_datacenter")),
                     "mobile": bool(info.get("mobile")),
