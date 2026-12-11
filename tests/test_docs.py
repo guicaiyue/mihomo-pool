@@ -1,0 +1,42 @@
+"""文档与代码对齐的门禁：server.py 里的每条 /api/v1 路由都要在 README 里露名字。
+
+2026-12-11 线上教训：`/api/v1/portentries/probe` 的 docstring 声称能传 user/password，
+代码里其实没有——文档说的事要能被门禁撞一下，否则只能等使用者报错。
+路由速查表同理：加接口忘了写 README，下一个读文档的人（或下一轮的我）会以为它不存在。
+
+判据刻意简单：路由字符串以完整路径出现在 README 里，且后面不再接路径字符。
+这样 `import_url | import_path` 这种简写不算数——速查表就该能直接复制。
+"""
+import os
+import re
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER = os.path.join(ROOT, "server.py")
+README = os.path.join(ROOT, "README.md")
+
+
+def _routes():
+    with open(SERVER, encoding="utf-8") as fh:
+        src = fh.read()
+    return sorted(set(re.findall(r'"(/api/v1/[A-Za-z0-9/_-]+)"', src)))
+
+
+class TestReadmeCoversRoutes(unittest.TestCase):
+    def test_every_route_named_in_readme(self):
+        with open(README, encoding="utf-8") as fh:
+            readme = fh.read()
+        missing = [r for r in _routes()
+                   if not re.search(re.escape(r) + r"(?![\w/-])", readme)]
+        self.assertEqual([], missing,
+                         "README 里没写这些路由：%s（速查表要能直接复制，别用简写）" % ", ".join(missing))
+
+    def test_route_scan_is_not_empty(self):
+        # 正则写坏了会得到空列表，上面那条就会假绿；先钉住扫描本身有效。
+        routes = _routes()
+        self.assertGreater(len(routes), 15)
+        self.assertIn("/api/v1/status", routes)
+
+
+if __name__ == "__main__":
+    unittest.main()

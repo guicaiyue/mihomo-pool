@@ -109,9 +109,11 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 ```
 GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url）
+GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态
 POST /api/v1/portentries/save                新增/修改一条（越界 409）
-POST /api/v1/portentries/remove|toggle       删除 / 停用启用
+POST /api/v1/portentries/remove              删除一条（配置不保留）
+POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
 POST /api/v1/portentries/probe {"port":20001} 测通：真经这条条目打一次，回出口 IP 与耗时
 GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
@@ -119,7 +121,11 @@ POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节�
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
 GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s
-POST /api/v1/config/import_url | import_path 两种导入（叠加为来源，同源更新不新增）
+GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
+POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
+POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
+GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / 节点数（面板进门用）
+GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
 GET  /api/v1/sources                         来源列表（节点数/存活数/启用状态）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
