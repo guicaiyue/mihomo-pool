@@ -274,6 +274,14 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 PR 改到镜像相关文件时只构建不推。推送要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`；
 没配就只构建、日志里告警，不会让 tag 构建失败。
 
+镜像到底能不能用，只跑一遍才知道：`deploy/docker-smoke.sh` 把镜像当服务起在 `18076`（不占 8006），
+走完「/health 200 → geo 补进卷 → 导订阅后内核 core_alive → 端口条目的 listener 在听 → 容器自检 healthy」，
+任何一环断都退非零并 dump 面板日志。本地验镜像、CI 的 docker workflow 用的都是这一条：
+
+```bash
+docker build -t mihomo-pool:local . && ./deploy/docker-smoke.sh mihomo-pool:local
+```
+
 ## 同一台机器跑第二个实例
 
 `deploy.sh` 是按「一台机器一个 pool」写的：控制器与本地节点端口都是固定的。要在同一台机器
