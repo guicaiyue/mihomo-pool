@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """mihomo-pool: turn a mihomo instance into a multi-port exit pool.
 
-7890 固定出口 / 7891 定时随机轮换 / 7892 API 粘性分配 / 17901+ 逐节点直连端口。
+一个端口 = 一条端口条目（random / sticky / specify / chain）；端口只在
+``configs/ports.conf`` 的 ``range``（默认 20000-20999）里开，数量不随节点数增长。
 """
 import hashlib
 import traceback
@@ -20,15 +21,17 @@ import uuid
 
 import yaml
 
-GROUP_FIXED = "HUB-FIXED"
-IPQ_TTL = 172800
-GROUP_ROTATE = "HUB-ROTATE"
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
-GROUP_ASSIGN = "HUB-ASSIGN"
 GROUP_PROBE = "HUB-PROBE"
-GROUPS = (GROUP_FIXED, GROUP_ROTATE, GROUP_ASSIGN, GROUP_PROBE)
 PREFIX = "HUB-"
+# 端口条目生成的组/代理名一律用这个前缀；Controller.nodes() 不把它们当节点。
+POOL_PREFIX = "POOL-"
+ENTRY_MODES = ("random", "sticky", "specify", "chain")
+DEFAULT_PORT_RANGE = (20000, 20999)
+# 端口必须是 5 位数（10000-65535）；范围本身也在这里面校验。
+PORT_RANGE_MIN = 10000
+PORT_RANGE_MAX = 65535
 PORT_KEYS = ("port", "socks-port", "mixed-port", "redir-port", "tproxy-port")
 GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
@@ -36,22 +39,43 @@ BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatib
 DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
 DEFAULT_SETTINGS = {
     "max_ms": 500,
-    "interval_s": 300,
     "keywords": "",
     "test_url": DEFAULT_TEST_URL,
     "ttl_s": 30,
-    "fixed_node": "",
     "node_name": "",
     "auto_test_s": 300,
     "ipq_enabled": 1,
     "ipq_ipapi_key": "",
-    # 逐节点端口数量。0 表示沿用 .env 的 MPOOL_LISTEN_MAX（默认 32）。
-    # 放在设置里是为了不改 .env、不重启就能扩容端口池。
-    "listen_max": 0,
 }
 
-# 端口数上限：listen_base 往后最多开到 65535，同时避免一次开几千个监听。
-LISTEN_MAX_LIMIT = 512
+
+def parse_port_range(text, default=DEFAULT_PORT_RANGE):
+    """解析 ports.conf，返回 ((first, last), 是否来自文件)。
+
+    只认 ``range = 20000-20999`` 这一项；空行与 ``#`` 注释忽略。文件写坏了
+    直接报错而不是悄悄退回默认值——运维改小范围时不能让它看起来生效了。
+    """
+    first, last = default
+    found = False
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        if key.strip() != "range":
+            continue
+        val = val.strip()
+        match = re.fullmatch(r"(\d{4,5})\s*[-~]\s*(\d{4,5})", val)
+        if not match:
+            raise ConfigError(
+                "ports.conf 的 range 要写成 <first>-<last>（如 20000-20999），实际是 %r" % val)
+        first, last = int(match.group(1)), int(match.group(2))
+        found = True
+    if not (PORT_RANGE_MIN <= first <= last <= PORT_RANGE_MAX):
+        raise ConfigError(
+            "端口范围 %d-%d 非法：两端都要是 5 位数且在 %d-%d 之间，first 不能大于 last"
+            % (first, last, PORT_RANGE_MIN, PORT_RANGE_MAX))
+    return (first, last), found
 
 
 _IPQ_KW = (
@@ -192,7 +216,7 @@ class Controller:
     def nodes(self):
         out = {}
         for name, info in self.proxies().items():
-            if name.startswith(PREFIX) or name in SPECIAL_PROXIES:
+            if name.startswith((PREFIX, POOL_PREFIX)) or name in SPECIAL_PROXIES:
                 continue
             ptype = (info or {}).get("type", "")
             if ptype in GROUP_TYPES or ptype in BUILTIN_TYPES:
@@ -259,16 +283,11 @@ class DelayCache:
 
 
 class Pool:
-    def __init__(self, root, bin_path, controller_addr, listen_base=17901, listen_max=32, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, hub_ports=(7890, 7891, 7892), ipq_port=7894):
+    def __init__(self, root, bin_path, controller_addr, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, ipq_port=7894, port_range=None):
         self.root = os.path.abspath(root)
         self.bin_path = os.path.abspath(bin_path)
         self.singbox_bin = os.path.abspath(singbox_bin) if singbox_bin else os.path.join(os.path.dirname(os.path.abspath(bin_path)), "sing-box")
         self.controller_addr = controller_addr
-        self.listen_base = int(listen_base)
-        # env 值先存着，settings 里的 listen_max 覆盖它（见 _load_settings）。
-        self.env_listen_max = max(1, int(listen_max))
-        self.listen_max = self.env_listen_max
-        self.hub_ports = tuple(int(p) for p in hub_ports) or (7890, 7891, 7892)
         self.ipq_port = int(ipq_port)
         self.log = log or (lambda msg: None)
         self.cfg_dir = os.path.join(self.root, "configs")
@@ -283,25 +302,27 @@ class Pool:
         self.settings_path = os.path.join(self.runtime_dir, "settings.json")
         self.secret_path = os.path.join(self.runtime_dir, "secret")
         self.local_path = os.path.join(self.runtime_dir, "local.json")
+        self.port_conf_path = os.path.join(self.cfg_dir, "ports.conf")
         for d in (self.cfg_dir, self.hist_dir, self.runtime_dir, self.sources_dir):
             os.makedirs(d, exist_ok=True)
         self.settings = dict(DEFAULT_SETTINGS)
         self._load_settings()
         self.secret = self._load_secret()
         self.local = self._load_local(mixed_port, vless_port, cfws_port)
+        self.port_range, self.port_range_source = self._load_port_range(port_range)
+        self._entries_path = os.path.join(self.runtime_dir, "port_entries.json")
+        self.port_entries = self._load_port_entries()
+        # 生成运行配置时，被跳过的条目（端口 → 原因）与端口 → 组名，供面板展示。
+        self.entry_skips = {}
+        self.entry_groups = {}
         self.singbox_proc = None
         self.ctrl = Controller(controller_addr, self.secret)
         self.cache = DelayCache()
         self.node_list = []
         self.node_types = {}
-        self.port_map = {}
         self.last_delays = self._load_last_delays()
         self.node_quality = {}
         self._ipq_path = os.path.join(self.runtime_dir, "ipq.json")
-        self._pins_path = os.path.join(self.runtime_dir, "port_pins.json")
-        self.port_pins = self._load_pins()
-        self._assignments_path = os.path.join(self.runtime_dir, "port_assignments.json")
-        self.port_assignments = self._load_assignments()
         # 禁用节点：配置里保留、运行时不加载。按名字持久化，重载/重启后沿用。
         self._disabled_path = os.path.join(self.runtime_dir, "disabled_nodes.json")
         self.disabled_nodes = self._load_disabled()
@@ -314,13 +335,25 @@ class Pool:
         self.sources = self._load_sources()
         self.source_groups = []
         self._lock = threading.RLock()
-        self._rot_stop = threading.Event()
-        self._rot_thread = None
-        self._next_rotate = 0.0
         self._auto_stop = threading.Event()
         self._auto_thread = None
         self._next_auto = 0.0
         self.last_auto_test = None
+
+    def _load_port_range(self, env_value=None):
+        """端口范围：configs/ports.conf 优先，其次环境变量，最后默认 20000-20999。"""
+        if os.path.exists(self.port_conf_path):
+            try:
+                with open(self.port_conf_path, "r", encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError as exc:
+                raise ConfigError("读不到 %s: %s" % (self.port_conf_path, exc)) from None
+            parsed, found = parse_port_range(text)
+            return parsed, ("file" if found else "default")
+        if env_value:
+            parsed, _ = parse_port_range("range = %s" % str(env_value).strip())
+            return parsed, "env"
+        return DEFAULT_PORT_RANGE, "default"
 
     def _last_delays_path(self):
         return os.path.join(self.runtime_dir, "last_delays.json")
@@ -350,28 +383,197 @@ class Pool:
         order += sorted(n for n in names if n in dead)
         return order
 
-    def _load_pins(self):
-        try:
-            with open(self._pins_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return {str(k): int(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+    # ---- 端口条目（runtime/port_entries.json） ----
 
-    def _save_pins(self):
+    @staticmethod
+    def _normalize_entry(raw):
+        if not isinstance(raw, dict):
+            return None
         try:
-            with open(self._pins_path, "w", encoding="utf-8") as fh:
-                json.dump(self.port_pins, fh, ensure_ascii=False, indent=1)
-        except OSError:
-            pass
+            port = int(raw.get("port"))
+        except (TypeError, ValueError):
+            return None
+        mode = str(raw.get("mode") or "random").strip().lower()
+        members = []
+        for name in raw.get("members") or []:
+            name = str(name or "").strip()
+            if name and name not in members:
+                members.append(name)
+        users = {}
+        raw_users = raw.get("users")
+        if isinstance(raw_users, dict):
+            for acct, node in raw_users.items():
+                acct = str(acct or "").strip()
+                if acct:
+                    users[acct] = str(node or "").strip()
+        return {
+            "port": port,
+            "name": str(raw.get("name") or "").strip()[:60],
+            "mode": mode if mode in ENTRY_MODES else "random",
+            "members": members,
+            "users": users,
+            "via": str(raw.get("via") or "").strip(),
+            "note": str(raw.get("note") or "").strip()[:200],
+            "enabled": bool(raw.get("enabled", True)),
+        }
+
+    def _load_port_entries(self):
+        try:
+            with open(self._entries_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return []
+        raw = data.get("entries") if isinstance(data, dict) else data
+        out = []
+        seen = set()
+        for item in raw if isinstance(raw, list) else []:
+            entry = self._normalize_entry(item)
+            if entry is None or entry["port"] in seen:
+                continue
+            seen.add(entry["port"])
+            out.append(entry)
+        return sorted(out, key=lambda e: e["port"])
+
+    def _save_port_entries(self):
+        tmp = self._entries_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"entries": self.port_entries}, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, self._entries_path)
+
+    def port_in_range(self, port):
+        first, last = self.port_range
+        return first <= int(port) <= last
+
+    def _require_port(self, port):
+        if not str(port).strip().isdigit():
+            raise ValueError("端口需为整数")
+        port = int(port)
+        if not self.port_in_range(port):
+            first, last = self.port_range
+            raise PoolError("端口 %d 不在允许范围 %d-%d 内（改 configs/ports.conf 的 range）"
+                            % (port, first, last))
+        return port
+
+    def _find_entry(self, port):
+        for entry in self.port_entries:
+            if entry["port"] == int(port):
+                return entry
+        return None
+
+    def save_port_entry(self, patch):
+        """新增或修改一条端口条目（端口就是身份）。越界端口 409。"""
+        with self._lock:
+            if not isinstance(patch, dict):
+                raise PoolError("请求体要是一条端口条目")
+            port = self._require_port(patch.get("port"))
+            existing = self._find_entry(port)
+            mode = str(patch.get("mode", existing["mode"] if existing else "random") or "").strip().lower()
+            if mode not in ENTRY_MODES:
+                raise PoolError("mode 只能是 %s" % " / ".join(ENTRY_MODES))
+            members = []
+            for name in patch.get("members", existing["members"] if existing else []):
+                name = str(name or "").strip()
+                if name and name not in members:
+                    members.append(name)
+            if not members:
+                raise PoolError("至少选一个成员节点")
+            known = set(getattr(self, "node_list", None) or []) | set(getattr(self, "disabled_nodes", set()) or set())
+            if known:
+                missing = [n for n in members if n not in known]
+                if missing:
+                    raise PoolError("节点不存在: %s" % "、".join(missing[:5]))
+            via = str(patch.get("via", existing["via"] if existing else "") or "").strip()
+            if mode == "chain":
+                if not via and len(members) > 1:
+                    via = members[1]
+                if not via:
+                    raise PoolError("chain 条目要指定 via（先用哪个节点中转）")
+                if via == members[0]:
+                    raise PoolError("via 不能和落点节点 %s 相同" % via)
+                if known and via not in known:
+                    raise PoolError("via 节点不存在: %s" % via)
+                if via not in members:
+                    # via 可以是条目外的节点，但必须在当前池里；面板只列成员和全部节点。
+                    pass
+            users = {}
+            raw_users = patch.get("users", existing["users"] if existing else {})
+            if isinstance(raw_users, dict):
+                for acct, node in raw_users.items():
+                    acct = str(acct or "").strip()
+                    if not acct:
+                        continue
+                    if "," in acct or any(ord(c) < 32 for c in acct):
+                        raise PoolError("账号名不能含逗号或控制字符: %r" % acct)
+                    node = str(node or "").strip()
+                    if node and node not in members:
+                        raise PoolError("账号 %s 指的节点 %s 不在成员里" % (acct, node))
+                    users[acct] = node
+            entry = {
+                "port": port,
+                "name": str(patch.get("name", existing["name"] if existing else "") or "").strip()[:60],
+                "mode": mode,
+                "members": members,
+                "users": users,
+                "via": via if mode == "chain" else "",
+                "note": str(patch.get("note", existing["note"] if existing else "") or "").strip()[:200],
+                "enabled": bool(patch.get("enabled", existing["enabled"] if existing else True)),
+            }
+            before = [dict(e) for e in self.port_entries]
+            if existing is None:
+                self.port_entries.append(entry)
+            else:
+                self.port_entries[self.port_entries.index(existing)] = entry
+            self.port_entries.sort(key=lambda e: e["port"])
+            self._save_port_entries()
+            try:
+                applied = self.apply_port_entries()
+            except Exception:
+                self.port_entries = before
+                self._save_port_entries()
+                raise
+            return {"entry": dict(entry), "applied": applied}
+
+    def remove_port_entry(self, port):
+        with self._lock:
+            port = self._require_port(port)
+            entry = self._find_entry(port)
+            if entry is None:
+                raise PoolError("没有端口 %d 的条目" % port)
+            before = [dict(e) for e in self.port_entries]
+            self.port_entries.remove(entry)
+            self._save_port_entries()
+            try:
+                applied = self.apply_port_entries()
+            except Exception:
+                self.port_entries = before
+                self._save_port_entries()
+                raise
+            return {"removed": port, "applied": applied}
+
+    def toggle_port_entry(self, port, enabled):
+        with self._lock:
+            port = self._require_port(port)
+            entry = self._find_entry(port)
+            if entry is None:
+                raise PoolError("没有端口 %d 的条目" % port)
+            before = [dict(e) for e in self.port_entries]
+            entry["enabled"] = bool(enabled)
+            self._save_port_entries()
+            try:
+                applied = self.apply_port_entries()
+            except Exception:
+                self.port_entries = before
+                self._save_port_entries()
+                raise
+            return {"port": port, "enabled": entry["enabled"], "applied": applied}
 
     def _load_disabled(self):
         """Names of nodes the operator disabled.
 
         Disabled nodes stay in the source config but are dropped before the
-        runtime config is built, so they never become selectable exits, never
-        get a per-node port, and never get picked by rotation/assignment.
-        Persisted by name so the choice survives reload and restart.
+        runtime config is built, so they never become selectable exits and are
+        filtered out of every port entry. Persisted by name so the choice
+        survives reload and restart.
         """
         try:
             with open(self._disabled_path, "r", encoding="utf-8") as fh:
@@ -409,29 +611,6 @@ class Pool:
                 self.disabled_nodes.discard(name)
             self._save_disabled()
         return bool(disabled)
-
-    def _load_assignments(self):
-        """Last port assignment (node → port), so a reload keeps it stable.
-
-        Without this the per-node ports are handed out by quality order every
-        reload, and quality is just the last measured delay — so a node can
-        move from 17926 to another port after any restart. A slot pointing at
-        17926 would then silently start using a different node, which defeats
-        the whole point of a per-node port.
-        """
-        try:
-            with open(self._assignments_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return {str(k): int(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _save_assignments(self, port_map):
-        try:
-            with open(self._assignments_path, "w", encoding="utf-8") as fh:
-                json.dump(port_map, fh, ensure_ascii=False, indent=1)
-        except OSError:
-            pass
 
     def _load_ipq(self):
         try:
@@ -568,7 +747,6 @@ class Pool:
             node_ip_cache = self._ipq_cache.setdefault("node_ip", {})
             now = time.time()
             candidates = [n for n in self.node_list if isinstance(self.last_delays.get(n), int)]
-            ports = dict(self.port_map)
             node_ip = {}
             todo = []
             for node in candidates:
@@ -579,8 +757,7 @@ class Pool:
                     todo.append(node)
             probed = 0
             for node in todo:
-                port = ports.get(node)
-                ip = self._exit_ip_via_port(port) if port else self._exit_ip_via_probe(node)
+                ip = self._exit_ip_via_probe(node)
                 if ip:
                     probed += 1
                     node_ip[node] = ip
@@ -666,7 +843,7 @@ class Pool:
                 "ipq: checked %d/%d nodes (probed %d, new %d), >=80: %d, avg %d"
                 % (len(fresh), len(candidates), probed, len(pending), good, avg)
             )
-            return {"checked": len(fresh), "ports": len(ports), "probed": probed, "new": len(pending)}
+            return {"checked": len(fresh), "probed": probed, "new": len(pending)}
 
     def _eff_score(self, name):
         """综合分 = 纯度 − min(50, 延迟ms/20) − 代理类型 8：快而干净的节点优先拿端口/固定出口。"""
@@ -745,20 +922,12 @@ class Pool:
         name = str(self.settings.get("node_name") or "").strip()
         return name or (public_ip or "vps")
 
-    def cfws_bridge_ports(self):
-        base = int(self.local["cfws_port"])
-        return (base + 1, base + 2, base + 3)
-
-    def cf_domain_for(self, port):
-        base = self.local.get("cf_base") or ""
-        return "%s-%s" % (port, base) if base else ""
-
     def _singbox_config(self):
-        bridges = (
-            ("fixed", self.cfws_bridge_ports()[0], self.hub_ports[0]),
-            ("rotate", self.cfws_bridge_ports()[1], self.hub_ports[1]),
-            ("assign", self.cfws_bridge_ports()[2], self.hub_ports[2]),
-        )
+        """CF WebSocket 隧道：只保留一个「本机 DIRECT」入口。
+
+        以前还有三条桥（CF-固定/轮换/分配）分别转发到 7890/7891/7892；共享出口
+        退场后它们没有终点了，一并删掉——留着一个必然连不上的节点比删掉更糟。
+        """
         inbounds = [
             {
                 "type": "vmess",
@@ -769,22 +938,8 @@ class Pool:
                 "transport": {"type": "ws", "path": self.local["path"]},
             }
         ]
-        for kind, port, _ in bridges:
-            inbounds.append(
-                {
-                    "type": "vmess",
-                    "tag": "cfws-%s" % kind,
-                    "listen": "::",
-                    "listen_port": int(port),
-                    "users": [{"uuid": self.local["uuid"], "alterId": 0}],
-                    "transport": {"type": "ws", "path": "%s-%s" % (self.local["path"], kind)},
-                }
-            )
         outbounds = [{"type": "direct", "tag": "direct"}]
-        for kind, _, hub in bridges:
-            outbounds.append({"type": "http", "tag": "hub-%s" % kind, "server": "127.0.0.1", "server_port": int(hub)})
-        rules = [{"inbound": "cfws-%s" % kind, "outbound": "hub-%s" % kind} for kind, _, _ in bridges]
-        return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds, "outbounds": outbounds, "route": {"rules": rules}}
+        return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds, "outbounds": outbounds}
 
     def ensure_singbox(self):
         if self.singbox_proc and self.singbox_proc.poll() is None:
@@ -847,29 +1002,23 @@ class Pool:
         server = str(public_ip or "").strip() or "<服务器公网IP>"
         nodes = []
         if domain:
-            b_fixed, b_rotate, b_assign = self.cfws_bridge_ports()
-            for suffix, kind, bport in (
-                ("-CF(推荐)", "", 0),
-                ("-CF-固定", "fixed", b_fixed),
-                ("-CF-轮换", "rotate", b_rotate),
-                ("-CF-分配", "assign", b_assign),
-            ):
-                node = {
-                    "name": "%s%s" % (name, suffix),
+            nodes.append(
+                {
+                    "name": "%s-CF(推荐)" % name,
                     "type": "vmess",
-                    "server": self.cf_domain_for(bport) if bport else domain,
-                    "port": bport or 443,
+                    "server": domain,
+                    "port": 443,
                     "uuid": loc["uuid"],
                     "alterId": 0,
                     "cipher": "auto",
                     "udp": True,
                     "network": "ws",
                     "tls": True,
-                    "servername": self.cf_domain_for(bport) if bport else domain,
+                    "servername": domain,
                     "client-fingerprint": "chrome",
-                    "ws-opts": {"path": loc["path"] + ("-%s" % kind if kind else "")},
+                    "ws-opts": {"path": loc["path"]},
                 }
-                nodes.append(node)
+            )
         nodes.append(
             {
                 "name": "%s-直连IP" % name,
@@ -957,18 +1106,6 @@ class Pool:
                         self.settings[key] = data[key]
         except (OSError, ValueError):
             pass
-        self._apply_listen_max()
-
-    def _apply_listen_max(self):
-        """settings.listen_max 覆盖 env 的端口数；0 表示用 env 值。"""
-        try:
-            want = int(self.settings.get("listen_max") or 0)
-        except (TypeError, ValueError):
-            want = 0
-        # env_listen_max 只在完整构造时有；单元测试用 __new__ 造对象会缺，
-        # 这时退回当前 listen_max，别把测试路径搞崩。
-        fallback = getattr(self, "env_listen_max", None) or getattr(self, "listen_max", 32) or 32
-        self.listen_max = max(1, min(LISTEN_MAX_LIMIT, want)) if want > 0 else fallback
 
     def save_settings(self):
         tmp = self.settings_path + ".tmp"
@@ -984,11 +1121,6 @@ class Pool:
                 if not 50 <= val <= 10000:
                     raise PoolError("max_ms 需在 50-10000 之间")
                 clean["max_ms"] = val
-            if "interval_s" in patch:
-                val = int(patch["interval_s"])
-                if not 5 <= val <= 86400:
-                    raise PoolError("interval_s 需在 5-86400 之间")
-                clean["interval_s"] = val
             if "ttl_s" in patch:
                 val = int(patch["ttl_s"])
                 if not 5 <= val <= 600:
@@ -1010,22 +1142,10 @@ class Pool:
                 if not val.startswith(("http://", "https://")):
                     raise PoolError("test_url 需为 http(s) 地址")
                 clean["test_url"] = val
-            if "fixed_node" in patch:
-                clean["fixed_node"] = str(patch["fixed_node"] or "").strip()
             if "node_name" in patch:
                 clean["node_name"] = str(patch["node_name"] or "").strip()[:60]
-            if "listen_max" in patch:
-                try:
-                    val = int(patch["listen_max"])
-                except (TypeError, ValueError):
-                    raise PoolError("listen_max 需为整数") from None
-                if val != 0 and not 1 <= val <= LISTEN_MAX_LIMIT:
-                    raise PoolError("listen_max 需在 1-%d 之间（0=沿用环境变量）" % LISTEN_MAX_LIMIT)
-                clean["listen_max"] = val
             self.settings.update(clean)
             self.save_settings()
-            if "listen_max" in clean:
-                self._apply_listen_max()
             return dict(self.settings)
 
     def _scan_source_meta(self):
@@ -1419,11 +1539,8 @@ class Pool:
         self._save_disabled()
         return {"changed": len(names), "disabled": bool(disabled)}
 
-    def _hub_listeners(self):
+    def _probe_listener(self):
         return [
-            {"name": "HUB-IN-%d" % p, "type": "mixed", "port": p, "proxy": g}
-            for p, g in zip(self.hub_ports, (GROUP_FIXED, GROUP_ROTATE, GROUP_ASSIGN))
-        ] + [
             {"name": "HUB-IN-PROBE", "type": "mixed", "port": self.ipq_port, "proxy": GROUP_PROBE, "listen": "127.0.0.1"},
         ]
 
@@ -1436,15 +1553,15 @@ class Pool:
         doc["external-controller"] = self.controller_addr
         doc["secret"] = self.secret
         doc["log-level"] = "info"
-        doc["listeners"] = self._hub_listeners() + self._local_listeners()
+        doc["listeners"] = self._probe_listener() + self._local_listeners()
         groups = doc.get("proxy-groups")
         if not isinstance(groups, list):
             groups = []
             doc["proxy-groups"] = groups
+        # 端口条目的组在 _phase2_doc 里按条目生成；这里只补探测组。
         existing = {g.get("name") for g in groups if isinstance(g, dict)}
-        for gname in GROUPS:
-            if gname not in existing:
-                groups.append({"name": gname, "type": "select", "proxies": ["DIRECT"]})
+        if GROUP_PROBE not in existing:
+            groups.append({"name": GROUP_PROBE, "type": "select", "proxies": ["DIRECT"]})
         return removed, (len(user_listeners) if isinstance(user_listeners, list) else 0)
 
     def _drop_disabled(self, doc):
@@ -1455,7 +1572,7 @@ class Pool:
         whole config fail to load, so the reference must go too. Nodes that
         come from ``proxy-providers`` are not in ``proxies`` here; those are
         filtered by name later (``names``), which keeps them out of the pool's
-        groups and per-node ports even though mihomo still holds them.
+        groups and port entries even though mihomo still holds them.
         Returns the names actually removed from ``proxies``.
         """
         if not self.disabled_nodes:
@@ -1514,36 +1631,281 @@ class Pool:
                 ]
         return dropped
 
+    def _entry_password(self, port, username):
+        """条目的账号密码：由安装密钥 + 端口 + 用户名派生，重载后不变。
+
+        存进 port_entries.json 也可以，但那样密码会跟着条目到处复制；派生值
+        只在本机算得出来，重载/重启后仍然一致，客户端不用重配。
+        """
+        salt = str(getattr(self, "secret", "") or "mihomo-pool")
+        raw = "%s:%d:%s" % (salt, int(port), username)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+    @staticmethod
+    def _specify_users(port, members):
+        """specify 条目每个成员一个用户名：u<端口>-<短名>-<hash4>。
+
+        用端口而不是条目序号：序号会随新增/删除条目变化，客户端的用户名就
+        跟着变；端口是条目的身份，永远不变。用户名只留 ASCII，避免逗号规则
+        和 Basic Auth 的编码问题。
+        """
+        out = []
+        used = set()
+        for node in members:
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", str(node)).strip("-").lower()[:12].strip("-") or "node"
+            digest = hashlib.sha1(str(node).encode("utf-8")).hexdigest()[:4]
+            user = "u%d-%s-%s" % (int(port), slug, digest)
+            base = user
+            n = 2
+            while user in used:
+                user = "%s-%d" % (base, n)
+                n += 1
+            used.add(user)
+            out.append({"username": user, "node": node})
+        return out
+
+    def _entry_plan(self, names=None):
+        """把 port_entries 解析成可生成的条目；不可用的逐条记原因。"""
+        names = set(self.node_list if names is None else names)
+        first, last = self.port_range
+        plan = []
+        skips = {}
+        for entry in sorted(self.port_entries, key=lambda e: e["port"]):
+            port = entry["port"]
+            if not entry.get("enabled", True):
+                skips[port] = "已停用"
+                continue
+            if not (first <= port <= last):
+                skips[port] = "端口超出范围 %d-%d" % (first, last)
+                continue
+            mode = entry["mode"]
+            members = []
+            dropped = []
+            for name in entry["members"]:
+                if names and name not in names:
+                    dropped.append(name)
+                    continue
+                if mode == "specify" and "," in name:
+                    # 规则用逗号分隔，节点名带逗号会把 IN-USER 拆坏。
+                    dropped.append(name)
+                    continue
+                members.append(name)
+            if not members:
+                skips[port] = "成员都被禁用或不可用"
+                continue
+            via = entry.get("via") or ""
+            if mode == "chain":
+                if not via and len(members) > 1:
+                    via = members[1]
+                if not via:
+                    skips[port] = "chain 缺少 via"
+                    continue
+                if names and via not in names:
+                    skips[port] = "via 节点不可用: %s" % via
+                    continue
+                if via == members[0]:
+                    skips[port] = "via 与落点节点相同"
+                    continue
+            plan.append({
+                "entry": entry,
+                "port": port,
+                "mode": mode,
+                "group": POOL_PREFIX + str(port),
+                "members": members,
+                "users": dict(entry.get("users") or {}),
+                "via": via,
+                "dropped": dropped,
+            })
+        return plan, skips
+
     def _phase2_doc(self, doc, names):
-        for gname in GROUPS:
-            for g in doc.get("proxy-groups", []):
-                if isinstance(g, dict) and g.get("name") == gname:
-                    g["proxies"] = list(names) + ["DIRECT"]
-        listeners = self._hub_listeners() + self._local_listeners()
-        free = list(range(self.listen_base, self.listen_base + self.listen_max))
-        port_map = {}
-        # 1. 显式钉住的优先（运维在面板上手动指定的端口）。
-        for node, port in sorted(self.port_pins.items(), key=lambda kv: kv[1]):
-            if node in names and port in free:
-                port_map[node] = port
-                free.remove(port)
-        # 2. 再沿用上次的分配：节点专属口必须跨重载保持不变，否则指向
-        #    :17926 的槽位会在重启后悄悄换到另一个节点。
-        for node, port in sorted(getattr(self, "port_assignments", {}).items(),
-                                 key=lambda kv: kv[1]):
-            if node in port_map or node not in names or port not in free:
-                continue
-            port_map[node] = port
-            free.remove(port)
-        # 3. 剩下的按质量排序分新端口（新节点、端口扩容才走这里）。
-        for name in self._port_order(names):
-            if name in port_map or not free:
-                continue
-            port_map[name] = free.pop(0)
-        for i, (node, port) in enumerate(sorted(port_map.items(), key=lambda kv: kv[1])):
-            listeners.append({"name": "HUB-E%02d" % (i + 1), "type": "mixed", "port": port, "proxy": node})
+        """按端口条目生成组、listener、规则与链式代理。
+
+        约定（v1.19.33 实测）：
+          · listener 写了 ``proxy`` 就走该代理，规则不生效——所以 random /
+            sticky / chain 用 proxy 绑组，specify 不写 proxy、靠 IN-USER 选节点；
+          · IN-USER 是全局规则，用户名要全局唯一（用端口做前缀）；
+          · 同一个端口必须兜底到自己的池组，用 IN-PORT（全局只有一个 MATCH）。
+        """
+        plan, skips = self._entry_plan(names)
+        groups = doc.get("proxy-groups")
+        if not isinstance(groups, list):
+            groups = []
+            doc["proxy-groups"] = groups
+        groups[:] = [
+            g for g in groups
+            if not (isinstance(g, dict) and str(g.get("name") or "").startswith(POOL_PREFIX))
+        ]
+        proxies = doc.get("proxies")
+        if not isinstance(proxies, list):
+            proxies = []
+            doc["proxies"] = proxies
+        proxies[:] = [
+            p for p in proxies
+            if not (isinstance(p, dict) and str(p.get("name") or "").startswith(POOL_PREFIX))
+        ]
+        for g in groups:
+            if isinstance(g, dict) and g.get("name") == GROUP_PROBE:
+                g["proxies"] = list(names) + ["DIRECT"]
+        listeners = self._probe_listener() + self._local_listeners()
+        top_rules = []
+        made = []
+        for item in plan:
+            port = item["port"]
+            mode = item["mode"]
+            group = item["group"]
+            members = item["members"]
+            if mode == "chain":
+                src = next(
+                    (p for p in proxies if isinstance(p, dict) and p.get("name") == members[0]),
+                    None)
+                if src is None:
+                    skips[port] = "落点节点不在配置的 proxies 里（proxy-providers 不支持 chain）"
+                    continue
+                chain_name = group + "-CHAIN"
+                chained = dict(src)
+                chained["name"] = chain_name
+                chained["dialer-proxy"] = item["via"]
+                proxies.append(chained)
+                groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
+                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
+            elif mode == "random":
+                groups.append({
+                    "name": group, "type": "load-balance",
+                    "strategy": "round-robin", "proxies": list(members),
+                })
+                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
+            elif mode == "sticky":
+                groups.append({
+                    "name": group, "type": "load-balance",
+                    "strategy": "consistent-hashing", "hash-key": "in-user",
+                    "proxies": list(members),
+                })
+                users = [
+                    {"username": acct, "password": self._entry_password(port, acct)}
+                    for acct in item["users"]
+                ]
+                listener = {"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group}
+                if users:
+                    listener["users"] = users
+                listeners.append(listener)
+                # pick 记下来的账号→节点映射也写成规则：实际出口和 API 报的节点
+                # 才会一致；没映射的账号仍由 consistent-hashing 决定。
+                for acct, node in item["users"].items():
+                    if node in members and "," not in node:
+                        top_rules.append("IN-USER,%s,%s" % (acct, node))
+            elif mode == "specify":
+                groups.append({
+                    "name": group, "type": "load-balance",
+                    "strategy": "round-robin", "proxies": list(members),
+                })
+                users = []
+                for pair in self._specify_users(port, members):
+                    users.append({
+                        "username": pair["username"],
+                        "password": self._entry_password(port, pair["username"]),
+                    })
+                    top_rules.append("IN-USER,%s,%s" % (pair["username"], pair["node"]))
+                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "users": users})
+                top_rules.append("IN-PORT,%d,%s" % (port, group))
+            made.append(item)
+        rules = doc.get("rules")
+        if not isinstance(rules, list):
+            rules = []
+        doc["rules"] = top_rules + rules
         doc["listeners"] = listeners
-        return port_map
+        self.entry_skips = skips
+        self.entry_groups = {item["port"]: item["group"] for item in made}
+        return {
+            "port_entries": len(made),
+            "skipped_entries": [{"port": p, "reason": r} for p, r in sorted(skips.items())],
+        }
+
+    def apply_port_entries(self):
+        """把条目重新生成进运行时配置并热重载；不动测速缓存。
+
+        从 source.yaml 重建而不是在上一份 runtime 配置上叠加：IN-USER / IN-PORT
+        规则没有可辨认的前缀（sticky 的用户名就是账号名），叠加会让旧规则越积
+        越多，节点被禁用后旧规则还会指向不存在的代理、把整份配置拖挂。
+        """
+        if not getattr(self, "runtime_ok", False) or not os.path.exists(self.source_path):
+            return {"applied": False, "reason": "运行时未就绪"}
+        with self._lock:
+            with open(self.source_path, "rb") as fh:
+                doc = yaml.safe_load(fh.read().decode("utf-8-sig", "replace"))
+            if not isinstance(doc, dict):
+                raise ConfigError("配置根节点必须是映射")
+            self._phase1_doc(doc)
+            self._drop_disabled(doc)
+            stats = self._phase2_doc(doc, list(self.node_list))
+            tmp = self.runtime_path + ".portentries.tmp"
+            self._dump(doc, tmp)
+            try:
+                self.ctrl.load_config(tmp)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, self.runtime_path)
+            self.log("port entries applied: %d listeners" % stats["port_entries"])
+            return {"applied": True, **stats}
+
+    def port_entries_view(self):
+        """条目列表 + 当前实际状态（组是否存在、存活成员、凭据）。"""
+        plan, skips = self._entry_plan()
+        by_port = {item["port"]: item for item in plan}
+        proxies = {}
+        if getattr(self, "runtime_ok", False):
+            try:
+                proxies = self.ctrl.proxies()
+            except ControllerError:
+                proxies = {}
+        fresh = self.cache.fresh(self.settings["ttl_s"]) or self.cache.all()
+        first, last = self.port_range
+        out = []
+        for entry in sorted(self.port_entries, key=lambda e: e["port"]):
+            item = by_port.get(entry["port"])
+            view = dict(entry)
+            view["group"] = item["group"] if item else ""
+            view["members_active"] = list(item["members"]) if item else []
+            view["dropped_members"] = list(item["dropped"]) if item else []
+            view["skip_reason"] = skips.get(entry["port"], "")
+            view["alive"] = sum(
+                1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
+            # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
+            view["listener_ok"] = bool(item and item["group"] in proxies)
+            now = ""
+            if item:
+                info = proxies.get(item["group"]) or {}
+                now = str(info.get("now") or "")
+                if item["mode"] == "chain" and not now:
+                    now = item["group"] + "-CHAIN"
+            view["now"] = now
+            creds = []
+            if entry["mode"] == "sticky":
+                for acct in entry["users"]:
+                    creds.append({
+                        "user": acct,
+                        "node": entry["users"].get(acct, ""),
+                        "password": self._entry_password(entry["port"], acct),
+                    })
+            elif entry["mode"] == "specify":
+                members = item["members"] if item else entry["members"]
+                for pair in self._specify_users(entry["port"], members):
+                    creds.append({
+                        "user": pair["username"],
+                        "node": pair["node"],
+                        "password": self._entry_password(entry["port"], pair["username"]),
+                    })
+            view["credentials"] = creds
+            out.append(view)
+        return {
+            "range": {"first": first, "last": last, "source": self.port_range_source},
+            "entries": out,
+            "skipped": [{"port": p, "reason": r} for p, r in sorted(skips.items()) if r != "已停用"],
+        }
 
     @staticmethod
     def _dump(doc, path):
@@ -1587,32 +1949,38 @@ class Pool:
                 names = [n for n in all_names if n not in self.disabled_nodes]
                 if not names:
                     raise ConfigError("所有节点都被禁用，至少启用一个")
-                port_map = self._phase2_doc(doc, names)
-                self._dump(doc, self.runtime_path)
-                self.ctrl.load_config(self.runtime_path)
+                stats = self._phase2_doc(doc, names)
+                # 第二次加载也走临时文件：条目生成有问题时 mihomo 拒绝的是临时
+                # 文件，runtime/config.yaml 仍是上一份能跑的配置。
+                tmp = self.runtime_path + ".reload.tmp"
+                self._dump(doc, tmp)
+                try:
+                    self.ctrl.load_config(tmp)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp, self.runtime_path)
                 self.node_list = names
                 self.node_types = {n: (infos.get(n) or {}).get("type", "") for n in names}
                 # 被禁用节点的类型从 doc 里补回，面板上类型列才不是空的。
                 for n in self.disabled_nodes:
                     if n not in self.node_types and n in doc_types:
                         self.node_types[n] = doc_types[n]
-                self.port_map = port_map
-                self.port_assignments = dict(port_map)
-                self._save_assignments(self.port_assignments)
                 self.cache.clear()
                 self.runtime_ok = True
-                fixed = self.settings.get("fixed_node")
-                if fixed in names:
-                    self.ctrl.select(GROUP_FIXED, fixed)
-                self._ensure_rotation()
                 self._ensure_autotest()
                 self.log(
-                    "reload ok: %d nodes, %d node ports (%d..%d), removed inbounds=%s dropped_listeners=%d"
-                    % (len(names), len(port_map), self.listen_base, self.listen_base + len(port_map) - 1, sorted(removed), dropped_listeners)
+                    "reload ok: %d nodes, %d port entries, skipped=%d, removed inbounds=%s dropped_listeners=%d"
+                    % (len(names), stats["port_entries"], len(stats["skipped_entries"]),
+                       sorted(removed), dropped_listeners)
                 )
                 return {
                     "nodes": len(names),
-                    "node_ports": len(port_map),
+                    "port_entries": stats["port_entries"],
+                    "skipped_entries": stats["skipped_entries"],
                     "removed_inbounds": sorted(removed),
                     "dropped_listeners": dropped_listeners,
                 }
@@ -1709,7 +2077,8 @@ class Pool:
             url = self.settings["test_url"]
             if timeout_ms is None:
                 timeout_ms = min(3000, max(1000, int(self.settings["max_ms"]) * 3))
-            res = self.ctrl.group_delay(GROUP_ROTATE, url, timeout_ms)
+            # HUB-PROBE 组里是全部节点 + DIRECT，用它一次测完，不必给每个节点开端口。
+            res = self.ctrl.group_delay(GROUP_PROBE, url, timeout_ms)
             self.cache.bulk_put({n: res.get(n) for n in self.node_list})
             snapshot = {}
             for n in self.node_list:
@@ -1717,125 +2086,13 @@ class Pool:
                 snapshot[n] = v if isinstance(v, int) else "x"
             self.last_delays = snapshot
             self._save_last_delays(snapshot)
-            alive = {
-                n: v
-                for n, v in res.items()
-                if n in self.node_list and isinstance(v, int) and v <= int(self.settings["max_ms"])
-            }
-            reachable = {n: v for n, v in res.items() if n in self.node_list and isinstance(v, int)}
-            self._reselect_alive_defaults(alive)
             if int(self.settings.get("ipq_enabled") or 0):
                 try:
                     self.check_ip_quality()
                 except Exception as exc:
                     tb = traceback.format_exc().strip().splitlines()
                     self.log("ipq error: %s | %s" % (exc, " § ".join(tb[-4:])))
-            self._remap_ports_to_alive(reachable)
             return {n: res[n] for n in self.node_list if n in res}
-
-    def _reselect_alive_defaults(self, alive):
-        if not alive:
-            return
-        best = min(alive, key=self._qkey)
-        try:
-            fixed_now = self.ctrl.selected(GROUP_FIXED)
-        except ControllerError:
-            fixed_now = None
-        if fixed_now not in alive and fixed_now != best:
-            self.ctrl.select(GROUP_FIXED, best)
-            self.log("fixed exit auto-fallback -> %s (previous %r unreachable)" % (best, fixed_now))
-        try:
-            rotate_now = self.ctrl.selected(GROUP_ROTATE)
-        except ControllerError:
-            rotate_now = None
-        if rotate_now not in alive:
-            self.ctrl.select(GROUP_ROTATE, random.choice(sorted(alive)))
-            self.log("rotate exit auto-fallback -> alive node (previous %r unreachable)" % (rotate_now,))
-        try:
-            assign_now = self.ctrl.selected(GROUP_ASSIGN)
-        except ControllerError:
-            assign_now = None
-        if assign_now not in alive:
-            pick_node = sorted(alive)[stable_index("default", len(alive))]
-            self.ctrl.select(GROUP_ASSIGN, pick_node)
-            self.log("assign exit auto-fallback -> %s (previous %r unreachable)" % (pick_node, assign_now))
-
-    def _remap_ports_to_alive(self, alive):
-        if not alive or not self.port_map:
-            return
-        old_map = dict(self.port_map)
-        want = min(self.listen_max, len(alive))
-        pool = sorted(set(old_map.values()))
-        used = set(pool)
-        nxt = self.listen_base
-        while len(pool) < want:
-            if nxt not in used:
-                pool.append(nxt)
-                used.add(nxt)
-            nxt += 1
-        pool = sorted(pool)[:want]
-        new_map = {n: p for n, p in old_map.items() if n in alive and p in pool}
-        free = [p for p in pool if p not in set(new_map.values())]
-        for n in sorted(alive, key=self._qkey):
-            if not free:
-                break
-            if n in new_map:
-                continue
-            pin = self.port_pins.get(n)
-            if pin in free:
-                new_map[n] = pin
-                free.remove(pin)
-            else:
-                new_map[n] = free.pop(0)
-        if new_map == old_map:
-            return
-        self._apply_port_map(new_map)
-        if self.port_map != new_map:
-            return
-        self._reselect_alive_defaults(alive)
-        self.log("port remap: %d alive ports (was %d) -> %s..." % (len(new_map), len(old_map), ", ".join("%s->%d" % (n, p) for n, p in sorted(new_map.items(), key=lambda kv: kv[1])[:3])))
-
-    def _apply_port_map(self, new_map):
-        """把端口映射写进运行时配置并热重载；成功才更新 self.port_map。"""
-        try:
-            with open(self.runtime_path, "r", encoding="utf-8") as fh:
-                doc = yaml.safe_load(fh)
-            listeners = self._hub_listeners() + self._local_listeners()
-            for i, (node, port) in enumerate(sorted(new_map.items(), key=lambda kv: kv[1])):
-                listeners.append({"name": "HUB-E%02d" % (i + 1), "type": "mixed", "port": port, "proxy": node})
-            doc["listeners"] = listeners
-            self._dump(doc, self.runtime_path)
-            self.ctrl.load_config(self.runtime_path)
-            self.port_map = dict(new_map)
-            self.port_assignments = dict(new_map)
-            self._save_assignments(self.port_assignments)
-        except Exception as exc:
-            self.log("port map apply failed: %s" % exc)
-
-    def bind_port(self, node, port):
-        """手动把节点钉到指定端口（port=None 解绑）。立即生效并持久化，重载/重排都保持。"""
-        with self._lock:
-            if node not in self.node_list:
-                raise PoolError("节点不存在: %s" % node)
-            if port is None:
-                self.port_pins.pop(node, None)
-                self._save_pins()
-                return {"node": node, "port": None, "pinned": False, "port_map": dict(self.port_map)}
-            port = int(port)
-            if not (self.listen_base <= port < self.listen_base + self.listen_max):
-                raise PoolError("端口超出范围 %d-%d" % (self.listen_base, self.listen_base + self.listen_max - 1))
-            for other, p in self.port_pins.items():
-                if other != node and p == port:
-                    raise PoolError("端口 %d 已被钉给 %s" % (port, other))
-            holder = next((n for n, p in self.port_map.items() if p == port and n != node), None)
-            if holder:
-                raise PoolError("端口 %d 正被 %s 使用" % (port, holder))
-            self.port_pins[node] = port
-            self._save_pins()
-            new_map = {n: p for n, p in self.port_map.items() if n != node}
-            new_map[node] = port
-            self._apply_port_map(new_map)
-            return {"node": node, "port": port, "pinned": True, "port_map": dict(self.port_map)}
 
     def gate(self, keywords=None, max_ms=None, refresh=False):
         kw = self.settings["keywords"] if keywords is None else keywords
@@ -1854,41 +2111,6 @@ class Pool:
             and fresh[n] <= max_ms
             and keywords_match(n, kw)
         ]
-
-    def rotate_now(self, keywords=None, max_ms=None):
-        with self._lock:
-            cands = self.gate(keywords, max_ms, refresh=True)
-            if not cands:
-                self.log("rotate: no candidate within gate (keywords=%r max_ms=%s)" % (keywords if keywords is not None else self.settings["keywords"], max_ms))
-                return None
-            node = random.choice(cands)
-            self.ctrl.select(GROUP_ROTATE, node)
-            self.log("rotate -> %s (of %d candidates)" % (node, len(cands)))
-            return node
-
-    def _ensure_rotation(self):
-        if self._rot_thread and self._rot_thread.is_alive():
-            return
-        self._rot_stop.clear()
-        self._next_rotate = 0.0
-        self._rot_thread = threading.Thread(target=self._rotation_loop, name="rotator", daemon=True)
-        self._rot_thread.start()
-
-    def _rotation_loop(self):
-        while not self._rot_stop.wait(1.0):
-            try:
-                if not self.runtime_ok:
-                    continue
-                now = time.time()
-                if now < self._next_rotate:
-                    continue
-                self._next_rotate = now + int(self.settings["interval_s"])
-                self.rotate_now()
-            except Exception as exc:
-                self.log("rotation error: %s" % exc)
-
-    def stop_rotation(self):
-        self._rot_stop.set()
 
     def _ensure_autotest(self):
         if self._auto_thread and self._auto_thread.is_alive():
@@ -1923,77 +2145,88 @@ class Pool:
     def stop_autotest(self):
         self._auto_stop.set()
 
-    def set_fixed(self, node):
-        with self._lock:
-            if node not in self.node_list:
-                raise PoolError("未知节点: %s" % node)
-            self.ctrl.select(GROUP_FIXED, node)
-            self.settings["fixed_node"] = node
-            self.save_settings()
-            self.log("fixed exit -> %s" % node)
-            return node
+    def _resolve_pick_entry(self, port):
+        plan, skips = self._entry_plan()
+        if not plan:
+            raise PoolError("没有可用的端口条目（先在「端口」页建一条）")
+        if port in (None, ""):
+            return plan[0]
+        try:
+            want = int(port)
+        except (TypeError, ValueError):
+            raise PoolError("端口需为整数") from None
+        for item in plan:
+            if item["port"] == want:
+                return item
+        reason = skips.get(want)
+        if reason:
+            raise PoolError("端口 %d 的条目不可用：%s" % (want, reason))
+        raise PoolError("没有端口 %d 的条目" % want)
 
-    def hub_groups(self):
-        """[(port, group)] for the shared hub ports, in configured order."""
-        return list(zip(self.hub_ports,
-                        (GROUP_FIXED, GROUP_ROTATE, GROUP_ASSIGN)))
+    def pick(self, keywords="", max_ms=None, key=None, port=None):
+        """按端口条目选一个出口。
 
-    def set_hub_node(self, port, node):
-        """Point one shared hub port at a specific node, right now.
-
-        The three hub ports are the only exits the gateway consumes, but until
-        now only 7890 could be steered by hand: 7891 followed the timer and
-        7892 followed the key hash, so an operator who wanted "this port on
-        that node" had no lever. Selecting the group directly is exactly what
-        the rotation timer does, so a manual pick is simply overridden on the
-        next rotation for 7891 — that is the documented behavior of a rotating
-        exit, not a bug. 7890 and 7892 keep the pick until something else
-        moves them.
+        - 指定 port 用该条目；不给用第一个可用条目。
+        - 给了 key 就在条目成员里用 stable_index 稳定选；sticky 会记住
+          账号→节点，新账号自动补进 listener。
+        - user/password 是客户端要用的凭据：specify 每个节点一个用户名、
+          sticky 是账号本身；random / chain 不需要认证，返回空。
         """
+        if not self.node_list:
+            raise PoolError("运行时未就绪，先导入配置")
         with self._lock:
-            if node not in self.node_list:
-                raise PoolError("未知节点: %s" % node)
-            mapping = dict(self.hub_groups())
-            try:
-                group = mapping[int(port)]
-            except (KeyError, TypeError, ValueError):
-                raise PoolError("不是共享出口端口: %r（可用 %s）"
-                                % (port, sorted(mapping))) from None
-            self.ctrl.select(group, node)
-            if group == GROUP_FIXED:
-                # Keep the stored default in step: a reload re-applies it.
-                self.settings["fixed_node"] = node
-                self.save_settings()
-            self.log("hub port %s (%s) -> %s" % (port, group, node))
-            return {"port": int(port), "group": group, "node": node}
-
-    def assign(self, key, keywords=""):
-        with self._lock:
-            cands = self.gate(keywords)
-            if not cands:
-                cands = list(self.node_list)
-            if not cands:
-                raise PoolError("没有可用节点")
-            cands = sorted(cands)
-            node = cands[stable_index(key, len(cands))]
-            self.ctrl.select(GROUP_ASSIGN, node)
-            port = self.port_map.get(node, 7892)
-            self.log("assign key=%r -> %s (port %s)" % (key, node, port))
-            return {"node": node, "port": port}
-
-    def pick(self, keywords="", max_ms=None, key=None):
-        if key:
-            node, port = (lambda r: (r["node"], r["port"]))(self.assign(key, keywords))
-            return {"node": node, "port": port, "sticky": True}
-        cands = self.gate(keywords, max_ms, refresh=True)
-        if not cands:
-            raise PoolError("门限内(%sms)没有可用出口 keywords=%r" % (max_ms or self.settings["max_ms"], keywords))
-        node = random.choice(cands)
-        port = self.port_map.get(node)
-        if port is None:
-            self.ctrl.select(GROUP_ASSIGN, node)
-            port = 7892
-        return {"node": node, "port": port, "sticky": False}
+            item = self._resolve_pick_entry(port)
+            members = item["members"]
+            mode = item["mode"]
+            if mode == "sticky" and not key:
+                accounts = sorted(item["users"])
+                if not accounts:
+                    raise PoolError("sticky 条目 %d 还没有账号，先在面板加一个" % item["port"])
+                key = random.choice(accounts)
+            node = ""
+            user = ""
+            if key:
+                key = str(key)
+                if mode == "sticky" and ("," in key or any(ord(c) < 32 for c in key)):
+                    raise PoolError("账号名不能含逗号或控制字符: %r" % key)
+                if mode == "sticky" and item["users"].get(key) in members:
+                    node = item["users"][key]
+                else:
+                    node = members[stable_index(key, len(members))]
+                if mode == "sticky" and item["users"].get(key) != node:
+                    # 新账号：记住这次分配并让 listener 接受它；只重生成条目，
+                    # 不清测速缓存、不重读来源。
+                    item["entry"]["users"][key] = node
+                    self._save_port_entries()
+                    try:
+                        self.apply_port_entries()
+                    except Exception as exc:
+                        self.log("sticky account apply failed: %s" % exc)
+                if mode == "specify":
+                    user = next(
+                        (u["username"] for u in self._specify_users(item["port"], members)
+                         if u["node"] == node), "")
+                elif mode == "sticky":
+                    user = key
+            else:
+                node = members[0] if mode == "chain" else random.choice(members)
+                if mode == "specify":
+                    user = next(
+                        (u["username"] for u in self._specify_users(item["port"], members)
+                         if u["node"] == node), "")
+            if mode == "chain":
+                node = members[0]
+            password = self._entry_password(item["port"], user) if user else ""
+            self.log("pick port=%d mode=%s key=%r -> %s (user=%r)"
+                     % (item["port"], mode, key, node, user))
+            return {
+                "port": item["port"],
+                "node": node,
+                "user": user,
+                "password": password,
+                "mode": mode,
+                "sticky": bool(key),
+            }
 
     def node_source_map(self):
         """节点名 → 来源名。面板按来源筛选用。"""
@@ -2015,8 +2248,6 @@ class Pool:
                     "type": self.node_types.get(name, ""),
                     "delay_ms": fresh.get(name),
                     "tested": name in fresh,
-                    "listener_port": self.port_map.get(name),
-                    "pinned": name in self.port_pins,
                     "quality": self.node_quality.get(name),
                     "disabled": False,
                     "source": src_map.get(name, ""),
@@ -2024,7 +2255,7 @@ class Pool:
                 }
             )
         # 被禁用的节点也要列出来，否则面板上再也找不到「重新启用」的入口。
-        # 它们不在 node_list / port_map 里（不占端口、不参与轮换），只带名字。
+        # 它们不在 node_list 里，也不属于任何端口条目。
         active = set(self.node_list)
         for name in sorted(getattr(self, "disabled_nodes", set()) - active):
             out.append(
@@ -2033,8 +2264,6 @@ class Pool:
                     "type": self.node_types.get(name, ""),
                     "delay_ms": None,
                     "tested": False,
-                    "listener_port": None,
-                    "pinned": False,
                     "quality": None,
                     "disabled": True,
                     "source": src_map.get(name, ""),
@@ -2090,7 +2319,7 @@ class Pool:
             raise PoolError("源配置里没有这些节点: %s" % shown)
         picked = [by_name[n] for n in seen]
         out = {
-            "mixed-port": 7890,
+            "mixed-port": 20000,
             "allow-lan": True,
             "mode": "rule",
             "log-level": "info",
@@ -2111,52 +2340,17 @@ class Pool:
         self.log("export config: %d nodes (%s)" % (len(picked), safe))
         return {"filename": safe, "content": text, "count": len(picked)}
 
-    def hub_exits(self):
-        """Port → node name for every port a hub slot can point at.
-
-        Covers both kinds of exit:
-          · the shared hub ports (7890/7891/7892), whose node is the group's
-            current selection and can move on rotation or auto-fallback;
-          · the per-node ports (17901+), each hard-wired to one node by the
-            listener config, so the answer is the node the port is bound to.
-
-        The hub only knows a slot as "the proxy at 127.0.0.1:<port>", so this
-        mapping is what lets it show the real node name instead of the alias.
-        A slot pointed at a per-node port used to come back with no name at
-        all, which read as "unknown exit" even though the port is the most
-        predictable exit there is.
-        """
-        out = []
-        for port, group in self.hub_groups():
-            entry = {"port": int(port), "group": group, "node": "", "error": "",
-                     "rotating": group == GROUP_ROTATE, "kind": "shared"}
-            if not self.runtime_ok:
-                entry["error"] = "runtime not ready"
-                out.append(entry)
-                continue
-            try:
-                entry["node"] = self.ctrl.selected(group)
-            except ControllerError as exc:
-                entry["error"] = str(exc)
-            out.append(entry)
-        # Per-node ports: the binding is in port_map, no controller call needed.
-        for node, port in sorted(self.port_map.items(), key=lambda kv: kv[1]):
-            out.append({"port": int(port), "group": "", "node": node,
-                        "error": "", "rotating": False, "kind": "node"})
-        return out
-
     def status(self):
+        first, last = self.port_range
         st = {
             "runtime_ok": self.runtime_ok,
             "last_error": self.last_error,
             "mihomo_pid": self.proc.pid if self.proc and self.proc.poll() is None else None,
             "controller": self.controller_addr,
-            "listen_base": self.listen_base,
-            "listen_max": self.listen_max,
-            "hub_ports": list(self.hub_ports),
+            "port_range": {"first": first, "last": last, "source": self.port_range_source},
             "last_auto_test": self.last_auto_test,
             "node_count": len(self.node_list),
-            "node_ports": len(self.port_map),
+            "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
             "settings": dict(self.settings),
             "source": self.source_meta,
             "cache_fresh": len(self.cache.fresh(self.settings["ttl_s"])),
@@ -2165,11 +2359,5 @@ class Pool:
             st["mihomo_version"] = self.ctrl.version().get("version", "")
         except ControllerError:
             st["mihomo_version"] = ""
-        if self.runtime_ok:
-            try:
-                st["fixed_now"] = self.ctrl.selected(GROUP_FIXED)
-                st["rotate_now"] = self.ctrl.selected(GROUP_ROTATE)
-                st["assign_now"] = self.ctrl.selected(GROUP_ASSIGN)
-            except ControllerError:
-                pass
         return st
+

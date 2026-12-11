@@ -1,6 +1,6 @@
 # mihomo-pool
 
-把一个 mihomo 实例变成**多出口代理池**：固定出口 / 定时随机轮换 / 按账号粘性分配 / 逐节点独享端口，并自带管理面板与分配 API。
+把一个 mihomo 实例变成**多出口代理池**：一个端口 = 一条**端口条目**，条目背后可挂多个节点，支持池内随机 / 按账号粘性 / 按用户名指定节点 / 链式中转；端口只在配置好的范围（默认 20000-20999）里开，数量不随节点数增长。自带管理面板与分配 API。
 
 面板页头同时显示两个版本：`mihomo vX.Y.Z` 是 **mihomo 内核**版本，`面板 <短 sha> · <提交日期>` 是**面板自身**的构建版本（`GET /api/v1/status` 的 `panel_version` 字段；无 `.git` 的源码包回退到 `index.html` 修改时间）。内核版本在不同面板构建间往往相同，核对「两台机器是不是同一份面板」要看后者。
 
@@ -9,32 +9,42 @@
 | 端口 | 用途 |
 |---|---|
 | 8006 | 管理面板 + 分配 API（`.env` 里 `MPOOL_PORT` 可改） |
-| 7890 | **固定出口**：面板「设为固定」后一直走该节点，重载自动恢复 |
-| 7891 | **动态轮换**：每 `interval_s` 秒在「关键词命中 + 延迟 ≤ max_ms」节点里随机换一个 |
-| 7892 | **分配出口**：API 传 key（如账号 ID），同一 key 稳定映射同一节点 |
-| 17901+ | **逐节点端口**：每个节点一个独享 mixed 端口（默认最多 32 个），供 Hub/CPA 按端口绑定账号。分配结果落在 `runtime/port_assignments.json`，重载与重启后沿用，不会因测速延迟变化而漂移。数量可在面板「设置 → 逐节点端口数量」调整（1-512，0=沿用 `.env` 的 `MPOOL_LISTEN_MAX`），改完自动重载并重新分配 |
+| 20000-20999 | **端口条目**：面板「端口」页新建，一个端口一条 listener；范围由 `configs/ports.conf` 的 `range` 决定（默认 20000-20999，5 位数，越界 409） |
 | 7893 | **本地直连 HTTP/SOCKS5**（无认证，出口=本机 DIRECT），`MPOOL_LOCAL_PORT` 可改 |
 | 17990 | **本地直连 vmess 节点**（UUID 认证，出口=本机 DIRECT），给 clash 客户端当节点用，`MPOOL_LOCAL_VLESS_PORT` 可改 |
 | 9090 | mihomo external-controller（仅 127.0.0.1，随机 secret，位于 `runtime/secret`） |
 | 7894 | 纯度探测口（**仅 127.0.0.1**，`MPOOL_IPQ_PORT` 可改）：配合内部 HUB-PROBE 组逐节点探测出口 IP，外部请勿依赖 |
 
-7890/7891/7892 均为 mixed 端口（HTTP + SOCKS5 皆可），出站被固定钉在对应选择组，不走规则。三个 Hub 端口可在 `.env` 用 `MPOOL_HUB_PORTS=7890,7891,7892` 整体自定义（改后重启服务生效）。
+7890/7891/7892 三个共享出口和 17901+ 逐节点端口已退场：不再有「固定 / 轮换 / 分配」三个固定端口，也不再按节点数开端口。端口条目的四种模式：
+
+| 模式 | 怎么用 |
+|---|---|
+| `random` | 一个 listener 绑一个轮询组，请求依次落到成员节点；不需要账号 |
+| `sticky` | 同一个端口上按账号做一致性哈希，同一账号恒定同一节点；账号密码由服务端派生（面板「连接信息」可复制） |
+| `specify` | 每个成员一个用户名，用不同用户名打同一个端口即可指定节点；不认识的用户名走该端口的池组兜底 |
+| `chain` | 落点节点（第一个成员）经 `via` 中转，出口是落点节点的 IP |
+
+条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
 ## 出口端口怎么用（外部调用示例）
 
+先在面板「端口」页建一条条目（例如端口 20001、模式 random、成员 3 个节点），再用这个端口：
+
 ```bash
-# curl 走代理
-curl -x http://<服务器IP>:7890 https://api.ipify.org   # 固定出口
-curl -x http://<服务器IP>:7891 https://api.ipify.org   # 轮换出口（每 interval_s 秒自动换）
+# curl 走代理（random / chain 条目不需要账号）
+curl -x http://<服务器IP>:20001 https://api.ipify.org
+
+# sticky / specify 条目带账号：用户名和密码在面板「连接」里复制，或由 pick 返回
+curl -x "http://账号:密码@<服务器IP>:20001" https://api.ipify.org
 
 # python requests
-python3 -c 'import requests;print(requests.get("https://api.ipify.org",proxies={"http":"http://<IP>:7890","https":"http://<IP>:7890"}).text)'
+python3 -c 'import requests;print(requests.get("https://api.ipify.org",proxies={"http":"http://<IP>:20001","https":"http://<IP>:20001"}).text)'
 
 # 环境变量（git / pip / npm / curl 等命令行通用）
-export http_proxy=http://<IP>:7890 https_proxy=http://<IP>:7890
+export http_proxy=http://<IP>:20001 https_proxy=http://<IP>:20001
 
-# 7892 粘性：先按账号取端口（同一 key 恒定），也可直接把请求打到 7892
-curl "http://<IP>:8006/api/v1/pick?key=账号ID" -H "X-Token: <token>"
+# 按账号取一个出口：同一 key 在同一个端口条目内稳定选同一节点
+curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>"
 ```
 
 面板「API」页有同款可复制示例（自动填当前地址与 Token）。
@@ -49,7 +59,7 @@ curl "http://<IP>:8006/api/v1/pick?key=账号ID" -H "X-Token: <token>"
 ./stop.sh           # 连同 mihomo 子进程一起停
 ```
 
-配置导入后自动做两件事：剔除用户配置里的入站声明（`port/mixed-port/socks-port/listeners`，源文件保留不动），注入 HUB-FIXED/HUB-ROTATE/HUB-ASSIGN 三个选择组和全部监听端口，然后热重载（`PUT /configs?force=true`）。每次导入留档到 `configs/history/`，可一键恢复。
+配置导入后自动做两件事：剔除用户配置里的入站声明（`port/mixed-port/socks-port/listeners`，源文件保留不动），注入本地监听口（7893 / 17990 / 探测口 7894）和端口条目的 listener，然后热重载（`PUT /configs?force=true`）。每次导入留档到 `configs/history/`，可一键恢复。
 
 ### 只有两种导入方式，其他格式交给 subconverter
 
@@ -65,7 +75,7 @@ curl "http://<IP>:8006/api/v1/pick?key=账号ID" -H "X-Token: <token>"
 导入不再整体替换，而是**按来源叠加**：每个配置文件/订阅单独存一份（`configs/sources/<id>.yaml`，索引 `configs/sources.json`），合并结果写回 `configs/source.yaml` 供 mihomo 加载。
 
 - **同一地址或同一内容 = 更新，不是新增**。先按订阅 URL 命中，再按内容 sha256 命中；每天刷新的机场订阅只占一条记录，节点不会重复堆积。
-- **跨来源按内容去重**。指纹取节点除 `name` 外的全部字段，同一个节点换个名字重复导入只保留一份，端口也不会被重复分配。
+- **跨来源按内容去重**。指纹取节点除 `name` 外的全部字段，同一个节点换个名字重复导入只保留一份，端口条目里的成员也按名字去重。
 - **每个来源自动生成一个 `[来源] <名称>` 分组**，外加一个 `汇总出口` 组装全部节点，面板上按组切换即可。
 - **批量启停**：面板节点页勾选后「批量禁用 / 批量启用」，一次请求一次重载；停用整个来源（`sources/toggle`）会连同它的分组和规则一起摘掉。
 - **停用来源后，指向它的规则自动剔除**。mihomo 遇到未知规则目标会拒绝整份配置，剔规则比改写成 DIRECT 更安全：流量落回末尾 MATCH 继续走代理，不会悄悄变成直连。
@@ -85,42 +95,41 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 ## 分配 API
 
-- `GET /api/v1/pick?key=<账号ID>`：粘性分配，同 key 恒定同节点；无 key 随机。
-- `POST /api/v1/fixed {"node": ...}`：设置固定出口。
-- `POST /api/v1/ports/bind {"node": ..., "port": 17905}`：**手动钉端口**——把节点钉到指定端口，立即生效并持久化，重载/自动重排都保持（`port: null` 解除钉住，面板节点行「钉端口」按钮同效）；被占用/超范围/重复钉返回 409。
-- `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、不占每节点端口、不参与轮换与分配，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
-- `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `HUB-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
-- 面板「重载配置」= **一键按综合分重排全部端口**（钉住的除外）；每轮测速后死节点端口自动回收、按综合分补给。
+- `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
+- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、存活成员数、跳过原因、sticky/specify 的账号密码）。
+- `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
+- `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。
+- `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
+- `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
+- 面板「重载配置」= 重新读合并来源、按条目重建全部 listener 并热重载（测速缓存清空）。
 
 鉴权三选一：`Authorization: Bearer <token>` / `X-Token: <token>` / `?token=`。面板打开时先要求输入 Token，`GET /api/v1/auth` 校验通过才进入；输错当场提示，不再出现「进去了但满屏报错」的情况。
 
 ```
-GET /api/v1/pick?keywords=香港,家庭&max_ms=500   随机取一个门限内出口（默认关键词/门限取设置）
-GET /api/v1/pick?key=account-42&keywords=香港    粘性分配：同一 key 恒定同一节点（走 7892 或其独享端口）
-GET /api/v1/nodes[?keywords=]                    节点列表 + 延迟 + 独享端口 + 关键词命中（含已禁用节点，disabled=true）
-POST /api/v1/nodes/test {}                       立即全量测速（mihomo 组测速，超时=max_ms×3）
+GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url）
+GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态
+POST /api/v1/portentries/save                新增/修改一条（越界 409）
+POST /api/v1/portentries/remove|toggle       删除 / 停用启用
+GET  /api/v1/nodes[?keywords=]               节点列表 + 延迟 + 纯度 + 关键词命中（含已禁用节点，disabled=true）
+POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-POST /api/v1/fixed {"node":"名字"}               设固定出口
-POST /api/v1/rotate {"keywords":null,"max_ms":null}  立即轮换一次
-GET  /api/v1/status                              运行状态
-GET/POST /api/v1/settings                        max_ms / interval_s / keywords / ttl_s / test_url
-POST /api/v1/config/import_url | import_path | paste | upload   四种导入（叠加为来源，同源更新不新增）
-GET  /api/v1/sources                             来源列表（节点数/存活数/启用状态）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries）
+GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s
+POST /api/v1/config/import_url | import_path 两种导入（叠加为来源，同源更新不新增）
+GET  /api/v1/sources                         来源列表（节点数/存活数/启用状态）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
-POST /api/v1/reload                              重新注入并热重载
-POST /api/v1/history/restore {"file":"..."}      恢复历史版本
+POST /api/v1/reload                          重新注入并热重载
+POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 ```
-
-`pick` 返回 `{"node","port","proxy_url","sticky"}`，`proxy_url` 按请求 Host 头生成，可直接喂给程序代理设置。
 
 ## 门限与关键词
 
-- **门限**：只有测速延迟 ≤ `max_ms`（默认 500ms）的节点才算可用；轮换、pick、assign 全部遵守。
+- **门限**：只有测速延迟 ≤ `max_ms`（默认 500ms）的节点才算可用；pick 的稳定性与条目存活统计都按它算。
 - **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感，空 = 不过滤。
 - 缓存 `ttl_s`（默认 30s）内不重复测速；缓存空且开了 refresh 的调用会现场测一次。
-- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，7891/7892/pick 自动避开超时节点；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
+- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，pick 与条目存活统计自动避开超时节点；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
 - **面板 Token**：只用于打开面板/API 鉴权，输入一次自动存浏览器 localStorage（输入框掩码显示），刷新/重开不用再输。
 
 ## IP 纯度评分
@@ -135,28 +144,25 @@ POST /api/v1/history/restore {"file":"..."}      恢复历史版本
 | StopForumSpam | 滥用出现次数 ×25 扣分 |
 | **ASN/ISP 关键词** | ISP/ORG/ASN 文本命中托管/VPN 关键词（hosting/vps/vpn/cloud/机房/云…）-15 |
 
-纯度 = 可用源的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口池内的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。分配优先级 = 纯度降序 → 同分延迟升序（端口补给、三个 Hub 组默认选中都按此排序）。列表默认可用优先，超时垫底；悬浮 ISP 可看命中关键词。
+纯度 = 可用源的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认可用优先，超时垫底；悬浮 ISP 可看命中关键词。
 
 ## 与 Hub / CPA 对接
 
-- Hub（8788）的「自动发现 mihomo 端口」默认扫 `cli-proxy-mihomo:17901-17910`；本机部署时给 hub 加 `WB_PROXY_DISCOVER_HOST=127.0.0.1`（重启 hub 生效），即可发现前 10 个逐节点端口，配合出口延迟门禁（握手 ≤300ms 可勾选）与「每槽账号数」自动分配。
-- CPA 或任意程序：7890（固定）/ 7891（轮换）/ 7892（粘性）任选，或用 pick API 动态取端口。
+- Hub（8788）的「自动发现 mihomo 端口」可以扫本机的端口条目（例如 `127.0.0.1:20000-20099`）；本机部署时给 hub 加 `WB_PROXY_DISCOVER_HOST=127.0.0.1`（重启 hub 生效），配合出口延迟门禁（握手 ≤300ms 可勾选）与「每槽账号数」自动分配。
+- CPA 或任意程序：用你在「端口」页建的端口；random/chain 直接连，sticky/specify 用面板「连接」里复制的 `账号:密码`。也可以用 pick API 按账号动态取端口与凭据。
 
 ## 把本服务器当节点用
 
-面板「本地节点」tab / `GET /api/v1/local` 提供 yaml 下载、订阅地址与 vmess 链接，含**五个节点**：
+面板「本地节点」tab / `GET /api/v1/local` 提供 yaml 下载、订阅地址与 vmess 链接，含**两个节点**：
 
 | 节点 | 链路 | 出口 |
 |---|---|---|
 | `<名>-CF(推荐)` | CF 域名 443 → sing-box(8443) | 本机 DIRECT |
-| `<名>-CF-固定` | CF 域名 443 → sing-box(8444) | 桥接 Hub 固定出口(7890) |
-| `<名>-CF-轮换` | CF 域名 443 → sing-box(8445) | 桥接 Hub 轮换出口(7891) |
-| `<名>-CF-分配` | CF 域名 443 → sing-box(8446) | 桥接 Hub 分配出口(7892) |
 | `<名>-直连IP` | 公网 IP:17990（需平台放行原始端口） | 本机 DIRECT |
 
-CF 桥接端口（8444-8446）由平台自动映射为各自的 `<端口>-<域名>`；家里 clash 选 `-CF-轮换` 即可远程使用池子的轮换出口（速度受平台 CF 隧道 ~500KB/s 上限约束）。CF 域名自学习：开一次面板即自动记录。
+CF 域名自学习：开一次面板即自动记录。共享出口退场后，原先桥接 7890/7891/7892 的 `-CF-固定 / -CF-轮换 / -CF-分配` 三个节点一并删除（它们没有终点了）。
 
-注意：平台 CF 域名是 HTTP 层终结，HTTP 代理 CONNECT / SOCKS5 直穿不过去（`域名:7890` 也不行，CF 边缘不监听该端口），所以远程用池子出口必须走上述 vmess+ws 节点。
+注意：平台 CF 域名是 HTTP 层终结，HTTP 代理 CONNECT / SOCKS5 直穿不过去，所以远程用本机出口要走上述 vmess+ws 节点；要用池子的端口条目，直接连对应端口（需平台放行）。
 
 ## 面板样式（单色近黑工作台）
 
@@ -172,8 +178,8 @@ CF 桥接端口（8444-8446）由平台自动映射为各自的 `<端口>-<域�
 | `tools/contrast-check.mjs` | 对比度实测（WCAG 公式，逐 token 解析），状态 chip 在普通行与选中行两种底上各量一次 |
 
 ```bash
-node tools/ui-audit.mjs        # 52 项检查，退出码 1 = 有 FAIL
-node tools/contrast-check.mjs  # 30 组对比度，要求全部 ≥ 4.5:1
+node tools/ui-audit.mjs        # 检查项数以当次输出为准，退出码 1 = 有 FAIL
+node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求全部 ≥ 4.5:1
 .venv/bin/python tests/run_all.py
 ```
 
@@ -192,4 +198,4 @@ node tools/contrast-check.mjs  # 30 组对比度，要求全部 ≥ 4.5:1
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。
 - 运行时配置 `runtime/config.yaml` 是生成的，别手改；`configs/source.yaml` 也是合并产物，改来源请用面板或 `configs/sources/` 下的单文件。
 - 日志：`runtime/service.log`（服务）+ `runtime/mihomo.log`（内核）。
-- 测试：`.venv/bin/python tests/run_all.py`（144 例）。
+- 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）。
