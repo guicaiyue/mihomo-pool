@@ -262,6 +262,18 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
   .tbl .col-qscore{display:none}
 }
 .tbl td.act .btn{margin-left:6px}
+/* 节点页：合并行点开显示组内全部真实节点名；这是同一行的附属信息，不是新数据行。 */
+.tbl td.name .nm{display:inline-block;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.tbl td.geo{max-width:200px;overflow:hidden;text-overflow:ellipsis}
+.alias-toggle{cursor:pointer}
+.alias-toggle:hover{color:var(--ink)}
+.tbl tr.alias-row{display:none}
+.tbl tr.alias-row.open{display:table-row}
+.tbl tr.alias-row td{height:auto;padding:8px 12px;font-size:12px;color:var(--ink-3);white-space:normal;line-height:1.7}
+@media(max-width:1100px){
+  .tbl td.name .nm{max-width:130px}
+  .tbl td.geo{max-width:140px}
+}
 table{width:100%;border-collapse:separate;border-spacing:0}
 thead th{
   height:40px;padding:0 12px;text-align:left;vertical-align:middle;

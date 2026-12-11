@@ -110,7 +110,7 @@ GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一�
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态
 POST /api/v1/portentries/save                新增/修改一条（越界 409）
 POST /api/v1/portentries/remove|toggle       删除 / 停用启用
-GET  /api/v1/nodes[?keywords=]               节点列表 + 延迟 + 纯度 + 关键词命中（含已禁用节点，disabled=true）
+GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
@@ -127,6 +127,10 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 ## 门限与关键词
 
 - **门限**：只有测速延迟 ≤ `max_ms`（默认 500ms）的节点才算可用；pick 的稳定性与条目存活统计都按它算。
+- **节点页的「可用」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用」。
+- **节点页的「关键词」列**：显示节点名是否命中当前关键词（空关键词时显示「—」），与可用性无关；旧版这一列误叫「门限」。
+- **按出口 IP 合并**（默认开）：同一出口 IP 的多个节点名合并成一行，节点列标「别名 N」，悬浮或点开可看全部名字；
+  延迟取同组最优，勾选、批量启停与导出仍按真实节点名执行。关掉开关即逐节点视图。
 - **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感，空 = 不过滤。
 - 缓存 `ttl_s`（默认 30s）内不重复测速；缓存空且开了 refresh 的调用会现场测一次。
 - **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，pick 与条目存活统计自动避开超时节点；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
@@ -144,7 +148,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 | StopForumSpam | 滥用出现次数 ×25 扣分 |
 | **ASN/ISP 关键词** | ISP/ORG/ASN 文本命中托管/VPN 关键词（hosting/vps/vpn/cloud/机房/云…）-15 |
 
-纯度 = 可用源的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认可用优先，超时垫底；悬浮 ISP 可看命中关键词。
+纯度 = 可用源的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认按「可用 → 纯度降序 → 延迟升序」排，同出口 IP 合并成一行并标「别名 N」；标签列由探测结果推出来（家宽/机房互斥，另有移动/代理/Tor）。悬浮 ISP 可看命中关键词。
 
 ## 与 Hub / CPA 对接
 
@@ -198,4 +202,4 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。
 - 运行时配置 `runtime/config.yaml` 是生成的，别手改；`configs/source.yaml` 也是合并产物，改来源请用面板或 `configs/sources/` 下的单文件。
 - 日志：`runtime/service.log`（服务）+ `runtime/mihomo.log`（内核）。
-- 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）。
+- 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。

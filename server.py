@@ -53,6 +53,18 @@ _CONVERT_HINT = (
     " 配 MPOOL_SUBCONVERTER=<subconverter 地址> 后会自动转换；未配置时请换一个直出 Clash 的订阅地址。")
 
 
+def query_flag(value, default=True):
+    """解析查询串里的开关：0/false/off/no 为关，缺省或无法识别时用默认值。"""
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("0", "false", "off", "no"):
+        return False
+    if text in ("1", "true", "on", "yes"):
+        return True
+    return default
+
+
 def _convert_or_explain(data, url):
     """不是 Clash 配置时把原始 URL 交给 subconverter 转；转不了返回 None。"""
     if not SUBCONVERTER:
@@ -438,7 +450,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "status": st})
         if path == "/api/v1/nodes":
             keywords = (query.get("keywords") or [""])[0]
-            return self._json(200, {"ok": True, "nodes": POOL.nodes_view(keywords)})
+            # 默认按出口 IP 合并；面板关掉开关时传 dedupe=0 拿逐节点视图。
+            dedupe = query_flag((query.get("dedupe") or [""])[0], default=True)
+            return self._json(200, {"ok": True,
+                                    "nodes": POOL.nodes_view(keywords, dedupe=dedupe)})
         if path == "/api/v1/portentries":
             return self._json(200, {"ok": True, **POOL.port_entries_view()})
         if path == "/api/v1/pick" or path == "/api/v1/assign":
