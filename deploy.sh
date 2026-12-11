@@ -49,7 +49,7 @@ fi
 
 echo "[3/3] start"
 if [ ! -f .env ]; then
-  printf 'MPOOL_PORT=8006\nMPOOL_TOKEN=changeme\nMPOOL_CONTROLLER=127.0.0.1:9090\nMPOOL_LISTEN_BASE=17901\nMPOOL_LISTEN_MAX=32\nMPOOL_HUB_PORTS=7890,7891,7892\nMPOOL_LOCAL_PORT=7893\nMPOOL_LOCAL_VLESS_PORT=17990\nMPOOL_CFWS_PORT=8443\nMPOOL_IPQ_PORT=7894\n' > .env
+  printf 'MPOOL_PORT=8006\nMPOOL_TOKEN=changeme\nMPOOL_CONTROLLER=127.0.0.1:9090\nMPOOL_PORT_RANGE=20000-20999\nMPOOL_LOCAL_PORT=7893\nMPOOL_LOCAL_VLESS_PORT=17990\nMPOOL_CFWS_PORT=8443\nMPOOL_IPQ_PORT=7894\n' > .env
   echo "已生成默认 .env，请修改 MPOOL_TOKEN！"
 fi
 ./start.sh
@@ -61,4 +61,6 @@ echo
 echo "部署完成："
 echo "  面板:     http://$IP:$PORT/          (Token 在 .env)"
 echo "  节点订阅: http://$IP:$PORT/local-node.yaml   (clash 配置→新建→URL)"
+echo "  端口条目: 面板「端口」页新建，端口只允许 ${MPOOL_PORT_RANGE:-20000-20999}（改 configs/ports.conf 的 range）"
 echo "  测试:     curl -x http://$IP:${MPOOL_LOCAL_PORT:-7893} http://api.ipify.org"
+echo "            （走代理出口请用端口条目里建的端口，不再有 7890/7891/7892）"

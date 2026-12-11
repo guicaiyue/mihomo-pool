@@ -147,19 +147,35 @@ POOL = mgr_mod.Pool(
 PUBLIC_IP_CACHE = {"ip": "", "ts": 0.0}
 
 
+# 公网地址探测：api.ipify.org 在本机长期连不上（http/https 都是 000），
+# 一条路失败就换个源；实在探测不到时允许 .env 直接写死 MPOOL_PUBLIC_IP。
+PUBLIC_IP_SOURCES = (
+    ("https://api.ipify.org", "text"),
+    ("https://ifconfig.me/ip", "text"),
+    ("https://ipinfo.io/ip", "text"),
+)
+
+
 def public_ip():
     now = time.time()
+    fixed = (ENV.get("MPOOL_PUBLIC_IP") or "").strip()
+    if fixed:
+        return fixed
     if PUBLIC_IP_CACHE["ip"] and now - PUBLIC_IP_CACHE["ts"] < 600:
         return PUBLIC_IP_CACHE["ip"]
-    try:
-        req = urllib.request.Request("http://api.ipify.org", headers={"User-Agent": "mihomo-pool"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            ip = resp.read().decode("utf-8", "replace").strip()
-        if ip:
-            PUBLIC_IP_CACHE.update(ip=ip, ts=now)
-            return ip
-    except Exception as exc:
-        log("public_ip detect failed: %r" % exc)
+    errors = []
+    for url, _kind in PUBLIC_IP_SOURCES:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "mihomo-pool"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                ip = resp.read().decode("utf-8", "replace").strip()
+            if ip and all(c.isdigit() or c in ".:" for c in ip):
+                PUBLIC_IP_CACHE.update(ip=ip, ts=now)
+                return ip
+            errors.append("%s -> %r" % (url, ip[:40]))
+        except Exception as exc:  # noqa: BLE001 - 每个源都试，失败换下一个
+            errors.append("%s -> %r" % (url, exc))
+    log("public_ip detect failed: %s" % "; ".join(errors))
     return PUBLIC_IP_CACHE["ip"]
 
 
