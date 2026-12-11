@@ -1637,6 +1637,16 @@ class TestMultiSource(unittest.TestCase):
             self.assertEqual(r2["action"], "updated")
             self.assertEqual(r1["source"]["id"], r2["source"]["id"])
 
+    def test_looks_like_ip_accepts_v4_and_v6(self):
+        # IPv6 带 a-f：旧的手写 isdigit/dot/colon 判断会把 2403:27c0:c03:1::71 判成「不是 IP」，
+        # 2026-12-12 容器里实测就是这条把探测结果丢掉的。
+        self.assertTrue(m.looks_like_ip("1.2.3.4"))
+        self.assertTrue(m.looks_like_ip("2403:27c0:c03:1::71"))
+        self.assertTrue(m.looks_like_ip("2001:db8::1"))
+        self.assertFalse(m.looks_like_ip("not-an-ip"))
+        self.assertFalse(m.looks_like_ip(""))
+        self.assertFalse(m.looks_like_ip("1.2.3.999"))
+
     def test_looks_like_clash_rejects_non_clash(self):
         html = b"<!DOCTYPE html><html><body>challenge</body></html>"
         base64_sub = b"c3R1ZmY="  # 随便一段 base64，不是 YAML
