@@ -2273,13 +2273,28 @@ class Pool:
                 out.setdefault(name, src.get("name") or src.get("id") or "")
         return out
 
+    def _visible_delays(self):
+        """面板该显示的延迟：ttl 内结果 → 本轮已有结果 → 上次落盘结果。
+
+        少了最后一级，重启后到第一次测速之间整页都是「未测」，概览那个
+        「门限内可用」也会是 0，而旁边「上次测速」写着 73/301 —— 两个数字
+        互相打脸，看的人不知道该信谁。
+        """
+        fresh = self.cache.fresh(self.settings["ttl_s"])
+        if fresh:
+            return fresh
+        every = self.cache.all()
+        if every:
+            return every
+        return dict(getattr(self, "last_delays", {}) or {})
+
     def nodes_view(self, keywords="", dedupe=True):
         """节点列表：带上出口 IP 探测结果，默认按出口 IP 合并成一行。
 
         没有 IP 的节点（未探测/超时）各自保留一行——「都没 IP」不是同一个出口，
         把它们并成一行会凭空造出一个不存在的别名组。
         """
-        fresh = self.cache.fresh(self.settings["ttl_s"]) or self.cache.all()
+        fresh = self._visible_delays()
         kw = keywords if keywords else self.settings["keywords"]
         max_ms = int(self.settings.get("max_ms") or 500)
         src_map = self.node_source_map()
@@ -2490,7 +2505,7 @@ class Pool:
             "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
             "settings": dict(self.settings),
             "source": self.source_meta,
-            "cache_fresh": len(self.cache.fresh(self.settings["ttl_s"])),
+            "cache_fresh": len(self._visible_delays()),
         }
         try:
             st["mihomo_version"] = self.ctrl.version().get("version", "")

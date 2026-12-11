@@ -108,7 +108,7 @@
           <h3>端口条目</h3>
           <div class="tbl">
             <table>
-              <thead><tr><th>端口</th><th>名称</th><th>模式</th><th>成员</th><th>状态</th></tr></thead>
+              <thead><tr><th>端口</th><th>名称</th><th class="col-mode">模式</th><th class="col-members">成员</th><th>状态</th></tr></thead>
               <tbody id="home-entries"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -213,10 +213,11 @@
           <h3>条目列表</h3>
           <div class="tbl">
             <table>
-              <thead><tr><th>端口</th><th>名称</th><th>模式</th><th>成员</th><th>状态</th><th></th></tr></thead>
+              <thead><tr><th>端口</th><th>名称</th><th class="col-mode">模式</th><th class="col-members">成员</th><th>状态</th><th class="act"></th></tr></thead>
               <tbody id="ports-body"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
             </table>
           </div>
+          <div class="muted narrow-only" style="font-size:11px;margin-top:6px">窄屏下这张表可左右滑动，编辑/连接/停用/删除在最右侧。</div>
           <div class="hint" id="ports-hint"></div>
         </div>
         <div class="box" id="ports-creds" style="display:none">
@@ -231,7 +232,7 @@
           <h3 id="port-form-title">新建条目</h3>
           <div class="grid2">
             <div>
-              <label class="f">端口（<span id="port-range-2">20000-20999</span>）<input type="number" id="pe-port" placeholder="20001"></label>
+              <label class="f">端口<input type="number" id="pe-port" placeholder="20001" aria-describedby="port-range-hint"><span class="muted" id="port-range-hint" style="font-size:11px">允许范围 <span id="port-range-2">20000-20999</span></span></label>
               <label class="f">名称（显示用）<input id="pe-name" placeholder="香港池"></label>
               <label class="f">模式
                 <select id="pe-mode" onchange="syncPortForm()">
@@ -713,7 +714,7 @@ function entryRows(list,withAct){
   return list.map(e=>{
     const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
     const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
-    return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td>${esc(modeText(e.mode))}</td><td>${members}</td><td>${entryState(e)}</td>${act}</tr>`;
+    return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
   }).join('');
 }
 async function loadPortEntries(){
