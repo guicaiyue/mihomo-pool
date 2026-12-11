@@ -149,6 +149,35 @@ CF 桥接端口（8444-8446）由平台自动映射为各自的 `<端口>-<域�
 
 注意：平台 CF 域名是 HTTP 层终结，HTTP 代理 CONNECT / SOCKS5 直穿不过去（`域名:7890` 也不行，CF 边缘不监听该端口），所以远程用池子出口必须走上述 vmess+ws 节点。
 
+## 面板样式（单色近黑工作台）
+
+面板是**编辑器级暗色/亮色**那一族（Linear / Vercel / Raycast），不是 Material Dark、深蓝、纸感暖色或霓虹。
+样式表、字体与自查脚本都在 `static/` 与 `tools/`：
+
+| 文件 | 作用 |
+|---|---|
+| `static/app.css` | 唯一颜色来源：`:root`（亮）/ `[data-scheme="dark"]`（暗）/ `@media`（跟随系统）三块令牌，组件只写 `var(--*)` |
+| `static/fonts/inter-latin.woff2` | Inter 自托管，仅 latin 子集（48KB）；中文不引字体文件，走 PingFang SC → HarmonyOS Sans SC → Noto Sans CJK SC → Source Han Sans SC |
+| `static/fonts/jetbrains-mono-latin.woff2` | JetBrains Mono latin 子集（40KB），等宽场景用 |
+| `tools/ui-audit.mjs` | 交付前自查：圆角/字号白名单、令牌三块一致性、禁用色、卡片不投影、单色图表、暗色勾选可辨 |
+| `tools/contrast-check.mjs` | 对比度实测（WCAG 公式，逐 token 解析），状态 chip 在普通行与选中行两种底上各量一次 |
+
+```bash
+node tools/ui-audit.mjs        # 52 项检查，退出码 1 = 有 FAIL
+node tools/contrast-check.mjs  # 30 组对比度，要求全部 ≥ 4.5:1
+.venv/bin/python tests/run_all.py
+```
+
+约定与禁令（改样式前先看）：
+
+- 圆角只用 8（控件）/ 10（导航项、提示条）/ 14（卡片）/ 999（chip）；字号只用 11/12/13/14/16/20/22/26/30；
+  字重只用 400/450/500/560/600/650。
+- 卡片零阴影，分层靠 1px 发丝线（暗色 9% 白、亮色 14% 黑）；只有浮层（登录层、Toast）用
+  `--shadow-pop`（surface-2 底 + line-strong + 大阴影 + 1px 内高光）。
+- 主按钮 = brand 底 + on-brand 字（零彩度黑/白）；行内动作一律次级按钮，一屏不会出现一列主按钮。
+- 禁止：彩色主色、渐变、发光、毛玻璃、6px 圆角、emoji 图标、页面自己写颜色（切主题会停在旧色）。
+- 主题切换在右上角（auto → light → dark，存 `localStorage.mpool_scheme`）；首帧由 `<head>` 内联脚本定色，不闪。
+
 ## 注意
 
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。

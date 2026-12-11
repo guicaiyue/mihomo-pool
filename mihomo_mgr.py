@@ -1102,7 +1102,24 @@ class Pool:
                 return s
         return None
 
-    def _new_source_id(self, name):
+    @staticmethod
+    def looks_like_clash(data):
+        """这份内容能不能直接当 Clash 配置用。
+
+        HTML 挑战页 / base64 订阅 / 分享链接都不行；先看内容再解析，
+        不然会拿一堆无意义的 YAML 报错去糊弄人。
+        """
+        head = data[:400].lstrip().lower()
+        if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+            return False
+        try:
+            doc = yaml.safe_load(data.decode("utf-8-sig", "replace"))
+        except yaml.YAMLError:
+            return False
+        return isinstance(doc, dict) and bool(
+            doc.get("proxies") or doc.get("proxy-providers"))
+
+    def _new_source_id(self, name, url="", sha=""):
         base = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "")).strip("-._").lower() or "source"
         # 去掉扩展名：_source_file() 会再补 .yaml，否则得到 x.yaml.yaml。
         base = re.sub(r"\.(yaml|yml)$", "", base) or "source"
@@ -1110,10 +1127,17 @@ class Pool:
         taken = {s.get("id") for s in self.sources}
         if base not in taken:
             return base
+        # base 已被占用：用这个来源自己的身份（URL，无 URL 时用内容 sha）做短后缀。
+        # 这样「同名不同订阅」各占一条，不会互相顶掉，也不会因为改名字就换钥匙。
+        ident = (url or sha or "").strip().rstrip("/")
+        suffix = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:6] if ident else ""
+        candidate = "%s-%s" % (base, suffix) if suffix else base
+        if candidate not in taken:
+            return candidate
         n = 2
-        while "%s-%d" % (base, n) in taken:
+        while "%s-%d" % (candidate, n) in taken:
             n += 1
-        return "%s-%d" % (base, n)
+        return "%s-%d" % (candidate, n)
 
     def _ensure_sources_migrated(self):
         """把老的单一 source.yaml 收编成一个来源，旧部署升级后不丢配置。"""
@@ -1177,7 +1201,7 @@ class Pool:
         action = "updated" if target is not None else "added"
         if target is None:
             target = {
-                "id": self._new_source_id(name),
+                "id": self._new_source_id(name, url=url, sha=sha),
                 "name": name,
                 "url": url,
                 "enabled": True,

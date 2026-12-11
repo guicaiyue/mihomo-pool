@@ -4,222 +4,278 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mihomo-pool 出口池</title>
-<style>
-:root{--bg:#0d1117;--panel:#161b22;--panel2:#1c2330;--line:#2a3140;--fg:#e6edf3;--dim:#8b98a9;--acc:#4f8cff;--ok:#3fb950;--warn:#d29922;--err:#f85149;}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
-header h1{font-size:17px;font-weight:600}
-header .dot{width:9px;height:9px;border-radius:50%;background:var(--err);display:inline-block;margin-right:6px}
-header .dot.on{background:var(--ok)}
-.ver{color:var(--dim);font-size:12px}
-nav{display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
-nav button{background:none;border:none;color:var(--dim);padding:8px 14px;font-size:14px;cursor:pointer;border-bottom:2px solid transparent}
-nav button.act{color:var(--fg);border-bottom-color:var(--acc)}
-main{padding:18px 20px;max-width:1180px;margin:0 auto}
-.page{display:none}.page.act{display:block}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-bottom:16px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.card .k{color:var(--dim);font-size:12px}.card .v{font-size:19px;font-weight:600;margin-top:2px;word-break:break-all}
-.card .v.small{font-size:13px;font-weight:400}
-.card .pick{margin-top:6px}
-.card .pick select{width:100%;padding:4px 6px;font-size:12px;background:var(--panel2);color:inherit;border:1px solid var(--line);border-radius:6px}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
-button.btn{background:var(--acc);color:#fff;border:none;border-radius:8px;padding:7px 14px;cursor:pointer;font-size:13px}
-button.btn.gray{background:var(--panel2);border:1px solid var(--line);color:var(--fg)}
-button.btn.mini{padding:3px 9px;font-size:12px;border-radius:6px}
-input,textarea,select{background:var(--panel2);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:7px 10px;font-size:13px}
-input:focus,textarea:focus{outline:1px solid var(--acc)}
-input[type=number]{width:110px}
-textarea{width:100%;min-height:110px;font-family:ui-monospace,monospace}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:13px;word-break:break-all}
-th{background:var(--panel2);color:var(--dim);font-weight:500;position:sticky;top:0}
-td.d-ok{color:var(--ok)}td.d-bad{color:var(--err)}
-.box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px}
-.box h3{font-size:14px;margin-bottom:10px;color:var(--fg)}
-.box .hint{color:var(--dim);font-size:12px;margin-top:8px}
-.muted{color:var(--dim)}.ok{color:var(--ok)}.err{color:var(--err)}.warn{color:var(--warn)}
-pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;overflow-x:auto;font-family:ui-monospace,monospace;margin:8px 0;white-space:pre-wrap}
-#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 18px;font-size:13px;display:none;z-index:9;max-width:80vw}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-@media(max-width:720px){.grid2{grid-template-columns:1fr}}
-label.f{display:flex;flex-direction:column;gap:4px;margin-bottom:10px;font-size:13px;color:var(--dim)}
-.badge{display:inline-block;padding:1px 8px;border-radius:20px;font-size:11px;background:var(--panel2);border:1px solid var(--line);color:var(--dim)}
-.badge.on{color:var(--ok);border-color:var(--ok)}
-.badge.off{color:var(--err);border-color:var(--err)}
-tr.node-disabled td{opacity:.5}
-tr.node-disabled td:first-child{text-decoration:line-through}
-</style>
+<script>
+/* 主题先于首帧落定，避免闪一下亮色。三态：auto / light / dark，存本地。 */
+(function(){
+  try{
+    var pref=localStorage.getItem('mpool_scheme')||'auto';
+    var dark=pref==='dark'||(pref==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-scheme',dark?'dark':'light');
+    document.documentElement.setAttribute('data-scheme-pref',pref);
+  }catch(e){}
+})();
+</script>
+<link rel="stylesheet" href="/static/app.css?v=1">
 </head>
 <body>
-<div id="login" style="position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:99">
-  <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:28px 30px;width:min(380px,90vw)">
-    <div style="font-size:17px;font-weight:600;margin-bottom:4px">mihomo-pool</div>
-    <div class="muted" style="font-size:12px;margin-bottom:18px">输入 API Token 进入面板</div>
+<div id="login">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="lg"><span class="mark"></span><b id="login-title">mihomo-pool</b></div>
+    <div class="ss">输入 API Token 进入面板</div>
     <input id="login-token" type="password" placeholder="API Token" autocomplete="current-password"
-           style="width:100%;margin-bottom:10px"
            onkeydown="if(event.key==='Enter')doLogin()">
-    <div id="login-msg" class="err" style="font-size:12px;min-height:18px;margin-bottom:10px"></div>
-    <button class="btn" style="width:100%" id="login-btn" onclick="doLogin()">进入面板</button>
-    <div class="muted" style="font-size:11px;margin-top:14px">Token 见服务器 .env 的 MPOOL_TOKEN</div>
+    <div id="login-msg" class="err"></div>
+    <button class="btn" id="login-btn" onclick="doLogin()">进入面板</button>
+    <div class="foot">Token 见服务器 .env 的 MPOOL_TOKEN</div>
   </div>
 </div>
-<header>
-  <span><span class="dot" id="dot"></span><b>mihomo-pool</b> <span class="ver" id="ver"></span> <span class="ver" id="pver" title="面板版本（git 提交 + 日期）；与上面的 mihomo 内核版本无关"></span></span>
-  <span style="flex:1"></span>
-  <button class="btn mini gray" onclick="logout()" title="清除本机保存的 Token">退出</button>
-</header>
-<nav id="nav">
-  <button data-p="home" class="act">概览</button>
-  <button data-p="nodes">节点</button>
-  <button data-p="import">导入</button>
-  <button data-p="settings">设置</button>
-  <button data-p="local">本地节点</button>
-  <button data-p="api">API</button>
-</nav>
-<main>
-  <div class="page act" id="p-home">
-    <div class="cards">
-      <div class="card"><div class="k">运行状态</div><div class="v" id="c-run">—</div></div>
-      <div class="card"><div class="k">节点数 / 已映射端口</div><div class="v" id="c-nodes">—</div></div>
-      <div class="card"><div class="k" id="t-fixed">固定出口</div><div class="v small" id="c-fixed">—</div><div class="pick"><select id="pick-0" onchange="pickHubNode(0,this)"></select></div></div>
-      <div class="card"><div class="k" id="t-rotate">轮换出口</div><div class="v small" id="c-rotate">—</div><div class="pick"><select id="pick-1" onchange="pickHubNode(1,this)"></select></div><div class="hint" style="font-size:11px;margin-top:4px">定时轮换会覆盖手动选择</div></div>
-      <div class="card"><div class="k" id="t-assign">分配出口</div><div class="v small" id="c-assign">—</div><div class="pick"><select id="pick-2" onchange="pickHubNode(2,this)"></select></div></div>
-      <div class="card"><div class="k">门限内可用（缓存）</div><div class="v" id="c-fresh">—</div></div>
-      <div class="card"><div class="k">后台自动测速</div><div class="v small" id="c-auto">—</div></div>
-    </div>
-    <div class="row">
-      <button class="btn" onclick="testAll()">测速全部</button>
-      <button class="btn gray" onclick="rotateNow()">立即轮换</button>
-      <button class="btn gray" onclick="doReload()">重载配置</button>
-      <button class="btn gray" onclick="refresh()">刷新</button>
-      <span id="home-msg" class="muted"></span>
-    </div>
-    <div class="box" id="src-box" style="display:none">
-      <h3>当前配置</h3><div id="src-info" class="muted" style="font-size:13px"></div>
-      <div id="src-err" class="err" style="font-size:13px;margin-top:4px"></div>
-    </div>
-  </div>
-  <div class="page" id="p-nodes">
-    <div class="row">
-      <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
-      <button class="btn gray" onclick="loadNodes()">过滤</button>
-      <label style="font-size:13px;color:var(--dim);white-space:nowrap"><input type="checkbox" id="only-ok" onchange="loadNodes()"> 只看可用</label>
-      <button class="btn" onclick="testAll()">测速全部</button>
-      <button class="btn" onclick="exportSelected()" title="把勾选的节点拆成一份独立配置文件下载，供其他 pool 使用">导出所选配置</button>
-      <button class="btn gray" onclick="bulkToggle(true)" title="批量禁用勾选的节点">批量禁用</button>
-      <button class="btn gray" onclick="bulkToggle(false)" title="批量启用勾选的节点">批量启用</button>
-      <button class="btn gray" onclick="clearSelection()">清空勾选</button>
-    </div>
-    <div class="row" style="margin-top:6px">
-      <label style="font-size:13px;color:var(--dim);white-space:nowrap">按来源</label>
-      <select id="src-filter" onchange="loadNodes()" style="min-width:200px">
-        <option value="">全部来源</option>
-      </select>
-      <span id="src-filter-info" class="muted" style="font-size:12px"></span>
-    </div>
-    <div id="nodes-count" class="muted" style="font-size:12px;margin:4px 0"></div>
-    <div style="max-height:62vh;overflow:auto">
-    <table><thead><tr id="nodes-head"><th style="width:34px"><input type="checkbox" id="sel-all" onclick="toggleAllNodes(this)" title="全选当前筛选结果"></th><th data-k="name" onclick="setSort('name')">节点</th><th data-k="type" onclick="setSort('type')">类型</th><th data-k="delay_ms" onclick="setSort('delay_ms')">延迟</th><th data-k="qscore" onclick="setSort('qscore')">纯度</th><th data-k="listener_port" onclick="setSort('listener_port')">端口</th><th data-k="match" onclick="setSort('match')">门限</th><th></th></tr></thead>
-    <tbody id="nodes-body"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table>
-    </div>
-  </div>
-  <div class="page" id="p-import">
-    <div class="box"><h3>配置来源（可叠加多个）</h3>
-      <div class="row" style="margin-bottom:8px">
-        <button class="btn gray" onclick="loadSources()">刷新列表</button>
-        <button class="btn gray" onclick="refreshSources()">刷新全部订阅</button>
-        <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
+
+<div id="shell">
+  <aside id="side">
+    <div class="brand"><span class="mark"></span><span class="nm">mihomo-pool</span></div>
+    <nav id="nav">
+      <button data-p="home" class="act" title="概览">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>概览</span>
+      </button>
+      <button data-p="nodes" title="节点">
+        <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v7M18 8.5v7M8.5 18h7"/></svg>
+        <span>节点</span>
+      </button>
+      <button data-p="import" title="导入">
+        <svg viewBox="0 0 24 24"><path d="M12 3v11"/><path d="M8 10.5l4 4 4-4"/><path d="M4 17v2.5A1.5 1.5 0 0 0 5.5 21h13A1.5 1.5 0 0 0 20 19.5V17"/></svg>
+        <span>导入</span>
+      </button>
+      <button data-p="settings" title="设置">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6L18 18M18 6l-1.4 1.4M7.4 16.6L6 18"/></svg>
+        <span>设置</span>
+      </button>
+      <button data-p="local" title="本地节点">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
+        <span>本地节点</span>
+      </button>
+      <button data-p="api" title="API">
+        <svg viewBox="0 0 24 24"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg>
+        <span>API</span>
+      </button>
+    </nav>
+    <span class="grow"></span>
+    <button id="fold" onclick="toggleFold()" title="折叠 / 展开侧栏" aria-label="折叠侧栏">
+      <svg viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6"/></svg>
+    </button>
+  </aside>
+
+  <div id="body-col">
+    <header class="topbar">
+      <span class="dot" id="dot"></span>
+      <span class="title">mihomo-pool</span>
+      <span class="ver" id="ver"></span>
+      <span class="ver" id="pver" title="面板版本（git 提交 + 日期）；与 mihomo 内核版本无关"></span>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="scheme-light" onclick="cycleScheme()" title="切换外观（亮 / 暗 / 跟随系统）" aria-label="切换外观">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"/></svg>
+      </button>
+      <button class="icon-btn" id="scheme-dark" onclick="cycleScheme()" title="切换外观（亮 / 暗 / 跟随系统）" aria-label="切换外观">
+        <svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+      </button>
+      <button class="btn gray" onclick="logout()" title="清除本机保存的 Token">退出</button>
+    </header>
+
+    <main>
+      <div class="page act" id="p-home">
+        <div class="page-head">
+          <h1>概览</h1>
+          <div class="sub">三个共享出口端口的实时状态与门限内可用节点</div>
+        </div>
+        <div class="cards">
+          <div class="card"><div class="k">运行状态</div><div class="v small" id="c-run">—</div></div>
+          <div class="card"><div class="k">节点数 / 已映射端口</div><div class="v" id="c-nodes">—</div></div>
+          <div class="card"><div class="k" id="t-fixed">固定出口</div><div class="v small" id="c-fixed">—</div><div class="pick"><select id="pick-0" onchange="pickHubNode(0,this)"></select></div></div>
+          <div class="card"><div class="k" id="t-rotate">轮换出口</div><div class="v small" id="c-rotate">—</div><div class="pick"><select id="pick-1" onchange="pickHubNode(1,this)"></select></div><div class="hint muted" style="font-size:11px;margin-top:6px">定时轮换会覆盖手动选择</div></div>
+          <div class="card"><div class="k" id="t-assign">分配出口</div><div class="v small" id="c-assign">—</div><div class="pick"><select id="pick-2" onchange="pickHubNode(2,this)"></select></div></div>
+          <div class="card"><div class="k">门限内可用（缓存）</div><div class="v" id="c-fresh">—</div></div>
+          <div class="card"><div class="k">后台自动测速</div><div class="v small" id="c-auto">—</div></div>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="testAll()">测速全部</button>
+          <button class="btn gray" onclick="rotateNow()">立即轮换</button>
+          <button class="btn gray" onclick="doReload()">重载配置</button>
+          <button class="btn gray" onclick="refresh()">刷新</button>
+          <span id="home-msg" class="muted"></span>
+        </div>
+        <div class="box" id="src-box" style="display:none">
+          <h3>当前配置</h3><div id="src-info" class="muted" style="font-size:13px"></div>
+          <div id="src-err" class="err" style="font-size:13px;margin-top:4px"></div>
+        </div>
       </div>
-      <table><thead><tr><th>来源</th><th>节点</th><th>存活</th><th>订阅地址</th><th>导入时间</th><th></th></tr></thead>
-      <tbody id="src-list"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table>
-    </div>
-    <div class="box"><h3>① URL 订阅导入</h3>
-      <div class="row"><input id="imp-url" placeholder="https://.../config.yaml" style="flex:1;min-width:240px"><button class="btn" onclick="impUrl()">导入并重载</button></div>
-      <div class="hint">拉取远端 Clash/mihomo 配置（≤10MB）作为独立来源，与其他来源合并后热重载。</div>
-    </div>
-    <div class="box"><h3>② 上传文件</h3>
-      <div class="row"><input type="file" id="imp-file" accept=".yaml,.yml,.txt" style="color:var(--dim)"><button class="btn" onclick="impFile()">导入并重载</button></div>
-    </div>
-    <div class="box"><h3>③ 粘贴文本</h3>
-      <textarea id="imp-paste" placeholder="粘贴完整 config.yaml 内容"></textarea>
-      <div class="row" style="margin-top:8px"><input id="imp-paste-name" placeholder="名称（可选）" style="width:200px"><button class="btn" onclick="impPaste()">导入并重载</button></div>
-    </div>
-    <div class="box"><h3>④ 服务器本地路径</h3>
-      <div class="row"><input id="imp-path" placeholder="/workspace/xxx/config.yaml" style="flex:1;min-width:240px"><button class="btn" onclick="impPath()">导入并重载</button></div>
-    </div>
-    <div class="box"><h3>历史版本</h3>
-      <table><thead><tr><th>文件</th><th>大小</th><th></th></tr></thead><tbody id="hist-body"><tr><td colspan="3" class="muted">—</td></tr></tbody></table>
-      <div class="hint">每次导入自动留档到 configs/history/（最多展示 50 条）。</div>
-    </div>
-  </div>
-  <div class="page" id="p-settings">
-    <div class="box"><h3>轮换与门限</h3>
-      <div class="grid2">
-        <label class="f">本地节点名称（默认=服务器IP，用于 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
-        <label class="f">门限 max_ms（延迟上限，7891 轮换与 API 分配都只挑 ≤ 该值的节点）<input type="number" id="s-max" min="50" max="10000"></label>
-        <label class="f">轮换间隔 interval_s（7891 每隔多少秒随机换一个出口）<input type="number" id="s-int" min="5" max="86400"></label>
-        <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港）<input id="s-kw" placeholder="家庭,香港"></label>
-        <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
-        <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
-        <label class="f">IP 质量检测（对有端口的节点查 ip-api 免费源，纯度高的优先分配端口）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
-        <label class="f">逐节点端口数量 listen_max（默认 32，节点多时可调大；0=沿用 .env 的 MPOOL_LISTEN_MAX）<input type="number" id="s-lmax" min="0" max="512" placeholder="32"></label>
-        <label class="f">测速 URL<input id="s-url"></label>
+
+      <div class="page" id="p-nodes">
+        <div class="page-head">
+          <h1>节点</h1>
+          <div class="sub">延迟、纯度与逐节点端口；勾选后可批量启停或拆分配置</div>
+        </div>
+        <div class="row">
+          <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
+          <button class="btn gray" onclick="loadNodes()">过滤</button>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);white-space:nowrap">
+            <input type="checkbox" id="only-ok" onchange="loadNodes()"> 只看可用
+          </label>
+          <button class="btn" onclick="testAll()">测速全部</button>
+          <button class="btn gray" onclick="exportSelected()" title="把勾选的节点拆成一份独立配置文件下载，供其他 pool 使用">导出所选配置</button>
+          <button class="btn gray" onclick="bulkToggle(true)" title="批量禁用勾选的节点">批量禁用</button>
+          <button class="btn gray" onclick="bulkToggle(false)" title="批量启用勾选的节点">批量启用</button>
+          <button class="btn plain" onclick="clearSelection()">清空勾选</button>
+        </div>
+        <div class="row">
+          <label style="font-size:12px;color:var(--ink-3);white-space:nowrap">按来源</label>
+          <select id="src-filter" onchange="loadNodes()" style="min-width:200px">
+            <option value="">全部来源</option>
+          </select>
+          <span id="src-filter-info" class="muted" style="font-size:12px"></span>
+        </div>
+        <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px"></div>
+        <div class="tbl scroll" style="max-height:60vh">
+          <table>
+            <thead><tr id="nodes-head">
+              <th style="width:36px"><input type="checkbox" id="sel-all" onclick="toggleAllNodes(this)" title="全选当前筛选结果"></th>
+              <th data-k="name" onclick="setSort('name')" style="cursor:pointer">节点</th>
+              <th class="col-type" data-k="type" onclick="setSort('type')" style="cursor:pointer">类型</th>
+              <th data-k="delay_ms" onclick="setSort('delay_ms')" style="cursor:pointer">延迟</th>
+              <th class="col-qscore" data-k="qscore" onclick="setSort('qscore')" style="cursor:pointer">纯度</th>
+              <th data-k="listener_port" onclick="setSort('listener_port')" style="cursor:pointer">端口</th>
+              <th data-k="match" onclick="setSort('match')" style="cursor:pointer">门限</th>
+              <th></th>
+            </tr></thead>
+            <tbody id="nodes-body"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+          </table>
+        </div>
       </div>
-      <div class="row"><button class="btn" onclick="saveSettings()">保存设置</button><span id="set-msg" class="muted"></span></div>
-    </div>
-    <div class="box"><h3>说明</h3>
-      <div class="muted" style="font-size:13px">
-        7890 固定出口：在「节点」页点「设为固定」，重载后自动恢复。<br>
-        7891 动态轮换：每 interval_s 秒在「关键词命中 + 延迟 ≤ max_ms」的节点里随机换一个。<br>
-        7892 分配出口：调用 API 传入 key（如账号 ID），同一 key 稳定映射到同一节点。<br>
-        17901+ 逐节点端口：每个节点一个独享端口，供 CPA/Hub 按端口绑定账号（自动发现前 10 个）。<br>
-        自动测速：服务器后台每 auto_test_s 秒自动测全部节点并更新缓存，7891 轮换 / 7892 分配 / API 挑选都会自动避开超时节点。<br>
-        后台独立性：轮换与自动测速都在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（`.env` 的 `MPOOL_TOKEN`），校验通过才进入，Token 错误会当场提示，通过后保存在浏览器本地、刷新免输，右上角「退出」可清除。<br>
-        节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
-        纯度分：每轮测速后对有端口的节点探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5；分配端口时按「纯度高优先、同纯度延迟低优先」排序。
-        端口可在 .env 用 MPOOL_HUB_PORTS=7890,7891,7892 自定义（改后重启服务生效）。
+
+      <div class="page" id="p-import">
+        <div class="page-head">
+          <h1>导入</h1>
+          <div class="sub">多个来源按内容叠加，同一订阅重复导入只更新自己那条</div>
+        </div>
+        <div class="box">
+          <h3>配置来源</h3>
+          <div class="row">
+            <button class="btn gray" onclick="loadSources()">刷新列表</button>
+            <button class="btn gray" onclick="refreshSources()">刷新全部订阅</button>
+            <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
+          </div>
+          <div class="tbl">
+            <table><thead><tr><th>来源</th><th>节点</th><th>存活</th><th>订阅地址</th><th></th></tr></thead>
+            <tbody id="src-list"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table>
+          </div>
+        </div>
+        <div class="box">
+          <h3>① URL 订阅导入</h3>
+          <div class="row"><input id="imp-url" placeholder="https://.../clash" style="flex:1;min-width:240px"><button class="btn" onclick="impUrl()">导入并重载</button></div>
+          <div class="hint">拉取远端订阅（≤10MB）作为独立来源，与其他来源合并后热重载。同一个地址重复导入是更新，不新增。</div>
+        </div>
+        <div class="box">
+          <h3>② 文件挂载（填路径）</h3>
+          <div class="row"><input id="imp-path" placeholder="/workspace/xxx/config.yaml 或 ./configs/挂载/xxx.yaml" style="flex:1;min-width:240px"><button class="btn" onclick="impPath()">导入并重载</button></div>
+          <div class="hint">读服务器本地已挂载的文件，作为独立来源。文件内容变化后重新点一次就是更新。</div>
+        </div>
+        <div class="box">
+          <h3>历史版本</h3>
+          <div class="tbl">
+            <table><thead><tr><th>文件</th><th>大小</th><th></th></tr></thead><tbody id="hist-body"><tr><td colspan="3" class="muted">—</td></tr></tbody></table>
+          </div>
+          <div class="hint">每次导入自动留档到 configs/history/（最多展示 50 条）。</div>
+        </div>
       </div>
-    </div>
-  </div>
-  <div class="page" id="p-local">
-    <div class="box"><h3>一键导入本地节点（出口 = 本机 DIRECT）</h3>
-      <div class="muted" style="font-size:13px" id="local-note"></div>
-      <div class="row" style="margin-top:10px">
-        <label class="f" style="flex-direction:row;align-items:center;gap:8px;margin:0">节点名称
-          <input id="node-name" placeholder="默认=服务器IP" style="width:200px">
-          <button class="btn mini" onclick="saveNodeName()">保存名称</button>
-          <span id="nn-msg" class="muted"></span>
-        </label>
+
+      <div class="page" id="p-settings">
+        <div class="page-head">
+          <h1>设置</h1>
+          <div class="sub">轮换、门限、测速与端口数量</div>
+        </div>
+        <div class="box">
+          <h3>轮换与门限</h3>
+          <div class="grid2">
+            <label class="f">本地节点名称（默认=服务器IP，用于 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
+            <label class="f">门限 max_ms（延迟上限，7891 轮换与 API 分配都只挑 ≤ 该值的节点）<input type="number" id="s-max" min="50" max="10000"></label>
+            <label class="f">轮换间隔 interval_s（7891 每隔多少秒随机换一个出口）<input type="number" id="s-int" min="5" max="86400"></label>
+            <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港）<input id="s-kw" placeholder="家庭,香港"></label>
+            <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
+            <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
+            <label class="f">IP 质量检测（对有端口的节点查 ip-api 免费源，纯度高的优先分配端口）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
+            <label class="f">逐节点端口数量 listen_max（默认 32，节点多时可调大；0=沿用 .env 的 MPOOL_LISTEN_MAX）<input type="number" id="s-lmax" min="0" max="512" placeholder="32"></label>
+            <label class="f">测速 URL<input id="s-url"></label>
+          </div>
+          <div class="row" style="margin-bottom:0"><button class="btn" onclick="saveSettings()">保存设置</button><span id="set-msg" class="muted"></span></div>
+        </div>
+        <div class="box">
+          <h3>说明</h3>
+          <div class="hint" style="margin-top:0;font-size:13px;line-height:1.9">
+            7890 固定出口：在「节点」页点「设为固定」，重载后自动恢复。<br>
+            7891 动态轮换：每 interval_s 秒在「关键词命中 + 延迟 ≤ max_ms」的节点里随机换一个。<br>
+            7892 分配出口：调用 API 传入 key（如账号 ID），同一 key 稳定映射到同一节点。<br>
+            17901+ 逐节点端口：每个节点一个独享端口，供 CPA/Hub 按端口绑定账号（自动发现前 10 个）。<br>
+            自动测速：服务器后台每 auto_test_s 秒自动测全部节点并更新缓存，7891 轮换 / 7892 分配 / API 挑选都会自动避开超时节点。<br>
+            后台独立性：轮换与自动测速都在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>），校验通过才进入，Token 错误会当场提示，通过后保存在浏览器本地、刷新免输，右上角「退出」可清除。<br>
+            节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
+            纯度分：每轮测速后对有端口的节点探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5；分配端口时按「纯度高优先、同纯度延迟低优先」排序。<br>
+            端口可在 .env 用 MPOOL_HUB_PORTS=7890,7891,7892 自定义（改后重启服务生效）。
+          </div>
+        </div>
       </div>
-      <div class="row" style="margin-top:10px">
-        <a class="btn" href="/local-node.yaml" download="local-node.yaml">⬇ 下载节点 yaml（含 CF+直连双节点）</a>
-        <span class="muted">或订阅（clash → 配置 → 新建 → URL，可自动更新）：</span>
+
+      <div class="page" id="p-local">
+        <div class="page-head">
+          <h1>本地节点</h1>
+          <div class="sub">把本机当节点用：订阅地址、vmess 链接与合并订阅</div>
+        </div>
+        <div class="box">
+          <h3>一键导入本地节点（出口 = 本机 DIRECT）</h3>
+          <div class="muted" style="font-size:13px" id="local-note"></div>
+          <div class="row" style="margin-top:12px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-3)">
+              节点名称
+              <input id="node-name" placeholder="默认=服务器IP" style="width:200px">
+              <button class="btn gray mini" onclick="saveNodeName()">保存名称</button>
+              <span id="nn-msg" class="muted"></span>
+            </label>
+          </div>
+          <div class="row">
+            <a class="btn" href="/local-node.yaml" download="local-node.yaml">下载节点 yaml（含 CF + 直连双节点）</a>
+            <span class="muted" style="font-size:12px">或订阅（clash → 配置 → 新建 → URL，可自动更新）：</span>
+          </div>
+          <div class="row"><input id="sub-url" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#sub-url').value)">复制订阅地址</button></div>
+          <div class="row"><input id="vmess-cf" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#vmess-cf').value)">复制 vmess:// (CF, 推荐)</button></div>
+          <div class="row" style="margin-bottom:0"><input id="vmess-direct" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#vmess-direct').value)">复制 vmess:// (直连IP)</button><span class="muted" style="font-size:12px">Clash Verge / v2rayN 剪贴板导入</span></div>
+        </div>
+        <div class="box">
+          <h3>合并到你的机场订阅</h3>
+          <div class="row"><input id="merge-url" placeholder="粘贴你的机场订阅 URL（clash yaml 格式）" style="flex:1;min-width:240px" oninput="updMerge()"><a class="btn" id="merge-dl" download="local-merged.yaml">生成并下载合并 yaml</a></div>
+          <div class="row"><input id="merge-sub" readonly style="flex:1;min-width:240px"><button class="btn gray mini" onclick="copyText($('#merge-sub').value)">复制合并订阅地址</button></div>
+          <div class="hint">合并订阅可作为 clash 配置长期使用（自动更新）：保留你订阅的全部节点与分组，并把「CF(推荐)/直连IP」注入名称含 proxy/节点/选择 的手动选择组。测速慢属预期：本平台 CF 通道实测 ~500KB/s，日常浏览可用，大流量请走机场或让平台放行直连端口。</div>
+        </div>
+        <div class="box">
+          <h3>节点参数（手工添加用）</h3>
+          <pre id="snip-clash"></pre>
+          <div class="row" style="margin:12px 0 0"><button class="btn gray mini" onclick="copyText($('#snip-clash').textContent)">复制</button><span class="muted" style="font-size:12px" id="local-ports"></span></div>
+          <div class="hint">端口换服务器部署后自动适配：公网 IP 走 api.ipify.org 探测（缓存 10 分钟）；CF 域名从访问请求的 Host 自动学习；订阅地址按当前访问域名生成。</div>
+        </div>
       </div>
-      <div class="row"><input id="sub-url" readonly style="flex:1;min-width:260px"><button class="btn mini gray" onclick="copyText($('#sub-url').value)">复制订阅地址</button></div>
-      <div class="row"><input id="vmess-cf" readonly style="flex:1;min-width:260px"><button class="btn mini gray" onclick="copyText($('#vmess-cf').value)">复制 vmess:// (CF, 推荐)</button></div>
-      <div class="row"><input id="vmess-direct" readonly style="flex:1;min-width:260px"><button class="btn mini gray" onclick="copyText($('#vmess-direct').value)">复制 vmess:// (直连IP)</button><span class="muted">Clash Verge/v2rayN 剪贴板导入</span></div>
-    </div>
-    <div class="box"><h3>合并到你的机场订阅（推荐：机场流量照常，需要时切本地节点）</h3>
-      <div class="row"><input id="merge-url" placeholder="粘贴你的机场订阅 URL（clash yaml 格式）" style="flex:1;min-width:240px" oninput="updMerge()"><a class="btn" id="merge-dl" download="local-merged.yaml">⬇ 生成并下载合并 yaml</a></div>
-      <div class="row"><input id="merge-sub" readonly style="flex:1;min-width:240px"><button class="btn mini gray" onclick="copyText($('#merge-sub').value)">复制合并订阅地址</button></div>
-      <div class="hint">合并订阅可作为 clash 配置长期使用（自动更新）：保留你订阅的全部节点与分组，并把「CF(推荐)/直连IP」注入名称含 proxy/节点/选择 的手动选择组。测速慢属预期：本平台 CF 通道实测 ~500KB/s，日常浏览可用，大流量请走机场或让平台放行直连端口。</div>
-    </div>
-    <div class="box"><h3>节点参数（手工添加用）</h3>
-      <pre id="snip-clash"></pre>
-      <div class="row"><button class="btn mini gray" onclick="copyText($('#snip-clash').textContent)">复制</button><span class="muted" id="local-ports"></span></div>
-      <div class="hint">端口换服务器部署后自动适配：公网 IP 走 api.ipify.org 探测（缓存 10 分钟）；CF 域名从访问请求的 Host 自动学习；订阅地址按当前访问域名生成。</div>
-    </div>
+
+      <div class="page" id="p-api">
+        <div class="page-head">
+          <h1>API</h1>
+          <div class="sub">照抄即可用的调用示例，已填当前地址与 Token</div>
+        </div>
+        <div class="box">
+          <h3>调用示例</h3>
+          <div class="hint" style="margin-top:0">BASE = 当前访问地址；鉴权方式三选一：Authorization: Bearer &lt;token&gt; / X-Token 头 / ?token=</div>
+          <pre id="api-snippets"></pre>
+        </div>
+      </div>
+    </main>
   </div>
-  <div class="page" id="p-api">
-    <div class="box"><h3>调用示例</h3>
-      <div class="hint">BASE = 当前访问地址；鉴权方式三选一：Authorization: Bearer &lt;token&gt; / X-Token 头 / ?token=</div>
-      <pre id="api-snippets"></pre>
-    </div>
-  </div>
-</main>
-<div id="toast"></div>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=s=>document.querySelector(s);
 function token(){return localStorage.getItem('mpool_token')||''}
@@ -253,9 +309,26 @@ async function enterPanel(){
   try{await refresh()}catch(e){}
   loadNodes().catch(()=>{});
 }
-// 启动：有本地 token 就先验一次，通过直接进；失败则留在登录页。
+// 启动：URL 带 ?token= 就直接验（给「一键带 token 的链接」用），验过落本地并从地址栏抹掉；
+// 其次用本地已存的 token 验一次，通过直接进；都不行则留在登录页。
 (async function boot(){
+  const urlToken=(new URLSearchParams(location.search).get('token')||'').trim();
+  if(urlToken){
+    try{
+      const r=await fetch('/api/v1/auth',{headers:{'X-Token':urlToken}});
+      if(r.ok){
+        localStorage.setItem('mpool_token',urlToken);
+        try{history.replaceState(null,'',location.pathname+location.hash)}
+        catch(e){}
+        await enterPanel();return
+      }
+      if(r.status===401){
+        $('#login-msg').textContent='链接里的 Token 已失效，请重新输入';
+      }
+    }catch(e){}
+  }
   const saved=localStorage.getItem('mpool_token')||'';
+  if(localStorage.getItem('mpool_fold')==='1')$('#shell').classList.add('collapsed');
   if(saved){
     $('#login-token').value=saved;
     try{
@@ -267,14 +340,50 @@ async function enterPanel(){
   }
   $('#login').style.display='flex';
 })();
+// 外观：auto → light → dark 循环；存本地，首帧脚本已按它定过色。
+function cycleScheme(){
+  const order=['auto','light','dark'];
+  const cur=document.documentElement.getAttribute('data-scheme-pref')||'auto';
+  const next=order[(order.indexOf(cur)+1)%order.length];
+  applyScheme(next);
+  toast(next==='auto'?'外观：跟随系统':(next==='dark'?'外观：暗色':'外观：亮色'));
+}
+function applyScheme(pref){
+  localStorage.setItem('mpool_scheme',pref);
+  const dark=pref==='dark'||(pref==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.setAttribute('data-scheme',dark?'dark':'light');
+  document.documentElement.setAttribute('data-scheme-pref',pref);
+}
+function toggleFold(){
+  const el=$('#shell'),on=el.classList.toggle('collapsed');
+  localStorage.setItem('mpool_fold',on?'1':'0');
+}
+if(window.matchMedia){
+  try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{
+    const pref=document.documentElement.getAttribute('data-scheme-pref')||'auto';
+    if(pref==='auto')applyScheme('auto');
+  })}catch(e){}
+}
 async function api(path,opt={}){
   const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json','X-Token':token(),...(opt.headers||{})}});
   let d={};try{d=await r.json()}catch(e){}
   if(!r.ok||d.ok===false)throw new Error(d.error||('HTTP '+r.status));
   return d;
 }
-function toast(msg,bad){const t=$('#toast');t.textContent=msg;t.style.borderColor=bad?'var(--err)':'var(--line)';t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',3200)}
-function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function toast(msg,bad){const t=$('#toast');t.textContent=msg;t.style.borderColor=bad?'var(--danger)':'var(--line-strong)';t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',3200)}
+// esc 用于 HTML 文本与属性两种上下文，所以五个字符都要转：
+// 少转单引号时，把值拼进 onclick 的字符串参数里，一个 ' 就能闭合引号并注入。
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+// 行内动作统一走委托：值放在 data-* 里，不拼进 onclick 的字符串字面量。
+// 拼字符串那种写法即使过了 esc，也只是「碰巧安全」——值一旦进 JS 上下文，
+// HTML 转义管不到 JS 的引号规则。
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-act]');if(!b)return;
+  const act=b.dataset.act;
+  if(act==='src-toggle')toggleSource(b.dataset.id,b.dataset.en==='1'?0:1);
+  else if(act==='src-remove')removeSource(b.dataset.id,b.dataset.name);
+  else if(act==='hist-restore')restore(b.dataset.file);
+});
 document.getElementById('nav').addEventListener('click',e=>{
   const b=e.target.closest('button');if(!b)return;
   document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('act',x===b));
@@ -316,8 +425,10 @@ async function refresh(){
 let NSORT={k:'',dir:1};
 function qcell(q){
   if(!q)return '<span class="muted">—</span>';
-  const c=q.score>=80?'d-ok':(q.score>=50?'warn':'d-bad');
-  return `<span class="${c}" title="${esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):''))}">${q.score}</span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`;
+  const cls=q.score>=80?'d-ok':(q.score>=50?'warn':'d-bad');
+  const pct=Math.max(0,Math.min(100,Math.round(q.score)));
+  const tip=esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):''));
+  return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`;
 }
 function setSort(k){
   if(NSORT.k===k)NSORT.dir=-NSORT.dir;else{NSORT.k=k;NSORT.dir=1}
@@ -328,7 +439,7 @@ function renderNodesHead(){
   document.querySelectorAll('#nodes-head th').forEach(th=>{
     const k=th.dataset.k;if(!k)return;
     let t=map[k]||'';
-    if(k===NSORT.k)t+=NSORT.dir===1?' ▲':' ▼';
+    if(k===NSORT.k)t+=NSORT.dir===1?' ↑':' ↓';
     th.textContent=t;
   });
 }
@@ -378,11 +489,13 @@ async function loadNodes(){
       ? `${esc(n.name)} <span class="badge off">已禁用</span>`
       : esc(n.name);
     const toggleBtn=n.disabled
-      ? `<button class="btn mini" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="0">启用</button>`
-      : `<button class="btn mini gray" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="1">禁用</button>`;
-    const fixedBtn=n.disabled?'':`<button class="btn mini" onclick="setFixed(this)" data-n="${esc(n.name)}">设为固定</button> <button class="btn mini" onclick="pinPort(this)" data-n="${esc(n.name)}" data-p="${n.listener_port??''}">钉端口</button> `;
+      ? `<button class="btn mini gray" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="0">启用</button>`
+      : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-n="${esc(n.name)}" data-d="1">禁用</button>`;
+    const fixedBtn=n.disabled?'':`<button class="btn mini gray" onclick="setFixed(this)" data-n="${esc(n.name)}">设为固定</button><button class="btn mini gray col-pin" onclick="pinPort(this)" data-n="${esc(n.name)}" data-p="${n.listener_port??''}">钉端口</button>`;
+    const pinChip=n.pinned?' <span class="badge plain">钉住</span>':'';
     const ck=`<input type="checkbox" class="node-ck" data-n="${esc(n.name)}" ${SELECTED.has(n.name)?'checked':''} onchange="toggleSel(this)">`;
-    return `<tr class="${n.disabled?'node-disabled':''}"><td>${ck}</td><td>${nameCell}</td><td class="muted">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td>${n.disabled?'—':qcell(n.quality)}</td><td>${n.listener_port??'—'}${n.pinned?' 📌':''}</td><td>${n.match?'<span class="badge on">命中</span>':'<span class="badge">—</span>'}</td><td>${fixedBtn}${toggleBtn}</td></tr>`;
+    const rowCls=[n.disabled?'node-disabled':'',SELECTED.has(n.name)?'sel':''].filter(Boolean).join(' ');
+    return `<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.listener_port??'—'}${pinChip}</td><td>${n.match?'<span class="badge on">命中</span>':'<span class="badge plain">—</span>'}</td><td class="act">${fixedBtn}${toggleBtn}</td></tr>`;
   }).join(''):'<tr><td colspan="8" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
   syncSelAll();
 }
@@ -391,11 +504,13 @@ async function loadNodes(){
 let SELECTED=new Set();
 function toggleSel(ck){
   if(ck.checked)SELECTED.add(ck.dataset.n);else SELECTED.delete(ck.dataset.n);
+  ck.closest('tr').classList.toggle('sel',ck.checked);
   syncSelAll();
 }
 function toggleAllNodes(box){
   document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>{
     ck.checked=box.checked;
+    ck.closest('tr').classList.toggle('sel',box.checked);
     if(box.checked)SELECTED.add(ck.dataset.n);else SELECTED.delete(ck.dataset.n);
   });
   syncSelAll();
@@ -410,7 +525,7 @@ function syncSelAll(){
 }
 function clearSelection(){
   SELECTED.clear();
-  document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>ck.checked=false);
+  document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>{ck.checked=false;ck.closest('tr').classList.remove('sel')});
   syncSelAll();
 }
 // 导出的是「给别的 pool 用」的独立配置：只含勾选的 proxies + 一个选择组，
@@ -493,29 +608,23 @@ async function doReload(){
   try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});toast(`重载成功：${d.nodes} 节点 / ${d.node_ports} 端口`);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
 async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
-async function impFile(){
-  const f=$('#imp-file').files[0];if(!f)return toast('先选文件',1);
-  const buf=await f.arrayBuffer();
-  try{const d=await api('/api/v1/config/upload?name='+encodeURIComponent(f.name),{method:'POST',body:buf,headers:{'Content-Type':'application/octet-stream'}});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}
-}
-async function impPaste(){try{const d=await api('/api/v1/config/paste',{method:'POST',body:JSON.stringify({content:$('#imp-paste').value,name:$('#imp-paste-name').value.trim()||'paste.yaml'})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 // 来源管理：每个订阅/配置文件是一条独立来源，导入只更新自己那条，
 // 合并后的节点在节点页按「[来源] 名称」分组，可整组启停。
 async function loadSources(){
   let d;
-  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`;return}
+  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`;return}
   const list=d.sources||[];
   $('#src-list').innerHTML=list.length?list.map(s=>{
     const en=s.enabled!==false;
-    const url=s.url?`<span class="muted" style="font-size:11px;word-break:break-all">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
+    const url=s.url?`<span class="muted" style="font-size:11px" title="${esc(s.url)}">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
     const alive=s.alive_count??0,total=s.node_count??0;
-    return `<tr class="${en?'':'node-disabled'}"><td>${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}</td>`
+    return `<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
       +`<td>${total}</td><td class="${alive?'d-ok':'muted'}">${alive}</td>`
-      +`<td>${url}</td><td class="muted" style="font-size:11px">${esc(s.imported_at||'—')}</td>`
-      +`<td><button class="btn mini ${en?'gray':''}" onclick="toggleSource('${esc(s.id)}',${en?0:1})">${en?'停用':'启用'}</button> `
-      +`<button class="btn mini gray" onclick="removeSource('${esc(s.id)}','${esc(s.name||s.id)}')">删除</button></td></tr>`;
-  }).join(''):'<tr><td colspan="6" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+      +`<td class="url">${url}</td>`
+      +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
+      +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
+  }).join(''):'<tr><td colspan="5" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
   // 节点页的来源筛选下拉同步
   const sel=$('#src-filter');
   if(sel){
@@ -551,7 +660,7 @@ async function bulkToggle(disable){
 }
 async function loadHistory(){
   try{const d=await api('/api/v1/config');
-    $('#hist-body').innerHTML=d.history.length?d.history.map(h=>`<tr><td>${esc(h.file)}</td><td>${h.size}B</td><td><button class="btn mini gray" onclick="restore('${esc(h.file)}')">恢复</button></td></tr>`).join(''):'<tr><td colspan="3" class="muted">还没有历史</td></tr>';
+    $('#hist-body').innerHTML=d.history.length?d.history.map(h=>`<tr><td>${esc(h.file)}</td><td>${h.size}B</td><td class="act"><button class="btn mini gray" data-act="hist-restore" data-file="${esc(h.file)}">恢复</button></td></tr>`).join(''):'<tr><td colspan="3" class="muted">还没有历史</td></tr>';
   }catch(e){}
 }
 async function restore(f){try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});toast('已恢复：'+d.reload.nodes+' 节点');refresh()}catch(e){toast(e.message,1)}}
@@ -591,7 +700,7 @@ async function buildApi(){
   $('#api-snippets').textContent=
 `# 取一个门限内随机出口（每次调用都可能不同）
 curl "${b}/api/v1/pick?keywords=香港,家庭&max_ms=500" -H "X-Token: ${t}"
-# -> {"ok":true,"node":"🇭🇰 HK-01","port":17903,"proxy_url":"http://${location.hostname}:17903"}
+# -> {"ok":true,"node":"HK-01","port":17903,"proxy_url":"http://${location.hostname}:17903"}
 
 # 按 key 粘性分配（同一账号永远同一个出口，走 7892）
 curl "${b}/api/v1/pick?key=account-42&keywords=香港" -H "X-Token: ${t}"
@@ -604,7 +713,7 @@ curl "${b}/api/v1/nodes" -H "X-Token: ${t}"
 # 立即测速
 curl -X POST "${b}/api/v1/nodes/test" -H "X-Token: ${t}" -d '{}'
 # 设置固定出口 / 立即轮换
-curl -X POST "${b}/api/v1/fixed" -H "X-Token: ${t}" -d '{"node":"🇭🇰 HK-01"}'
+curl -X POST "${b}/api/v1/fixed" -H "X-Token: ${t}" -d '{"node":"HK-01"}'
 curl -X POST "${b}/api/v1/rotate" -H "X-Token: ${t}" -d '{}'
 # 修改设置
 curl -X POST "${b}/api/v1/settings" -H "X-Token: ${t}" -d '{"max_ms":500,"interval_s":300,"keywords":"香港,家庭","auto_test_s":300}'

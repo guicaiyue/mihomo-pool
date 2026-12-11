@@ -1,0 +1,343 @@
+/* ─────────────────────────────────────────────────────────────────────────────
+   单色近黑工作台 · Monochrome Near-Black Workspace
+   颜色只有这一处来源：:root（亮）/ [data-scheme="dark"]（暗）/ @media（跟随系统）。
+   组件一律写 var(--*)，不出现任何裸色值；改色只改这三块。
+   暗色两处必须字面一致 —— tools/ui-audit.mjs 会逐 token 比对，不一致直接红。
+   ───────────────────────────────────────────────────────────────────────────── */
+
+/* 自托管西文/数字面：只打 latin 子集（Inter 48KB / JetBrains Mono 40KB）。
+   首项不是 Inter 等于没设；中文一律走系统字体，不引中文字体文件。 */
+@font-face{
+  font-family:"Inter";font-style:normal;font-weight:100 900;font-display:swap;
+  src:url("/static/fonts/inter-latin.woff2") format("woff2");
+  unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+2074,U+20AC,U+2122,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face{
+  font-family:"JetBrains Mono";font-style:normal;font-weight:100 800;font-display:swap;
+  src:url("/static/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+2074,U+20AC,U+2122,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
+/* ═══ 亮色（默认） ═══ */
+:root{
+  --bg:#FFFFFF; --surface:#FFFFFF; --surface-2:#F7F7F8; --surface-3:#EFEFF1;
+  --line:rgba(0,0,0,.14); --line-strong:rgba(0,0,0,.22);
+  --ink:#1D1D21; --ink-2:rgba(29,29,33,.72); --ink-3:rgba(29,29,33,.62); --placeholder:rgba(29,29,33,.62);
+  --brand:#171717; --brand-hover:#2E2E33; --on-brand:#FFFFFF;
+  --ok:#15803D; --warn:#B45309; --danger:#DC2626; --info:#2563EB;
+  --ok-text:#0F5C2B; --warn-text:#8A3E06; --danger-text:#A81C1C; --info-text:#1D4ED8;
+  --ok-soft:rgba(21,128,61,.10); --warn-soft:rgba(180,83,9,.10);
+  --danger-soft:rgba(220,38,38,.10); --info-soft:rgba(37,99,235,.10);
+  --hover:rgba(0,0,0,.04); --hover-weak:rgba(0,0,0,.02); --selected:rgba(0,0,0,.08);
+  --grid:rgba(0,0,0,.06);
+  /* 浮层阴影分两套：暗色用规范字面（黑底上靠 1px 内高光做玻璃薄边），
+     亮色同一组字面量会在白底上摊成灰雾，所以另给一套轻的。 */
+  --shadow-pop:0 20px 48px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.08),inset 0 1px 0 rgba(255,255,255,.9);
+  --chart-1:#2A2A2A; --chart-2:#3F3F3F; --chart-3:#525252; --chart-4:#717171; --chart-5:#8B8B8B;
+  --chart-6:#A1A1A1; --chart-7:#B4B4B4; --chart-8:#C7C7C7; --chart-9:#DCDCDC; --chart-10:#EFEFEF;
+  /* 兼容面板脚本里仍引用的旧变量名，值全部指回令牌，不新增颜色 */
+  --acc:var(--brand); --err:var(--danger); --warn-c:var(--warn); --fg:var(--ink); --dim:var(--ink-3);
+  --panel:var(--surface); --panel2:var(--surface-2);
+}
+
+/* ═══ 暗色 ═══ */
+[data-scheme="dark"]{
+  --bg:#0F0F11; --surface:#18181B; --surface-2:#222226; --surface-3:#2A2A2E;
+  --line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.15);
+  --ink:#F4F4F6; --ink-2:rgba(244,244,246,.72); --ink-3:rgba(244,244,246,.58); --placeholder:rgba(244,244,246,.60);
+  --brand:#F5F5F5; --brand-hover:#FFFFFF; --on-brand:#171717;
+  --ok:#33D17A; --warn:#FBBF24; --danger:#FF4D4D; --info:#7DA2FF;
+  --ok-text:#5FE39A; --warn-text:#FCD34D; --danger-text:#FF8A8A; --info-text:#9DB8FF;
+  --ok-soft:rgba(51,209,122,.10); --warn-soft:rgba(251,191,36,.10);
+  --danger-soft:rgba(255,77,77,.10); --info-soft:rgba(125,162,255,.10);
+  --hover:rgba(255,255,255,.04); --hover-weak:rgba(255,255,255,.02); --selected:rgba(255,255,255,.08);
+  --grid:rgba(255,255,255,.06);
+  --shadow-pop:0 28px 72px rgba(0,0,0,.62),0 4px 14px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.08);
+  --chart-1:#F4F4F4; --chart-2:#DCDCDC; --chart-3:#B4B4B4; --chart-4:#A1A1A1; --chart-5:#8B8B8B;
+  --chart-6:#717171; --chart-7:#525252; --chart-8:#3F3F3F; --chart-9:#2A2A2A; --chart-10:#222222;
+  --acc:var(--brand); --err:var(--danger); --warn-c:var(--warn); --fg:var(--ink); --dim:var(--ink-3);
+  --panel:var(--surface); --panel2:var(--surface-2);
+}
+
+/* 跟随系统（无 JS 时也能落到正确的一侧）；与上面的暗色块字面一致 */
+@media (prefers-color-scheme: dark){
+  :root:not([data-scheme="light"]){
+    --bg:#0F0F11; --surface:#18181B; --surface-2:#222226; --surface-3:#2A2A2E;
+    --line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.15);
+    --ink:#F4F4F6; --ink-2:rgba(244,244,246,.72); --ink-3:rgba(244,244,246,.58); --placeholder:rgba(244,244,246,.60);
+    --brand:#F5F5F5; --brand-hover:#FFFFFF; --on-brand:#171717;
+    --ok:#33D17A; --warn:#FBBF24; --danger:#FF4D4D; --info:#7DA2FF;
+    --ok-text:#5FE39A; --warn-text:#FCD34D; --danger-text:#FF8A8A; --info-text:#9DB8FF;
+    --ok-soft:rgba(51,209,122,.10); --warn-soft:rgba(251,191,36,.10);
+    --danger-soft:rgba(255,77,77,.10); --info-soft:rgba(125,162,255,.10);
+    --hover:rgba(255,255,255,.04); --hover-weak:rgba(255,255,255,.02); --selected:rgba(255,255,255,.08);
+    --grid:rgba(255,255,255,.06);
+    --shadow-pop:0 28px 72px rgba(0,0,0,.62),0 4px 14px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.08);
+    --chart-1:#F4F4F4; --chart-2:#DCDCDC; --chart-3:#B4B4B4; --chart-4:#A1A1A1; --chart-5:#8B8B8B;
+    --chart-6:#717171; --chart-7:#525252; --chart-8:#3F3F3F; --chart-9:#2A2A2A; --chart-10:#222222;
+    --acc:var(--brand); --err:var(--danger); --warn-c:var(--warn); --fg:var(--ink); --dim:var(--ink-3);
+    --panel:var(--surface); --panel2:var(--surface-2);
+  }
+}
+
+html{color-scheme:light}
+html[data-scheme="dark"]{color-scheme:dark}
+
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+
+body{
+  background:var(--bg); color:var(--ink); min-height:100vh;
+  font:400 13px/1.55 "Inter","PingFang SC","HarmonyOS Sans SC","Noto Sans CJK SC","Source Han Sans SC",-apple-system,"Segoe UI",sans-serif;
+  -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;
+}
+
+/* ─── 骨架：侧栏 224（折叠 68）+ 顶栏 56 + 内容 24 ─── */
+#shell{display:flex;min-height:100vh}
+#side{
+  width:224px; flex:0 0 224px; display:flex; flex-direction:column; gap:4px;
+  padding:12px; border-right:1px solid var(--line); background:var(--bg);
+  position:sticky; top:0; height:100vh; overflow:hidden;
+  transition:width .16s ease,flex-basis .16s ease;
+}
+#shell.collapsed #side{width:68px;flex-basis:68px}
+.brand{display:flex;align-items:center;gap:8px;height:36px;padding:0 8px;margin-bottom:8px}
+.brand .mark{width:18px;height:18px;flex:0 0 18px;border-radius:8px;background:var(--brand);position:relative}
+.brand .mark::after{content:"";position:absolute;inset:5px;border-radius:999px;background:var(--on-brand)}
+.brand .nm{font-size:14px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
+#shell.collapsed .brand{padding:0 6px}
+#shell.collapsed .brand .nm{display:none}
+#side .grow{flex:1}
+#fold{
+  display:flex;align-items:center;justify-content:center;width:100%;height:32px;margin-top:4px;
+  border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ink-3);cursor:pointer;
+}
+#fold:hover{background:var(--hover);color:var(--ink)}
+#fold svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+#shell.collapsed #fold svg{transform:rotate(180deg)}
+
+#nav{display:flex;flex-direction:column;gap:4px}
+#nav button{
+  display:flex;align-items:center;gap:8px;height:36px;padding:0 8px;
+  border:none;border-radius:10px;background:transparent;color:var(--ink-2);
+  font:500 13px/1 "Inter","PingFang SC","HarmonyOS Sans SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif;
+  cursor:pointer;text-align:left;position:relative;white-space:nowrap;
+}
+#nav button svg{width:16px;height:16px;flex:0 0 16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+#nav button:hover{background:var(--hover-weak);color:var(--ink)}
+#nav button.act{background:var(--surface-2);color:var(--ink)}
+#nav button.act::before{
+  content:"";position:absolute;left:0;top:9px;bottom:9px;width:2px;border-radius:999px;background:var(--ink);
+}
+#shell.collapsed #nav button{justify-content:center;padding:0}
+#shell.collapsed #nav button span{display:none}
+#shell.collapsed #nav button.act::before{left:-4px}
+
+#body-col{flex:1;min-width:0;display:flex;flex-direction:column}
+
+.topbar{
+  height:56px;flex:0 0 56px;display:flex;align-items:center;gap:12px;padding:0 24px;
+  border-bottom:1px solid var(--line);background:var(--bg);
+  position:sticky;top:0;z-index:5;
+}
+.dot{width:6px;height:6px;border-radius:999px;background:var(--danger);display:inline-block;flex:0 0 6px}
+.dot.on{background:var(--ok)}
+.topbar .title{font-size:14px;font-weight:650;letter-spacing:-.01em}
+.ver{color:var(--ink-3);font-size:12px;white-space:nowrap}
+.ver:empty{display:none}
+.spacer{flex:1}
+.icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;
+  border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ink-2);cursor:pointer;
+}
+.icon-btn:hover{background:var(--hover);color:var(--ink)}
+.icon-btn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+#scheme-dark{display:none}
+html[data-scheme="dark"] #scheme-dark{display:inline-flex}
+html[data-scheme="dark"] #scheme-light{display:none}
+
+main{padding:24px;max-width:1320px;width:100%}
+
+/* ─── 页头 ─── */
+.page{display:none}
+.page.act{display:block}
+.page-head{margin-bottom:20px}
+.page-head h1{font-size:26px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+.page-head .sub{color:var(--ink-3);font-size:13px;margin-top:4px}
+
+/* ─── 卡片 ─── */
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;margin-bottom:20px;align-items:stretch}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;min-width:0}
+.card .k{color:var(--ink-3);font-size:14px;font-weight:650}
+.card .v{
+  font-size:30px;font-weight:600;letter-spacing:-.02em;line-height:1.15;margin-top:8px;
+  font-variant-numeric:tabular-nums;word-break:break-all;
+}
+.card .v.small{font-size:16px;font-weight:650;letter-spacing:-.01em;line-height:1.35}
+.card .pick{margin-top:12px}
+
+/* ─── 表单控件（高 32 / 圆角 8） ─── */
+input,textarea,select{
+  background:var(--surface-2);border:1px solid var(--line);border-radius:8px;
+  color:var(--ink);font:400 13px/1.4 "Inter","PingFang SC","HarmonyOS Sans SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif;
+  padding:0 12px;height:32px;min-width:0;
+}
+select{
+  appearance:none;-webkit-appearance:none;padding-right:24px;cursor:pointer;
+  background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
+  background-position:calc(100% - 14px) 14px,calc(100% - 9px) 14px;
+  background-size:5px 5px,5px 5px;background-repeat:no-repeat;
+}
+textarea{width:100%;height:auto;min-height:110px;padding:8px 12px;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6}
+input::placeholder,textarea::placeholder{color:var(--placeholder);opacity:1}
+input:focus,textarea:focus,select:focus{outline:none;border-color:var(--ink-3)}
+input[type=number]{width:110px}
+input[type=file]{padding:4px 12px;color:var(--ink-2);font-size:12px}
+input[type=checkbox]{
+  appearance:none;-webkit-appearance:none;
+  /* 必须显式重置：上面 input{} 的 padding:0 12px 会把它撑成 25.8×16 的药丸。 */
+  padding:0;margin:0;
+  width:16px;height:16px;flex:0 0 16px;
+  border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-2);
+  cursor:pointer;position:relative;vertical-align:middle;
+}
+input[type=checkbox]:hover{border-color:var(--ink-3)}
+input[type=checkbox]:checked{background:var(--brand);border-color:var(--brand)}
+input[type=checkbox]:checked::after{
+  content:"";position:absolute;left:4.5px;top:2.5px;width:4px;height:8px;
+  border:1.65px solid var(--on-brand);border-top:0;border-left:0;transform:rotate(42deg);
+}
+input[type=checkbox]:focus-visible{outline:1px solid var(--ink-3);outline-offset:1px}
+
+/* ─── 按钮（主=brand 底，次=描边） ─── */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  height:32px;padding:0 14px;border:1px solid transparent;border-radius:8px;
+  background:var(--brand);color:var(--on-brand);
+  font:600 13px/1 "Inter","PingFang SC","HarmonyOS Sans SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif;
+  cursor:pointer;white-space:nowrap;text-decoration:none;box-shadow:none;
+  transition:background .12s ease;
+}
+.btn:hover{background:var(--brand-hover)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+.btn.gray{background:transparent;border-color:var(--line-strong);color:var(--ink);font-weight:500}
+.btn.gray:hover{background:var(--hover)}
+.btn.plain{background:transparent;border-color:transparent;color:var(--ink);font-weight:500;padding:0 8px}
+.btn.plain:hover{background:var(--hover)}
+.btn.mini{height:28px;padding:0 8px;font-size:12px;border-radius:8px;font-weight:500}
+.btn.plain.mini{padding:0 6px}
+
+/* ─── 提示条 / 分隔行 ─── */
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.muted{color:var(--ink-3)}
+.ok{color:var(--ok-text)} .err{color:var(--danger-text)} .warn{color:var(--warn-text)}
+td.d-ok{color:var(--ok-text)} td.d-bad{color:var(--danger-text)}
+
+/* ─── 面板块 ─── */
+.box{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+.box h3{font-size:14px;font-weight:650;letter-spacing:-.01em;margin-bottom:12px}
+.box .hint{color:var(--ink-3);font-size:12px;margin-top:8px;line-height:1.7}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:12px;color:var(--ink-3);font-weight:500}
+
+/* ─── 表格：无外框、无竖线，表头 40 / 行 44 ─── */
+/* overflow:hidden 会把右侧动作列直接裁掉（按钮看起来消失了）。
+   表格一律允许横向滚动，宁可滚也不裁内容。 */
+.tbl{overflow-x:auto;overflow-y:visible;border-radius:14px;background:var(--surface);position:relative}
+.tbl table{table-layout:auto;min-width:100%}
+.tbl td.name,.tbl th.name{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+/* 订阅地址可以很长：限宽 + 省略号，鼠标悬停看全文（title 由 JS 补） */
+.tbl td.url{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 动作列不许被挤掉：窄的时候先让 name 列收，act 列保持完整宽度。 */
+.tbl td.act{white-space:nowrap;text-align:right;padding-right:12px}
+/* 窄屏不要靠换行解决拥挤：动作列一换行，行高就从 44 撑到 100+，
+   整张表的节奏全乱。正确做法是按重要度隐列，行高始终 44。 */
+@media(max-width:1100px){
+  .tbl td.name,.tbl th.name{max-width:200px}
+  .tbl .col-type{display:none}
+}
+@media(max-width:860px){
+  .tbl .col-qscore{display:none}
+  .tbl td.act .col-pin{display:none}  /* 钉端口是次要操作，窄屏隐；禁用(col-toggle)要留着 */
+}
+.tbl td.act .btn{margin-left:6px}
+table{width:100%;border-collapse:separate;border-spacing:0}
+thead th{
+  height:40px;padding:0 12px;text-align:left;vertical-align:middle;
+  background:var(--surface-2);color:var(--ink-3);
+  font-size:12px;font-weight:500;white-space:nowrap;
+  border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;
+}
+tbody td{
+  height:44px;padding:0 12px;font-size:13px;vertical-align:middle;
+  border-bottom:1px solid var(--line);color:var(--ink);
+  white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:var(--hover)}
+tbody tr.sel td{background:var(--selected)}
+tbody tr.sel:hover td{background:var(--selected)}
+/* 选中行是 8% 黑底，ink-3(62%) 压上去实测只有 4.43 < 4.5；
+   令牌值是规范字面量不能动，所以在选中行里把次级文字提一档到 ink-2。 */
+tbody tr.sel td.muted,tbody tr.sel .badge.plain,tbody tr.sel td.name span.muted{color:var(--ink-2)}
+tr.node-disabled td{color:var(--ink-3)}
+/* 按语义类划删除线：靠 nth-child(2) 会在来源表上划到「节点数」那一列。 */
+tr.node-disabled td.name{text-decoration:line-through}
+
+/* ─── chip：圆角 999，11–12px/500，10% 软底 + 同色字 ─── */
+.badge{
+  display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border-radius:999px;
+  font-size:11px;font-weight:500;line-height:1;white-space:nowrap;
+  background:var(--surface-3);color:var(--ink-2);border:1px solid transparent;
+}
+.badge.on{background:var(--ok-soft);color:var(--ok-text)}
+.badge.off{background:var(--danger-soft);color:var(--danger-text)}
+.badge.warn{background:var(--warn-soft);color:var(--warn-text)}
+.badge.info{background:var(--info-soft);color:var(--info-text)}
+.badge.plain{background:transparent;border-color:var(--line);color:var(--ink-3)}
+
+/* 纯度条：只用灰阶，走 --chart-* */
+.qbar{display:inline-block;width:34px;height:3px;border-radius:999px;background:var(--chart-9);vertical-align:middle;margin-left:8px;overflow:hidden}
+.qbar i{display:block;height:100%;border-radius:999px;background:var(--chart-4)}
+
+pre{
+  background:var(--surface-2);border:1px solid var(--line);border-radius:14px;
+  padding:12px 16px;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:12px;line-height:1.7;color:var(--ink-2);overflow-x:auto;white-space:pre-wrap;word-break:break-word;margin:8px 0 0;
+}
+
+/* ─── 登录层：浮层 = surface-2 + line-strong + 大阴影 + 1px 内高光 ─── */
+#login{
+  position:fixed;inset:0;z-index:99;display:none;align-items:center;justify-content:center;padding:24px;
+  background:var(--bg);
+}
+#login .sheet{
+  width:min(380px,100%);background:var(--surface-2);border:1px solid var(--line-strong);
+  border-radius:14px;padding:24px;box-shadow:var(--shadow-pop);
+}
+#login .sheet .lg{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+#login .sheet .lg .mark{width:18px;height:18px;border-radius:8px;background:var(--brand);position:relative}
+#login .sheet .lg .mark::after{content:"";position:absolute;inset:5px;border-radius:999px;background:var(--on-brand)}
+#login .sheet .lg b{font-size:14px;font-weight:650;letter-spacing:-.01em}
+#login .sheet .ss{color:var(--ink-3);font-size:12px;margin-bottom:16px}
+#login input{width:100%;margin-bottom:8px}
+#login .btn{width:100%}
+#login-msg{font-size:12px;min-height:18px;margin-bottom:8px}
+#login .foot{color:var(--ink-3);font-size:11px;margin-top:12px}
+
+/* ─── Toast：浮层规格 ─── */
+#toast{
+  position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:9;display:none;
+  background:var(--surface-2);border:1px solid var(--line-strong);border-radius:10px;
+  box-shadow:var(--shadow-pop);padding:8px 16px;font-size:13px;color:var(--ink);max-width:min(80vw,560px);
+}
+
+/* ─── 响应式：窄屏折叠侧栏 ─── */
+@media(max-width:900px){
+  #side{width:68px;flex-basis:68px}
+  #side .brand .nm,#nav button span{display:none}
+  #nav button{justify-content:center;padding:0}
+  #fold{display:none}
+  main{padding:16px}
+  .grid2{grid-template-columns:1fr}
+}

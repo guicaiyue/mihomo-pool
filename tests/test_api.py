@@ -1,8 +1,13 @@
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
@@ -267,13 +272,27 @@ class TestApi(unittest.TestCase):
         code, _ = self.req("/api/v1/settings", "POST", json.dumps({"max_ms": 1}))
         self.assertEqual(code, 409)
 
-    def test_paste_bad_yaml_maps_409(self):
-        code, _ = self.req("/api/v1/config/paste", "POST", json.dumps({"content": "broken: ["}))
-        self.assertEqual(code, 409)
+    def test_paste_endpoint_is_gone(self):
+        # 来源只留 URL 与文件路径；粘贴/上传两条入口已删，请求应是 404 而不是还能写进来。
+        code, _ = self.req("/api/v1/config/paste", "POST", json.dumps({"content": "x: 1"}))
+        self.assertEqual(code, 404)
 
-    def test_upload_empty_rejected(self):
-        code, _ = self.req("/api/v1/config/upload?name=x.yaml", "POST", b"")
-        self.assertEqual(code, 400)
+    def test_upload_endpoint_is_gone(self):
+        code, _ = self.req("/api/v1/config/upload?name=x.yaml", "POST", b"proxies: []")
+        self.assertEqual(code, 404)
+
+    def test_import_path_rejects_html_page(self):
+        # 订阅站挂 WAF 时拿到的是 HTML 挑战页；路径导入要把原因说清楚，不能当 YAML 解析炸掉。
+        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as fh:
+            fh.write("<!DOCTYPE html><html><body>challenge</body></html>")
+            tmp = fh.name
+        try:
+            code, data = self.req("/api/v1/config/import_path",
+                                  "POST", json.dumps({"path": tmp}))
+            self.assertEqual(code, 400)
+            self.assertIn("不是 Clash 配置", data.get("error", ""))
+        finally:
+            os.unlink(tmp)
 
     def test_import_url_requires_http(self):
         code, _ = self.req("/api/v1/config/import_url", "POST", json.dumps({"url": "ftp://x"}))
@@ -322,6 +341,93 @@ class TestApi(unittest.TestCase):
         self.assertIn("mihomo-pool", body)
         # The panel shows its own build next to the mihomo core version.
         self.assertIn('id="pver"', body)
+
+    def test_panel_has_no_inline_colours(self):
+        """颜色只有 :root / [data-scheme=dark] / @media 三块一个来源。
+
+        面板 HTML 里出现内联色值，等于切主题时那块停在旧色 —— 这条守的就是它。
+        """
+        req = urllib.request.Request("http://127.0.0.1:%d/" % self.port)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = resp.read().decode()
+        inline = re.findall(r'style="[^"]*(?:#[0-9a-fA-F]{3,6}|rgba?\()', body)
+        self.assertEqual(inline, [], "内联颜色：%r" % inline[:3])
+        self.assertIn("/static/app.css", body)
+        # 值不许拼进 onclick 的 JS 字符串：HTML 转义管不到 JS 的引号规则。
+        # esc() 少转一个单引号就够注入了（真打过 PoC），所以这条盯的是写法本身。
+        # 静态字面量 onclick="setSort('name')" 是安全的；危险的只有插值形态，
+        # 所以扫源码里的 onclick="…${…}…"，扫渲染结果会把两者混为一谈。
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "index.html"), encoding="utf-8").read()
+        interpolated = [m for m in re.findall(r'onclick="[^"]*"', src) if "${" in m]
+        self.assertEqual(interpolated, [], "onclick 里拼了插值：%r" % interpolated[:3])
+
+    def test_static_css_and_fonts_served(self):
+        """自托管字体与样式表真的能取到；字体长缓存、样式表必须回源。"""
+        cases = [("/static/app.css", "text/css"), ("/static/fonts/inter-latin.woff2", "font/woff2")]
+        for path, ctype in cases:
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200, path)
+                self.assertIn(ctype, resp.headers.get("Content-Type", ""), path)
+                body = resp.read()
+                self.assertGreater(len(body), 1000, path)
+                cache = resp.headers.get("Cache-Control", "")
+                if path.endswith(".woff2"):
+                    self.assertIn("max-age", cache, path)
+                else:
+                    self.assertIn("no-cache", cache, path)
+
+    def test_static_rejects_traversal_and_unknown_type(self):
+        """static/ 只认白名单扩展名，且不能跳出目录。"""
+        for path in ["/static/../server.py", "/static/nope.txt", "/static/%2e%2e/server.py"]:
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
+            with self.assertRaises(urllib.error.HTTPError, msg=path) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 404, path)
+
+    def test_static_rejects_symlink_escape(self):
+        """abspath 挡不住符号链接：static/ 里放一个指向 /etc/passwd 的 pwn.png
+        就能把文件读出去。用 realpath 之后必须 404。"""
+        link = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "static", "pwn-test.png")
+        try:
+            os.symlink("/etc/passwd", link)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境不能创建符号链接")
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/static/pwn-test.png" % self.port)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            os.unlink(link)
+
+
+class TestDesignGuards(unittest.TestCase):
+    """把 UI 自查接进测试：亮暗两侧的断言必须在 `run_all.py` 里就红，
+    只靠手动跑 node 脚本等于没有守卫。"""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _run(self, script):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node")
+        path = os.path.join(self.ROOT, "tools", script)
+        if not os.path.exists(path):
+            self.skipTest("缺 %s" % script)
+        proc = subprocess.run([node, path], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         "%s 失败：\n%s\n%s" % (script, proc.stdout[-3000:], proc.stderr[-1000:]))
+
+    def test_ui_audit_passes(self):
+        """圆角/字号/字重白名单、令牌三块一致、禁用色、卡片不投影、单色图表。"""
+        self._run("ui-audit.mjs")
+
+    def test_contrast_passes(self):
+        """亮暗两侧的文字对比度实测 ≥ 4.5:1，含状态 chip 在普通行与选中行两种底上。"""
+        self._run("contrast-check.mjs")
 
 
 if __name__ == "__main__":
