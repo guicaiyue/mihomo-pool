@@ -131,14 +131,18 @@ class TestWorkflows(unittest.TestCase):
         self.assertIn("pull_request", doc[True] if True in doc else doc["on"])
 
     def test_docker_workflow_publishes_on_version_tags(self):
-        doc = yaml.safe_load(read(DOCKER_CI))
+        src = read(DOCKER_CI)
+        doc = yaml.safe_load(src)
         on = doc[True] if True in doc else doc["on"]
         self.assertIn("v*", on["push"]["tags"])
         steps = doc["jobs"]["build"]["steps"]
         joined = "\n".join(str(s.get("uses", "")) + str(s.get("run", "")) for s in steps)
         self.assertIn("build-push-action", joined)
         # 没有 secret 时不推、但要继续构建（tag 上至少证明 Dockerfile 还能用）
-        self.assertIn("DOCKERHUB_TOKEN", joined + str(doc.get("env", "")))
+        self.assertIn("DOCKERHUB_TOKEN", src)
+        # 缺 token 只告警、不失败：发版不该因为没配 secret 就红
+        self.assertIn("::warning::", src)
+        self.assertIn("docker push", src)
 
 
 class TestReadmeDocumentsDocker(unittest.TestCase):
