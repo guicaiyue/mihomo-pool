@@ -100,6 +100,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、存活成员数、跳过原因、sticky/specify 的账号密码）。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。
+- `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。
 - `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
 - `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
 - 面板「重载配置」= 重新读合并来源、按条目重建全部 listener 并热重载（测速缓存清空）。
@@ -111,6 +112,7 @@ GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一�
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态
 POST /api/v1/portentries/save                新增/修改一条（越界 409）
 POST /api/v1/portentries/remove|toggle       删除 / 停用启用
+POST /api/v1/portentries/probe {"port":20001} 测通：真经这条条目打一次，回出口 IP 与耗时
 GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）

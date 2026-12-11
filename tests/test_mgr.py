@@ -4,6 +4,7 @@ import threading
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -1313,6 +1314,109 @@ class TestPortModel(unittest.TestCase):
         names = {g["name"] for g in doc["proxy-groups"]}
         self.assertFalse({"HUB-FIXED", "HUB-ROTATE", "HUB-ASSIGN"} & names)
         self.assertIn("HUB-PROBE", names)
+
+    # ---- 测通（probe）----
+
+    def test_probe_credentials_are_empty_for_open_entries(self):
+        p = self._pool(entries=[
+            self._entry(20001, "random", ["a", "b"]),
+            self._entry(20004, "chain", ["a", "b"], via="c"),
+        ])
+        for port in (20001, 20004):
+            self.assertEqual(p._probe_credentials(p._find_entry(port)), {})
+
+    def test_probe_credentials_follow_listener_users_for_specify(self):
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["a", "b", "c"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20003")
+        creds = p._probe_credentials(p._find_entry(20003))
+        self.assertIn(creds["user"], {u["username"] for u in listener["users"]})
+        self.assertEqual(creds["password"], p._entry_password(20003, creds["user"]))
+
+    def test_probe_credentials_for_specify_skip_dropped_members(self):
+        # listener 只给活下来的成员发账号；测通要挑同样的一个，否则照样 407。
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])], nodes=("b",))
+        doc = self._doc()
+        p._phase1_doc(doc)
+        p._phase2_doc(doc, ["b", "c"])
+        listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20003")
+        creds = p._probe_credentials(p._find_entry(20003))
+        self.assertEqual(creds["user"], listener["users"][0]["username"])
+        self.assertEqual(creds["user"], m.Pool._specify_users(20003, ["b"])[0]["username"])
+
+    def test_probe_credentials_use_an_existing_sticky_account(self):
+        p = self._pool(entries=[self._entry(
+            20002, "sticky", ["a", "b"], users={"acct-1": "a"})])
+        creds = p._probe_credentials(p._find_entry(20002))
+        self.assertEqual(creds["user"], "acct-1")
+        self.assertEqual(creds["password"], p._entry_password(20002, "acct-1"))
+
+    def test_probe_credentials_are_empty_when_sticky_has_no_accounts(self):
+        # 没有账号的 sticky listener 不写 users，是开放口，此时不该硬塞凭据。
+        p = self._pool(entries=[self._entry(20002, "sticky", ["a", "b"])])
+        self.assertEqual(p._probe_credentials(p._find_entry(20002)), {})
+
+    def _fake_opener(self, proxy_sink, result=None, error=None):
+        class _Resp:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *a):
+                return False
+
+            def read(self_inner):
+                return (result or "203.0.113.7").encode()
+
+        class _Opener:
+            def open(self_inner, req, timeout=None):
+                if error is not None:
+                    raise error
+                return _Resp()
+
+        def build(*handlers):
+            for h in handlers:
+                if getattr(h, "proxies", None):
+                    proxy_sink.update(h.proxies)
+            return _Opener()
+
+        return build
+
+    def test_probe_sends_entry_credentials_in_the_proxy_url(self):
+        p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
+        sink = {}
+        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+                                        self._fake_opener(sink)):
+            res = p.probe_port_entry(20003)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["ip"], "203.0.113.7")
+        self.assertEqual(res["user"], m.Pool._specify_users(20003, ["a", "b"])[0]["username"])
+        proxy = sink["https"]
+        self.assertIn("@127.0.0.1:20003", proxy)
+        self.assertIn(res["user"] + ":" + p._entry_password(20003, res["user"]) + "@", proxy)
+
+    def test_probe_leaves_open_entries_without_credentials(self):
+        p = self._pool(entries=[self._entry(20001, "random", ["a"])])
+        sink = {}
+        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+                                       self._fake_opener(sink)):
+            res = p.probe_port_entry(20001)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["user"], "")
+        self.assertEqual(sink["https"], "http://127.0.0.1:20001")
+
+    def test_probe_explains_a_407_instead_of_dumping_the_url_error(self):
+        p = self._pool(entries=[self._entry(
+            20002, "sticky", ["a", "b"], users={"acct-1": "a"})])
+        err = __import__("urllib.error", fromlist=["URLError"]).URLError(
+            "Tunnel connection failed: 407 Proxy Authentication Required")
+        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+                                       self._fake_opener({}, error=err)):
+            res = p.probe_port_entry(20002)
+        self.assertFalse(res["ok"])
+        self.assertIn("账号密码", res["error"])
+        self.assertEqual(res["user"], "acct-1")
 
     def test_generated_config_passes_mihomo_t(self):
         binary = os.path.join(self.ROOT, "bin", "mihomo")

@@ -105,12 +105,15 @@ class FakePool:
             raise m.ConfigError("YAML 解析失败")
         return {"source": self.source_meta, "action": "added"}
 
-    def probe_port_entry(self, port, timeout_s=12):
+    def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         if int(port) == 20099:
             raise m.PoolError("没有端口 %d 的条目" % int(port))
         if int(port) == 20001:
             raise m.PoolError("端口 %d 的条目已停用" % int(port))
-        return {"ok": True, "port": int(port), "ip": "1.2.3.4", "ms": 12, "mode": "random"}
+        res = {"ok": True, "port": int(port), "ip": "1.2.3.4", "ms": 12, "mode": "random"}
+        if user is not None:
+            res["user"] = str(user)
+        return res
 
     def sources_view(self):
         return list(self.sources)
@@ -310,6 +313,14 @@ class TestApi(unittest.TestCase):
         code, data = self.req("/api/v1/portentries/probe", "POST", json.dumps({"port": 20001}))
         self.assertEqual(code, 409)
         self.assertIn("停用", data.get("error", ""))
+
+    def test_portentries_probe_passes_explicit_credentials_through(self):
+        # 不传账号时后端按条目自己挑（sticky/specify 要认证）；传了就照用。
+        code, data = self.req("/api/v1/portentries/probe", "POST",
+                              json.dumps({"port": 20002, "user": "acct-9",
+                                          "password": "pw-9"}))
+        self.assertEqual(code, 200)
+        self.assertEqual(data["user"], "acct-9")
 
     def test_portentries_toggle_and_remove(self):
         code, data = self.req("/api/v1/portentries/toggle", "POST",
