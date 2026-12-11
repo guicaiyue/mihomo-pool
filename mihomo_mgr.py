@@ -23,6 +23,10 @@ import yaml
 
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
+# 每轮探测的时间/数量预算：294 个节点 × 每个最多 8 秒会把一轮拉到几十分钟，
+# 期间控制器被探测占满，任何「保存条目 / 重载」都要排队。宁可分几轮做完。
+IPQ_BUDGET_S = 45
+IPQ_MAX_IPS = 40
 GROUP_PROBE = "HUB-PROBE"
 PREFIX = "HUB-"
 # 端口条目生成的组/代理名一律用这个前缀；Controller.nodes() 不把它们当节点。
@@ -774,6 +778,14 @@ class Pool:
         return self._exit_ip_via_port(self.ipq_port)
 
     def check_ip_quality(self):
+        """探测出口 IP 与纯度。
+
+        探测本身按节点串行、每个最多 8 秒：294 个节点能把整个流程拖到十几分钟。
+        全局锁**不能**罩住探测——否则这十几分钟里所有写接口（保存端口条目、改设置、
+        启停节点）都在等同一把锁。2026-12-11 在干净实例上就是这样：保存一条端口
+        条目 90 秒没有返回，而生产实例秒回（那边探测早已缓存）。
+        现在只把「读状态 / 写结果」放在锁里，探测在锁外跑。
+        """
         with self._lock:
             if not int(self.settings.get("ipq_enabled") or 0):
                 return {"checked": 0, "skipped": "ipq_enabled=0"}
@@ -789,61 +801,81 @@ class Pool:
                     node_ip[node] = ent["ip"]
                 else:
                     todo.append(node)
-            probed = 0
-            for node in todo:
-                ip = self._exit_ip_via_probe(node)
-                if ip:
-                    probed += 1
-                    node_ip[node] = ip
-                    node_ip_cache[node] = {"ip": ip, "ts": now}
+
+        # 锁外探测：这段时间其它请求能正常进来。
+        probed = 0
+        probed_map = {}
+        deadline = time.time() + IPQ_BUDGET_S
+        for node in todo:
+            if time.time() >= deadline:
+                break
+            ip = self._exit_ip_via_probe(node)
+            if ip:
+                probed += 1
+                probed_map[node] = ip
+
+        with self._lock:
+            for node, ip in probed_map.items():
+                node_ip[node] = ip
+                node_ip_cache[node] = {"ip": ip, "ts": now}
             if not node_ip:
                 return {"checked": 0}
             uniq = sorted(set(node_ip.values()))
-            pending = [ip for ip in uniq if not isinstance(ips_cache.get(ip), dict) or now - float(ips_cache[ip].get("ts") or 0) > IPQ_TTL]
-            infos = self._ipq_query(pending) if pending else {}
-            for ip in pending:
-                info = dict(infos.get(ip) or {})
-                extra = self._ipq_query_ipapi(ip)
-                if extra:
-                    info["risk_score"] = int(extra["risk_score"]) if isinstance(extra.get("risk_score"), (int, float)) else None
-                    if info.get("risk_score") is None:
-                        info.pop("risk_score")
-                    for src_key, dst in (
-                        ("is_datacenter", "is_datacenter"),
-                        ("is_vpn", "is_vpn"),
-                        ("is_proxy", "is_proxy_ipapi"),
-                        ("is_tor", "is_tor"),
-                        ("is_abuser", "is_abuser"),
-                    ):
-                        if extra.get(src_key):
-                            info[dst] = True
-                    if isinstance(extra.get("company"), dict):
-                        info["company"] = str(extra["company"].get("name") or "")[:60]
-                    elif isinstance(extra.get("company"), str) and extra["company"]:
-                        info["company"] = extra["company"][:60]
-                    if isinstance(extra.get("asn"), dict):
-                        info["asn_org"] = str(extra["asn"].get("org") or "")[:60]
-                    elif isinstance(extra.get("asn"), str) and extra["asn"]:
-                        info["asn_org"] = extra["asn"][:60]
-                pc = self._ipq_query_proxycheck(ip)
-                if pc:
-                    info["pc_risk"] = int(pc["risk"]) if isinstance(pc.get("risk"), (int, float)) else None
-                    if info.get("pc_risk") is None:
-                        info.pop("pc_risk")
-                    if pc.get("type"):
-                        info["pc_type"] = str(pc["type"])[:20]
-                    if pc.get("isp") and not info.get("isp"):
-                        info["isp"] = str(pc["isp"])[:60]
-                sfs = self._ipq_query_sfs(ip)
-                if sfs is not None:
-                    info["sfs_appears"] = int(sfs)
-                if info.get("query") or info:
-                    info["query"] = ip
-                    info["ts"] = now
-                    ips_cache[ip] = info
+            pending = [ip for ip in uniq if not isinstance(ips_cache.get(ip), dict) or now - float(ips_cache[ip].get("ts") or 0) > IPQ_TTL][:IPQ_MAX_IPS]
+            known_ips = {ip: dict(ips_cache[ip]) for ip in uniq if isinstance(ips_cache.get(ip), dict)}
+
+        # 锁外查 IP 情报：每个 IP 要打 3 个外部接口（各 8-10 秒超时），
+        # 放在锁里就等于把整个面板的写接口按秒计地堵住。
+        infos = self._ipq_query(pending) if pending else {}
+        fetched = {}
+        for ip in pending:
+            info = dict(infos.get(ip) or {})
+            extra = self._ipq_query_ipapi(ip)
+            if extra:
+                info["risk_score"] = int(extra["risk_score"]) if isinstance(extra.get("risk_score"), (int, float)) else None
+                if info.get("risk_score") is None:
+                    info.pop("risk_score")
+                for src_key, dst in (
+                    ("is_datacenter", "is_datacenter"),
+                    ("is_vpn", "is_vpn"),
+                    ("is_proxy", "is_proxy_ipapi"),
+                    ("is_tor", "is_tor"),
+                    ("is_abuser", "is_abuser"),
+                ):
+                    if extra.get(src_key):
+                        info[dst] = True
+                if isinstance(extra.get("company"), dict):
+                    info["company"] = str(extra["company"].get("name") or "")[:60]
+                elif isinstance(extra.get("company"), str) and extra["company"]:
+                    info["company"] = extra["company"][:60]
+                if isinstance(extra.get("asn"), dict):
+                    info["asn_org"] = str(extra["asn"].get("org") or "")[:60]
+                elif isinstance(extra.get("asn"), str) and extra["asn"]:
+                    info["asn_org"] = extra["asn"][:60]
+            pc = self._ipq_query_proxycheck(ip)
+            if pc:
+                info["pc_risk"] = int(pc["risk"]) if isinstance(pc.get("risk"), (int, float)) else None
+                if info.get("pc_risk") is None:
+                    info.pop("pc_risk")
+                if pc.get("type"):
+                    info["pc_type"] = str(pc["type"])[:20]
+                if pc.get("isp") and not info.get("isp"):
+                    info["isp"] = str(pc["isp"])[:60]
+            sfs = self._ipq_query_sfs(ip)
+            if sfs is not None:
+                info["sfs_appears"] = int(sfs)
+            if info.get("query") or info:
+                info["query"] = ip
+                info["ts"] = now
+                fetched[ip] = info
+
+        with self._lock:
+            for ip, info in fetched.items():
+                ips_cache[ip] = info
+            known_ips.update(fetched)
             fresh = {}
             for node, ip in node_ip.items():
-                info = ips_cache.get(ip)
+                info = known_ips.get(ip)
                 if not isinstance(info, dict) or not info.get("query"):
                     continue
                 score, kind = ipq_score(info)
@@ -2108,14 +2140,23 @@ class Pool:
         self.proc = None
 
     def refresh_delays(self, timeout_ms=None):
+        """全量测速。
+
+        测速是一次 group_delay 打完 294 个节点，可能要几十秒到几分钟。
+        这段**不能**握着全局锁——握着它的时候，保存端口条目、改设置、启停节点
+        这些写接口全在排队（2026-12-11 在干净实例上实测：保存条目 2 分钟不返回，
+        期间连 /api/v1/status 都连不上）。所以只在读写共享状态时进锁。
+        """
         with self._lock:
             if not self.runtime_ok:
                 raise PoolError("运行时未就绪，先导入配置")
             url = self.settings["test_url"]
             if timeout_ms is None:
                 timeout_ms = min(3000, max(1000, int(self.settings["max_ms"]) * 3))
-            # HUB-PROBE 组里是全部节点 + DIRECT，用它一次测完，不必给每个节点开端口。
-            res = self.ctrl.group_delay(GROUP_PROBE, url, timeout_ms)
+            nodes = list(self.node_list)
+        # HUB-PROBE 组里是全部节点 + DIRECT，用它一次测完，不必给每个节点开端口；锁外测。
+        res = self.ctrl.group_delay(GROUP_PROBE, url, timeout_ms)
+        with self._lock:
             self.cache.bulk_put({n: res.get(n) for n in self.node_list})
             snapshot = {}
             for n in self.node_list:
