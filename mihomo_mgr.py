@@ -1785,15 +1785,18 @@ class Pool:
                     {"username": acct, "password": self._entry_password(port, acct)}
                     for acct in item["users"]
                 ]
-                listener = {"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group}
+                # 耦合点：listener 一旦写了 proxy，规则就不再生效（实测），
+                # pick 报的节点会和实际出口不一致。所以 sticky 的 listener 不写
+                # proxy，账号→节点用 IN-USER 钉住，组只做未映射账号的兜底；
+                # IN-PORT 把该端口的其余流量兜回这个哈希组。
+                listener = {"name": "PORT-%d" % port, "type": "mixed", "port": port}
                 if users:
                     listener["users"] = users
                 listeners.append(listener)
-                # pick 记下来的账号→节点映射也写成规则：实际出口和 API 报的节点
-                # 才会一致；没映射的账号仍由 consistent-hashing 决定。
                 for acct, node in item["users"].items():
                     if node in members and "," not in node:
                         top_rules.append("IN-USER,%s,%s" % (acct, node))
+                top_rules.append("IN-PORT,%d,%s" % (port, group))
             elif mode == "specify":
                 groups.append({
                     "name": group, "type": "load-balance",

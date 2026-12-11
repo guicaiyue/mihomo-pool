@@ -859,10 +859,13 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual((group["type"], group["strategy"], group["hash-key"]),
                          ("load-balance", "consistent-hashing", "in-user"))
         listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20002")
-        self.assertEqual(listener["proxy"], "POOL-20002")
+        # listener 写 proxy 会绕过 IN-USER（实测），账号→节点就对不上了；
+        # 所以 sticky 不写 proxy，用 IN-USER 钉账号，组做兜底。
+        self.assertNotIn("proxy", listener)
         self.assertEqual(listener["users"][0]["username"], "acct-1")
         self.assertEqual(listener["users"][0]["password"], p._entry_password(20002, "acct-1"))
         self.assertEqual(doc["rules"][0], "IN-USER,acct-1,a")
+        self.assertIn("IN-PORT,20002,POOL-20002", doc["rules"])
 
     def test_specify_generates_per_node_users_and_in_port_fallback(self):
         p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
