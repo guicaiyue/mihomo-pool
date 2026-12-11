@@ -95,6 +95,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 ## 分配 API
 
+> `pick` 的 `keywords` / `max_ms` 参数在 v2 里**不再生效**：成员范围由端口条目自己决定，接口仍接受这两个参数只为不打断老调用方。
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、存活成员数、跳过原因、sticky/specify 的账号密码）。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
