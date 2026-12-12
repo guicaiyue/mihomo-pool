@@ -787,6 +787,25 @@ class Pool:
             return None, None
         return ts, int(max(0, time.time() - ts))
 
+    @staticmethod
+    def _age_since(stamp):
+        """某个测量时点距今多少秒；给不出时点就是 None（绝不写 0 =「刚刚」）。"""
+        if not isinstance(stamp, (int, float)):
+            return None
+        return int(max(0, time.time() - float(stamp)))
+
+    def _quality_ages(self, q):
+        """一条出口记录的两种年龄（秒）：出口 IP 测了多久、纯度情报查了多久。
+
+        两套缓存各自的过期时间不同（IP 6 小时、情报 48 小时），复用时既不重探也不
+        标注——面板上「1.2.3.4 · 纯度 92」于是看着永远像此刻的。这里把它们各自的
+        年龄算出来交给 view；旧记录没有 ip_ts/info_ts 就返回 None，让面板说「不知道」，
+        而不是拿这一轮的刷新时刻冒充测量时刻。
+        """
+        if not isinstance(q, dict):
+            return None, None
+        return (self._age_since(q.get("ip_ts")), self._age_since(q.get("info_ts")))
+
     def _load_port_range(self, env_value=None):
         """端口范围：configs/ports.conf 优先，其次环境变量，最后默认 20000-20999。"""
         if os.path.exists(self.port_conf_path):
@@ -1713,7 +1732,13 @@ class Pool:
         q = self.node_quality.get(name)
         if not q:
             return 60
-        if time.time() - float(q.get("ts") or 0) > 172800:
+        # 分数的新鲜度看「这条 IP 的情报是什么时候查的」（info_ts），不是「这一轮
+        # 什么时候刷的」（ts）：48 小时内复用情报是省外部接口的设计，但复用来的分数
+        # 和刚查的一模一样地参与选端口/选链，就等于拿两天前的结论当此刻的判断。
+        # 旧记录没有 info_ts，退回 ts（那正是以前的语义）；字段在但为 None = 不知道，
+        # 按「不可信」处理（宁可退回中性 60，也不替一条来路不明的分数担保）。
+        stamp = q.get("info_ts", q.get("ts"))
+        if not isinstance(stamp, (int, float)) or time.time() - float(stamp) > IPQ_TTL:
             return 60
         return int(q.get("score") or 60)
 
@@ -1908,6 +1933,16 @@ class Pool:
                 if not isinstance(info, dict) or not info.get("query"):
                     continue
                 score, kind = ipq_score(info)
+                # 三个时刻别混成一个（2026-12-13）：出口 IP 是这一轮探到的、还是
+                # node_ip_cache 里 6 小时内的旧值？纯度/ASN/风险是刚查的、还是
+                # ips_cache 里 48 小时内的旧情报？以前每条记录一律写 ts=now，
+                # 于是「复用 5 小时前的 IP」「用两天前的情报」和「刚探的」在节点页
+                # 上长得一模一样——面板显示 出口 IP 1.2.3.4 · 纯度 92 时，看的人
+                # 无从知道这两个数是不是此刻的。ts 保留为「这一轮什么时候刷的」，
+                # 另外两个字段才是「这两个数各自是什么时候量的」。
+                ip_ent = node_ip_cache.get(node) or {}
+                ip_ts = ip_ent.get("ts") if ip_ent.get("ip") == ip else None
+                info_ts = info.get("ts")
                 fresh[node] = {
                     "ip": ip,
                     "score": score,
@@ -1928,6 +1963,8 @@ class Pool:
                     "sfs_appears": info.get("sfs_appears"),
                     "kw": ipq_asn_kw(info),
                     "ts": now,
+                    "ip_ts": ip_ts if isinstance(ip_ts, (int, float)) else None,
+                    "info_ts": info_ts if isinstance(info_ts, (int, float)) else None,
                 }
             if fresh:
                 self.node_quality = fresh
@@ -3965,6 +4002,17 @@ class Pool:
     def _visible_delays(self):
         return self._visible_delays_with_ts()[0]
 
+    def delays_stamp(self):
+        """节点表这批延迟是什么时候的：{"delays_ts", "delays_age_s"}，不知道就都是 None。
+
+        必须与 `nodes_view` 同源（`_visible_delays_with_ts`），而不是 `_delays_stamp`：
+        后者读的是 `last_delays_ts`，而表里显示的数可能来自 ttl 内的结果缓存。两个
+        时间源混用，就会出现「表里是刚测的、页头说三天前」这种自相矛盾。
+        """
+        _, ts = self._visible_delays_with_ts()
+        return {"delays_ts": ts if isinstance(ts, (int, float)) else None,
+                "delays_age_s": self._age_since(ts)}
+
     def nodes_view(self, keywords="", dedupe=True):
         """节点列表：带上出口 IP 探测结果，默认按出口 IP 合并成一行。
 
@@ -3985,6 +4033,7 @@ class Pool:
             q = self.node_quality.get(name)
             if not isinstance(q, dict):
                 q = None
+            ip_age_s, quality_age_s = self._quality_ages(q)
             delay = fresh.get(name)
             is_disabled = name in disabled
             tested = name in fresh
@@ -3997,6 +4046,9 @@ class Pool:
                 "delay_ms": delay,
                 "tested": tested,
                 "quality": q,
+                # 出口 IP / 纯度各是什么时候量的：不知道就是 None，面板据此决定说不说。
+                "ip_age_s": ip_age_s,
+                "quality_age_s": quality_age_s,
                 "disabled": is_disabled,
                 "source": source,
                 "sources": [source] if source else [],
@@ -4057,6 +4109,9 @@ class Pool:
             "delay_ms": min(delays) if delays else None,
             "tested": any(r["tested"] for r in group),
             "quality": best["quality"],
+            # 年龄跟着 quality/ip 走（都取自代表行）：合并行显示哪个 IP，就报那个 IP 的年龄。
+            "ip_age_s": best["ip_age_s"],
+            "quality_age_s": best["quality_age_s"],
             "disabled": all_disabled,
             "source": best["source"],
             "sources": sources,

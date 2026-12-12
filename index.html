@@ -148,6 +148,7 @@
           <span id="src-filter-info" class="muted" style="font-size:12px"></span>
         </div>
         <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px"></div>
+        <div id="nodes-age" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
         <div class="tbl scroll" style="max-height:60vh">
           <table>
             <thead><tr id="nodes-head">
@@ -348,7 +349,7 @@
             自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）。<br>
             门限 max_ms 只管「可用」这一个判据：节点页「可用」列 / 「只看可用」、自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟；<b>端口条目的成员由你在条目里选的节点决定，不看门限</b>；来源页「测出延迟」≠「门限内可用」。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
-            纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。<br>
+            纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。出口 IP 6 小时内复用、IP 情报 48 小时内复用（否则每轮要打 300 次外部接口），所以节点页每一行都记着这两个数各自是什么时候量的——页头写「最旧」，单元格悬停看那一行；不知道时间就写不知道，不会替你当成刚测的。<br>
             国家分区：开启后每轮自动测速完按国家重算——延迟 ≤ country_threshold_ms 的节点收进该国分区，超阈值 / 超时 / 禁用移出；国家零节点就删条目、把端口还回去；国家→端口绑定过就复用，没绑定就取范围内最小的空闲端口。自动条目的成员和启停只能由同步改（手写保存/停用/删除会 409），关掉开关会整体清掉。<br>
             后台独立性：自动测速在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>）。
           </div>
@@ -710,15 +711,59 @@ async function refresh(){
 }
 let NSORT={k:'',dir:1};
 let NODE_ROWS=[];
+// 两套缓存的复用窗口（服务端给；给不出就 null，文案里就不提窗口，绝不自己编一个数）。
+let IP_TTL=null;
+let IPQ_TTL=null;
+// 节点页页头那句话：这一页的数各自是什么时候的。
+// 延迟 = 某一轮测速（delays_age_s）；出口 IP / 纯度 = 各自的探测时点（逐行给），
+// 两套缓存都复用，所以「最旧的那一行」才是这一页真正的年龄。
+// 一个时间都不知道就整句不写：写「刚刚」比不写更坏。
+function nodesAgeText(d){
+  if(!d)return '';
+  const rows=Array.isArray(d.nodes)?d.nodes:[];
+  const pick=k=>rows.filter(r=>r&&r[k]!=null).map(r=>r[k]);
+  const oldest=arr=>arr.length?Math.max.apply(null,arr):null;
+  const bits=[];
+  if(typeof d.delays_age_s==='number')bits.push('延迟按 '+ageText(d.delays_age_s)+'前那次测速');
+  const ipAges=pick('ip_age_s');
+  const ipMissing=rows.filter(r=>r&&r.ip&&typeof r.ip_age_s!=='number').length;
+  if(ipAges.length)bits.push('出口 IP 最旧 '+ageText(oldest(ipAges))+'前测得');
+  if(ipMissing)bits.push(ipMissing+' 行不知道出口 IP 是哪次测的');
+  const qAges=pick('quality_age_s');
+  if(qAges.length)bits.push('纯度最旧 '+ageText(oldest(qAges))+'前查的');
+  return bits.join(' · ');
+}
 const TAG_TEXT={residential:'家宽',hosting:'机房',mobile:'移动',proxy:'代理',tor:'Tor'};
 function nodeNames(n){return (n&&n.names&&n.names.length)?n.names:[(n&&n.name)||'']}
 function tagText(t){return TAG_TEXT[t]||t}
-function qcell(q){
+// 「这个纯度是哪一刻的」：分数来自出口 IP 的 IP 情报，情报 48 小时内复用，
+// 复用来的和刚查的在格子里长得一样。给不出时间就说不知道，别写「刚刚」。
+function infoAgeNote(age,ttl){
+  const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
+  if(typeof age!=='number')return '这条 IP 的情报不知道是什么时候查的';
+  return '这条 IP 的情报是 '+ageText(age)+'前查的'+win;
+}
+function qcell(q,age,ttl){
   if(!q)return '<span class="muted">—</span>';
   const cls=q.score>=80?'d-ok':(q.score>=50?'warn':'d-bad');
   const pct=Math.max(0,Math.min(100,Math.round(q.score)));
-  const tip=esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):''));
+  const tip=esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):'')
+    +' · '+infoAgeNote(age,ttl));
   return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`;
+}
+// 出口 IP 单元格：地址本身不带时间，而它是 6 小时内复用来的——对「这条链出口到底落在哪」
+// 就是证据。可见文字只放地址（390 窄屏放不下更多），测量时点进 title。
+function ipCellHtml(n,ttl){
+  if(!n.ip)return '<span class="muted">—</span>';
+  const age=(typeof n.ip_age_s==='number')?('出口 IP 于 '+ageText(n.ip_age_s)+'前测得'):'出口 IP 不知道是哪次测的';
+  const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
+  return `<span title="${esc(age+win)}">${esc(n.ip)}</span>`;
+}
+// 地理同理：国家/城市是从同一份 IP 情报里来的，不是节点名里猜的。
+function geoCellHtml(n,ttl){
+  const txt=[n.country,n.city].filter(Boolean).join(' · ');
+  if(!txt)return '<span class="muted">—</span>';
+  return `<span title="${esc(txt+' · '+infoAgeNote(n.quality_age_s,ttl))}">${esc(txt)}</span>`;
 }
 // 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限。
 function pathCell(n){
@@ -764,6 +809,8 @@ async function loadNodes(){
   let url='/api/v1/nodes?dedupe='+(dedupe?1:0);
   if(kw)url+='&keywords='+encodeURIComponent(kw);
   const d=await api(url);
+  IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;
+  IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;
   const max=STATUS.settings?STATUS.settings.max_ms:500;
   // 没设关键词时 keywords_match 对谁都返回真；面板这时显示「—」，
   // 否则整列都是「命中」，等于给了一个看不出信息的绿灯。
@@ -794,6 +841,8 @@ async function loadNodes(){
   const realTotal=d.nodes.reduce((s,n)=>s+(n.aliases||1),0);
   const head=d.nodes.length===realTotal?('共 '+d.nodes.length+' 个节点'):('共 '+d.nodes.length+' 行 · '+realTotal+' 个节点');
   $('#nodes-count').textContent=rows.length===d.nodes.length?head:('过滤后 '+rows.length+' / '+d.nodes.length+' 行 · '+realTotal+' 个节点');
+  const ageEl=$('#nodes-age');
+  if(ageEl){const t=nodesAgeText(d);ageEl.textContent=t;ageEl.style.display=t?'':'none';}
   $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
     const names=nodeNames(n);
     const allSel=names.length>0&&names.every(x=>SELECTED.has(x));
@@ -812,11 +861,10 @@ async function loadNodes(){
       : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
     const ck=`<input type="checkbox" class="node-ck" data-i="${idx}" ${allSel?'checked':''} onchange="toggleSel(this)">`;
     const rowCls=[n.disabled?'node-disabled':'',allSel?'sel':''].filter(Boolean).join(' ');
-    const geoTxt=[n.country,n.city].filter(Boolean).join(' · ');
-    const geo=geoTxt?`<span title="${esc(geoTxt)}">${esc(geoTxt)}</span>`:'<span class="muted">—</span>';
-    const ip=n.ip?esc(n.ip):'<span class="muted">—</span>';
+    const geo=geoCellHtml(n,IPQ_TTL);
+    const ip=ipCellHtml(n,IP_TTL);
     const tags=(n.tags&&n.tags.length)?n.tags.map(t=>`<span class="badge">${esc(tagText(t))}</span>`).join(' '):'<span class="muted">—</span>';
-    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
+    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality,n.quality_age_s,IPQ_TTL)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
     const detail=multi
       ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="10" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
       :'';

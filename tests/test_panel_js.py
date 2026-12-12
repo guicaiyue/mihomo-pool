@@ -1046,3 +1046,104 @@ class TestOverviewEntryCard(unittest.TestCase):
                           "refresh 不许无条件覆盖概览条目卡（会把 ⚠ 副行抹掉）")
         self.assertTrue("if(!PORTENTRIES.length)$('#c-entries').textContent=s.port_entries??0;" in html,
                         "refresh 只该在还没拿到 /portentries 时用条数兜底")
+
+
+NODES_AGE_DRIVER = """
+// ── 页头：这一页的数各自是哪一刻的 ──
+const full = nodesAgeText({delays_age_s: 180, nodes: [
+  {ip: '1.1.1.1', ip_age_s: 3600, quality_age_s: 2 * 3600},
+  {ip: '2.2.2.2', ip_age_s: 5 * 3600, quality_age_s: 3 * 3600},
+]});
+check(full.includes('延迟按 3 分钟前那次测速'), '页头写延迟是哪次测的 → ' + full);
+check(full.includes('出口 IP 最旧 5 小时前测得'), '页头报最旧的那一行的出口 IP 年龄（不是平均） → ' + full);
+check(full.includes('纯度最旧 3 小时前查的'), '页头报最旧的纯度情报年龄 → ' + full);
+
+// 时间不知道就整句不写：0 秒前 = 「刚测的」，比不说更坏。
+const unknown = nodesAgeText({delays_age_s: null, nodes: [{ip: '1.1.1.1'}, {ip: '2.2.2.2'}]});
+check(unknown === '2 行不知道出口 IP 是哪次测的', '全不知道时说清「哪次测的」而不编时间 → ' + unknown);
+check(!/\\d+ 秒前/.test(unknown), '页头不知道时间时不许出现「N 秒前」 → ' + unknown);
+check(!/刚刚|刚测/.test(unknown), '页头不知道时间时不许写「刚刚」');
+check(nodesAgeText(null) === '' && nodesAgeText({nodes: []}) === '',
+      '什么都没有时页头不写任何话（别留一句看起来像结论的空话）');
+
+// ── 出口 IP 单元格：可见文字只有地址（390 窄屏），测量时点进 title ──
+const ipCell = ipCellHtml({ip: '1.2.3.4', ip_age_s: 3600}, 21600);
+check(/^<span title="[^"]*">1\\.2\\.3\\.4<\\/span>$/.test(ipCell), '出口 IP 单元格可见文字只放地址 → ' + ipCell);
+check(ipCell.includes('1 小时前测得'), '出口 IP 的 title 说清什么时候测的 → ' + ipCell);
+check(ipCell.includes('6 小时内复用'), '出口 IP 的 title 说清复用窗口（数字来自服务端） → ' + ipCell);
+const ipNoAge = ipCellHtml({ip: '1.2.3.4'});
+check(!/\\d+ 秒前/.test(ipNoAge) && !ipNoAge.includes('刚刚'), '没有测量时点时不编时间 → ' + ipNoAge);
+check(ipNoAge.includes('不知道'), '没有测量时点时说不知道 → ' + ipNoAge);
+check(ipCellHtml({}) === '<span class="muted">—</span>', '没有 IP 就是「—」，不是空字符串');
+check(!ipCellHtml({ip: '1.2.3.4', ip_age_s: 3600}, null).includes('复用'),
+      '服务端没给窗口时不要凭空写一个窗口数字');
+
+// ── 纯度：分数来自某条 IP 情报，情报的年龄要能看见 ──
+const q = {score: 92, kind: '住宅', isp: 'Home ISP', country: 'US', city: 'LA'};
+const qOld = qcell(q, 2 * 86400, 172800);
+check(qOld.includes('2 天前查的'), '纯度 title 说清这条情报什么时候查的 → ' + qOld);
+check(qOld.includes('48 小时内复用') || qOld.includes('2 天内复用'),
+      '纯度 title 说清复用窗口 → ' + qOld);
+const qUnknown = qcell(q);
+check(qUnknown.includes('不知道是什么时候查的'), '纯度没有时间时说不知道 → ' + qUnknown);
+check(!/\\d+ 秒前/.test(qUnknown), '纯度不知道时间时不许写「N 秒前」');
+
+// ── 地理：国家/城市也是从那同一份情报来的 ──
+const geo = geoCellHtml({country: '美国', city: '洛杉矶', quality_age_s: 7200}, 172800);
+check(geo.includes('美国 · 洛杉矶'), '地理单元格可见文字不变 → ' + geo);
+check(geo.includes('2 小时前查的'), '地理的 title 说清情报年龄 → ' + geo);
+check(geoCellHtml({}, 172800) === '<span class="muted">—</span>', '没有地理信息就是「—」');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('nodes page numbers: all checks passed');
+"""
+
+
+class TestNodesPageNumbers(unittest.TestCase):
+    """节点页（最常看的一页）每个数都要说明它是哪一刻的（item 78 之后同一族）。
+
+    2026-12-13：出口 IP 6 小时内复用、IP 情报 48 小时内复用——都是该省外部请求的设计，
+    但复用来的和刚探的在单元格里长得一模一样：`1.2.3.4 · 92`。而这一页正是拿来挑节点、
+    勾进端口条目、判断「这条链出口落在哪」的。所以页头报最旧的那个年龄、单元格 title
+    报这一行的年龄，给不出时间就说不知道（不写「0 秒前」= 「刚测的」）。
+    """
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_cells_and_header_say_when_the_numbers_were_measured(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过节点页时间断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in
+                          ("esc", "ageText", "infoAgeNote", "qcell", "ipCellHtml",
+                           "geoCellHtml", "nodesAgeText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + NODES_AGE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "节点页时间断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_the_page_actually_renders_it(self):
+        # 函数写对了但没人调用，是这类改动最容易漏的一步。
+        html = self._index()
+        self.assertIn('<div id="nodes-age"', html, "页面要有放这句话的位置")
+        self.assertIn("ageEl.textContent=t;", html, "loadNodes 要把页头那句话写进去")
+        self.assertIn("ipCellHtml(n,IP_TTL)", html, "行渲染要用带时间的出口 IP 单元格")
+        self.assertIn("geoCellHtml(n,IPQ_TTL)", html, "行渲染要用地埋单元格")
+        self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
+                      "纯度单元格要带上这一行的情报年龄")
+        self.assertIn("IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;", html,
+                      "出口 IP 的复用窗口来自服务端，别在面板里写死")
+        self.assertIn("IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;", html,
+                      "情报的复用窗口来自服务端，别在面板里写死")
