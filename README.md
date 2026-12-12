@@ -114,7 +114,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 来源相关接口：
 
 ```
-GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 实测存活）
+GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count）
 POST /api/v1/sources/toggle {"id":"...","enabled":false}   停用/启用来源
 POST /api/v1/sources/remove {"id":"..."}        删除来源（历史版本仍留档）
 POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的）
@@ -125,9 +125,9 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 ## 分配 API
 
-> `pick` 的 `keywords` / `max_ms` 参数在 v2 里**不再生效**：成员范围由端口条目自己决定，接口仍接受这两个参数只为不打断老调用方。
+> `pick` 在 v2 里**只按端口条目成员选**，没有关键词/门限过滤：`keywords` / `max_ms` 这两个 v1 参数已从路由和 `pick()` 里删掉，**传了直接 400**（错误里会指路 `/api/v1/nodes`），不会悄悄忽略——旧调用方传 `max_ms=200` 却拿到一个 1500ms 的节点，比报错更难查。要按关键词/门限筛节点，用 `GET /api/v1/nodes`（`available: true` 就是门限内可用）。
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
-- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里有延迟结果的个数、`state` 为空。
+- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里**有延迟结果**的个数（成员池的活跃度，**不是**「门限内可用」的个数，也不筛成员）。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
@@ -142,7 +142,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 鉴权三选一：`Authorization: Bearer <token>` / `X-Token: <token>` / `?token=`。面板打开时先要求输入 Token，`GET /api/v1/auth` 校验通过才进入；输错当场提示，不再出现「进去了但满屏报错」的情况。
 
 ```
-GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url）
+GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url；不接受 keywords/max_ms，传了 400）
 GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块）
 GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
@@ -162,7 +162,7 @@ POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
 GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / 节点数（面板进门用）
 GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
-GET  /api/v1/sources                         来源列表（节点数/存活数/启用状态）
+GET  /api/v1/sources                         来源列表（节点数/测出延迟/门限内可用/启用状态）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
 POST /api/v1/reload                          重新注入并热重载
@@ -181,14 +181,25 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
 
 ## 门限与关键词
-- **门限**：只有测速延迟 ≤ `max_ms`（默认 500ms）的节点才算可用；pick 的稳定性与条目存活统计都按它算。
+- **门限 `max_ms`（默认 500ms）只管一个判据：「可用」= 未停用且延迟 ≤ 门限。** 它真正影响三处：
+  1. 节点页「可用」列（以及「只看可用」过滤）——判据见 `node_availability()`；
+  2. 自动链式取路（`resolve_path()` / `_ensure_path_proxy()`；v1 文档里的 `_auto_path` 早就不存在了）：直连延迟 ≤ 门限就直连，否则找中转，**中转自己也必须 ≤ 门限**；
+  3. 链式推荐（`suggest_chains()`）的默认目标延迟（`target_ms` 没给时取 `max_ms`）：≤ 门限的节点视为「本来就够快，不需要救」。
+  **不影响**：端口条目的成员（成员由你在条目里选的节点决定，不按延迟筛——手写条目不看门限是既定设计）、`/api/v1/pick`（v2 起只按条目成员选，没有 `keywords`/`max_ms` 参数）。
+- **「有测速数值」≠「可用」**：测速超时的节点记 `"x"`，没有延迟数值；拿到数值（`delay_ms` 是整数）只说明「测出来了」，其中还有超过门限的那一批。
 - **节点页的「可用」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用」。
+- **来源页两列**：`GET /api/v1/sources` 每条的三个数别混——
+  `node_count`（来源里的节点数）、`measured_count`（**有测速结果**：拿到整数延迟的节点数，测速超时的不算）、
+  `usable_count`（其中**未停用且延迟 ≤ `max_ms`** 的节点数，与节点页「可用」列同一判据）。
+  `alive_count` 是 `measured_count` 的老字段名，只为兼容保留，**不能当可用数读**：
+  2026-12-12 的线上快照是 `node_count=307、measured_count=64`（老字段 `alive_count` 同值），同一时刻 `max_ms=500` 下真可用只有 **2**——
+  以前这一列就叫「存活」，会被读成「可用 64」。面板现在显示「测出延迟 64 / 门限内可用 2」两列，`title` 各写各的口径。
 - **节点页的「关键词」列**：显示节点名是否命中当前关键词（空关键词时显示「—」），与可用性无关；旧版这一列误叫「门限」。
 - **按出口 IP 合并**（默认开）：同一出口 IP 的多个节点名合并成一行，节点列标「别名 N」，悬浮或点开可看全部名字；
   延迟取同组最优，勾选、批量启停与导出仍按真实节点名执行。关掉开关即逐节点视图。
-- **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感，空 = 不过滤。
+- **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感；空 = 该列全部显示「—」。目前它只用于节点页「关键词」列的标记，**不筛节点、也不参与 `pick`**（旧版设置页那行没写清这点）。
 - 缓存 `ttl_s`（默认 30s）内不重复测速；缓存空且开了 refresh 的调用会现场测一次。
-- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，pick 与条目存活统计自动避开超时节点；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
+- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
 - **「上次测速」那张卡读哪个数**：`GET /api/v1/status` 的 `last_auto_test` 有三个数，别混——
   `usable`（**可用**：未停用且 `delay_ms <= max_ms`）、`measured`（本轮**测出数值**的节点数，测速超时记 `"x"`、不计入）、`total`（节点总数）。
   面板写的是 `上次 HH:MM:SS · <usable>/<total> 可用（<measured> 个测出数值）`。`ok` 是 `measured` 的老名字，只留兼容，**不能当可用数读**：

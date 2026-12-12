@@ -181,9 +181,10 @@
             <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
           </div>
           <div class="tbl">
-            <table><thead><tr><th>来源</th><th>节点</th><th>存活</th><th>订阅地址</th><th></th></tr></thead>
-            <tbody id="src-list"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table>
+            <table><thead><tr><th>来源</th><th>节点</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「可用」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
+            <tbody id="src-list"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table>
           </div>
+          <div class="hint" id="src-hint"></div>
         </div>
         <div class="box">
           <h3>① URL 订阅导入</h3>
@@ -311,8 +312,8 @@
           <h3>门限与测速</h3>
           <div class="grid2">
             <label class="f">本地节点名称（默认=服务器IP，用于 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
-            <label class="f">门限 max_ms（延迟上限；pick 与端口条目的存活统计只认 ≤ 该值的节点）<input type="number" id="s-max" min="50" max="10000"></label>
-            <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港）<input id="s-kw" placeholder="家庭,香港"></label>
+            <label class="f"><span>门限 max_ms（延迟上限，毫秒）</span><input type="number" id="s-max" min="50" max="10000" aria-describedby="s-max-hint"><span class="muted" id="s-max-hint" style="font-size:11px;line-height:1.7;font-weight:400"></span></label>
+            <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港；只用于节点页「关键词」列标记，不筛节点、不参与 pick）<input id="s-kw" placeholder="家庭,香港"></label>
             <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
             <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
             <label class="f">IP 质量检测（对节点查 ip-api 免费源，纯度高的优先）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
@@ -335,7 +336,8 @@
             random 轮询 / sticky 按账号粘性 / specify 按用户名指定节点 / chain 经 via 中转；四种都不需要额外进程。<br>
             端口只在 configs/ports.conf 的 range（默认 20000-20999）里开，越界保存直接 409，不会悄悄夹回。<br>
             条目存在 runtime/port_entries.json，重载与重启沿用；停用条目只是不生成 listener，配置保留。<br>
-            自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；pick 与存活统计都会避开超时节点。<br>
+            自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）。<br>
+            门限 max_ms 只管「可用」这一个判据：节点页「可用」列 / 「只看可用」、自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟；<b>端口条目的成员由你在条目里选的节点决定，不看门限</b>；来源页「测出延迟」≠「门限内可用」。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
             纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。<br>
             国家分区：开启后每轮自动测速完按国家重算——延迟 ≤ country_threshold_ms 的节点收进该国分区，超阈值 / 超时 / 禁用移出；国家零节点就删条目、把端口还回去；国家→端口绑定过就复用，没绑定就取范围内最小的空闲端口。自动条目的成员和启停只能由同步改（手写保存/停用/删除会 409），关掉开关会整体清掉。<br>
@@ -596,6 +598,7 @@ async function refresh(){
     if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
     $('#src-err').textContent=s.last_error||'';
     const st=await api('/api/v1/settings');const x=st.settings;
+    $('#s-max-hint').textContent=maxMsHint();
     $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);
     $('#s-zones').value=String(x.country_zones??0);$('#s-zone-ms').value=x.country_threshold_ms??1000;
     $('#s-zone-bind').value=bindingsText(x.country_bindings||{});
@@ -835,7 +838,8 @@ async function loadChainSuggest(){
         +`<td class="act"><button class="btn mini gray" data-act="chain-one" data-i="${i}">建这条</button></td></tr>`;
     }).join('');
     $('#chain-body').innerHTML=rows||'<tr><td colspan="6" class="muted">没有需要救的节点（全部在门限内）</td></tr>';
-    $('#chain-hint').textContent=`活着的中转 ${d.alive} 个；待救 ${CHAIN_SUGGEST.length} 个（超时优先）。`;
+    // 别写「活着的中转」：这里的 alive 是「有测速数值」的节点数，超门限的也在里面。
+    $('#chain-hint').textContent=`有测速数值的中转 ${d.alive} 个；待救 ${CHAIN_SUGGEST.length} 个（超时优先）。`;
   }catch(e){toast(e.message,1)}
 }
 async function applyChainPlans(only){
@@ -1034,22 +1038,54 @@ async function doReload(){
 }
 async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
+// 设置页「门限」提示：只写实现事实（门限影响什么、不影响什么）。
+// 2026-12-12 之前这行把「pick 认门限」「端口条目存活统计认门限」两句都写了上去，两件事都不成立：
+// pick() 从 v2 起按端口条目成员选、压根不看门限；端口条目成员也不按延迟筛（item 43/47 的既定设计）。
+function maxMsHint(){
+  return '门限只决定「可用」：未停用且延迟 ≤ 门限 = 节点页「可用」列 / 「只看可用」、'
+    +'自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟。'
+    +'端口条目的成员由你选的节点决定、不看门限；「有测速数值」≠「可用」。';
+}
+// 来源页两列的口径：测出延迟 = 拿到延迟数值的节点数（测速超时不算）；门限内可用 = 其中
+// 未停用且 ≤ 门限的节点数。「存活」这个列名会被读成「可用」（线上 307 个节点里测出 64 个、
+// 门限 500ms 下真可用只有 2），所以两个数分开给、名字也换掉。
+function sourceDelayCells(s,maxMs){
+  const measured=(typeof s.measured_count==='number')?s.measured_count:(s.alive_count??0);
+  const usable=(typeof s.usable_count==='number')?s.usable_count:null;
+  const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
+  const mTip='有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」';
+  const uTip='未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「可用」列同一判据';
+  // 「测出延迟」不上绿色：64 个有测速结果不等于 64 个能用，绿色只会把误读再放大一次。
+  const mCell='<td'+(measured?'':' class="muted"')+' title="'+esc(mTip)+'">'+measured+'</td>';
+  const uCell=(usable===null)
+    ? '<td class="muted" title="'+esc(uTip)+'">—</td>'
+    : '<td class="'+(usable?'d-ok':'muted')+'" title="'+esc(uTip)+'">'+usable+'</td>';
+  return mCell+uCell;
+}
+function sourceRowHtml(s,maxMs){
+  const en=s.enabled!==false;
+  const url=s.url?`<span class="muted" style="font-size:11px" title="${esc(s.url)}">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
+  return `<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
+    +`<td>${s.node_count??0}</td>`+sourceDelayCells(s,maxMs)
+    +`<td class="url">${url}</td>`
+    +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
+    +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
+}
+function sourcesHint(maxMs){
+  const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
+  return '「测出延迟」= 有测速结果（拿到延迟数值）的节点数，测速超时的不算；'
+    +'「门限内可用」= 其中未停用且延迟 ≤ '+limit+'ms 的节点数，与节点页「可用」列同一判据。'
+    +'两列都不是「这个来源现在能不能用」的结论。';
+}
 // 来源管理：每个订阅/配置文件是一条独立来源，导入只更新自己那条，
 // 合并后的节点在节点页按「[来源] 名称」分组，可整组启停。
 async function loadSources(){
   let d;
-  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`;return}
+  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`;return}
   const list=d.sources||[];
-  $('#src-list').innerHTML=list.length?list.map(s=>{
-    const en=s.enabled!==false;
-    const url=s.url?`<span class="muted" style="font-size:11px" title="${esc(s.url)}">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
-    const alive=s.alive_count??0,total=s.node_count??0;
-    return `<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
-      +`<td>${total}</td><td class="${alive?'d-ok':'muted'}">${alive}</td>`
-      +`<td class="url">${url}</td>`
-      +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
-      +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
-  }).join(''):'<tr><td colspan="5" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+  const maxMs=(STATUS.settings&&STATUS.settings.max_ms)||500;
+  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs)).join(''):'<tr><td colspan="6" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+  const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs);
   // 节点页的来源筛选下拉同步
   const sel=$('#src-filter');
   if(sel){
@@ -1142,7 +1178,7 @@ async function buildApi(){
 `# 端口条目：列表 + 范围（一个端口一条 listener）
 curl "${b}/api/v1/portentries" -H "X-Token: ${t}"
 
-# 取一个随机出口（不给 port 时用第一个可用条目；成员由条目决定，不再有 keywords/max_ms 过滤）
+# 取一个随机出口（不给 port 时用第一个可用条目；成员由条目决定，v2 起不接受 keywords/max_ms，传了会 400）
 curl "${b}/api/v1/pick" -H "X-Token: ${t}"
 # -> {"ok":true,"port":${port},"node":"HK-01","user":"","proxy_url":"http://${location.hostname}:${port}"}
 
