@@ -81,6 +81,9 @@ class TestInject(unittest.TestCase):
         p.node_list = []
         p.ipq_port = 7894
         p.last_delays = {}
+        # 真实 Pool 在 __init__ 里就建好测速缓存（_phase2_doc 要连同「这批数是哪一刻的」
+        # 一起生成提示）：用例别造一个应用从不产生的形状。
+        p.cache = m.DelayCache()
         p.node_quality = {}
         p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893, "vless_port": 17990, "cfws_port": 8443, "cf_base": "example.live"}
         p.local_path = os.path.join(tempfile.gettempdir(), "mpool-test-local-%d.json" % os.getpid())
@@ -1109,10 +1112,16 @@ class TestPortModel(unittest.TestCase):
         chain = next((x for x in doc["proxies"] if x["name"] == "POOL-20004-CHAIN"), None)
         return doc, stats, chain
 
-    def _chain_pool(self, delays, members=("a",), via="c", names=None):
+    def _chain_pool(self, delays, members=("a",), via="c", names=None, age_s=600):
         p = self._pool(entries=[self._entry(20004, "chain", list(members), via=via)],
                        nodes=tuple(names or self.CHAIN_NAMES))
+        # 一批延迟总属于某一刻：`age_s` 秒前那次测速（None = 不知道是哪次）。
+        # 提示文字里要写出这一刻，所以用例也得把这一刻摆出来，而不是让它落进「不知道」。
+        # 缓存也清空：`_visible_delays_with_ts` 先认 ttl 内的结果，留一份上一轮的数在
+        # 缓存里，用例想演的「这次测速说 timeout」根本走不到。
+        p.cache = m.DelayCache()
         p.last_delays = dict(delays)
+        p.last_delays_ts = None if age_s is None else time.time() - age_s
         return p
 
     def _chain_view(self, p):
@@ -1146,13 +1155,14 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(stats["skipped_entries"], [])
         self.assertEqual(stats["entry_reasons"],
                          [{"port": 20004, "kind": "via_slow",
-                           "reason": "via 偏慢：c（测速 timeout，门限 500ms）"}])
+                           "reason": "via 偏慢：c（测速 timeout，门限 500ms；按 10 分钟前那次测速）"}])
 
         view = self._chain_view(p)
         self.assertEqual(view["state"], "degraded")
         self.assertEqual(view["state_label"], "慢但可用")
         self.assertEqual(view["alive"], 1, "链还在，slow 不算死")
-        self.assertEqual(view["warn_reason"], "via 偏慢：c（测速 timeout，门限 500ms）")
+        self.assertEqual(view["warn_reason"],
+                         "via 偏慢：c（测速 timeout，门限 500ms；按 10 分钟前那次测速）")
         self.assertEqual(view["skip_reason"], "", "条目是生成的，不是 skip")
 
     def test_chain_keeps_a_via_over_the_threshold_and_says_how_slow(self):
@@ -1161,14 +1171,15 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(chain["dialer-proxy"], "c", "超门限只算偏慢，不许摘")
         self.assertEqual(stats["entry_reasons"],
                          [{"port": 20004, "kind": "via_slow",
-                           "reason": "via 偏慢：c（900ms > 门限 500ms）"}])
+                           "reason": "via 偏慢：c（900ms > 门限 500ms；按 10 分钟前那次测速）"}])
 
     def test_chain_keeps_an_untested_via_and_says_so(self):
         p = self._chain_pool({"a": 200})  # c 没测过
         _doc, stats, chain = self._chain_generate(p)
         self.assertEqual(chain["dialer-proxy"], "c")
         self.assertEqual(stats["entry_reasons"],
-                         [{"port": 20004, "kind": "via_slow", "reason": "via 未测速：c"}])
+                         [{"port": 20004, "kind": "via_slow",
+                        "reason": "via 未测速：c（这批测速里没有它的结果；按 10 分钟前那次测速）"}])
 
     def test_chain_skips_a_via_missing_from_the_node_list_and_says_why(self):
         # 唯一能判「确凿死」的名单口径：via 已经不在本次加载的节点里。
@@ -1210,13 +1221,13 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(
             stats["entry_reasons"],
             [{"port": 20004, "kind": "landing_slow",
-              "reason": "落点偏慢：a（测速 timeout，门限 500ms）"},
+              "reason": "落点偏慢：a（测速 timeout，门限 500ms；按 10 分钟前那次测速）"},
              {"port": 20004, "kind": "via_slow",
-              "reason": "via 偏慢：c（测速 timeout，门限 500ms）"}])
+              "reason": "via 偏慢：c（测速 timeout，门限 500ms；按 10 分钟前那次测速）"}])
         view = self._chain_view(p)
         self.assertEqual(view["warn_reason"],
-                         "落点偏慢：a（测速 timeout，门限 500ms）；"
-                         "via 偏慢：c（测速 timeout，门限 500ms）")
+                         "落点偏慢：a（测速 timeout，门限 500ms；按 10 分钟前那次测速）；"
+                         "via 偏慢：c（测速 timeout，门限 500ms；按 10 分钟前那次测速）")
         self.assertEqual(view["alive"], 1)
 
     def test_chain_state_is_slow_not_dead_when_the_speed_test_fails(self):
@@ -1230,17 +1241,90 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(healthy["warn_reason"], "")
 
         # 20004 线上实况：落点与 via 测速都 timeout —— 状态是「慢但可用」，不是死。
+        # 新一轮测速要连缓存一起换：`_visible_delays_with_ts` 先认 ttl 内的结果，留一份
+        # 上一轮的 a=200 / c=120 在缓存里，这一轮就永远读不到「timeout」（那正是以前
+        # 条目表与节点页各挑一份的来源——一个说 timeout、一个说 200ms）。
+        p.cache = m.DelayCache()
+        p.last_delays_ts = time.time() - 600
         p.last_delays = {"a": "x", "c": "x"}
         slow = self._chain_view(p)
         self.assertEqual((slow["state"], slow["state_label"]), ("degraded", "慢但可用"))
         self.assertEqual(slow["alive"], 1, "慢但可用不许算死")
-        self.assertIn("via 偏慢：c（测速 timeout，门限 500ms）", slow["warn_reason"])
-        self.assertIn("落点偏慢：a（测速 timeout，门限 500ms）", slow["warn_reason"])
+        self.assertIn("via 偏慢：c（测速 timeout，门限 500ms", slow["warn_reason"])
+        self.assertIn("落点偏慢：a（测速 timeout，门限 500ms", slow["warn_reason"])
         self.assertTrue(slow["listener_ok"])
         self.assertEqual(slow["skip_reason"], "", "条目是生成的，不是 skip")
 
-    def test_chain_probe_ok_wins_over_the_speed_test(self):
-        # 「测通」是比测速更硬的证据：线上 20004 就是这样，测速说死、实测 3.8s 通。
+    # ---- 「偏慢 / timeout」是某一轮测速的结论：说清是哪一轮，且与节点页读同一份 ----
+    # 以前这里读 self.last_delays、节点页读 _visible_delays_with_ts()，两处各挑一份：同一个
+    # 节点可以在节点页显示「未测」、在条目表里被判「测速 timeout」。这句话还读起来像此刻的
+    # 事实——换订阅、重启、几小时没测速之后，那句 timeout 可能早就不成立了。
+
+    def test_hint_says_which_test_round_it_judged(self):
+        p = self._chain_pool({"a": 200, "c": "x"}, age_s=600)
+        _doc, stats, _chain = self._chain_generate(p)
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "kind": "via_slow",
+                           "reason": "via 偏慢：c（测速 timeout，门限 500ms；"
+                                     "按 10 分钟前那次测速）"}])
+        # 粒度与面板一致：小时 / 天不再写成「120 分钟前」。
+        p = self._chain_pool({"a": 200, "c": 900}, age_s=3 * 86400)
+        _doc, stats, _chain = self._chain_generate(p)
+        self.assertIn("按 3 天前那次测速", stats["entry_reasons"][0]["reason"])
+
+    def test_hint_never_invents_a_time(self):
+        # 给不出时点就说不知道：写「按 0 秒前那次测速」= 把「不知道」写成「刚测的」。
+        p = self._chain_pool({"a": 200, "c": "x"}, age_s=None)
+        _doc, stats, _chain = self._chain_generate(p)
+        reason = stats["entry_reasons"][0]["reason"]
+        self.assertIn("不知道是哪次测的", reason)
+        for bogus in ("秒前", "分钟前", "小时前", "天前"):
+            self.assertNotIn(bogus, reason)
+
+    def test_hint_reads_the_same_batch_as_the_nodes_page(self):
+        # 这一轮测出来两个都快（缓存），上一轮落盘的是 timeout：节点页显示 100/100，
+        # 条目表就不许再喊 timeout。反过来也一样。
+        p = self._chain_pool({"a": "x", "c": "x"}, age_s=7200)
+        p.cache.put("a", 100)
+        p.cache.put("c", 100)
+        seen, _ts = p._visible_delays_with_ts()
+        self.assertEqual({"a": 100, "c": 100}, seen, "节点页看到的就是这份数据")
+        _doc, stats, _chain = self._chain_generate(p)
+        self.assertEqual(stats["entry_reasons"], [],
+                         "节点页说 100ms，条目表不许说 timeout")
+
+        p = self._chain_pool({"a": 200, "c": 120}, age_s=7200)
+        p.cache.put("a", None)   # 这一轮：测了但超时
+        p.cache.put("c", None)
+        _doc, stats, _chain = self._chain_generate(p)
+        self.assertEqual([r["kind"] for r in stats["entry_reasons"]],
+                         ["landing_slow", "via_slow"],
+                         "缓存说 timeout，就不许拿上一轮的 200ms 报「达标」")
+
+    def test_port_entries_view_uses_one_read_for_hints_and_envelope(self):
+        # 回执里的时刻与徽标里的时刻必须出自同一次读取：分两次读，中间刷新一次，
+        # 就会出现「徽标说刚测的、页头说一小时前」。
+        p = self._chain_pool({"a": 200, "c": "x"}, age_s=3600)
+        self._chain_view(p)  # 装好 ctrl（只读一次视图）
+        stamp = time.time() - 3600
+        with unittest.mock.patch.object(
+                p, "_visible_delays_with_ts",
+                return_value=({"a": 200, "c": "x"}, stamp)) as one_read:
+            view = p.port_entries_view()
+        self.assertEqual(1, one_read.call_count, "一次回执只读一次这批延迟")
+        self.assertEqual(stamp, view["delays_ts"])
+        self.assertAlmostEqual(3600, view["delays_age_s"], delta=5)
+        chain = next(e for e in view["entries"] if e["port"] == 20004)
+        self.assertIn("按 1 小时前那次测速", chain["warn_reason"])
+
+    def test_receipt_of_a_generated_config_carries_the_stamp(self):
+        # 重载 / 生成的回执里那句「偏慢」是按哪一轮判的，程序读回执时才知道该不该信。
+        p = self._chain_pool({"a": 200, "c": "x"}, age_s=600)
+        _doc, stats, _chain = self._chain_generate(p)
+        self.assertIsInstance(stats["delays_ts"], float)
+        self.assertAlmostEqual(600, stats["delays_age_s"], delta=5)
+
+    def test_chain_probe_ok_wins_over_the_speed_test(self):        # 「测通」是比测速更硬的证据：线上 20004 就是这样，测速说死、实测 3.8s 通。
         p = self._chain_pool({"a": "x", "c": "x"})
         p._last_probes = {20004: {"ok": True, "ms": 3801, "ip": "138.199.35.198",
                                   "error": "", "ts": time.time()}}

@@ -1085,12 +1085,22 @@ async function loadPortEntries(){
   $('#zones-body').innerHTML=zoneRows(ZONES,ZONE_ENABLED);
   const auto=PORTENTRIES.filter(e=>e.auto_country).length;
   $('#zones-hint').textContent=zonesHint(d,auto);
-  $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
-    +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。';
+  $('#ports-hint').textContent=portsHint(PORTMETA);
   $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
   // 概览那张卡跟条目表用同一份证据重画：refresh() 先用 /status 的条数兜底，
   // 这里拿到 listener_state 之后才有资格说「有一条口上是别人的服务」。
   renderEntryCard(PORTENTRIES,PORTENTRIES.length);
+}
+// 端口页那行提示：范围、三态各自的判据、以及「这些提示是按哪一轮测速判的」。
+// 以前只写「测速超门限、timeout、没测过」，读起来像此刻的事实；现在徽标里自带时刻
+// （服务端把「按 N 分钟前那次测速 / 不知道是哪次测的」写进原因文字），这里说清去哪看，
+// 不在这里再算一次年龄——同一个数在两处算，两处迟早会互相打脸。
+function portsHint(meta){
+  const first=(meta&&meta.first)||'', last=(meta&&meta.last)||'';
+  const src=(meta&&meta.source==='file')?'文件':'默认';
+  return '端口范围来自 configs/ports.conf 的 range（'+first+'-'+last+'，'+src+'）；越界保存会被拒绝。'
+    +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。'
+    +'「偏慢 / timeout / 未测速」是某一轮测速的结论，徽标里写着它是按哪一次测的（服务端给不出时刻就明写「不知道是哪次测的」），不是此刻的探测。';
 }
 // 关闭状态那句提示以前让人去点「立即同步」看预算——那条路径（sync_country_zones）在关闭时
 // wanted 恒空，只会把已有自动条目清掉并回「0 个国家」，一个预算数都给不出来。现在写实话：
