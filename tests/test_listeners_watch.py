@@ -6,6 +6,9 @@
      它都得自己看出来；
   2. 它**不许把「没查到」说成「好」**：unknown / 预算用完 / 内核不在各有各的出口；
   3. 状态变化只在**真的看到变化**时说一次，且只对它自己观察过的那段时间负责。
+  4. 「条目还在、只是这一轮没生成 listener」≠「条目没了」：前者是 `skipped`（via 挂了、
+     落点挂了、超出端口段、成员没了…），把它说成「不再是端口条目了」会让人去删一个还在的
+     条目；而把它漏掉，长期监控就看不见「口根本没在」这种故障。
 
 端到端那几条用真的 HTTP 服务器 + 真的子进程跑脚本（退出码就是这个工具的对外契约），
 不在进程内 mock urllib——mock 掉的话「404 老版本」「非 JSON」「连不上」这些最容易写错的
@@ -52,7 +55,11 @@ class _PanelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            # 「超时」那条用例里工具会先挂断：假面板写到一半是预期，别把栈打进门禁输出。
+            pass
 
 
 class Panel:
@@ -160,6 +167,41 @@ class TestFoldJudgesOnItsOwn(unittest.TestCase):
         self.assertEqual([item["port"] for item in folded["skipped"]], [22007])
 
 
+# ---------------------------------------------------------------- 条目还在 vs 条目没了
+
+class TestMergeView(unittest.TestCase):
+    """服务端的 `listeners` 只有探过的口；没生成的条目只在 `skipped` 里。
+
+    监控看的是「这一轮这台机器有哪些口、各是什么情况」，所以这两份要摆回同一张表——
+    不然没生成的条目在跟踪器眼里等于「消失」，会被说成「条目没了」。
+    """
+
+    def test_entry_that_was_not_generated_is_in_the_table_with_its_reason(self):
+        folded = lw.fold(listeners_payload(
+            [(22001, "ok")],
+            skipped=[{"port": 22002, "kind": "via_dead", "reason": "via 节点不可用"}]))
+        merged, notes = lw.merge_view(folded["states"], folded["skipped"])
+        self.assertEqual(merged[22001], lw.OK)
+        self.assertEqual(merged[22002], lw.SKIPPED)
+        # 原因要跟着走：只说「没生成」等于让人自己去翻日志。
+        self.assertIn("via_dead", notes[22002])
+        self.assertIn("via 节点不可用", notes[22002])
+
+    def test_a_port_that_was_probed_is_never_also_called_not_generated(self):
+        # 同一个口不可能既「本池在应答」又「没生成」；真探到了就以探到的为准。
+        merged, _ = lw.merge_view({22002: lw.OK},
+                                  [{"port": 22002, "kind": "via_dead", "reason": "x"}])
+        self.assertEqual(merged[22002], lw.OK)
+
+    def test_disabled_entry_is_not_part_of_the_table(self):
+        # 「已停用」在 fold 里就被滤掉了：停用的口本来就不该在，不是故障也不是「没生成」。
+        folded = lw.fold(listeners_payload(
+            [(22001, "ok")],
+            skipped=[{"port": 22003, "kind": "disabled", "reason": "已停用"}]))
+        merged, _ = lw.merge_view(folded["states"], folded["skipped"])
+        self.assertNotIn(22003, merged)
+
+
 # ---------------------------------------------------------------- 判一次
 
 class TestVerdict(unittest.TestCase):
@@ -181,6 +223,14 @@ class TestVerdict(unittest.TestCase):
             [(22001, "ok")], skipped=[{"port": 22006, "kind": "landing_dead"}]))
         self.assertEqual(code, lw.EXIT_PROBLEM)
         self.assertIn("没生成", text)
+
+    def test_no_port_entries_at_all_is_not_a_green_receipt(self):
+        # 「0/0 个端口都由本池在应答」是句废话：一个口都没有，既没证据也没故障。
+        # 退出码仍是 0（这确实不是故障），但结论不许冒充「每个口都在」那份证据。
+        code, text = self.judge(listeners_payload([]))
+        self.assertEqual(code, lw.EXIT_OK)
+        self.assertNotIn("0/0", text)
+        self.assertIn("没有端口条目", text)
 
     def test_unchecked_is_two_not_zero(self):
         code, text = self.judge(listeners_payload([(22001, "unknown")]))
@@ -302,6 +352,73 @@ class TestTracker(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("22002", lines[0])
         self.assertEqual(tracker.gone({22001: "ok"}), [])
+
+    def test_entry_that_was_not_generated_is_not_a_deleted_entry(self):
+        # 线上真事：chain 条目的 via 死了，条目还在，内核只是不再为它生成 listener。
+        # 以前这一跳被说成「不再是端口条目了」——看的人会去删一个其实还在的条目。
+        tracker = lw.Tracker()
+        tracker.observe({22001: "ok", 22002: "ok"}, 1000.0)
+        lines = tracker.observe({22001: "ok"}, 1060.0,
+                                skipped=[{"port": 22002, "kind": "via_dead",
+                                          "reason": "via 节点 TH-Bangkok 不可用（timeout）"}])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("条目还在", lines[0])
+        self.assertIn("没生成", lines[0])
+        self.assertIn("via_dead", lines[0])           # 原因要跟着走
+        self.assertIn("TH-Bangkok", lines[0])
+        self.assertIn("上一段「本池在应答」", lines[0])  # 前面那段是什么，说清
+        self.assertNotIn("不再是端口条目", lines[0])
+        self.assertNotIn("条目没了", lines[0])
+        # 同一个状态不是一次变化：还坏着就不出声。
+        self.assertEqual(tracker.observe({22001: "ok"}, 1120.0,
+                                         skipped=[{"port": 22002, "kind": "via_dead"}]), [])
+
+    def test_a_not_generated_entry_is_never_reported_as_gone(self):
+        # gone() 只负责「连条目都没了」；没生成的口不能从它那儿溜出去。
+        tracker = lw.Tracker()
+        tracker.observe({22001: "ok", 22002: "ok"}, 1000.0)
+        tracker.observe({22001: "ok"}, 1060.0,
+                        skipped=[{"port": 22002, "kind": "via_dead", "reason": "x"}])
+        self.assertEqual(tracker.gone(), [])
+
+    def test_a_deleted_entry_is_still_said_to_be_gone(self):
+        # 反过来也要留住：条目真的被删了，那句话还得说（只是措辞不含「没生成」）。
+        tracker = lw.Tracker()
+        tracker.observe({22001: "ok", 22002: "ok"}, 1000.0)
+        tracker.observe({22001: "ok"}, 1060.0,
+                        skipped=[{"port": 22002, "kind": "via_dead", "reason": "x"}])
+        lines = tracker.gone({22001: "ok"})
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("条目没了", lines[0])
+        self.assertNotIn("没生成", lines[0])
+
+    def test_entry_comes_back_after_it_was_not_generated(self):
+        tracker = lw.Tracker()
+        tracker.observe({22001: "ok"}, 1000.0)
+        tracker.observe({22001: "ok"}, 1060.0,
+                        skipped=[{"port": 22002, "kind": "via_dead", "reason": "x"}])
+        lines = tracker.observe({22001: "ok", 22002: "ok"}, 1120.0)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("条目回来了", lines[0])
+        self.assertIn("1 分", lines[0])
+        self.assertNotIn("故障是从", lines[0])  # 没生成不是「端口故障」，别混着说
+
+    def test_baseline_with_a_not_generated_entry_stays_silent(self):
+        # 第一轮就是「条目还在、没生成」：那是这次观察的起点，不是一次变化。
+        tracker = lw.Tracker()
+        self.assertEqual(tracker.observe({22001: "ok"}, 1000.0,
+                                         skipped=[{"port": 22002, "kind": "via_dead"}]),
+                         [])
+
+    def test_first_sighting_of_a_not_generated_entry_names_the_reason(self):
+        tracker = lw.Tracker()
+        tracker.observe({22001: "ok"}, 1000.0)
+        lines = tracker.observe({22001: "ok", 22002: "ok"}, 1060.0,
+                                skipped=[{"port": 22003, "kind": "out_of_range",
+                                          "reason": "端口 21999 不在 22000-22999 里"}])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("第一次看到就是", lines[0])
+        self.assertIn("out_of_range", lines[0])
 
     def test_duration_formatting(self):
         self.assertEqual(lw._dur(8), "8 秒")
@@ -486,6 +603,58 @@ class TestWatchModeAgainstRealHTTP(unittest.TestCase):
         self.assertEqual(res.returncode, lw.EXIT_OK, res.stdout + res.stderr)
         self.assertEqual(res.stdout.count("端口 1 个"), 2, res.stdout)
 
+    def test_a_dead_via_mid_watch_says_the_entry_is_still_there(self):
+        """线上 20004 那种事：chain 条目的 via 死了，条目还在，listener 不再生成。
+
+        以前这会在日志里写成「端口 22002：不再是端口条目了（这一轮没它）」——看的人会去
+        删一个其实还在的条目，而真正的原因（via 挂了）一个字都没有。
+        """
+        seen = {"n": 0}
+        lock = threading.Lock()
+
+        def responder(path, full):
+            with lock:
+                seen["n"] += 1
+                n = seen["n"]
+            if n == 1:
+                return 200, listeners_payload([(22001, "ok"), (22002, "ok")])
+            return 200, listeners_payload(
+                [(22001, "ok")],
+                skipped=[{"port": 22002, "kind": "via_dead",
+                          "reason": "via 节点 TH-Bangkok 不可用（timeout）"}])
+
+        panel = Panel(responder)
+        self.addCleanup(panel.close)
+        res = run_tool(["--base-url", panel.base_url, "--interval", "0.05", "--polls", "3"])
+        out = res.stdout
+        self.assertEqual(res.returncode, lw.EXIT_PROBLEM, out + res.stderr)
+        self.assertIn("条目还在", out)
+        self.assertIn("via_dead", out)
+        self.assertIn("TH-Bangkok", out)
+        self.assertNotIn("不再是端口条目", out)
+        self.assertNotIn("条目没了", out)
+        # 说一次就够：第 3 轮还是没生成，不该再打一行。
+        self.assertEqual(out.count("22002"), 2, out)  # 基线摘要里一次 + 变化那一行
+
+    def test_an_entry_that_is_really_deleted_mid_watch_still_says_so(self):
+        seen = {"n": 0}
+        lock = threading.Lock()
+
+        def responder(path, full):
+            with lock:
+                seen["n"] += 1
+                n = seen["n"]
+            if n == 1:
+                return 200, listeners_payload([(22001, "ok"), (22002, "ok")])
+            return 200, listeners_payload([(22001, "ok")])
+
+        panel = Panel(responder)
+        self.addCleanup(panel.close)
+        res = run_tool(["--base-url", panel.base_url, "--interval", "0.05", "--polls", "3"])
+        out = res.stdout
+        self.assertIn("条目没了", out)
+        self.assertNotIn("没生成", out)
+
 
 class TestServerContract(unittest.TestCase):
     """拿**真的** `/api/v1/listeners` 回执喂这个脚本。
@@ -554,6 +723,45 @@ class TestServerContract(unittest.TestCase):
         self.assertEqual(res.returncode, lw.EXIT_PROBLEM, res.stdout + res.stderr)
         self.assertIn("端口 22002：别人的服务在应答", res.stdout)
         self.assertIn("另有 1 条条目已停用", res.stdout)
+
+
+class TestSweepOutlivesTheBudget(unittest.TestCase):
+    """服务器要扫满 `budget` 秒才回话，请求超时不许比它短。
+
+    `GET /api/v1/listeners` 是**现问现答**的：它把每个口握手一遍，扫到预算用完才回话。
+    所以 `--budget 10`（服务端允许的上限）配默认 10 秒请求超时，会在服务器正扫的时候被
+    自己掐断，打印「问不到：连不上 … timed out」——机器和网络全好，报出来却是一个故障。
+    这类假故障比没有监控更坏：它会让人去查一个没坏的东西。
+    """
+
+    def test_a_sweep_that_really_uses_its_budget_is_not_reported_as_unreachable(self):
+        def responder(path, full):
+            time.sleep(1.2)  # 服务器把这个口的预算用满了才回话
+            return 200, listeners_payload([(22001, "ok")])
+
+        panel = Panel(responder)
+        self.addCleanup(panel.close)
+        # 用户给的超时比预算还短：要按「budget + 余量」算，而不是照着 1 秒把自己掐断。
+        res = run_tool(["--base-url", panel.base_url, "--budget", "1", "--timeout", "1"])
+        self.assertEqual(res.returncode, lw.EXIT_OK, res.stdout + res.stderr)
+        self.assertIn("本池在应答", res.stdout)
+        self.assertNotIn("问不到", res.stdout)
+
+    def test_a_panel_that_never_answers_still_times_out_after_its_budget(self):
+        # 反过来：放宽不能变成「等一辈子」。「问不到」这条出口必须还在，而且有上限。
+        def responder(path, full):
+            time.sleep(6.0)
+            return 200, listeners_payload([(22001, "ok")])
+
+        panel = Panel(responder)
+        self.addCleanup(panel.close)
+        started = time.time()
+        res = run_tool(["--base-url", panel.base_url, "--budget", "0.1", "--timeout", "0.5"])
+        elapsed = time.time() - started
+        self.assertEqual(res.returncode, lw.EXIT_UNREACHABLE, res.stdout + res.stderr)
+        self.assertIn("问不到", res.stdout)
+        # budget 0.1 + 3 秒余量：远早于那 6 秒，也绝不该等到测试自己的 60 秒。
+        self.assertLess(elapsed, 5.0, "超时上限没生效：等了 %.1f 秒" % elapsed)
 
 
 class TestUrlHandling(unittest.TestCase):
