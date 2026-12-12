@@ -2383,6 +2383,22 @@ class TestChainSuggest(unittest.TestCase):
             ests = [c["est_ms"] for c in t["candidates"]]
             self.assertEqual(ests, sorted(ests), "候选按估算延迟升序")
 
+    def test_suggest_says_which_measurement_it_picked_from(self):
+        # 中转是「有延迟的节点」里挑的、排序也按那批延迟：result 里要能看出是哪一刻的。
+        p = self._pool()
+        p.node_list = ["HK-fast", "AE-slow"]
+        p.last_delays = {"HK-fast": 300, "AE-slow": "x"}
+        p.node_quality = {"HK-fast": {"lat": 22.3, "lon": 114.2}}
+        p.last_delays_ts = time.time() - 2 * 3600
+        res = p.suggest_chains(limit=10)
+        self.assertAlmostEqual(2 * 3600, res["delays_age_s"], delta=5)
+        self.assertAlmostEqual(p.last_delays_ts, res["delays_ts"], delta=0.001)
+        # 不知道就报 None，不许当成「刚测的」
+        p.last_delays_ts = None
+        res2 = p.suggest_chains(limit=10)
+        self.assertIsNone(res2["delays_ts"])
+        self.assertIsNone(res2["delays_age_s"])
+
     def test_slow_node_without_gain_is_not_suggested(self):
         p = self._pool()
         p.node_list = ["HK-fast", "US-far"]
@@ -2544,6 +2560,22 @@ class TestCountryZones(unittest.TestCase):
     @staticmethod
     def _zone_rows(p):
         return {row["code"]: row for row in p.zones_view()["zones"]}
+
+    def test_zone_views_say_which_measurement_the_members_come_from(self):
+        # 「阈值内有几个节点」是按某一次测速算的：分区表与预览都要能说出是哪一次，
+        # 否则「5/8」会被读成此刻的事实（重启/换订阅之后可能是几小时前的）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["HK-1", "HK-2", "US-1"], {"HK-1": 100, "HK-2": 200, "US-1": 900})
+            p.last_delays_ts = time.time() - 90 * 60
+            view = p.zones_view()
+            self.assertAlmostEqual(90 * 60, view["delays_age_s"], delta=5)
+            preview = p.preview_country_zones()
+            self.assertAlmostEqual(90 * 60, preview["delays_age_s"], delta=5)
+            self.assertAlmostEqual(view["delays_ts"], preview["delays_ts"], delta=0.001)
+            # 没测过（时间未知）：两个接口都报 None，不拿 0 冒充「刚测的」
+            p.last_delays_ts = None
+            self.assertIsNone(p.zones_view()["delays_ts"])
+            self.assertIsNone(p.preview_country_zones()["delays_age_s"])
 
     # ---- 国家识别 ----
 
@@ -3901,3 +3933,134 @@ class TestAutoTestMetric(unittest.TestCase):
         self.assertEqual(3, st["cache_fresh"])
         self.assertEqual(2, st["cache_measured"])
         self.assertEqual(1, st["cache_usable"])
+
+
+class TestCacheFreshness(unittest.TestCase):
+    """概览「缓存」卡的三个数都要说真话：数哪些节点、什么时候测的、哪些已经不在名单里。
+
+    2026-12-13 实测（本轮修之前）：缓存里留着换订阅前的 4 个旧节点名、当前名单只剩 2 个，
+    `status()` 直接给 cache_usable=4 —— 面板写「4/2 可用」，分子比总分大。原因是
+    `_auto_loop` 统计时传了 `names=node_list`，`status()` 没传，于是按缓存键数。
+    同一个地方还不知道这批数字是什么时候的：`last_delays.json` 里只有「名字→延迟」，
+    重启之后面板只能说「缓存」，说不清是刚才还是三天前的。
+    """
+
+    MAX_MS = 500
+
+    def _pool(self, runtime_dir=None, delays=None, names=None, disabled=()):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["max_ms"] = self.MAX_MS
+        p.runtime_dir = runtime_dir or tempfile.mkdtemp()
+        p.node_list = list(names if names is not None else (delays or {}))
+        p.disabled_nodes = set(disabled)
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = dict(delays or {})
+        p.last_delays_ts = None
+        p.node_quality = {}
+        p.node_types = {}
+        p.cache = m.DelayCache()
+        p.runtime_ok = True
+        p.proc = None
+        p._lock = threading.RLock()
+        p._core_lost = lambda: None
+        p.log = lambda s: None
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.return_value = {"version": "vX"}
+        return p
+
+    # ---- 数哪些节点 ----
+
+    def test_status_counts_only_nodes_still_in_the_pool(self):
+        # 换订阅之后缓存里留着旧名字。以前 cache_usable 会数到它们，面板写出「4/2 可用」。
+        p = self._pool(delays={"now-1": 200, "now-2": 400, "gone-1": 100, "gone-2": 120},
+                       names=["now-1", "now-2"])
+        for name, val in (("now-1", 200), ("now-2", 400), ("gone-1", 100), ("gone-2", 120)):
+            p.cache.put(name, val)
+        st = p.status()
+        self.assertEqual(2, st["node_count"])
+        self.assertEqual(2, st["cache_fresh"], "有记录数只数当前名单里的节点")
+        self.assertEqual(2, st["cache_measured"])
+        self.assertEqual(2, st["cache_usable"])
+        self.assertLessEqual(st["cache_usable"], st["node_count"],
+                             "可用数不许超过节点总数（分子比分母大就是面板那句 4/2 可用）")
+
+    def test_status_reports_cache_records_that_left_the_pool(self):
+        # 不丢掉也不混进来：和端口条目的 dropped_members 一个道理。
+        p = self._pool(delays={"kept": 100, "gone": 100}, names=["kept"])
+        p.cache.put("kept", 100)
+        p.cache.put("gone", 100)
+        st = p.status()
+        self.assertEqual(1, st["cache_usable"])
+        self.assertEqual(1, st["cache_stale"], "不在名单里的旧记录要单独报出来")
+
+    def test_no_stale_records_when_cache_matches_the_pool(self):
+        p = self._pool(delays={"a": 100, "b": 200})
+        p.cache.put("a", 100)
+        p.cache.put("b", 200)
+        self.assertEqual(0, p.status()["cache_stale"])
+
+    # ---- 什么时候测的 ----
+
+    def test_status_says_when_the_cached_delays_were_measured(self):
+        # 落盘文件没有时间字段，时间取 mtime：对这个文件来说那就是上一次写下的时刻。
+        d = tempfile.mkdtemp()
+        p = self._pool(runtime_dir=d, delays={"a": 100, "b": 300})
+        p._save_last_delays({"a": 100, "b": 300})
+        three_hours_ago = time.time() - 3 * 3600
+        os.utime(p._last_delays_path(), (three_hours_ago, three_hours_ago))
+        p.last_delays, p.last_delays_ts = p._load_last_delays()
+        st = p.status()
+        self.assertIsNotNone(st["cache_ts"])
+        self.assertAlmostEqual(three_hours_ago, st["cache_ts"], delta=2)
+        self.assertAlmostEqual(3 * 3600, st["cache_age_s"], delta=5)
+
+    def test_unknown_age_is_not_reported_as_zero(self):
+        # 没有文件 = 不知道这批数字是什么时候的；拿 0 充当「刚测的」比不说更坏。
+        p = self._pool(runtime_dir=tempfile.mkdtemp(), delays={"a": 100})
+        p.last_delays, p.last_delays_ts = p._load_last_delays()
+        st = p.status()
+        self.assertIsNone(st["cache_ts"])
+        self.assertIsNone(st["cache_age_s"])
+
+    def test_empty_or_broken_file_is_not_a_measurement(self):
+        d = tempfile.mkdtemp()
+        p = self._pool(runtime_dir=d, delays={"a": 100})
+        with open(p._last_delays_path(), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        self.assertEqual(({}, None), p._load_last_delays(), "空文件不算一次测速")
+        with open(p._last_delays_path(), "w", encoding="utf-8") as fh:
+            fh.write("[1,2,3]")
+        self.assertEqual(({}, None), p._load_last_delays(), "不是 dict 的内容也不认")
+
+    def test_refresh_stamps_the_result_it_saved(self):
+        # 真跑一轮测速（控制口用 mock）：写盘成功之后，这批数字的时间就是这一刻。
+        d = tempfile.mkdtemp()
+        p = self._pool(runtime_dir=d, delays={"a": 100})
+        p.cache = m.DelayCache()
+        p.ctrl.group_delay.return_value = {"a": 120, "b": "x"}
+        before = time.time()
+        p.refresh_delays()
+        st = p.status()
+        self.assertIsNotNone(st["cache_ts"])
+        self.assertGreaterEqual(st["cache_ts"], before - 1)
+        self.assertLessEqual(st["cache_age_s"], 2, "刚测完的那批数字不该被说成旧的")
+
+    def test_fresh_measurement_beats_the_old_file_time(self):
+        # 时间要跟着「正在用的这份数字」走：落盘文件可能是三小时前的，
+        # 但这个进程刚测完一轮，那就是刚刚——拿文件的 mtime 冒充会把新的说成旧的。
+        d = tempfile.mkdtemp()
+        p = self._pool(runtime_dir=d, delays={"a": 100})
+        p._save_last_delays({"a": 100})
+        old = time.time() - 3 * 3600
+        os.utime(p._last_delays_path(), (old, old))
+        p.last_delays, p.last_delays_ts = p._load_last_delays()
+        self.assertAlmostEqual(3 * 3600, p.status()["cache_age_s"], delta=5)
+        p.cache.put("a", 120)
+        self.assertLessEqual(p.status()["cache_age_s"], 2, "刚测过的一轮不该被文件 mtime 说成旧的")

@@ -552,10 +552,34 @@ let STATUS={};
 // 「可用」只认服务端的 usable（未停用且延迟 ≤ 门限）。ok 是老字段，语义其实是
 // measured（本轮测出数值的节点数，超时记 "x" 不算）——线上两者差 32 倍，
 // 把 measured 当可用数读就是那张卡以前说错话的原因。
+// 「多久以前」用中文写清楚：秒 / 分钟 / 小时 / 天。四舍五入到最近的单位，
+// 不显示小数——这里要回答的是「这是刚才的还是昨天的」，不是精确到毫秒。
+function ageText(sec){
+  const s=Math.max(0,Math.round(Number(sec)));
+  if(!isFinite(s))return '';
+  if(s<60)return s+' 秒';
+  if(s<3600)return Math.round(s/60)+' 分钟';
+  if(s<86400)return Math.round(s/3600)+' 小时';
+  return Math.round(s/86400)+' 天';
+}
+// 「这些数是按哪次测速算的」：分区预算、链式推荐都读同一批延迟，它们不是此刻的事实。
+// 服务端给不出年龄就返回空串——不知道时间就别编一句「刚测的」。
+function delaysStampText(d){
+  const age=(d&&typeof d.delays_age_s==='number')?d.delays_age_s:null;
+  return age===null?'':(ageText(age)+'前');
+}
+// 时刻：同一天只写时分，不是同一天补上月/日。
+// 以前一律 toLocaleTimeString()，于是「上次 03:41:12」在三天后看着还像今天早上。
+function clockText(ts){
+  const d=new Date(ts*1000), now=new Date();
+  const hh=String(d.getHours()).padStart(2,'0'), mm=String(d.getMinutes()).padStart(2,'0');
+  if(d.toDateString()===now.toDateString())return hh+':'+mm;
+  return (d.getMonth()+1)+'/'+d.getDate()+' '+hh+':'+mm;
+}
 function autoCardText(at){
   const measured=typeof at.measured==='number'?at.measured:at.ok;
   const usable=typeof at.usable==='number'?at.usable:null;
-  const when='上次 '+new Date(at.ts*1000).toLocaleTimeString();
+  const when='上次 '+(typeof at.ts==='number'?clockText(at.ts):'—');
   if(usable===null)return {html:esc(when+' · '+measured+'/'+at.total+' 测出数值'),sub:''};
   return {html:esc(when+' · '+usable+'/'+at.total+' 可用'),sub:measured+' 个测出数值'};
 }
@@ -604,14 +628,32 @@ function entryCardText(entries,fallback){
 // cache_measured 是其中真拿到延迟数值的（超时记 "x" 不算），放在副行。
 // 「缓存」这个限定词必须落在副行：390 窄屏下主行（30px）"2/301 可用" 已经正好占满
 // 256px，再塞「（缓存）」会横向溢出 6px（实测），副行本来就是放次级口径的地方。
+//
+// 多久以前测的（cache_age_s）也要落在副行：「2/301 可用」本身不带时间，而这个数
+// 可能是上一个进程写下的（重启 = 每次上线都会出现），也可能是几天前的。只说
+// 「缓存」不够——看的人分不清「刚才没测」和「三天前测的」，那就等于把旧数字
+// 当成此刻的事实。服务端给不出时间（cache_age_s 不是数字）时宁可不写时间，
+// 也不要写「0 秒前」。
+// cache_stale = 缓存里还留着、但已经不在节点名单里的记录（换订阅之后有一批），
+// 它们不进上面两个数，只在这里说一句，别让人以为缓存里只有看得到的这些。
 function cacheCardText(st){
   const measured=typeof st.cache_measured==='number'?st.cache_measured:(st.cache_fresh||0);
   const total=(typeof st.node_count==='number'&&st.node_count>0)?st.node_count:measured;
   const usable=typeof st.cache_usable==='number'?st.cache_usable:null;
-  const title='来自缓存的测速结果，可能已过期；点『立即测速』刷新。可用 = 未停用且延迟 ≤ 门限；'
-    +'有测速记录 = 缓存里拿到延迟数值的节点数（超时不计）';
-  if(usable===null)return {html:esc('—'),sub:'缓存 · '+measured+' 个有测速记录',title};
-  return {html:esc(usable+'/'+total+' 可用'),sub:'缓存 · '+measured+' 个有测速记录',title};
+  const age=(typeof st.cache_age_s==='number')?st.cache_age_s:null;
+  const stale=(typeof st.cache_stale==='number')?st.cache_stale:0;
+  const title='来自缓存（最近一次测速）的结果，可能已过期；点『立即测速』刷新。可用 = 未停用且延迟 ≤ 门限；'
+    +'有测速记录 = 缓存里拿到延迟数值的节点数（超时不计）'
+    +(stale>0?('；另有 '+stale+' 条记录属于已不在节点名单里的节点，不计入'):'');
+  const bits=['缓存'];
+  if(age!==null)bits.push(ageText(age)+'前测的');
+  bits.push(measured+' 个有测速记录');
+  if(stale>0)bits.push('另有 '+stale+' 条已不在名单');
+  const sub=bits.join(' · ');
+  // 一条测速记录都没有（还没测过、也没有落盘结果）：别写「0/0 可用」给一个看起来
+  // 正常的数，直接说没有——0/0 那种「全绿」的观感正是这一族以前骗人的方式。
+  if(usable===null||(measured===0&&total===0))return {html:esc('—'),sub:'还没有测速记录',title};
+  return {html:esc(usable+'/'+total+' 可用'),sub,title};
 }
 function renderCacheCard(st){
   const el=$('#c-fresh');
@@ -891,6 +933,14 @@ function entryState(e){
     :(e.bind_note||'这条的监听状态没查：内核没应答（看 status 的 core_alive），或这次查询超了预算');
   return '<span class="badge on" title="'+esc(tip)+'">运行中</span>';
 }
+// 链式推荐下方的提示：中转是从「有延迟的节点」里挑的、排序也按那批延迟，
+// 所以得说清是哪一次测速的数字（换订阅/重启之后可能是几小时前的）。
+// 别写「活着的中转」：alive 是「有测速数值」的节点数，超门限的也在里面。
+function chainHintText(d,n){
+  const stamp=delaysStampText(d);
+  return '有测速数值的中转 '+(d&&d.alive||0)+' 个；待救 '+n+' 个（超时优先）'
+    +(stamp?('；中转按 '+stamp+'的延迟选，估算值只做排序，建成前会实测'):'；估算值只做排序，建成前会实测');
+}
 let CHAIN_SUGGEST=[];
 async function loadChainSuggest(){
   try{
@@ -908,7 +958,7 @@ async function loadChainSuggest(){
     }).join('');
     $('#chain-body').innerHTML=rows||'<tr><td colspan="6" class="muted">没有需要救的节点（全部在门限内）</td></tr>';
     // 别写「活着的中转」：这里的 alive 是「有测速数值」的节点数，超门限的也在里面。
-    $('#chain-hint').textContent=`有测速数值的中转 ${d.alive} 个；待救 ${CHAIN_SUGGEST.length} 个（超时优先）。`;
+    $('#chain-hint').textContent=chainHintText(d,CHAIN_SUGGEST.length);
   }catch(e){toast(e.message,1)}
 }
 async function applyChainPlans(only){
@@ -999,16 +1049,20 @@ async function loadPortEntries(){
 // 表已经按当前阈值算好（阈值内/总数），预算要用上面的「预览」，它只读、不写入。
 function zonesHint(d,autoCount){
   const thr=(d&&d.zone_threshold_ms)??1000;
+  // 「阈值内有几个节点」是按某一次测速算的：把那次的时间说出来，别当成此刻的事实。
+  const stamp=delaysStampText(d);
+  const basis=stamp?('（成员数是按 '+stamp+'的延迟算的）'):'';
   if(d&&d.zone_enabled){
-    return '阈值 '+thr+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+autoCount+' 个国家有端口。';
+    return '阈值 '+thr+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+autoCount+' 个国家有端口'+basis+'。';
   }
-  return '阈值 '+thr+'ms：下表已按这个阈值算好每个国家阈值内有几个节点（阈值内/总数），打开「设置」页的 country_zones 才会真的建条目。'
+  return '阈值 '+thr+'ms：下表已按这个阈值算好每个国家阈值内有几个节点（阈值内/总数）'+basis+'，打开「设置」页的 country_zones 才会真的建条目。'
     +'关闭状态下「立即同步」只清掉已有自动条目、不给预算——要看会分几个国家，用上面的「预览」（只读，不写入）。';
 }
 // 预览 toast 的正文（验收口径原话）；逐国明细放在下面的 zonePreviewRows 里。
 function zonePreviewLine(d){
   const rows=(d&&d.zones)||[];
-  return '按阈值 '+d.threshold_ms+'ms 会分 '+rows.length+' 个国家（预览，未写入）';
+  const stamp=delaysStampText(d);
+  return '按阈值 '+d.threshold_ms+'ms 会分 '+rows.length+' 个国家（预览，未写入'+(stamp?('；按 '+stamp+'的测速算'):'')+'）';
 }
 function zonePreviewRows(d){
   const rows=(d&&d.zones)||[];
@@ -1018,8 +1072,10 @@ function zonePreviewRows(d){
 // 设置页分区阈值旁的提示：同阈值会分几个国家。写清「关闭时只是预算」，别让人以为已经建了。
 function zoneSettingHint(d){
   const rows=(d&&d.zones)||[];
+  const stamp=delaysStampText(d);
   return '按这个阈值会分 '+rows.length+' 个国家'
-    +(d&&d.enabled?'（开启中，每轮自动测速完会同步）':'（country_zones 关闭：只是预算，打开才会真的建条目）');
+    +(d&&d.enabled?'（开启中，每轮自动测速完会同步）':'（country_zones 关闭：只是预算，打开才会真的建条目）')
+    +(stamp?('；按 '+stamp+'的测速算的'):'');
 }
 async function previewZones(){
   const raw=($('#zone-preview-ms')?.value||'').trim();

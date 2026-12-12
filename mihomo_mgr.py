@@ -692,6 +692,17 @@ class DelayCache:
         with self._lock:
             return {name: ms for name, (ts, ms) in self._d.items()}
 
+    def newest_ts(self):
+        """这份缓存最新一条是什么时候测的：条数给不出「多久以前」，时间戳才能。
+
+        整轮测速是 bulk_put 一次写进去的，所以正常情况下所有条目同一个 ts；
+        取 max 是为了「单点补测」之后仍然说最新那一刻，而不是最旧那一刻。
+        """
+        with self._lock:
+            if not self._d:
+                return None
+            return max(ts for ts, _ms in self._d.values())
+
     def clear(self):
         with self._lock:
             self._d.clear()
@@ -737,7 +748,9 @@ class Pool:
         self.cache = DelayCache()
         self.node_list = []
         self.node_types = {}
-        self.last_delays = self._load_last_delays()
+        # 落盘的测速结果 + 它是什么时候写下的：只有数值没有时间，重启后
+        # 面板就无法说「这是多久以前的测速」，只能一律当现在（见 _visible_delays_with_ts）。
+        self.last_delays, self.last_delays_ts = self._load_last_delays()
         self.node_quality = {}
         self._ipq_path = os.path.join(self.runtime_dir, "ipq.json")
         # 禁用节点：配置里保留、运行时不加载。按名字持久化，重载/重启后沿用。
@@ -763,6 +776,17 @@ class Pool:
         self._next_auto = 0.0
         self.last_auto_test = None
 
+    def _delays_stamp(self):
+        """`self.last_delays` 这批延迟是什么时候测的：(ts, age_s)。
+
+        分区分预算、链式推荐都按它算成员与排序——给出结论时得能说清依据是哪一刻的。
+        时间不知道就给 (None, None)：宁可说不知道，也不拿 0（=「刚测的」）冒充。
+        """
+        ts = getattr(self, "last_delays_ts", None)
+        if not isinstance(ts, (int, float)):
+            return None, None
+        return ts, int(max(0, time.time() - ts))
+
     def _load_port_range(self, env_value=None):
         """端口范围：configs/ports.conf 优先，其次环境变量，最后默认 20000-20999。"""
         if os.path.exists(self.port_conf_path):
@@ -782,12 +806,25 @@ class Pool:
         return os.path.join(self.runtime_dir, "last_delays.json")
 
     def _load_last_delays(self):
+        """返回 (测速结果, 这份结果什么时候写下的)。
+
+        文件里只有「节点名 → 延迟」一套键（历史格式，别的工具也照这个读），
+        没有时间字段；所以时间取文件的 mtime——对这个文件来说，mtime 就是
+        上一次把整轮测速结果写下来的那一刻。拿不到文件/内容不是 dict 时给
+        None，别用「现在」冒充：不知道时间就要说不知道。
+        """
         try:
             with open(self._last_delays_path(), "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
-            return {}
+            return {}, None
+        if not isinstance(data, dict) or not data:
+            return {}, None
+        try:
+            ts = os.path.getmtime(self._last_delays_path())
+        except OSError:
+            ts = None
+        return data, ts
 
     def _save_last_delays(self, mapping):
         try:
@@ -1099,7 +1136,10 @@ class Pool:
         out.sort(key=lambda t: (0 if t["kind"] == "timeout" else 1,
                                 -(t["gain_ms"] if isinstance(t.get("gain_ms"), int) else 0),
                                 t["target"]))
-        return {"targets": out[:limit], "alive": len(alive), "max_ms": max_ms}
+        ts, age = self._delays_stamp()
+        return {"targets": out[:limit], "alive": len(alive), "max_ms": max_ms,
+                # 中转是「当前有延迟的节点」里挑的、排序也按那批延迟：带上时间。
+                "delays_ts": ts, "delays_age_s": age}
 
     def apply_chain_plans(self, plans, name_prefix="链式", try_each=True):
         """按计划批量建链式条目，并可**逐个实测**：失败就删掉换下一个候选。
@@ -1446,10 +1486,15 @@ class Pool:
                 "listener_state": state,
                 "listen_note": _listen_note(port, state) if state else "",
             })
+        ts, age = self._delays_stamp()
         return {
             "enabled": bool(int(self.settings.get("country_zones") or 0)),
             "threshold_ms": threshold,
             "bindings": {k: int(v) for k, v in bindings.items()},
+            # 成员数/threshold 内的判断都是按这批延迟算的：带上时间，别让看的人
+            # 以为是此刻的测速（换订阅/重启之后这可能是几小时前的）。
+            "delays_ts": ts,
+            "delays_age_s": age,
             "zones": rows,
         }
 
@@ -1502,11 +1547,14 @@ class Pool:
                 "total": totals.get(code, 0),
                 "port": ports.get(code, 0),
             })
+        ts, age = self._delays_stamp()
         return {
             "enabled": bool(int(self.settings.get("country_zones") or 0)),
             "threshold_ms": threshold,
             # 阈值内没有节点的国家不会建条目，所以 rows 只列「会建」的那些；
             # entries 与 len(rows) 相等，留着是为了把「一条条目的预算」说清楚。
+            "delays_ts": ts,
+            "delays_age_s": age,
             "zones": rows,
             "entries": len(ports),
             "ports": ports,
@@ -3713,6 +3761,9 @@ class Pool:
                 v = res.get(n)
                 snapshot[n] = v if isinstance(v, int) else "x"
             self.last_delays = snapshot
+            # 时间跟着这份内存里的结果走（不是跟着文件走）：这一轮测完就是现在，
+            # 写盘失败只是「重启后会退回上一份」，不影响这批数字的年龄。
+            self.last_delays_ts = time.time()
             self._save_last_delays(snapshot)
             if int(self.settings.get("ipq_enabled") or 0):
                 try:
@@ -3887,20 +3938,32 @@ class Pool:
                 out.setdefault(name, src.get("name") or src.get("id") or "")
         return out
 
-    def _visible_delays(self):
-        """面板该显示的延迟：ttl 内结果 → 本轮已有结果 → 上次落盘结果。
+    def _visible_delays_with_ts(self):
+        """面板该显示的延迟，以及这批数字是什么时候测的。
+
+        三级来源：ttl 内结果 → 本轮已有结果 → 上次落盘结果。
 
         少了最后一级，重启后到第一次测速之间整页都是「未测」，概览那个
         「门限内可用」也会是 0，而旁边「上次测速」写着 73/301 —— 两个数字
         互相打脸，看的人不知道该信谁。
+
+        但「有一批数字」不等于「知道它是哪一刻的」：第三级来自上一个进程
+        写下的文件，可能是几分钟前，也可能是几天前，而前两级都是这个进程
+        刚测的。三个来源对外长得一样（面板一律写「缓存」），所以必须把时间
+        一起带出去，否则「2/301 可用」会被当成此刻的事实读——2026-12-13
+        线上每次重启（= 每次上线）都有这段时间：那次进程里还没测过速，
+        概览上「上次测速：等待首轮…」和「5/301 可用」并排出现。
         """
         fresh = self.cache.fresh(self.settings["ttl_s"])
         if fresh:
-            return fresh
+            return fresh, self.cache.newest_ts()
         every = self.cache.all()
         if every:
-            return every
-        return dict(getattr(self, "last_delays", {}) or {})
+            return every, self.cache.newest_ts()
+        return dict(getattr(self, "last_delays", {}) or {}), getattr(self, "last_delays_ts", None)
+
+    def _visible_delays(self):
+        return self._visible_delays_with_ts()[0]
 
     def nodes_view(self, keywords="", dedupe=True):
         """节点列表：带上出口 IP 探测结果，默认按出口 IP 合并成一行。
@@ -4123,11 +4186,25 @@ class Pool:
             self._core_lost()
         # 「有测速记录」不等于「可用」：cache_fresh 数的是缓存里有延迟记录的节点数
         # （测速超时记的 "x" / None 也算一条），线上 301 条记录里真正 ≤ 门限的只有 2。
-        # 两个口径分开给，面板的「缓存」卡读 cache_usable；cache_fresh 保留原义只做兼容。
-        cached = self._visible_delays()
+        # 两个口径分开给，面板的「缓存」卡读 cache_usable。
+        #
+        # 三个数都只数**当前节点名单里**的名字（names=node_list），与 _auto_loop 同一个
+        # 口径：缓存可能是换订阅之前那一轮写下的，里面留着已经不存在的节点名。以前这里
+        # 不传 names，统计按缓存键走，于是「可用」数可以超过节点总数——2026-12-13 实测
+        # 缓存里留 4 条旧名、名单剩 2 个 → 概览直接写「4/2 可用」。那些对不上名单的
+        # 记录不丢掉也不许混进来，单独报 cache_stale（和端口条目的 dropped_members 同一
+        # 个道理：不见了的东西要看得到，但不能算进现在的数）。
+        cached, cached_ts = self._visible_delays_with_ts()
+        names = list(self.node_list)
+        known = set(names)
         cache_measured, cache_usable = auto_test_counts(
             cached, int(self.settings.get("max_ms") or 500),
-            disabled=getattr(self, "disabled_nodes", None))
+            names=names, disabled=getattr(self, "disabled_nodes", None))
+        cache_fresh = sum(1 for n in names if n in cached)
+        cache_stale = sum(1 for n in cached if n not in known)
+        cache_age = None
+        if isinstance(cached_ts, (int, float)):
+            cache_age = int(max(0, time.time() - cached_ts))
         st = {
             "runtime_ok": bool(self.runtime_ok and core_alive),
             "core_alive": core_alive,
@@ -4140,9 +4217,14 @@ class Pool:
             "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
             "settings": dict(self.settings),
             "source": self.source_meta,
-            "cache_fresh": len(cached),
+            "cache_fresh": cache_fresh,
             "cache_measured": cache_measured,
             "cache_usable": cache_usable,
+            # 这批数字是什么时候的：cache_ts 为空 = 不知道（那时不许把 age 编成 0）。
+            "cache_ts": cached_ts,
+            "cache_age_s": cache_age,
+            # 缓存里有、但已经不在节点名单里的记录数（换订阅/删节点之后会有一批）。
+            "cache_stale": cache_stale,
             "mihomo_version": version,
         }
         return st

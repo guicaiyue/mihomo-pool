@@ -151,7 +151,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
   `listener_ok` / `listener_state` 是第四层，问的是「这个口**到底由谁应答**」，别再合并成一句「运行中」：`listener_ok` 只说明内核把配置收下了（组出现在 `/proxies` 里）；端口被别的进程占着时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`，所以面板会绿着说谎（NAS 上 21063 被 Home Assistant 占着就是这种）。`listener_state` 由服务端去那个口上做一次 SOCKS5 握手得出：`ok` 本池 mixed listener（回 `05 00` / `05 02`）、`foreign` 别人的服务在应答（回的不像 SOCKS5）、`none` 根本没人听（listener 没建成）、`unknown` 没问清（超时等，不据此报警）、`null` 没查（停用 / 这一轮没生成 / 内核没应答）。`foreign` 与 `none` 都是证据确凿的故障，面板不再说「运行中」，原因在 `bind_note`。照这份证据改口的有三处，第三处是**用户的动作**：条目表状态列、分区表端口格、以及「连接」对话框——那条链路给出的是能直接粘进客户端的地址，`foreign` / `none` / 已停用时会在地址**前面**插一行 `# ⚠ …` 注释（复制出去也带着，粘进客户端还看得见）并挂红徽标，`unknown` / 没查不报警。不给这行注释，前面的红徽标就白挂了：用户点「连接」把别人的口填进客户端，流量进的是对方的服务。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。**新建**条目时还会先查这个端口有没有被宿主上别的进程占着（本池任何一条现有条目占着的口不算冲突），占了返回 409「端口 N 已被别的进程占用」，且不写盘、不动现有条目；改自己已有条目不受这条影响。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。**停用 → 启用**这一跳也要先查端口占用：停用期间那个口是空的，宿主上别的进程可以占走，占了照样 409 且条目留在停用态（不改表、不写盘）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
-- `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表），**只有那份带 `listener_state` / `listen_note`**：分区表与条目表画的是同一批口，证据从条目表顺过来（同一个口一轮只握手一次，不各探一遍、也不各分一份超时预算）。单独调这条路由时没有这份证据，两个字段是 `null` / 空串，面板按「没查」渲染、不报警。行的 `active` 只说「条目在、启用着、有成员」，与「这个口通不通」是两件事——后者看 `listener_state`（`foreign` / `none` 是证据确凿的故障，面板在端口格挂红徽标）。
+- `GET /api/v1/zones`：国家分区当前状态（回执带 `delays_ts` / `delays_age_s`：成员数是按哪一次测速算的）——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表），**只有那份带 `listener_state` / `listen_note`**：分区表与条目表画的是同一批口，证据从条目表顺过来（同一个口一轮只握手一次，不各探一遍、也不各分一份超时预算）。单独调这条路由时没有这份证据，两个字段是 `null` / 空串，面板按「没查」渲染、不报警。行的 `active` 只说「条目在、启用着、有成员」，与「这个口通不通」是两件事——后者看 `listener_state`（`foreign` / `none` 是证据确凿的故障，面板在端口格挂红徽标）。
 - `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。**国家分区关闭时这条只清自动条目**（`zones: 0`）：开关的语义是「关掉就清干净」，不给预算——要预算用下面的 `zones/preview`。
 - `POST /api/v1/zones/preview {"threshold_ms": 800}`：**只读预算**——按给定阈值（缺省用设置里的 `country_threshold_ms`；越界按设置页同一套 50-10000 校验，409）算会分几个国家、每国阈值内成员数 / 节点总数、会建几条自动条目、预计占哪个端口（`ports` 是国家→端口的映射，与 `zones/sync` 真的会用的那批一致）。**零写入**：不动 `port_entries` / `settings` / `country_bindings`，不调 `apply_port_entries` / `_save_port_entries` / `save_settings`，所以反复试阈值不会改线上分区。返回 `threshold_ms` / `enabled` / `zones`（`code`、`label`、`members`、`total`、`port`）/ `entries` / `ports`。面板「端口」页「国家分区」块的「预览」按钮走这条。
 - `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
@@ -181,7 +181,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test 与 cache_*: usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -232,12 +232,25 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
   2026-12-12 的线上快照是 `total=301、measured=64、usable=2`，把两者当同一个数会把可用数放大 32 倍。
 - **概览「门限内可用（缓存）」那张卡读哪个数**：`GET /api/v1/status` 另有三个缓存口径的字段，同样别混——
   `cache_usable`（缓存里**未停用且 `delay_ms <= max_ms`** 的节点数）、`cache_measured`（缓存里**拿到延迟数值**的节点数，超时记 `"x"`、不计入）、
-  `cache_fresh`（缓存里**有测速记录**的节点数，含超时那批；保留原义只为兼容，**不能当可用数读**）。
-  面板写的是正文 `2/301 可用` + 副行 `缓存 · 64 个有测速记录`（分母 = 节点总数 `node_count`，与「上次测速」卡一致；
+  `cache_fresh`（缓存里**有测速记录**的节点数，含超时那批）。
+  **三个数都只数当前节点名单里的名字**（与自动测速同一个口径）：缓存可能是换订阅之前那一轮写下的，
+  里面留着已经不存在的节点名，以前按缓存键统计会出现「可用数 > 节点总数」，面板直接写 `4/2 可用`。
+  那些对不上名单的记录不丢也不混进来，单独报 `cache_stale`（缓存里有、但已不在节点名单里的记录数）。
+  面板写的是正文 `2/301 可用` + 副行 `缓存 · 40 分钟前测的 · 64 个有测速记录`（分母 = 节点总数 `node_count`，与「上次测速」卡一致；
   限定词「缓存」放副行是因为 390 窄屏主行放不下，卡片标题与 `title` 已经写明是缓存口径），
   `title` 写明「来自缓存的测速结果，可能已过期；点『立即测速』刷新」。
   同一份线上快照是 `cache_fresh=301、cache_measured=64、cache_usable=2`——拿 `cache_fresh` 当可用数会放大 150 倍，
   两张卡就会自己打脸（一张写 `2/301 可用`，另一张写 `301`）。
+- **这批延迟是什么时候测的**：`cache_ts`（epoch 秒）/ `cache_age_s`（多少秒前）/ `cache_stale`。
+  面板的「缓存」卡、「分区表」与「设置页分区阈值提示」、「链式推荐」的提示都会写出来（`40 分钟前测的`）。
+  *数据来源*：内存缓存（本进程刚测的）用测量时刻；重启后到第一次测速之间退回 `runtime/last_delays.json`，
+  时间取**该文件的 mtime**（对这个文件来说就是上一次把整轮测速写下来的那一刻）。
+  **给不出时间时两个字段都是 `null`，不许拿 `0`（=「刚测的」）冒充**：不知道就说不知道。
+  为什么必须带时间：`2/301 可用` 本身不带时间，而这个数可能是上一个进程写下的（**每次上线都会重启**，
+  重启后到首轮测速之间那几分钟正是这样）、也可能是几天前的——两种都跟「刚才没测」长得一样。
+- **按国家分区的成员数、链式推荐的中转，也是按那批延迟算的**：`GET /api/v1/zones`、
+  `POST /api/v1/zones/preview`、`GET /api/v1/chains/suggest` 三个回执都带 `delays_ts` / `delays_age_s`
+  （同样不知道时是 `null`），面板在这三处都写「按 N 分钟前的测速算的」。
 - **面板 Token**：只用于打开面板/API 鉴权，输入一次自动存浏览器 localStorage（输入框掩码显示），刷新/重开不用再输。
 
 ## IP 纯度评分

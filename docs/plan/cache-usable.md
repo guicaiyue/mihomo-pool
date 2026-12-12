@@ -1,5 +1,10 @@
 # item 51：概览页「缓存」卡的两个口径（cache_usable / cache_measured）
 
+> 后续（2026-12-13）：这张卡上还剩下两件事，已由 `docs/plan/cache-age.md` 处理——
+> ① 三个数都改成只数当前节点名单里的节点（`cache_fresh` 不再是 `len(_visible_delays())`，
+> 对不上名单的进 `cache_stale`；以前会出现「4/2 可用」）；② 新增 `cache_ts` / `cache_age_s`，
+> 面板副行写明「N 分钟前测的」。本文下面是当时（item 51）的记录，口径以新文档为准。
+
 分支 `guicaiyue/cache-usable`，base `origin/master` = `6fed400`（item 50 已合并）。
 
 ## 现象
