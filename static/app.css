@@ -308,6 +308,10 @@ tr.node-disabled td.name{text-decoration:line-through}
 .badge.warn{background:var(--warn-soft);color:var(--warn-text)}
 .badge.info{background:var(--info-soft);color:var(--info-text)}
 .badge.plain{background:transparent;border-color:var(--line);color:var(--ink-3)}
+/* 条目状态里的原因可能很长（chain 的「落点不可用…；via 不可用已跳过…」两条）：
+   限宽 + 省略号，全文放 title。按本表的老规矩不靠换行解决拥挤——行高始终 44。 */
+.tbl .badge.clip{display:inline-block;max-width:200px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;line-height:20px;vertical-align:middle}
 
 /* 纯度条：只用灰阶，走 --chart-* */
 .qbar{display:inline-block;width:34px;height:3px;border-radius:999px;background:var(--chart-9);vertical-align:middle;margin-left:8px;overflow:hidden}

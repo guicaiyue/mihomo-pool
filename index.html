@@ -771,7 +771,8 @@ let ZONES=[],ZONE_ENABLED=false;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
-  if(e.skip_reason)return '<span class="badge warn">'+esc(e.skip_reason)+'</span>';
+  // 原因可能很长（chain 的落点 + via 两条）：限宽省略，全文在 title 里。
+  if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
   return '<span class="badge on">运行中</span>';
 }

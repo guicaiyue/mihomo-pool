@@ -56,5 +56,29 @@ class TestZoneTableColumns(unittest.TestCase):
         self.assertNotRegex(css, r"zones[^{]*\{[^}]*display:\s*none")
 
 
+class TestEntryStatusBadge(unittest.TestCase):
+    """390 窄屏不裁列：条目状态里的原因可能很长（chain 的「落点不可用…；via 不可用…」）。
+
+    只做结构断言：状态列的原因徽标必须限宽省略（全文在 title 里），既不许把表撑出
+    屏幕，也不许靠换行解决拥挤——本表的规矩是行高始终 44。
+    """
+
+    def test_long_skip_reason_is_clipped_not_wrapped(self):
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        rule = re.search(r"\.tbl \.badge\.clip\{([^}]*)\}", css)
+        self.assertIsNotNone(rule, "缺 .tbl .badge.clip：长原因没有限宽")
+        body = rule.group(1)
+        self.assertIn("max-width:", body)
+        self.assertIn("text-overflow:ellipsis", body)
+        self.assertIn("white-space:nowrap", body)
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('class="badge warn clip"', html,
+                      "条目状态没走限宽徽标：长原因会把表撑出屏幕")
+        self.assertIn('title="\'+esc(e.skip_reason)+\'"', html,
+                      "限宽徽标要带 title，否则全文看不到了")
+
+
 if __name__ == "__main__":
     unittest.main()
