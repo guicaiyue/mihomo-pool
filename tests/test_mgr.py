@@ -2107,3 +2107,307 @@ class TestNodeBestPath(unittest.TestCase):
         proxies = [{"name": "HK-fast", "type": "ss", "server": "1.1.1.1"}]
         by_name = {"HK-fast": proxies[0]}
         self.assertEqual(p._ensure_path_proxy("HK-fast", proxies, by_name, {}), "HK-fast")
+
+
+class TestCountryZones(unittest.TestCase):
+    """item 44：按国家自动分区端口。
+
+    一个国家的「阈值内可用节点」收成一条自动条目；阈值跨线、国家归零、端口复用
+    与让位都在这里钉住——这些都是自动测速与手写条目会打架的地方。
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _pool(self, d, nodes, delays, quality=None):
+        p = m.Pool.__new__(m.Pool)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.node_list = list(nodes)
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 8443, "cf_base": ""}
+        p.disabled_nodes = set()
+        p.port_entries = []
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = dict(delays)
+        p.node_quality = dict(quality or {})
+        # 浅拷贝：country_bindings 此刻与模块默认值是同一个对象，正好用来钉「不许原地改」。
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["country_zones"] = 1
+        p.log = lambda s: None
+        p._lock = threading.RLock()
+        p.cache = m.DelayCache()
+        p._auto_stop = threading.Event()
+        p._auto_thread = None
+        p._next_auto = 0.0
+        p.runtime_dir = d
+        p.cfg_dir = os.path.join(d, "configs")
+        os.makedirs(p.cfg_dir, exist_ok=True)
+        p._entries_path = os.path.join(d, "port_entries.json")
+        p.settings_path = os.path.join(d, "settings.json")
+        return p
+
+    @staticmethod
+    def _auto_ports(p):
+        return {e["auto_country"]: e["port"] for e in p.port_entries if e.get("auto_country")}
+
+    @staticmethod
+    def _zone_rows(p):
+        return {row["code"]: row for row in p.zones_view()["zones"]}
+
+    # ---- 国家识别 ----
+
+    def test_country_code_folds_english_chinese_and_short_spellings(self):
+        self.assertEqual(m.country_code("JP-Tokyo-h-1"), "JP")
+        self.assertEqual(m.country_code("node", {"country": "Hong Kong"}), "HK")
+        self.assertEqual(m.country_code("node", {"country": "日本"}), "JP")
+        self.assertEqual(m.country_code("node", {"country": "US"}), "US")
+        # 实测国家优先于名字：名字说的是日本，出口其实在美国。
+        self.assertEqual(m.country_code("JP-Tokyo", {"country": "United States"}), "US")
+        self.assertEqual(m.country_code("unknown-node-1", {}), "")
+
+    def test_country_tables_cover_the_same_keys(self):
+        # 两张表各写各的会造出「能分区但估不出 RTT」的幽灵国家。
+        self.assertEqual(set(m.COUNTRY_LABELS), set(m.COUNTRY_CENTROID))
+        self.assertEqual(m.country_label("JP"), "日本")
+        self.assertEqual(m.country_label("ZZ"), "ZZ")
+
+    # ---- 阈值 ----
+
+    def test_members_follow_the_threshold_when_delays_cross_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b"], {"JP-a": 300, "JP-b": 1500})
+            res = p.sync_country_zones()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["ports"], {"JP": 20000})
+            entry = p.port_entries[0]
+            self.assertEqual(entry["members"], ["JP-a"], "1500ms 超阈值不该进分区")
+            self.assertEqual(entry["auto_country"], "JP")
+            self.assertEqual(entry["mode"], "random")
+            self.assertTrue(entry["name"].startswith(m.ZONE_NAME_PREFIX))
+
+            # 延迟掉进阈值 → 收进同一个条目（端口不变，不新建第二条）
+            p.last_delays["JP-b"] = 800
+            p.sync_country_zones()
+            self.assertEqual(self._auto_ports(p), {"JP": 20000})
+            self.assertEqual(p.port_entries[0]["members"], ["JP-a", "JP-b"])
+
+            # 反过来跨出去 → 又被移出
+            p.last_delays["JP-a"] = 1200
+            p.sync_country_zones()
+            self.assertEqual(p.port_entries[0]["members"], ["JP-b"])
+
+    def test_threshold_is_configurable_and_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b"], {"JP-a": 300, "JP-b": 1500})
+            p.update_settings({"country_threshold_ms": 2000})
+            self.assertEqual(p.port_entries[0]["members"], ["JP-a", "JP-b"])
+            self.assertEqual(p.settings["country_threshold_ms"], 2000)
+            p.update_settings({"country_threshold_ms": 800})
+            self.assertEqual(p.port_entries[0]["members"], ["JP-a"])
+            for bad in (0, 49, 10001, "abc"):
+                with self.assertRaises(m.PoolError):
+                    p.update_settings({"country_threshold_ms": bad})
+            self.assertEqual(p.settings["country_threshold_ms"], 800)
+
+    def test_disabled_and_timeout_nodes_stay_out_of_the_zone(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b", "JP-c"],
+                           {"JP-a": 100, "JP-b": 100, "JP-c": "x"})
+            p.disabled_nodes = {"JP-b"}
+            p.sync_country_zones()
+            self.assertEqual(p.port_entries[0]["members"], ["JP-a"])
+
+    # ---- 归零与端口归还 ----
+
+    def test_zero_node_country_drops_the_entry_and_returns_its_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["HK-a", "JP-a", "SG-a"],
+                           {"HK-a": 100, "JP-a": 200, "SG-a": "x"})
+            p.sync_country_zones()
+            self.assertEqual(self._auto_ports(p), {"HK": 20000, "JP": 20001})
+
+            # JP 全超时、SG 出现 → JP 的条目消失，20001 被 SG 拿走（端口真的归还了）
+            p.last_delays.update({"JP-a": "x", "SG-a": 120})
+            res = p.sync_country_zones()
+            self.assertEqual(res["removed"], ["JP"])
+            self.assertEqual(self._auto_ports(p), {"HK": 20000, "SG": 20001})
+            self.assertEqual(p.settings["country_bindings"], {"HK": 20000, "SG": 20001})
+            rows = self._zone_rows(p)
+            self.assertEqual(rows["JP"]["members"], 0)
+            self.assertEqual(rows["JP"]["port"], 0, "条目没了就不该还挂着一个端口")
+            self.assertFalse(rows["JP"]["active"])
+
+            # 没有任何自留条目，磁盘上也不该有
+            self.assertEqual([e["port"] for e in p._load_port_entries()], [20000, 20001])
+
+    def test_turning_zones_off_drops_auto_entries_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            p.sync_country_zones()
+            self.assertEqual(len(p.port_entries), 2)
+
+            p.update_settings({"country_zones": 0})
+            self.assertEqual([e["port"] for e in p.port_entries], [20005])
+            self.assertEqual(p.settings["country_bindings"], {})
+            zone = p.zones_view()
+            self.assertFalse(zone["enabled"])
+            self.assertEqual(zone["bindings"], {})
+            # 关掉只是不建条目，国家清单还在（面板要把「还没分配」也画出来）
+            self.assertEqual([row["port"] for row in zone["zones"]], [0])
+            # 关掉之后即使再同步也不会自己长回来
+            p.sync_country_zones()
+            self.assertEqual([e["port"] for e in p.port_entries], [20005])
+
+    # ---- 绑定与端口分配 ----
+
+    def test_binding_is_reused_and_stays_stable(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.update_settings({"country_bindings": {"JP": 20050}})
+            self.assertEqual(self._auto_ports(p), {"JP": 20050})
+            # 第二轮同步不该换口（换口等于把客户端从正在用的端口上踢下去）
+            res = p.sync_country_zones()
+            self.assertEqual(res["ports"], {"JP": 20050})
+            self.assertEqual(p.settings["country_bindings"], {"JP": 20050})
+
+    def test_bindings_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            for bad in ({"XX": 20010}, {"JP": 19999}, {"JP": "abc"},
+                        {"JP": 20010, "HK": 20010}):
+                with self.assertRaises(m.PoolError):
+                    p.update_settings({"country_bindings": bad})
+            p.update_settings({"country_bindings": {"jp": 20010}})
+            self.assertEqual(p.settings["country_bindings"], {"JP": 20010})
+            self.assertEqual(self._auto_ports(p), {"JP": 20010})
+
+    def test_zone_allocation_skips_manual_ports(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "HK-a"], {"JP-a": 100, "HK-a": 100})
+            p.save_port_entry({"port": 20000, "name": "手写", "members": ["JP-a"]})
+            p.sync_country_zones()
+            self.assertEqual(self._auto_ports(p), {"HK": 20001, "JP": 20002})
+            self.assertEqual([e["port"] for e in p.port_entries], [20000, 20001, 20002])
+
+    def test_manual_entry_cannot_take_a_zone_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.sync_country_zones()
+            port = p.port_entries[0]["port"]
+            with self.assertRaises(m.PoolError) as ctx:
+                p.save_port_entry({"port": port, "name": "抢口", "members": ["JP-a"]})
+            self.assertIn("国家分区", str(ctx.exception))
+            # 条目没被改：成员还是同步算出来的那份
+            self.assertEqual(p.port_entries[0]["members"], ["JP-a"])
+            self.assertEqual(p.port_entries[0]["name"], m.ZONE_NAME_PREFIX + "日本")
+            # 停用 / 删除同样不接受手写：否则下一轮同步会和操作者互相打架
+            with self.assertRaises(m.PoolError):
+                p.toggle_port_entry(port, False)
+            with self.assertRaises(m.PoolError):
+                p.remove_port_entry(port)
+
+    def test_zone_entries_are_flagged_after_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.sync_country_zones()
+            q = self._pool(d, ["JP-a"], {"JP-a": 100})
+            q.port_entries = q._load_port_entries()
+            q._load_settings()
+            self.assertEqual([e["auto_country"] for e in q.port_entries], ["JP"])
+            self.assertEqual(q.zones_view()["bindings"], {"JP": 20000})
+
+    def test_zone_entry_generates_a_random_listener(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b"], {"JP-a": 100, "JP-b": 200})
+            p.sync_country_zones()
+            port = p.port_entries[0]["port"]
+            doc = {
+                "proxies": [{"name": n, "type": "ss", "server": "%s.example.com" % n,
+                             "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+                            for n in ("JP-a", "JP-b")],
+                "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": ["JP-a", "JP-b"]}],
+                "rules": ["MATCH,PROXY"],
+            }
+            p._phase1_doc(doc)
+            stats = p._phase2_doc(doc, ["JP-a", "JP-b"])
+            self.assertEqual(stats["port_entries"], 1)
+            group = next(g for g in doc["proxy-groups"] if g["name"] == "POOL-%d" % port)
+            self.assertEqual((group["type"], group["strategy"]), ("load-balance", "round-robin"))
+            self.assertEqual(sorted(group["proxies"]), ["JP-a", "JP-b"])
+            listener = next(l for l in doc["listeners"] if l["port"] == port)
+            self.assertEqual((listener["name"], listener["type"]), ("PORT-%d" % port, "mixed"))
+            self.assertEqual(listener["proxy"], "POOL-%d" % port)
+
+    # ---- 默认值 / 错误 ----
+
+    def test_default_settings_bindings_are_replaced_never_mutated(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.sync_country_zones()
+            self.assertEqual(p.settings["country_bindings"], {"JP": 20000})
+            self.assertIsNot(p.settings["country_bindings"], m.DEFAULT_SETTINGS["country_bindings"],
+                              "dict(DEFAULT_SETTINGS) 只复制引用，同步必须整体替换")
+            self.assertEqual(m.DEFAULT_SETTINGS["country_bindings"], {})
+            p.settings["country_zones"] = 0
+            p.sync_country_zones()
+            self.assertEqual(m.DEFAULT_SETTINGS["country_bindings"], {})
+
+    def test_zone_error_goes_to_last_error_and_success_clears_only_its_own_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.last_error = "reload 失败：配置根节点必须是映射"
+
+            def boom():
+                raise m.ConfigError("端口范围已经用满")
+
+            p.apply_port_entries = boom
+            res = p.sync_country_zones()
+            self.assertFalse(res["ok"])
+            self.assertIn(m.ZONE_ERR_PREFIX, p.last_error)
+            self.assertIn("reload 失败", p.last_error, "别人的错误不能被分区同步顶掉")
+            self.assertEqual(p.port_entries, [], "失败要回滚条目")
+            self.assertEqual(p.settings["country_bindings"], {})
+
+            del p.apply_port_entries  # 回到类上的真实方法（runtime_ok=False 直接返回）
+            res = p.sync_country_zones()
+            self.assertTrue(res["ok"])
+            self.assertEqual(p.last_error, "reload 失败：配置根节点必须是映射")
+
+    def test_zone_config_passes_the_real_kernel(self):
+        # 自动条目和手写 random 条目走同一条生成路径，但「同一条路径」是读代码得出的，
+        # 不能代替真跑：把分区条目生成出来交给 bin/mihomo -t 判一次。
+        binary = os.path.join(self.ROOT, "bin", "mihomo")
+        if not os.access(binary, os.X_OK):
+            self.skipTest("没有 bin/mihomo")
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b"], {"JP-a": 100, "JP-b": 200})
+            res = p.sync_country_zones()
+            self.assertTrue(res["ok"])
+            port = res["ports"]["JP"]
+            doc = {
+                "proxies": [{"name": n, "type": "ss", "server": "%s.example.com" % n,
+                             "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+                            for n in ("JP-a", "JP-b")],
+                "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": ["JP-a", "JP-b"]}],
+                "rules": ["MATCH,PROXY"],
+            }
+            p._phase1_doc(doc)
+            p._phase2_doc(doc, ["JP-a", "JP-b"])
+            path = os.path.join(d, "config.yaml")
+            m.Pool._dump(doc, path)
+            proc = __import__("subprocess").run([binary, "-t", "-f", path, "-d", d],
+                                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertIn("test is successful", proc.stdout + proc.stderr)
+        self.assertEqual(port, p.port_entries[0]["port"])

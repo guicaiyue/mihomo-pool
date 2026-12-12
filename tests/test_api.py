@@ -47,7 +47,28 @@ class FakePool:
                 "listener_ok": True, "now": "", "credentials": [],
             }],
             "skipped": [],
+            "zones": [{"code": "JP", "label": "日本", "members": 2, "total": 3,
+                       "threshold_ms": 1000, "port": 20002, "active": True}],
+            "zone_enabled": True,
+            "zone_threshold_ms": 1000,
         }
+
+    def zones_view(self):
+        return {
+            "enabled": True,
+            "threshold_ms": 1000,
+            "bindings": {"JP": 20002},
+            "zones": [{"code": "JP", "label": "日本", "members": 2, "total": 3,
+                       "threshold_ms": 1000, "port": 20002, "active": True}],
+        }
+
+    zones_synced = 0
+
+    def sync_country_zones(self):
+        FakePool.zones_synced += 1
+        return {"ok": True, "enabled": True, "zones": 1, "threshold_ms": 1000,
+                "removed": [], "ports": {"JP": 20002},
+                "applied": {"applied": False}}
 
     def save_port_entry(self, patch):
         port = int(patch.get("port") or 0)
@@ -290,6 +311,30 @@ class TestApi(unittest.TestCase):
         self.assertEqual(data["entries"][0]["port"], 20001)
         self.assertEqual(data["entries"][0]["group"], "POOL-20001")
         self.assertTrue(data["entries"][0]["listener_ok"])
+
+    def test_portentries_list_carries_the_zone_block(self):
+        # 面板的「国家分区」表从同一个响应里拿，少一块就画不出来。
+        code, data = self.req("/api/v1/portentries")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["zone_enabled"])
+        self.assertEqual(data["zone_threshold_ms"], 1000)
+        self.assertEqual(data["zones"][0]["code"], "JP")
+
+    def test_zones_endpoint_lists_zones_and_bindings(self):
+        code, data = self.req("/api/v1/zones")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["enabled"])
+        self.assertEqual(data["bindings"], {"JP": 20002})
+        self.assertEqual(data["zones"][0]["port"], 20002)
+
+    def test_zones_sync_endpoint_runs_sync(self):
+        before = FakePool.zones_synced
+        code, data = self.req("/api/v1/zones/sync", "POST", "{}")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["ports"], {"JP": 20002})
+        self.assertEqual(FakePool.zones_synced, before + 1)
 
     def test_portentries_save_rejects_out_of_range_409(self):
         code, data = self.req("/api/v1/portentries/save", "POST",
