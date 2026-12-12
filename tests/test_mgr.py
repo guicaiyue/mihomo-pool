@@ -2897,6 +2897,147 @@ class TestPortOccupancy(unittest.TestCase):
             self.assertEqual(p.settings["country_bindings"], {"JP": res["ports"]["JP"]})
             self.assertEqual([e["port"] for e in p.port_entries], [res["ports"]["JP"]])
 
+    # ── 第三道门：内核跑起来之后，那个口上到底是**谁**在应答 ──────────────────
+    # item 61 管「开之前查占用」、item 63 管「停用→启用查占用」，但还有一个窗口：
+    # 内核 start / 重建 listener 的那几秒口是空的，外人可以占走；内核 bind 失败只写
+    # 一行日志、回 204，于是条目在面板上一直是绿的。光判「有没有人在听」不够——
+    # 别人的服务正在听才是最难发现的形态（NAS 上 21063 被 Home Assistant 占着），
+    # 所以问一句 SOCKS5：本池 mixed listener 会回 05 00 / 05 02。
+
+    def _view_with_ctrl(self, p, proxies=None, core_up=True):
+        class Ctrl:
+            def proxies(self_inner):
+                if not core_up:
+                    raise m.ControllerError("内核不在")
+                return proxies if proxies is not None else {"POOL-20001": {"type": "LoadBalance", "now": ""}}
+        p.runtime_ok = True
+        p.ctrl = Ctrl()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _socks_listener(port):
+        """冒充别人的服务：接得上、但对 SOCKS5 问候回一段不知道是什么的字节。"""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except (socket.timeout, OSError):
+                    continue
+                try:
+                    conn.recv(16)
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield srv
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_listener_answer_tells_ours_from_foreign_and_nobody(self):
+        # 真起一个「别人的服务」：对 SOCKS5 问候回 HTTP 400 → foreign
+        with self._socks_listener(20095):
+            self.assertEqual(m.listener_answer(20095), m.LISTENER_FOREIGN)
+        # 关掉之后没人听 → none
+        self.assertEqual(m.listener_answer(20095), m.LISTENER_NONE)
+
+    def test_view_flags_a_listener_that_was_never_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "空口", "members": ["a"]})
+            self._view_with_ctrl(p)
+            view = p.port_entries_view()["entries"][0]
+            self.assertEqual(view["listener_state"], m.LISTENER_NONE)
+            self.assertIn("没有任何进程在监听", view["bind_note"])
+            self.assertIn("listen err", view["bind_note"], "要指路到日志里的那一行")
+            # listener_ok 仍然按「内核收下了配置」算——两个口径故意分开
+            self.assertTrue(view["listener_ok"])
+
+    def test_view_flags_a_port_taken_by_someone_else(self):
+        # 这条才是最难发现的：端口上有人应答，但那个人不是本池内核。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "被占", "members": ["a"]})
+            self._view_with_ctrl(p)
+            with self._socks_listener(20001):
+                view = p.port_entries_view()["entries"][0]
+            self.assertEqual(view["listener_state"], m.LISTENER_FOREIGN)
+            self.assertIn("别人的服务", view["bind_note"])
+            self.assertIn("不是本池的出口", view["bind_note"])
+
+    def test_probe_budget_keeps_the_view_fast(self):
+        # 分区多起来（一个国家一条）时，13 条「接得上却不回话」的口能把面板拖 6 秒。
+        # 预算用完就停：剩下的条目留 None（面板按「没查」渲染），下一轮再轮到它们。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            for port in range(20001, 20006):
+                p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            self._view_with_ctrl(p)
+            probed = []
+
+            def slow(port, timeout=0.5):
+                probed.append(port)
+                time.sleep(0.2)
+                return m.LISTENER_OK
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=slow), \
+                 unittest.mock.patch.object(m, "LISTEN_PROBE_BUDGET_S", 0.3):
+                view = p.port_entries_view()
+            self.assertLess(len(probed), 5, "预算用完就不该继续探：%r" % (probed,))
+            self.assertEqual(len(view["entries"]), 5, "没探的条目照样要出现在列表里")
+            self.assertTrue(any(e["listener_state"] is None for e in view["entries"]),
+                            "超预算的条目要留 None")
+
+    def test_listener_state_is_null_when_the_core_does_not_answer(self):
+        # 内核没应答时 listener 天然都不在，这时报「没在监听」等于把「内核挂了」
+        # 这条已经有的信息再说一遍：留 None，面板自己降级。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            self._view_with_ctrl(p, core_up=False)
+            view = p.port_entries_view()["entries"][0]
+            self.assertIsNone(view["listener_state"])
+            self.assertEqual(view["bind_note"], "")
+            self.assertFalse(view["listener_ok"])
+
+    def test_disabled_entry_is_not_probed(self):
+        # 停用条目的口本来就该是空的：探了必然报 none，等于给每条停用条目挂个故障。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            p.toggle_port_entry(20001, False)
+            self._view_with_ctrl(p)
+            view = p.port_entries_view()["entries"][0]
+            self.assertIsNone(view["listener_state"])
+            self.assertEqual(view["bind_note"], "")
+
+    def test_skipped_entry_is_not_probed_even_if_the_port_is_free(self):
+        # 成员全没了（这一轮根本没生成 listener）时原因归 skip_reason，
+        # 别再叠一句「端口没人在听」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            p.node_list = ["b"]       # 成员节点被删掉了（不在名单里）
+            p.disabled_nodes = set()
+            self._view_with_ctrl(p)
+            view = p.port_entries_view()["entries"][0]
+            self.assertFalse(view["listener_ok"])
+            self.assertTrue(view["skip_reason"], "没生成要由 skip_reason 说")
+            self.assertIsNone(view["listener_state"])
+
     def test_occupancy_is_checked_per_candidate_not_by_sweeping_the_range(self):
         # 每次 reload / 每轮自动测速都全范围扫 1000 个口是不可接受的：只查候选的那几个。
         with tempfile.TemporaryDirectory() as d:
