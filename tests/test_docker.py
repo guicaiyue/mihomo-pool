@@ -438,12 +438,31 @@ class TestTagPushDeploys(unittest.TestCase):
         build = self.step("build", "构建")
         self.assertIn("GIT_SHA=${{ github.sha }}", str(build.get("with")))
 
+    def test_image_tag_is_the_full_commit_sha(self):
+        """镜像 tag 必须是完整 40 位提交号：截短会让 NAS 的版本漂移监控永远对不上。
+
+        NAS 侧用 `tag-sha` 取目标版本（= 最新 `v*` tag 指向的 40 位提交号），再和 `image:` 里的
+        tag 比。CI 推 12 位 tag 时两者永不相等：每打一个 tag 就问一张「有新版本，升级？」，
+        答完部署又回「没事可做」，监控从此一直在响。
+        """
+        meta = self.step("build", "meta")
+        self.assertIn('echo "sha=${GITHUB_SHA}"', shell_code(meta["run"]))
+        self.assertNotIn("GITHUB_SHA:0:12", self.src, "镜像 tag 不许截成 12 位")
+        # 构建、推送、冒烟读的都是同一个 output：tag 变 40 位，三处一起变
+        build = self.step("build", "构建")
+        self.assertIn("steps.meta.outputs.sha", str(build.get("with")))
+        smoke = self.step("build", "冒烟")
+        self.assertIn("steps.meta.outputs.sha", smoke["run"])
+        push = self.step("build", "push")
+        self.assertIn("${{ steps.meta.outputs.sha }}", push["run"])
+
     def test_emits_the_deploy_event_with_the_nas_contract(self):
         run = self.step("deploy", "mihomopool.deploy")["run"]
         self.assertIn("mihomopool.deploy:${REPO}:${SHA}", run)
         self.assertIn("/v1/events", run)
-        # detail.sha 必须是 12 位（NAS 拿它当 MPOOL_TAG，和推上去的镜像 tag 一致）
-        self.assertIn("${SHA:0:12}", run)
+        # detail.sha 必须是完整 40 位提交号（NAS 拿它当 MPOOL_TAG，也就是推上去的镜像 tag）
+        self.assertIn('--arg sha "$SHA"', run)
+        self.assertNotIn('--arg sha "$short"', run, "detail.sha 不许用显示用的 12 位")
         for field in ["repo", "ref", "sha", "message", "paths"]:
             self.assertIn("%s:$%s" % (field, field), run, "detail 少了 %s" % field)
         # paths 是数组：拼成逗号串的话 NAS 侧 json.loads 后类型就不对了
@@ -467,17 +486,18 @@ class TestTagPushDeploys(unittest.TestCase):
         """真的跑一遍那两段 jq：detail 拼出来的文本必须能 json.load 成 dict，且字段类型对。
 
         上一条只钉写法，这条钉行为——把 run 块里构造 detail / payload 的那几行原样抽出来喂假值，
-        看发出去的 JSON 里 detail 是不是字符串、解回来是不是带 12 位 sha 与数组 paths 的对象。
+        看发出去的 JSON 里 detail 是不是字符串、解回来是不是带完整 40 位 sha 与数组 paths 的对象。
         """
         run = self.step("deploy", "mihomopool.deploy")["run"]
         start = run.index('detail=$(jq -cn')
         end = run.index("resp=$(curl")
         block = run[start:end]
+        full = "0123456789abcdef0123456789abcdef01234567"
         script = "\n".join([
             "set -euo pipefail",
             "REPO=guicaiyue/mihomo-pool",
             "REF=refs/tags/v0.0.1",
-            "SHA=0123456789abcdef0123456789abcdef01234567",
+            "SHA=" + full,
             'short="${SHA:0:12}"',
             "message=m",
             'paths=\'["README.md"]\'',
@@ -492,11 +512,14 @@ class TestTagPushDeploys(unittest.TestCase):
             self.assertIn(key, payload, "事件少了 %s" % key)
         self.assertIsInstance(payload["detail"], str, "detail 必须是文本，不是对象")
         inner = json.loads(payload["detail"])
-        self.assertEqual(inner["sha"], "0123456789ab")
-        self.assertEqual(len(inner["sha"]), 12)
+        self.assertEqual(inner["sha"], full)
+        self.assertEqual(len(inner["sha"]), 40)
         self.assertEqual(inner["repo"], "guicaiyue/mihomo-pool")
         self.assertEqual(inner["ref"], "refs/tags/v0.0.1")
         self.assertIsInstance(inner["paths"], list)
+        # summary 只是给人看的那一行：显示前 12 位，但不能拿它当 detail.sha
+        self.assertIn(full[:12], payload["summary"])
+        self.assertNotIn(full, payload["summary"])
 
     def test_success_is_judged_by_the_first_line(self):
         run = self.step("deploy", "mihomopool.deploy")["run"]

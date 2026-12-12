@@ -11,8 +11,12 @@ NAS 上只需要 `docker-compose.yml`（存成 NAS 上的 `docker-compose.yaml`�
 └── configs/              # 来源与合并产物：sources/、source.yaml、ports.conf（bind）
 ```
 
-没有源码：镜像由 GitHub Actions 构建推 Docker Hub（`xirizhi/mihomo-pool:<sha12>`），
+没有源码：镜像由 GitHub Actions 构建推 Docker Hub（`xirizhi/mihomo-pool:<完整 40 位提交号>`），
 NAS 只 `pull`。部署目录里出现源码目录就说明谁把老办法又搬回来了。
+
+镜像 tag 是**完整 40 位**提交号，不是前 12 位：NAS 上的版本漂移监控用 `tag-sha`（= 最新 `v*` tag
+指向的 40 位提交号）和 `image:` 比的，截短就永远对不上，每打一个 tag 都会报「有新版本」。
+面板、CI 回执与日志里有时只**显示**前 12 位，那只是显示，`.env` 里要写完整的那一串。
 
 `docker-compose.yaml` 是**手工副本**，仓库改了它不会自己过去（story 就漏同步过一个卷声明，
 重拉镜像后页面配置丢了）。改完仓库这份就跑 `deploy/nas/sync.sh` 对齐，见下面「compose 同步」。
@@ -40,7 +44,7 @@ nas-ops 那边的上线脚本也是按 `-f docker-compose.yaml` 找的。
 ```sh
 cd /vol1/1000/docker/mihomo-pool
 cat > .env <<'EOF'
-MPOOL_TAG=<要部署的 sha12，见下>
+MPOOL_TAG=<要部署的完整提交号（40 位），见下>
 MPOOL_TOKEN=<自己的 token>
 MPOOL_PORT=8006
 MPOOL_PORT_RANGE=21000-21999
@@ -49,9 +53,10 @@ EOF
 chmod 600 .env
 ```
 
-- **MPOOL_TAG**：镜像 tag，就是某个 commit 的前 12 位。取法：GitHub 上 `docker` workflow 最近一次
-  成功的 run，或者 `docker image ls xirizhi/mihomo-pool` 看本机已有哪个。没设时 `docker compose` 直接报
-  `MPOOL_TAG 未设置` 退出，不会静默起一个错的版本。
+- **MPOOL_TAG**：镜像 tag，就是某个 commit 的**完整 40 位**提交号（`git rev-parse HEAD` 那一整串）。
+  取法：GitHub 上 `docker` workflow 最近一次成功的 run，或者 `docker image ls xirizhi/mihomo-pool` 看本机
+  已有哪个。面板与 CI 回执里只**显示**前 12 位，别照着那 12 位抄——照抄会拉到不存在的 tag。
+  没设时 `docker compose` 直接报 `MPOOL_TAG 未设置` 退出，不会静默起一个错的版本。
 - **MPOOL_TOKEN**：面板令牌。**从旧机无缝迁移就沿用旧机 `.env` 里那个**（已是 `MPOOL_TOKEN=<值>` 行），
   客户端和书签里的 token 一字不用改；新装一台就用
   `openssl rand -hex 24`（或 `python3 -c 'import secrets;print(secrets.token_urlsafe(32))'`）生成一个。
@@ -142,9 +147,9 @@ curl -fsS http://127.0.0.1:8006/health
 打上 `v*` tag 之后：
 
 1. `.github/workflows/docker.yml` 构建镜像、跑冒烟；
-2. 推 `xirizhi/mihomo-pool:<sha12>` 与 `:latest`；
+2. 推 `xirizhi/mihomo-pool:<完整 40 位提交号>` 与 `:latest`；
 3. 发一条 `mihomopool.deploy:guicaiyue/mihomo-pool:<完整 sha>` 事件，`detail` 里带
-   `sha`（12 位，就是 NAS 要写的 `MPOOL_TAG`）、`ref`、`repo`、`message`、`paths`；
+   `sha`（完整 40 位提交号，就是镜像 tag 与 NAS 要写的 `MPOOL_TAG`）、`ref`、`repo`、`message`、`paths`；
 4. NAS 侧（nas-ops 仓库的规则）把 `.env` 的 `MPOOL_TAG` 改成这个 sha，`pull` + `up -d` + 验收；
 5. CI 轮询这条事件的运行摘要，**首行以「上线了」或「没事可做」开头才算成功**，回「没上线：…」
    就 `::error::` 退 1。
@@ -183,12 +188,12 @@ cd /vol1/1000/docker/mihomo-pool
 grep '^MPOOL_TAG=' .env
 
 # 手动上线某一版（不用等 CI）
-sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<sha12>/' .env
+sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<完整 40 位提交号>/' .env
 docker compose pull && docker compose up -d && docker compose ps
 
 # 回滚：把 MPOOL_TAG 写回上一版，再 up -d
 docker image ls --format '{{.Tag}}\t{{.CreatedSince}}' xirizhi/mihomo-pool | head   # 本机已有哪几版
-sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<上一版 sha12>/' .env
+sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<上一版的完整 40 位提交号>/' .env
 docker compose up -d              # 镜像本地已有，不必 pull（缺了会自动拉）
 docker compose ps && curl -fsS http://127.0.0.1:8006/health
 ```

@@ -11,7 +11,8 @@
 #   ├── runtime/              # 面板写的运行态：端口条目、内核日志、geo 库、设置
 #   └── configs/              # 来源与合并产物：sources/、source.yaml、ports.conf
 #
-# 镜像由 GitHub Actions 构建推 Docker Hub（tag = commit 前 12 位），**打 v* tag 才上线**：
+# 镜像由 GitHub Actions 构建推 Docker Hub（tag = **完整 40 位提交号**，不是前 12 位；面板与回执里
+# 只显示前 12 位），**打 v* tag 才上线**：
 # .github/workflows/docker.yml 推完镜像发一条 mihomopool.deploy 事件，NAS 把 .env 里的
 # MPOOL_TAG 换成这个 sha 再 `up -d`；合并 master 只构建 + 冒烟，不推、不上线。
 # 回滚 = 把 MPOOL_TAG 改回上一版再 `up -d`。
@@ -21,7 +22,8 @@ name: mihomo-pool
 
 services:
   mihomo-pool:
-    # tag 只来自 .env 的 MPOOL_TAG（CI 写的那个 sha12）。写死或落到 latest 就回不了滚：
+    # tag 只来自 .env 的 MPOOL_TAG（CI detail.sha 那个完整 40 位提交号；显示的 12 位不算）。
+    # 写死或落到 latest 就回不了滚：
     # 回滚的全部操作就是改这一个值。
     image: xirizhi/mihomo-pool:${MPOOL_TAG:?MPOOL_TAG 未设置}
     container_name: mihomo-pool
