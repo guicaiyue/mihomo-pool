@@ -354,6 +354,12 @@ LISTEN_PROBE_BUDGET_S = 2.0
 # 隔一小会儿再问（最多 3 次），宁可多花 0.4s，也不要在重载回执里写一句假故障。
 LISTEN_SETTLE_S = 0.2
 LISTEN_SETTLE_TRIES = 3
+# `GET /api/v1/listeners`（给程序的那个证据入口）的预算边界。面板那份 2s 是「不许被
+# 调用方拖住」的轮询预算；核对脚本要的是「全都查一遍」，所以允许传更大的预算——但要
+# 封顶：一个 GET 请求不能凭一个参数就把 HTTP 线程挂上几分钟。下限 0.5s 是因为一个
+# 「接得上却不回话」的口就要花 0.5s，比它还小等于保证一个都查不完。
+LISTEN_SWEEP_MIN_S = 0.5
+LISTEN_SWEEP_MAX_S = 10.0
 
 
 def listener_answer(port, timeout=0.5):
@@ -3358,6 +3364,84 @@ class Pool:
                            for p in ports if p not in done)
                 break
         return out
+
+    def listeners_view(self, budget=None):
+        """问一遍每个端口「现在是谁在应答」——给**程序**的那个证据入口。
+
+        为什么还要单开一条：证据已经接到了面板看得见的每一处（条目表、分区表、概览卡、
+        「连接」对话框、重载 toast），也接到了程序会用的 ``pick`` 上。但一个**只看健康**
+        的调用方（上线核对脚本、监控、自动化）没有地方问：``status`` 只报条目条数
+        （``port_entries: 3``），``/health`` 只报进程活没活，两者都答不出「这三个口里
+        有一个其实由别人的服务在应答」。它以前只能去 curl 那张给眼睛看的大表
+        （要算组状态、成员、凭据、分区，还跟着面板轮询），或者干脆不知道。
+
+        与 ``port_entries_view`` 的三点差别，都是「这是给程序的」决定的：
+
+        · **只给这一件事**：每个口是谁在应答 + 没生成的条目为什么没生成。没有成员、
+          没有凭据、没有分区——调用方要判的只是一句话，别让它从一堆字段里挑。
+        · **预算归调用方**（``budget`` 秒，夹在 ``LISTEN_SWEEP_MIN_S``–``MAX_S``）：
+          面板那份 2s 是不许被拖住的轮询预算，核对脚本要的是「全都查一遍」。查不完的
+          端口进 ``unchecked``——**那是没查，不是健康**。
+        · **只读**：不动 ``port_entries``、不落盘、不 reload、不写缓存。
+
+        **现问现答，不做缓存也不定期探测**：缓存下来的证据只说明「上一轮有人查过」，
+        拿它去报警就是用旧结论替此刻的状态背书——这正是这一族问题最初的样子。
+
+        ``core_up`` 说明这一轮到底问了没有：内核不在（``runtime_ok`` 假 / 控制口不应答）
+        时全部端口给 ``state=None`` 并进 ``unchecked``——那时每个口都会答「没人听」，
+        照实报就是「每条 listener 都坏了」，而真正的故障是内核没起来。
+
+        ``/health`` 故意不接：容器的健康检查要回答的是「进程还在不在」，一条口被别人的
+        服务占着不该把整个容器翻成 unhealthy（Dockerfile 的 HEALTHCHECK 会据此重启）。
+        那是运维要看的告警，不是「这个容器该重启」。
+        """
+        try:
+            budget_s = float(budget) if budget not in (None, "") else LISTEN_PROBE_BUDGET_S
+        except (TypeError, ValueError):
+            raise ValueError("budget 要是秒数（%g-%g）"
+                             % (LISTEN_SWEEP_MIN_S, LISTEN_SWEEP_MAX_S)) from None
+        budget_s = max(LISTEN_SWEEP_MIN_S, min(LISTEN_SWEEP_MAX_S, budget_s))
+        # 端口清单与「为什么没生成」都在锁内取一次：握手在锁外做（与 pick /
+        # _listeners_report 同一条理由——网络 I/O 占着 _lock 会挡住 reload 与测速）。
+        with self._lock:
+            plan, skips, skip_kinds = self._entry_plan()
+            ports = [item["port"] for item in plan]
+            first, last = self.port_range
+            source = self.port_range_source
+            skipped = []
+            for port, reason in sorted(skips.items()):
+                entry = self._find_entry(port) or {}
+                if not entry.get("enabled", True):
+                    kind = "disabled"
+                elif not (first <= port <= last):
+                    kind = "out_of_range"
+                else:
+                    # via_dead / landing_dead 有机器可读类别；其余（成员全没了、
+                    # chain 缺 via…）统一说「没生成」，原因看 reason。
+                    kind = skip_kinds.get(port) or "not_generated"
+                skipped.append({"port": port, "reason": reason, "kind": kind})
+        # 内核不在的时候别探：那时每个口都会答「没人听」，读起来是「每条 listener 都
+        # 坏了」，而真正的故障是内核没起来（status 的 runtime_ok / core_alive 与
+        # /health 已经在说那件事，面板那条路也一样留 None 叫「没查」）。问了就报，
+        # 只会把人送去查一堆没问题的端口。
+        core_up = bool(getattr(self, "runtime_ok", False)) and self._controller_alive()
+        if core_up:
+            listeners = self._listeners_report(ports, budget_s)
+        else:
+            listeners = [{"port": port, "state": None, "note": ""} for port in ports]
+        problems = [item for item in listeners
+                    if item["state"] in (LISTENER_FOREIGN, LISTENER_NONE)]
+        return {
+            "checked_at": int(time.time()),
+            "budget_s": budget_s,
+            "range": {"first": first, "last": last, "source": source},
+            "count": len(listeners),
+            "listeners": listeners,
+            "problems": problems,
+            "unchecked": [item["port"] for item in listeners if item["state"] is None],
+            "skipped": skipped,
+            "core_up": core_up,
+        }
 
     def reload(self):
         with self._lock:

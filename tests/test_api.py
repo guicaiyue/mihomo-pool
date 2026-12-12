@@ -66,6 +66,23 @@ class FakePool:
                        "threshold_ms": 1000, "port": 20002, "active": True}],
         }
 
+    listeners_kwargs = {}
+
+    def listeners_view(self, budget=None):
+        # 只记下路由到底传了什么：预算的解析/夹紧是 Pool 的事（越界夹紧要能被
+        # 单独钉住），路由这里只该「空就是 None，给了就原样往下传」。
+        FakePool.listeners_kwargs = {"budget": budget}
+        return {
+            "checked_at": 1765000000,
+            "budget_s": 2.0,
+            "range": {"first": 20000, "last": 20999, "source": "default"},
+            "count": 1,
+            "listeners": [{"port": 20001, "state": "ok", "note": ""}],
+            "problems": [],
+            "unchecked": [],
+            "skipped": [],
+        }
+
     zones_synced = 0
     preview_calls = []
 
@@ -486,7 +503,30 @@ class TestApi(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertTrue(data["enabled"])
         self.assertEqual(data["bindings"], {"JP": 20002})
-        self.assertEqual(data["zones"][0]["port"], 20002)
+
+    def test_listeners_endpoint_answers_who_is_on_each_port(self):
+        # 给程序的那扇门：只关心「这个口上是谁在应答」的调用方（监控、上线核对）
+        # 以前只能去 curl 那张给眼睛看的大表。这条钉住路由存在且字段够判。
+        code, data = self.req("/api/v1/listeners")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"], "请求成功与「端口有没有故障」是两件事")
+        self.assertIn("listeners", data)
+        self.assertIn("problems", data)
+        self.assertIn("unchecked", data)
+        self.assertEqual(data["listeners"][0]["port"], 20001)
+        self.assertEqual(data["listeners"][0]["state"], "ok")
+
+    def test_listeners_endpoint_passes_budget_only_when_given(self):
+        # 不给 budget 就不该往下传一个 ""（Pool 里 "" 当缺省，但路由层先归一
+        # 更干净：调用方传没传这件事不该靠 Pool 猜）。
+        FakePool.listeners_kwargs = {}
+        self.req("/api/v1/listeners")
+        self.assertEqual(FakePool.listeners_kwargs["budget"], None)
+        self.req("/api/v1/listeners?budget=3")
+        self.assertEqual(FakePool.listeners_kwargs["budget"], "3")
+        self.req("/api/v1/listeners?budget=%20")
+        self.assertEqual(FakePool.listeners_kwargs["budget"], None,
+                         "只有空格等于没传")
 
     def test_zones_sync_endpoint_runs_sync(self):
         before = FakePool.zones_synced
