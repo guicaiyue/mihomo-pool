@@ -256,6 +256,9 @@
         </div>
         <div class="box" id="ports-creds" style="display:none">
           <h3>连接信息</h3>
+          <div class="row" id="ports-creds-warn-row" style="display:none;margin:0 0 10px">
+            <span class="badge off clip" id="ports-creds-warn"></span>
+          </div>
           <pre id="ports-creds-pre"></pre>
           <div class="row" style="margin:12px 0 0">
             <button class="btn gray mini" onclick="copyText($('#ports-creds-pre').textContent)">复制</button>
@@ -1125,25 +1128,73 @@ async function removeEntry(port,name){
   try{await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
     toast('已删除端口 '+port);if(EDIT_PORT===port)resetPortForm();loadPortEntries();refresh()}catch(e){toast(e.message,1)}
 }
-function showCreds(port){
-  const e=PORTENTRIES.find(x=>x.port===port);if(!e)return;
-  const host=location.hostname;
+// 「连接」对话框给出去的是「怎么连」，所以它也必须回答「这个口现在是谁在应答」——
+// 这是同一条线上第四个「用户的动作」：条目表挂了红徽标、测通也会先问一句，但用户真正
+// 会照做的是把这段地址粘进客户端；粘进一个别人占着的口，流量进的是对方的服务。
+// （NAS 上 Home Assistant 占着端口就是这种形态：面板照样给出一串能粘的地址。）
+// 判据与条目表 / 测通同源（服务端 listener_state）：foreign 与 none 是证据确凿的故障，
+// unknown 与没查一律不报警——别把内核重建 listener 的那几秒报成故障。
+function credsWarn(e){
+  if(!e)return '';
+  if(e.enabled===false){
+    return '这条条目已停用：这个口上没有 listener，现在连它一定失败——先在列表里点「启用」。';
+  }
+  if(e.listener_state==='foreign'){
+    return `端口 ${e.port} 上是别人的服务在应答（回话不是本池内核的 SOCKS5 握手）：内核这条 listener 没建成。`
+      +'现在把下面这段粘进客户端，流量进的是对方的服务，不是本池的出口；'
+      +'先停掉占着这个口的服务再重启内核，或给这条条目换一个端口。';
+  }
+  if(e.listener_state==='none'){
+    return `端口 ${e.port} 上没有任何进程在监听：内核这条 listener 没建成`
+      +'（看 runtime/mihomo.log 里的 listen err），现在连它一定失败。重启内核，或给这条条目换一个端口。';
+  }
+  return '';
+}
+function credsText(e,host){
   const lines=[`# ${e.port} · ${e.name||''} · ${modeText(e.mode)}`];
+  const warn=credsWarn(e);
+  // 写成注释行：这段话跟着这段地址一起被复制出去，粘进客户端也还看得见。
+  if(warn)lines.push('# ⚠ '+warn);
   if(e.credentials&&e.credentials.length){
     e.credentials.forEach(c=>{lines.push(`http://${c.user}:${c.password}@${host}:${e.port}  # ${c.node||''}`)});
   }else{
     lines.push(`http://${host}:${e.port}  # 无需认证`);
   }
   if(e.via)lines.push(`# via: ${e.via}`);
-  $('#ports-creds-pre').textContent=lines.join('\n');
+  return lines.join('\n');
+}
+function showCreds(port){
+  const e=PORTENTRIES.find(x=>x.port===port);if(!e)return;
+  const warn=credsWarn(e);
+  $('#ports-creds-pre').textContent=credsText(e,location.hostname);
+  $('#ports-creds-warn').textContent=warn;
+  $('#ports-creds-warn').title=warn;
+  $('#ports-creds-warn-row').style.display=warn?'':'none';
   $('#ports-creds').style.display='block';
   $('#ports-creds').scrollIntoView({block:'start',behavior:'smooth'});
 }
 async function testAll(){
   try{const d=await api('/api/v1/nodes/test',{method:'POST',body:'{}'});toast('测速完成，成功 '+d.count+' 个');loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
+// 重载回来的是「配置层面」的结果：手写条目可能一条都没生成（成员被禁用、端口越界、
+// via 不可用、落点不在 proxies 里），而 toast 只说「重载成功：N 个端口条目」就把这类事
+// 藏起来了——用户会以为三条条目都在听。跳过「已停用」：停用是用户的选择，不是失败。
+function reloadSkipped(d){
+  const rows=(d&&Array.isArray(d.skipped_entries))?d.skipped_entries:[];
+  return rows.filter(x=>x&&x.reason&&x.reason!=='已停用');
+}
+function reloadToastText(d){
+  const nodes=(d&&typeof d.nodes==='number')?d.nodes:0;
+  const entries=(d&&typeof d.port_entries==='number')?d.port_entries:0;
+  const skipped=reloadSkipped(d);
+  if(!skipped.length)return `重载成功：${nodes} 节点 / ${entries} 个端口条目`;
+  const first=skipped[0];
+  return `重载完成：${nodes} 节点 / ${entries} 个端口条目，另有 ${skipped.length} 条没生成`
+    +`（${first.port}：${first.reason}${skipped.length>1?' 等':''}）`;
+}
 async function doReload(){
-  try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});toast(`重载成功：${d.nodes} 节点 / ${d.port_entries??0} 个端口条目`);refresh()}catch(e){toast('重载失败: '+e.message,1)}
+  try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});
+    toast(reloadToastText(d),reloadSkipped(d).length?1:0);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
 async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
