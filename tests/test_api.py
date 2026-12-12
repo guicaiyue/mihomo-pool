@@ -40,6 +40,13 @@ class FakePool:
         FakePool.nodes_kwargs = {"keywords": keywords, "dedupe": dedupe}
         return [{"name": n, "type": "ss", "delay_ms": 100, "match": True} for n in self.node_list]
 
+    # 节点表这批延迟是什么时候的：新接口字段，假池子也要如实给（用不到就给不知道）。
+    delays_ts = None
+    delays_age_s = None
+
+    def delays_stamp(self):
+        return {"delays_ts": FakePool.delays_ts, "delays_age_s": FakePool.delays_age_s}
+
     def port_entries_view(self):
         return {
             "range": {"first": 20000, "last": 20999, "source": "default"},
@@ -320,6 +327,23 @@ class TestApi(unittest.TestCase):
         code, _ = self.req("/api/v1/nodes?dedupe=0")
         self.assertEqual(code, 200)
         self.assertEqual(FakePool.nodes_kwargs, {"keywords": "", "dedupe": False})
+
+    def test_nodes_payload_says_what_time_its_numbers_are_from(self):
+        # 节点页每个数都属于某一刻：延迟来自某一轮测速（envelope 里的时间），出口 IP 与
+        # 纯度各自探测（行里的两个年龄）。两套缓存的复用窗口由服务端给，别让面板猜。
+        FakePool.delays_age_s = 180
+        try:
+            code, data = self.req("/api/v1/nodes")
+        finally:
+            FakePool.delays_age_s = None
+        self.assertEqual(code, 200)
+        self.assertEqual(data["delays_age_s"], 180)
+        self.assertIsNone(data["delays_ts"], "假池子没给时点：界面上就只剩年龄，不能编时刻")
+        self.assertIsInstance(data["ip_ttl_s"], int)
+        self.assertIsInstance(data["ipq_ttl_s"], int)
+        self.assertGreaterEqual(data["ip_ttl_s"], 1, "复用窗口要是个真窗口")
+        self.assertGreaterEqual(data["ipq_ttl_s"], data["ip_ttl_s"],
+                                "IP 情报的复用窗口比出口 IP 更长（48h vs 6h），别写反")
 
         code, _ = self.req("/api/v1/nodes?keywords=hk&dedupe=1")
         self.assertEqual(code, 200)

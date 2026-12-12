@@ -493,8 +493,14 @@ class Handler(BaseHTTPRequestHandler):
             keywords = (query.get("keywords") or [""])[0]
             # 默认按出口 IP 合并；面板关掉开关时传 dedupe=0 拿逐节点视图。
             dedupe = query_flag((query.get("dedupe") or [""])[0], default=True)
+            # 表里每个数都属于某一刻：延迟来自某一轮测速（delays_ts/age），
+            # 出口 IP 与纯度来自各自的探测（行里的 ip_age_s/quality_age_s）。
+            # 两套缓存的复用窗口由服务端说，别让面板去猜这些数字。
             return self._json(200, {"ok": True,
-                                    "nodes": POOL.nodes_view(keywords, dedupe=dedupe)})
+                                    "nodes": POOL.nodes_view(keywords, dedupe=dedupe),
+                                    **POOL.delays_stamp(),
+                                    "ip_ttl_s": mgr_mod.NODE_IP_TTL,
+                                    "ipq_ttl_s": mgr_mod.IPQ_TTL})
         if path == "/api/v1/portentries":
             return self._json(200, {"ok": True, **POOL.port_entries_view()})
         if path == "/api/v1/listeners":

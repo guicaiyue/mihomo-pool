@@ -4064,3 +4064,153 @@ class TestCacheFreshness(unittest.TestCase):
         self.assertAlmostEqual(3 * 3600, p.status()["cache_age_s"], delta=5)
         p.cache.put("a", 120)
         self.assertLessEqual(p.status()["cache_age_s"], 2, "刚测过的一轮不该被文件 mtime 说成旧的")
+
+
+class TestQualityFreshness(unittest.TestCase):
+    """节点页的出口 IP / 纯度各自是什么时候量的。
+
+    2026-12-13：`check_ip_quality` 给每条记录写 `ts=now`——不管这个节点的出口 IP 是
+    这一轮真探的、还是 `node_ip_cache` 里 6 小时内的旧值，也不管纯度/ASN/风险是刚查的
+    还是 `ips_cache` 里 48 小时内的旧情报。于是面板上「1.2.3.4 · 纯度 92」永远看着
+    像此刻的事实；`_qscore`（选端口、选链都按它排序）也只认这个刷新时刻，等于拿两天
+    前的结论当此刻的判断。修法：一条记录写三个时刻——ts（这一轮刷的）、ip_ts（这个
+    节点的出口 IP 什么时候测的）、info_ts（这条 IP 的情报什么时候查的），给不出就是
+    None，视图与面板都说「不知道」，绝不折成 0（=「刚刚」）。
+    """
+
+    def _pool(self):
+        p = TestInject._fake_pool(self)
+        p.settings["ipq_enabled"] = 1
+        p._lock = threading.RLock()
+        p._ipq_path = os.path.join(tempfile.mkdtemp(), "ipq.json")
+        p._ipq_cache = {"ips": {}, "node_ip": {}}
+        p._exit_ip_via_port = lambda port: {str(port): "9.9.9.9"}.get(str(port))
+        p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "ISP %s" % ip} for ip in ips}
+        p._ipq_query_ipapi = lambda ip: None
+        p._ipq_query_proxycheck = lambda ip: None
+        p._ipq_query_sfs = lambda ip: None
+        return p
+
+    def test_reused_ip_and_intel_keep_their_own_timestamps(self):
+        # 一个节点的出口 IP 是 5 小时前探的（6 小时内复用），那条 IP 的情报是 47 小时
+        # 前查的（48 小时内复用）；另一个是这一轮真探的。三件事各是各的时刻。
+        p = self._pool()
+        now = time.time()
+        p.node_list = ["reused", "fresh"]
+        p.last_delays = {"reused": 80, "fresh": 80}
+        p._ipq_cache["node_ip"]["reused"] = {"ip": "1.1.1.1", "ts": now - 5 * 3600}
+        p._ipq_cache["ips"]["1.1.1.1"] = {"query": "1.1.1.1", "isp": "Home ISP",
+                                          "ts": now - 47 * 3600}
+
+        class FakeCtrl:
+            def select(self, group, name):
+                pass
+
+        p.ctrl = FakeCtrl()
+        p.check_ip_quality()
+        reused = p.node_quality["reused"]
+        self.assertAlmostEqual(now - 5 * 3600, reused["ip_ts"], delta=30,
+                               msg="复用来的出口 IP 要报它真正的测量时刻，不是这一轮")
+        self.assertAlmostEqual(now - 47 * 3600, reused["info_ts"], delta=30,
+                               msg="复用来的 IP 情报要报它真正的查询时刻")
+        self.assertAlmostEqual(now, reused["ts"], delta=30, msg="ts 仍是「这一轮什么时候刷的」")
+        fresh = p.node_quality["fresh"]
+        self.assertAlmostEqual(now, fresh["ip_ts"], delta=30, msg="这一轮探到的出口 IP 就是现在")
+        self.assertAlmostEqual(now, fresh["info_ts"], delta=30)
+
+    def test_cache_entry_without_a_time_is_reprobed_not_trusted(self):
+        # 缓存里这条记录的时点读不出来（旧格式/坏了）= 不知道它有多新，那就重探一次，
+        # 而不是拿这一轮的时刻给它盖章。重探之后 ip_ts / info_ts 都是这一刻，是真量出来的。
+        p = self._pool()
+        p.node_list = ["odd"]
+        p.last_delays = {"odd": 50}
+        p._ipq_cache["node_ip"]["odd"] = {"ip": "3.3.3.3", "ts": None}
+        p.ctrl = unittest.mock.Mock()
+        p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "ISP"} for ip in ips}
+        asked = []
+        p._exit_ip_via_port = lambda port: asked.append(port) or "3.3.3.3"
+        before = time.time()
+        p.check_ip_quality()
+        self.assertTrue(asked, "时点不可信的缓存条目要重新探一次")
+        rec = p.node_quality["odd"]
+        self.assertAlmostEqual(rec["ip_ts"], time.time(), delta=5)
+        self.assertAlmostEqual(rec["info_ts"], time.time(), delta=5)
+        self.assertGreaterEqual(rec["ip_ts"], before - 5)
+
+    def test_qscore_gates_on_when_the_intel_was_fetched(self):
+        now = time.time()
+        p = TestInject._fake_pool(self)
+        q = {"score": 95, "ts": now, "info_ts": now - m.IPQ_TTL - 60}
+        p.node_quality = {"old-intel": q}
+        self.assertEqual(60, p._qscore("old-intel"),
+                         "情报过期就是过期，这一轮刷新过也不代表分数是新的")
+        p.node_quality = {"fresh": {"score": 95, "ts": now, "info_ts": now}}
+        self.assertEqual(95, p._qscore("fresh"))
+        p.node_quality = {"legacy": {"score": 95, "ts": now}}
+        self.assertEqual(95, p._qscore("legacy"), "旧记录没有 info_ts，按 ts（以前的语义）")
+        p.node_quality = {"broken": {"score": 95, "ts": now, "info_ts": None}}
+        self.assertEqual(60, p._qscore("broken"),
+                         "字段在但不知道时刻 = 不替它担保")
+
+    def _view_pool(self):
+        p = TestInject._fake_pool(self)
+        p.node_types = {}
+        p.cache = m.DelayCache()
+        p.settings["ttl_s"] = 300
+        p.node_list = ["aged", "legacy", "bare"]
+        p.last_delays = {"aged": 100, "legacy": 120, "bare": 140}
+        p.last_delays_ts = time.time()
+        now = time.time()
+        p.node_quality = {
+            "aged": {"ip": "1.1.1.1", "score": 90, "kind": "住宅", "ts": now,
+                     "ip_ts": now - 3600, "info_ts": now - 2 * 3600},
+            "legacy": {"ip": "2.2.2.2", "score": 70, "kind": "机房", "ts": now},
+        }
+        return p
+
+    def test_nodes_view_carries_both_ages(self):
+        p = self._view_pool()
+        view = {r["name"]: r for r in p.nodes_view()}
+        self.assertAlmostEqual(3600, view["aged"]["ip_age_s"], delta=5)
+        self.assertAlmostEqual(2 * 3600, view["aged"]["quality_age_s"], delta=5)
+        self.assertIsNone(view["legacy"]["ip_age_s"], "旧记录没有测量时点 → None，不是 0")
+        self.assertIsNone(view["legacy"]["quality_age_s"])
+        self.assertIsNone(view["bare"]["ip_age_s"], "没有出口记录 → None")
+        self.assertIsNone(view["bare"]["quality_age_s"])
+
+    def test_merged_rows_report_the_ip_they_show(self):
+        # 同一出口 IP 合并成一行：显示哪个 IP，就报那个 IP 的年龄。
+        p = self._view_pool()
+        now = time.time()
+        p.node_list = ["小飞机", "mirror"]
+        p.last_delays = {"小飞机": 100, "mirror": 300}
+        p.node_quality = {
+            "小飞机": {"ip": "5.5.5.5", "score": 90, "ts": now,
+                       "ip_ts": now - 60, "info_ts": now - 120},
+            "mirror": {"ip": "5.5.5.5", "score": 20, "ts": now,
+                       "ip_ts": now - 4 * 3600, "info_ts": now - 5 * 3600},
+        }
+        rows = p.nodes_view()
+        self.assertEqual(1, len(rows), "同一出口 IP 合成一行")
+        self.assertAlmostEqual(60, rows[0]["ip_age_s"], delta=5)
+        self.assertAlmostEqual(120, rows[0]["quality_age_s"], delta=5)
+
+    def test_delays_stamp_uses_the_numbers_the_table_shows(self):
+        # 页头要说的是「表里这批数字」的年龄：与 nodes_view 同源（结果缓存），
+        # 不是 last_delays_ts——两个时间源混用会出现「表里刚测的、页头说三天前」。
+        p = self._view_pool()
+        p.cache = m.DelayCache()
+        p.cache.bulk_put({"aged": 100})
+        p.last_delays_ts = time.time() - 3 * 86400
+        stamp = p.delays_stamp()
+        self.assertLessEqual(stamp["delays_age_s"], 5,
+                             "表里的数来自本轮结果缓存，就该说「刚刚」而不是三天前")
+        self.assertIsNotNone(stamp["delays_ts"])
+
+    def test_delays_stamp_says_nothing_when_it_cannot(self):
+        p = TestInject._fake_pool(self)
+        p.cache = m.DelayCache()
+        p.last_delays = {}
+        p.last_delays_ts = None
+        self.assertEqual({"delays_ts": None, "delays_age_s": None}, p.delays_stamp(),
+                         "不知道时间就是 None：0 = 「刚测的」")

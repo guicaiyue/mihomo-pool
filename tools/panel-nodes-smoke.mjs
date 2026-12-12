@@ -59,15 +59,20 @@ vm.runInContext(code, context);
 
 const fixture = {
   ok: true,
+  delays_age_s: 180,
+  ip_ttl_s: 21600,
+  ipq_ttl_s: 172800,
   nodes: [
     { name: 'fast', names: ['fast', 'slow'], aliases: 2, type: 'ss', delay_ms: 100,
       tested: true, quality: { score: 90, kind: '住宅' }, disabled: false,
       source: 'clash', sources: ['clash'], match: true, ip: '1.2.3.4',
       country: 'NL', city: 'Amsterdam', isp: 'X', as: 'AS1', tags: ['residential'],
+      ip_age_s: 3600, quality_age_s: 7200,
       available: true, availability: 'ok' },
     { name: 'noip', names: ['noip'], aliases: 1, type: 'vmess', delay_ms: null,
       tested: false, quality: null, disabled: false, source: 'sub', sources: ['sub'],
       match: false, ip: '', country: '', city: '', isp: '', as: '', tags: [],
+      ip_age_s: null, quality_age_s: null,
       available: false, availability: 'untested' },
   ],
 };
@@ -95,6 +100,14 @@ assert.deepStrictEqual(heads,
   ['节点', '类型', '延迟', '出口 IP', '地理位置', '标签', '纯度', '关键词', '可用']);
 assert(!heads.includes('门限'), '门限 header still present');
 assert.strictEqual(el('#nodes-count').textContent, '共 2 行 · 3 个节点');
+
+// 这一页的每个数都要说清是哪一刻的：延迟（页头）、出口 IP 与纯度（逐行 title）。
+const ageLine = el('#nodes-age').textContent;
+assert(ageLine.includes('延迟按 3 分钟前那次测速'), 'missing delay age in header: ' + ageLine);
+assert(ageLine.includes('出口 IP 最旧 1 小时前测得'), 'missing ip age in header: ' + ageLine);
+assert(ageLine.includes('纯度最旧 2 小时前查的'), 'missing quality age in header: ' + ageLine);
+assert(body.includes('出口 IP 于 1 小时前测得'), 'ip cell lost its measured-at title');
+assert(body.includes('这条 IP 的情报是 2 小时前查的'), 'quality cell lost its intel age');
 
 // 关掉合并 → dedupe=0
 el('#dedupe').checked = false;
