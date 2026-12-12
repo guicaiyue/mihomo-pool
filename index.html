@@ -771,7 +771,8 @@ let ZONES=[],ZONE_ENABLED=false;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
-  if(e.skip_reason)return '<span class="badge warn">'+esc(e.skip_reason)+'</span>';
+  // 原因可能很长（chain 的落点 + via 两条）：限宽省略，全文在 title 里。
+  if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
   return '<span class="badge on">运行中</span>';
 }
@@ -841,8 +842,9 @@ async function loadPortEntries(){
   $('#zones-hint').textContent=ZONE_ENABLED
     ?('阈值 '+(d.zone_threshold_ms??1000)+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+auto+' 个国家有端口。')
     :'国家分区没开：去「设置」页打开 country_zones（或点上面的「立即同步」先看会分几个国家）。';
-  $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。';
-  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的。':'还没有条目，去「端口」页建一条。';
+  $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
+    +'chain 条目的状态看「落点 + via 都健康」：via 超时 / 超门限 / 没测过会被跳过，状态列写明原因（手写的 via 不会被改写）。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态按「落点 + via 都健康」算。':'还没有条目，去「端口」页建一条。';
 }
 async function syncZones(){
   try{
