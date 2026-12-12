@@ -3366,6 +3366,216 @@ class TestPortOccupancy(unittest.TestCase):
             self.assertIsNone(zone["listener_state"])
             self.assertEqual(zone["listen_note"], "")
 
+    # ── 第五道门：重载之后，回执自己去看一眼「这个口上是谁在应答」 ──────────────
+    # 前四道门都在「用户去看的时候」说真话；可是 reload 才是那个拆掉重建全部 listener
+    # 的操作（内核重启、改条目、导订阅、恢复历史、分区同步都走它），而它的回执只报配置
+    # 层面的数目：「重载成功：3 个端口条目」在一条 listener 没建成时照样说出口。重载
+    # 那一刻恰恰又是最可能 bind 失败的时刻——口就是在这几秒里被别人抢走的。
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _our_listener(port):
+        """冒充本池的 mixed listener：对 SOCKS5 问候回 05 00（免认证）。"""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except (socket.timeout, OSError):
+                    continue
+                try:
+                    conn.recv(16)
+                    conn.sendall(b"\x05\x00")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield srv
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def _reload_pool(self, d, entries, nodes=("a", "b")):
+        """能真跑完一次 reload() 的 pool：假控制口 + 一份只有 a/b 的 source.yaml。
+
+        条目走 _normalize_entry（写盘再读），否则缺字段的裸 dict 不是真实形态。
+        """
+        import yaml
+        p = self._pool(d, nodes=nodes)
+        p.source_path = os.path.join(d, "source.yaml")
+        p.runtime_path = os.path.join(d, "config.yaml")
+        p.bin_path = os.path.join(d, "mihomo")  # 控制口活着时 ensure_running 不会用到它
+        p.logs = []
+        p.log = p.logs.append
+        p._ensure_autotest = lambda: None  # 别让测速线程在用例里跑起来
+        with open(p.source_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump({
+                "proxies": [{"name": n, "type": "ss", "server": "1.1.1.1", "port": 443}
+                            for n in nodes],
+                "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": list(nodes)}],
+            }, fh)
+        with open(p._entries_path, "w", encoding="utf-8") as fh:
+            json.dump({"entries": list(entries)}, fh)
+        p.port_entries = p._load_port_entries()
+
+        class Ctrl:
+            def __init__(self):
+                self.loaded = []
+
+            def version(self):
+                return {"version": "1.19.33"}
+
+            def load_config(self, path):
+                self.loaded.append(path)
+
+            def nodes(self):
+                return {n: {"type": "ss"} for n in nodes}
+
+            def proxies(self):
+                return {}
+
+        p.ctrl = Ctrl()
+        return p
+
+    def test_reload_reports_who_answers_each_generated_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [
+                {"port": 20001, "name": "本池在听", "members": ["a"]},
+                {"port": 20002, "name": "没人听", "members": ["a"]},
+            ])
+            with self._our_listener(20001):
+                res = p.reload()
+            by_port = {item["port"]: item for item in res["listeners"]}
+            self.assertEqual(by_port[20001]["state"], m.LISTENER_OK)
+            self.assertEqual(by_port[20001]["note"], "", "本池应答时没什么好说的")
+            self.assertEqual(by_port[20002]["state"], m.LISTENER_NONE)
+            self.assertIn("没有任何进程在监听", by_port[20002]["note"])
+            # listener_problems 只圈确凿的故障，且是回执里的独立字段（面板直接拿它标红）
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [20002])
+            self.assertEqual(res["port_entries"], 2, "配置层面照样两条都生成了")
+            self.assertTrue(any("20002" in line for line in p.logs),
+                            "日志里要留一行，事后能对上时间线")
+
+    def test_reload_flags_a_port_taken_by_someone_else(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20003, "name": "被别人占", "members": ["a"]}])
+            with self._socks_listener(20003):
+                res = p.reload()
+            item = res["listeners"][0]
+            self.assertEqual(item["state"], m.LISTENER_FOREIGN)
+            self.assertIn("别人的服务", item["note"])
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [20003])
+
+    def test_reload_only_asks_ports_it_actually_generated(self):
+        # 停用的、越界的都不会建成 listener：去问它们等于给自己造一条没来由的故障。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [
+                {"port": 20004, "name": "停用", "members": ["a"], "enabled": False},
+                {"port": 20999, "name": "越界", "members": ["a"]},
+                {"port": 20005, "name": "正常", "members": ["a"]},
+            ])
+            p.port_range = (20000, 20998)  # 让 20999 越界（模拟改小范围后的旧条目）
+            with self._our_listener(20005):
+                res = p.reload()
+            self.assertEqual([item["port"] for item in res["listeners"]], [20005])
+            self.assertEqual(res["listener_problems"], [],
+                             "停用 / 越界的口没建 listener，不该被报成故障")
+            self.assertEqual({x["port"] for x in res["skipped_entries"]}, {20004, 20999})
+
+    def test_reload_probe_runs_outside_the_lock(self):
+        # 握手是网络 I/O：占着 _lock 会让「重载」这两秒把测速 / 建条目 / 另一个请求一起堵住。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20006, "name": "慢口", "members": ["a"]}])
+            started = threading.Event()
+
+            def slow(port, timeout=0.5):
+                started.set()
+                time.sleep(0.3)
+                return m.LISTENER_OK
+
+            out = {}
+
+            def run():
+                with unittest.mock.patch.object(m, "listener_answer", side_effect=slow):
+                    out["res"] = p.reload()
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(started.wait(5), "探测要真的开始")
+            got = p._lock.acquire(blocking=False)
+            try:
+                self.assertTrue(got, "探测期间 _lock 必须是空的（锁外做握手）")
+            finally:
+                if got:
+                    p._lock.release()
+            thread.join(timeout=10)
+            self.assertEqual(out["res"]["listeners"][0]["state"], m.LISTENER_OK)
+
+    def test_reload_does_not_fail_when_the_probe_blows_up(self):
+        # 探测是给「重载成功」加的证，不是它的前置条件：探不出来就记「没查」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20007, "name": "x", "members": ["a"]}])
+
+            def boom(port, timeout=0.5):
+                raise OSError("socket 炸了")
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=boom):
+                res = p.reload()
+            self.assertEqual(res["port_entries"], 1, "重载本身照样成功")
+            self.assertIsNone(res["listeners"][0]["state"])
+            self.assertEqual(res["listeners"][0]["note"], "")
+            self.assertEqual(res["listener_problems"], [], "没查到不等于故障，别报警")
+
+    def test_reload_retries_before_calling_a_port_dead(self):
+        # 内核拆了重建 listener：落盘回执之后到真正 bind 完有一小段窗口，第一次问不到
+        # 很正常。把它报成「没人听」会让人去查一个不存在的故障。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20008, "name": "慢一拍", "members": ["a"]}])
+            calls = []
+
+            def flaky(port, timeout=0.5):
+                calls.append(port)
+                return m.LISTENER_NONE if len(calls) < 2 else m.LISTENER_OK
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=flaky):
+                res = p.reload()
+            self.assertEqual(len(calls), 2, "第一次问不准要再问一次")
+            self.assertEqual(res["listeners"][0]["state"], m.LISTENER_OK)
+            self.assertEqual(res["listener_problems"], [])
+
+            # 一直不准就照实报，但只问 LISTEN_SETTLE_TRIES 次，不无限重试
+            calls.clear()
+
+            def always_none(port, timeout=0.5):
+                calls.append(port)
+                return m.LISTENER_NONE
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=always_none):
+                res = p.reload()
+            self.assertEqual(len(calls), m.LISTEN_SETTLE_TRIES)
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [20008])
+
+    def test_an_unprobed_port_is_null_not_healthy(self):
+        # 预算用完剩下的口 = 没查：state 留 None，note 空。读成「健康」就是又一句假话。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20009, "name": "x", "members": ["a"]}])
+            rows = p._listeners_report([20009, 20010], budget=0)
+            self.assertEqual([r["state"] for r in rows], [None, None])
+            self.assertEqual([r["note"] for r in rows], ["", ""])
+            self.assertEqual(
+                [x for x in rows if x["state"] in (m.LISTENER_FOREIGN, m.LISTENER_NONE)], [])
+
 
 class TestAutoTestMetric(unittest.TestCase):
     """自动测速的两个口径：measured（测出数值）≠ usable（未停用且 ≤ 门限）。

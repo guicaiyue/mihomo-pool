@@ -349,6 +349,11 @@ LISTENER_UNKNOWN = "unknown"  # 判不了（连上不回话 / 超时），不据
 # 亚毫秒；只有「接得上却不回话」的端口会各花 0.5s，分区多的时候会把面板拖住。
 # 超出预算的条目留 None（面板按「没查」渲染），下一次轮询再轮到它们。
 LISTEN_PROBE_BUDGET_S = 2.0
+# 重载之后先问「这个口上是谁在应答」时的宽限：reload 走的是内核的 PUT /configs，
+# 内核把 listener 拆了重建，落盘回执之后到真正 bind 完有一小段窗口。第一次就问不准时
+# 隔一小会儿再问（最多 3 次），宁可多花 0.4s，也不要在重载回执里写一句假故障。
+LISTEN_SETTLE_S = 0.2
+LISTEN_SETTLE_TRIES = 3
 
 
 def listener_answer(port, timeout=0.5):
@@ -410,11 +415,13 @@ def _listen_note(port, state):
     if state == LISTENER_NONE:
         return ("端口 %d 上没有任何进程在监听：内核这次没建成这条 listener"
                 "（这个口在启动那一刻被别人占了，或内核还没加载完）。"
-                "看 runtime/mihomo.log 里的 `listen err`；重启内核或换个端口" % port)
+                "看 runtime/mihomo.log 里的 `listen err`；点面板的「重载」重建 listener，"
+                "或把这条条目换个端口" % port)
     if state == LISTENER_FOREIGN:
         return ("端口 %d 上是别人的服务在应答（回话不是本池内核的 SOCKS5 握手）："
                 "内核这条 listener 没建成，配置却已经收下了。"
-                "先停掉占着这个口的服务再重启内核，或给这条条目换个端口——"
+                "先停掉占着这个口的服务，再点面板的「重载」重建 listener；"
+                "或给这条条目换个端口——"
                 "现在连到 %d 的不是本池的出口" % (port, port))
     if state == LISTENER_UNKNOWN:
         return ("端口 %d 没问清是谁在应答（超时或回复不认识）：可能正赶上内核重建 "
@@ -3297,6 +3304,61 @@ class Pool:
         with open(path, "w", encoding="utf-8") as fh:
             yaml.safe_dump(doc, fh, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
+    def _listeners_report(self, ports, budget=None):
+        """重载之后逐条问「这个口上是谁在应答」，返回 ``listeners`` 证据列表。
+
+        为什么放在 reload 里：reload 是**唯一会拆掉重建全部 listener 的操作**（内核重启、
+        改条目、导订阅、恢复历史、分区同步都走它），而「配置被内核收下了」不等于「这个口
+        由本池应答」——端口被占时内核照样回 204，只在日志里打一行 ``listen err``（见
+        ``host_port_busy``）。以前 reload 的回执只报配置层面的数目，于是「重载成功」成了
+        一句没人核对过的话；重载这一刻恰恰又是最可能 bind 失败的时刻（口就是在这几秒里
+        被别人抢走的）。
+
+        三个实现取舍：
+
+        · **只在锁外调用**。握手是网络 I/O（最坏 0.5s/口），占着 ``_lock`` 会挡住
+          reload / 测速 / 建条目——与 ``pick`` 里 ``_ensure_our_listener`` 同一条理由。
+        · **失败不抛**。这是给「重载成功」加的证，不是重载的前置条件：探测出异常
+          （内核刚好在重启、socket 出错）就当没查到（``state=None``），绝不让一条探测
+          把整次重载判失败。
+        · **不误报优先**。第一次问不准时隔 ``LISTEN_SETTLE_S`` 再问，最多
+          ``LISTEN_SETTLE_TRIES`` 次：重载窗口里 listener 还没起来是正常现象，把它报成
+          「端口没人听」会让人去查一个不存在的故障。``unknown``（连上不回话）本来就不
+          报警，这里也照样留着，只是不当作故障。
+
+        ``budget`` 超了以后剩下的端口给 ``state=None``（= 没查），**不要读成健康**。
+        """
+        budget = LISTEN_PROBE_BUDGET_S if budget is None else budget
+        deadline = time.time() + budget
+        out = []
+        for port in ports:
+            state = None
+            tries = 0
+            while time.time() < deadline:
+                tries += 1
+                try:
+                    state = listener_answer(port)
+                except Exception:  # 探测自己出错 ≠ 端口坏了：记「没查」，别让重载红
+                    state = None
+                    break
+                if state == LISTENER_OK or tries >= LISTEN_SETTLE_TRIES:
+                    break
+                if time.time() + LISTEN_SETTLE_S >= deadline:
+                    break
+                time.sleep(LISTEN_SETTLE_S)
+            out.append({
+                "port": port,
+                "state": state,
+                "note": _listen_note(port, state) if state else "",
+            })
+            if time.time() >= deadline:
+                # 剩下的端口没查：留 None，别让它们冒充「已核对」。
+                done = {item["port"] for item in out}
+                out.extend({"port": p, "state": None, "note": ""}
+                           for p in ports if p not in done)
+                break
+        return out
+
     def reload(self):
         with self._lock:
             self.last_error = ""
@@ -3363,7 +3425,7 @@ class Pool:
                     % (len(names), stats["port_entries"], len(stats["skipped_entries"]),
                        sorted(removed), dropped_listeners, self._reasons_log(stats))
                 )
-                return {
+                res = {
                     "nodes": len(names),
                     "port_entries": stats["port_entries"],
                     "skipped_entries": stats["skipped_entries"],
@@ -3371,6 +3433,10 @@ class Pool:
                     "removed_inbounds": sorted(removed),
                     "dropped_listeners": dropped_listeners,
                 }
+                # 这一轮真会建成 listener 的口（停用 / 越界 / 成员没了的不算）：
+                # 出锁之后逐个去问「谁在应答」。端口在这里取，是因为 _entry_plan
+                # 要读 port_entries / node_list，和 reload 的其余状态一起在锁内取才一致。
+                ports = [item["port"] for item in self._entry_plan(names)[0]]
             except PoolError as exc:
                 self.runtime_ok = False
                 self.last_error = str(exc)
@@ -3381,6 +3447,18 @@ class Pool:
                 self.last_error = str(exc)
                 self.log("reload failed: %s" % exc)
                 raise ConfigError(str(exc)) from None
+        # 锁外做握手（见 _listeners_report）：配置层面已经成功了，这一步只是去核
+        # 「每个口上到底是不是本池在应答」。顺带把结果写进日志，事后能对时间线。
+        res["listeners"] = self._listeners_report(ports)
+        res["listener_problems"] = [
+            item for item in res["listeners"]
+            if item["state"] in (LISTENER_FOREIGN, LISTENER_NONE)
+        ]
+        if res["listener_problems"]:
+            self.log("reload: 端口上不是本池在应答：%s" % ", ".join(
+                "%s=%s" % (item["port"], item["state"])
+                for item in res["listener_problems"]))
+        return res
 
     def startup(self):
         # 老部署只有单个 source.yaml，先收编成一个来源，面板才能列出来。

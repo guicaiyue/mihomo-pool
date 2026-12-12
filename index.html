@@ -1193,11 +1193,11 @@ function credsWarn(e){
   if(e.listener_state==='foreign'){
     return `端口 ${e.port} 上是别人的服务在应答（回话不是本池内核的 SOCKS5 握手）：内核这条 listener 没建成。`
       +'现在把下面这段粘进客户端，流量进的是对方的服务，不是本池的出口；'
-      +'先停掉占着这个口的服务再重启内核，或给这条条目换一个端口。';
+      +'先停掉占着这个口的服务，再点「重载」重建 listener；或给这条条目换一个端口。';
   }
   if(e.listener_state==='none'){
     return `端口 ${e.port} 上没有任何进程在监听：内核这条 listener 没建成`
-      +'（看 runtime/mihomo.log 里的 listen err），现在连它一定失败。重启内核，或给这条条目换一个端口。';
+      +'（看 runtime/mihomo.log 里的 listen err），现在连它一定失败。点「重载」重建 listener，或给这条条目换一个端口。';
   }
   return '';
 }
@@ -1234,18 +1234,35 @@ function reloadSkipped(d){
   const rows=(d&&Array.isArray(d.skipped_entries))?d.skipped_entries:[];
   return rows.filter(x=>x&&x.reason&&x.reason!=='已停用');
 }
+// 生成成功也只是「配置被内核收下了」：那个口上到底是不是本池在应答，得重载之后去问
+// （服务端的 listeners 证据，与条目表 / 分区表同一套判据）。foreign 与 none 是证据确凿的
+// 故障，unknown 与没查（state 为 null，预算用完了）一律不报警——别把重载窗口里的正常
+// 现象报成故障，也别把没查到说成查过了。
+function reloadListenerProblems(d){
+  const rows=(d&&Array.isArray(d.listeners))?d.listeners:[];
+  return rows.filter(x=>x&&(x.state==='foreign'||x.state==='none'));
+}
 function reloadToastText(d){
   const nodes=(d&&typeof d.nodes==='number')?d.nodes:0;
   const entries=(d&&typeof d.port_entries==='number')?d.port_entries:0;
   const skipped=reloadSkipped(d);
-  if(!skipped.length)return `重载成功：${nodes} 节点 / ${entries} 个端口条目`;
-  const first=skipped[0];
-  return `重载完成：${nodes} 节点 / ${entries} 个端口条目，另有 ${skipped.length} 条没生成`
-    +`（${first.port}：${first.reason}${skipped.length>1?' 等':''}）`;
+  const bad=reloadListenerProblems(d);
+  // 两件事都算「这轮不干净」：既然有话要说，就别开头再写一句「重载成功」。
+  const head=(skipped.length||bad.length)?'重载完成':'重载成功';
+  const tail=skipped.length
+    ?`，另有 ${skipped.length} 条没生成（${skipped[0].port}：${skipped[0].reason}${skipped.length>1?' 等':''}）`
+    :'';
+  if(!bad.length)return `${head}：${nodes} 节点 / ${entries} 个端口条目${tail}`;
+  const why=bad[0].state==='foreign'?'别人的服务占着':'没人在听';
+  return `${head}：${nodes} 节点 / ${entries} 个端口条目${tail}`
+    +`，但 ${bad.length} 条端口上不是本池在应答（${bad[0].port}：${why}${bad.length>1?' 等':''}）`;
+}
+function reloadToastBad(d){
+  return (reloadSkipped(d).length+reloadListenerProblems(d).length)>0;
 }
 async function doReload(){
   try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});
-    toast(reloadToastText(d),reloadSkipped(d).length?1:0);refresh()}catch(e){toast('重载失败: '+e.message,1)}
+    toast(reloadToastText(d),reloadToastBad(d)?1:0);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
 async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
 async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}

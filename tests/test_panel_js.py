@@ -804,6 +804,44 @@ const many = {nodes: 10, port_entries: 0, skipped_entries: [
 check(/2 条没生成/.test(reloadToastText(many)), '多条时数总数 → ' + reloadToastText(many));
 check(/等/.test(reloadToastText(many)), '只列第一条，其余用「等」→ ' + reloadToastText(many));
 
+// ── 重载之后逐个端口问过「谁在应答」：证据也要进 toast ──────────────────────
+// 生成成功只证明「配置被内核收下了」。回执里带上 listeners 证据之后，一条 listener
+// 没建成（别人的服务占着 / 没人听）时 toast 不能再只说「重载成功」。
+const okListeners = {nodes: 301, port_entries: 3, skipped_entries: [],
+  listeners: [{port: 22001, state: 'ok', note: ''},
+              {port: 22002, state: 'ok', note: ''},
+              {port: 22003, state: 'ok', note: ''}]};
+check(reloadToastText(okListeners) === '重载成功：301 节点 / 3 个端口条目',
+      '每个口都是本池在应答时仍是原话 → ' + reloadToastText(okListeners));
+check(reloadToastBad(okListeners) === false, '全健康不该标红');
+
+const foreignToast = {nodes: 301, port_entries: 2, skipped_entries: [], listeners: [
+  {port: 22001, state: 'ok', note: ''},
+  {port: 22002, state: 'foreign', note: '端口 22002 上是别人的服务在应答'}]};
+const ft = reloadToastText(foreignToast);
+check(!/重载成功/.test(ft), '口上是别人时不许说「重载成功」→ ' + ft);
+check(/不是本池在应答/.test(ft), '要说清那几条口不是本池在应答 → ' + ft);
+check(/22002/.test(ft) && /别人的服务占着/.test(ft), '要带端口与原因 → ' + ft);
+check(reloadToastBad(foreignToast) === true, '有故障要标红');
+
+const noneToast = {nodes: 301, port_entries: 1, skipped_entries: [], listeners: [
+  {port: 22003, state: 'none', note: ''}]};
+check(/没人在听/.test(reloadToastText(noneToast)), '没人听与「被别人占」分开说 → ' + reloadToastText(noneToast));
+
+// 判不了（unknown）与没查（budget 用完 → null）都不报警：那不是证据。
+const quiet = {nodes: 301, port_entries: 2, skipped_entries: [], listeners: [
+  {port: 22001, state: 'unknown', note: ''},
+  {port: 22002, state: null, note: ''}]};
+check(reloadToastText(quiet) === '重载成功：301 节点 / 2 个端口条目',
+      'unknown 与没查都不许报警 → ' + reloadToastText(quiet));
+check(reloadToastBad(quiet) === false, '拿不准的不标红');
+
+// 两件事同时发生：既没生成、又有一条口是别人在应答，两句话都要在。
+const both = {nodes: 301, port_entries: 2, skipped_entries: [{port: 22001, reason: '成员都被禁用或不可用'}],
+  listeners: [{port: 22002, state: 'foreign', note: ''}]};
+const bt = reloadToastText(both);
+check(/1 条没生成/.test(bt) && /不是本池在应答/.test(bt), '两件事都要说 → ' + bt);
+
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
@@ -813,7 +851,7 @@ console.log('reload toast: all checks passed');
 
 
 class TestReloadToastText(unittest.TestCase):
-    """重载 toast：真跑 reloadToastText，断言「没生成」不再被藏起来。"""
+    """重载 toast：真跑 reloadToastText，断言「没生成」与「口上不是本池」都不再被藏起来。"""
 
     def test_reload_toast_reports_skipped_entries(self):
         node = shutil.which("node")
@@ -822,7 +860,8 @@ class TestReloadToastText(unittest.TestCase):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
-                           for name in ("reloadSkipped", "reloadToastText"))
+                           for name in ("reloadSkipped", "reloadListenerProblems",
+                                        "reloadToastText", "reloadToastBad"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + RELOAD_TOAST_DRIVER)
             path = fh.name
