@@ -22,6 +22,11 @@
 节点」——关闭开关时 `zones_view` 照样按阈值算出 members/total（只是预算，不建条目），
 开关开着但还没同步出条目时阈值内也有节点。第五组用例（`TestZoneRowsWording`）真跑
 `zoneRows` 按状态断言 title/行内标记，改回旧话术就红。
+
+2026-12-13（item 82）：前几组的判据都在本文件里，而两个真正「跑整页渲染」的脚本
+（`tools/panel-*-smoke.mjs`）头注释写着「不属于 gate，交付时手动跑」——手动跑到不了
+每一轮，面板改坏了它们红着也能合进 master。最后那组用例（`TestPanelSmokeScripts`）
+把两个脚本以子进程真跑，退出码非 0 即红；缺 node 是失败而不是 SKIP（没验 ≠ 通过）。
 """
 import os
 import re
@@ -1231,3 +1236,53 @@ class TestPortsHintText(unittest.TestCase):
                       r"没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；"
                       r"手写的 via 不会被改写。';$", html),
             "旧的整段内联提示要删掉（否则两条说明并存，一条说错）")
+
+SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs")
+
+
+class TestPanelSmokeScripts(unittest.TestCase):
+    """两个「交付时手动跑」的面板冒烟脚本进 gate（item 82）。
+
+    它们一直存在，头注释写着「它不属于 gate……交付时手动跑」。手动跑到不了每一轮：
+    面板改了、它们红着，PR 照样能合进 master，而且没人会发现——本机全量门禁当时
+    只跑 unittest。判据只有子进程退出码一条；缺 node **不算跳过**：没验就是没通过。
+    """
+
+    def _run(self, script):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，面板冒烟没法验（没验不算通过）。装 node 再跑门禁。")
+        path = os.path.join(ROOT, "tools", script)
+        self.assertTrue(os.path.exists(path), "缺 tools/%s" % script)
+        proc = subprocess.run([node, path], capture_output=True, text=True,
+                              timeout=180, cwd=ROOT)
+        self.assertEqual(proc.returncode, 0,
+                         "%s 失败（退出码 %d）：\n%s\n%s"
+                         % (script, proc.returncode, proc.stdout[-3000:], proc.stderr[-3000:]))
+        return proc.stdout
+
+    def test_nodes_page_smoke_passes(self):
+        """节点页：列头、合并行、勾选真实节点名、每列的测得时刻。"""
+        out = self._run("panel-nodes-smoke.mjs")
+        self.assertIn("panel-nodes-smoke: OK", out)
+        # 输出里带上它**真渲染出来**的列头与行数：脚本被掏空成一句 OK 就露馅。
+        self.assertIn("出口 IP", out)
+        self.assertIn("共 2 行 · 3 个节点", out)
+
+    def test_zones_page_smoke_passes(self):
+        """端口页：手写条目表 / 国家分区表 / 绑定解析与保存的三个新键。"""
+        out = self._run("panel-zones-smoke.mjs")
+        self.assertIn("panel-zones-smoke: OK", out)
+        self.assertIn("手写 1 行", out)
+
+    def test_the_smokes_render_the_real_page(self):
+        """防「脚本被掏空」：它必须真读 index.html、真跑页面里的内联脚本。
+
+        只断言「工具能跑」是不够的——把脚本改成 `process.exit(0)` 也能通过。
+        这里钉住它读的是页面本身（`index.html`）与页面里的 `<script>`。
+        """
+        for script in SMOKE_TOOLS:
+            with open(os.path.join(ROOT, "tools", script), encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("index.html", src, "%s 必须读页面本身（index.html）" % script)
+            self.assertIn("<script>", src, "%s 必须跑页面里的内联脚本" % script)

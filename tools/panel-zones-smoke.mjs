@@ -6,7 +6,8 @@
  * 零节点的国家整行置灰）、设置页的国家→端口绑定能解析也能回显、保存时三个新键真的发出去。
  *
  *   node tools/panel-zones-smoke.mjs
- * 退出码 1 = 渲染断言失败。它不属于 gate（gate 只管单测与样式自查），交付时手动跑。
+ * 退出码 1 = 渲染断言失败。它在 gate 里（`tests/test_panel_js.py` 的
+ * `TestPanelSmokeScripts` 以子进程真跑它），所以改面板把它跑红就合不进去；也能单独跑。
  */
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';

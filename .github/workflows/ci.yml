@@ -54,6 +54,8 @@ jobs:
           chmod 755 bin/mihomo
           ./bin/mihomo -v
 
+      # run_all 把 SKIP 当失败：少了 node 或 bin/mihomo，相关用例会 skip 而不是红，
+      # 这里就会退出 1。所以上面两步（装 node、取内核）不是「顺手」，是门禁的一部分。
       - name: Tests
         run: .venv/bin/python tests/run_all.py
 
