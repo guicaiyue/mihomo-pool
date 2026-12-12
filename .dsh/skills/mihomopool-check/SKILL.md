@@ -23,9 +23,11 @@ description: mihomo-pool 的检查轮：新会话核上一环交来的改动，�
 
 - 真实出口连通性：7890 固定 / 7891 轮换 / 7892 粘性要真实订阅与节点才能验；本机没有运行中的 pool 时不验。
 - 面板登录全流程（真 Token 输入、localStorage 记忆、刷新重开）与浏览器主题首帧不闪：没有浏览器会话，只能读代码 + 跑静态检查。
-- `bin/mihomo` 内核升级后的实际加载与测速、`deploy.sh` 在新服务器上的首次部署：本机不重装、不动生产 pool。
-- 仓库没有 CI：上面这些不会有人替你补跑，回执里逐条写明「未验，交发布轮/人手工验」。
+- `bin/mihomo` 内核升级后的实际加载与测速：本机不重装、不动生产 pool。
+- 上线本身：这一轮**不碰 NAS 生产**（不 SSH、不 `up -d`、不改它的 compose/.env）。生产在 NAS 上用 docker-compose 跑镜像，**上线是发布轮打 `v*` tag 触发的**（合并 master 只跑门禁 + 镜像 build/冒烟，不推镜像、不碰生产）；检查轮要核「线上跑的是哪个 sha」只走只读——`curl -s -H "X-Token: $MPOOL_TOKEN" http://<nas>:8006/api/v1/status` 的 `panel_version`，或 NAS 上容器镜像 tag / compose `.env` 的 `MPOOL_TAG`，正常等于最近一个已发布 tag 的 sha；你验的这批要等发布轮打 tag 后才会成为线上那一版。
+- CI：`.github/workflows/ci.yml` 在 PR 上跑同一套门禁（`docker.yml` 另跑镜像构建冒烟），但它替不了上面这些——本机证明不了的，仍逐条写「未验」。
 
 ## 结论
 
+- 合并只是进集成线；真正放行生产的是发布轮打 `v*` tag，所以这里通过的门禁会在打 tag 时再被 CI 跑一遍。
 - 通过 → 发 `mihomopool.publish`（detail 带分支名与 sha）；不合格 → 发 `mihomopool.develop` 退回，写清第几条、证据、怎么验。
