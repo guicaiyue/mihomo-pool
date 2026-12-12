@@ -1381,12 +1381,22 @@ function maxMsHint(){
 // 来源页两列的口径：测出延迟 = 拿到延迟数值的节点数（测速超时不算）；门限内可用 = 其中
 // 未停用且 ≤ 门限的节点数。「存活」这个列名会被读成「可用」（线上 307 个节点里测出 64 个、
 // 门限 500ms 下真可用只有 2），所以两个数分开给、名字也换掉。
-function sourceDelayCells(s,maxMs){
+// 这两个数都是「某一轮测速」的结果，不是此刻的事实：线上每次上线都重启，重启后到
+// 首轮测速之间用的还是上一个进程落盘的那批数——那时「64 个测出延迟」与节点页同一列
+// 说的是两件事。测量时刻由服务端连同数字一起给（/api/v1/sources 的 delays_age_s），
+// 给不出就明写「不知道是哪次测的」：拿页面刷新时刻冒充，比不给时间更坏。
+function delayStampTip(ageS){
+  return (typeof ageS==='number')
+    ? '这批数字是 '+ageText(ageS)+'前那次测速的，不是此刻的事实'
+    : '不知道这批数字是哪次测的（服务端给不出测量时刻）';
+}
+function sourceDelayCells(s,maxMs,ageS){
   const measured=(typeof s.measured_count==='number')?s.measured_count:(s.alive_count??0);
   const usable=(typeof s.usable_count==='number')?s.usable_count:null;
   const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
-  const mTip='有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」';
-  const uTip='未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「可用」列同一判据';
+  const when=delayStampTip(ageS);
+  const mTip='有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」；'+when;
+  const uTip='未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「可用」列同一判据；'+when;
   // 「测出延迟」不上绿色：64 个有测速结果不等于 64 个能用，绿色只会把误读再放大一次。
   const mCell='<td'+(measured?'':' class="muted"')+' title="'+esc(mTip)+'">'+measured+'</td>';
   const uCell=(usable===null)
@@ -1394,20 +1404,23 @@ function sourceDelayCells(s,maxMs){
     : '<td class="'+(usable?'d-ok':'muted')+'" title="'+esc(uTip)+'">'+usable+'</td>';
   return mCell+uCell;
 }
-function sourceRowHtml(s,maxMs){
+function sourceRowHtml(s,maxMs,ageS){
   const en=s.enabled!==false;
   const url=s.url?`<span class="muted" style="font-size:11px" title="${esc(s.url)}">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
   return `<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
-    +`<td>${s.node_count??0}</td>`+sourceDelayCells(s,maxMs)
+    +`<td>${s.node_count??0}</td>`+sourceDelayCells(s,maxMs,ageS)
     +`<td class="url">${url}</td>`
     +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
     +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
 }
-function sourcesHint(maxMs){
+function sourcesHint(maxMs,ageS){
   const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
+  const when=(typeof ageS==='number')
+    ? '两列都按 '+ageText(ageS)+'前那次测速算，不是此刻的事实。'
+    : '两列都按上一次测速算，但不知道那次是多久以前（服务端没给测量时刻）。';
   return '「测出延迟」= 有测速结果（拿到延迟数值）的节点数，测速超时的不算；'
     +'「门限内可用」= 其中未停用且延迟 ≤ '+limit+'ms 的节点数，与节点页「可用」列同一判据。'
-    +'两列都不是「这个来源现在能不能用」的结论。';
+    +when+'两列都不是「这个来源现在能不能用」的结论。';
 }
 // 来源管理：每个订阅/配置文件是一条独立来源，导入只更新自己那条，
 // 合并后的节点在节点页按「[来源] 名称」分组，可整组启停。
@@ -1416,8 +1429,10 @@ async function loadSources(){
   try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`;return}
   const list=d.sources||[];
   const maxMs=(STATUS.settings&&STATUS.settings.max_ms)||500;
-  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs)).join(''):'<tr><td colspan="6" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
-  const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs);
+  // 这批数字是哪次测速的：服务端连数字一起给，别在这里按下发时刻现算。
+  const ageS=(typeof d.delays_age_s==='number')?d.delays_age_s:null;
+  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="6" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+  const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs,ageS);
   // 节点页的来源筛选下拉同步
   const sel=$('#src-filter');
   if(sel){
