@@ -280,6 +280,9 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 
 ## 用 systemd 守护（推荐）
 
+> 这一节是本机（开发机 / 演练机）的起法。**生产已经搬到 NAS 的 docker compose**（见下面
+> 「生产部署（NAS）：合并 master 即上线」），本机不要再跑生产的一份，否则两边数据各走各的。
+
 `start.sh` 只是 `setsid nohup` 起一个后台进程：面板既没有守护，又**留在当前命令的 cgroup 里**。从终端会话、脚本或 agent 命令里起的实例，那条命令的会话一结束（systemd transient scope，`KillMode=control-group`），面板和内核会被一起收掉，而且不会自己回来——2026-12-11 线上就是这个状态：面板与内核同一个 `dsh-subprocess-*.scope`，机器上既没有 systemd unit 也没有 cron，只能靠人发现、人重启。
 
 交给 systemd 之后至少面板这一层有人管了：退出即拉起（`Restart=always`，5 秒后重试），重启机器、注销登录后也按 `enable` 状态自己起来。内核是面板的子进程，停服务时整组收掉（`KillMode=control-group`），不会留一个还听着 20000+ 端口的孤儿 mihomo。
@@ -330,9 +333,10 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 - geo 库放在镜像的 `/app/geo`、由入口脚本在启动时补进 `runtime/`：`runtime` 一挂卷就会盖掉镜像里的文件，
   那时若订阅带 `GEOSITE` 规则，整份配置会 400（见下面「注意」第一条）。卷里已有同名文件时不覆盖。
 
-镜像发布：打 `v*` tag 时 CI 构建并推 Docker Hub（`<DOCKERHUB_USERNAME>/mihomo-pool:<sha>`、`:latest`），
-PR 改到镜像相关文件时只构建不推。推送要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`；
-没配就只构建、日志里告警，不会让 tag 构建失败。
+镜像发布：推到 `master`（含合并 PR）与打 `v*` tag 时 CI 都构建并推 Docker Hub
+（`<DOCKERHUB_USERNAME>/mihomo-pool:<sha12>`、`:latest`），PR 改到镜像相关文件时只构建不推。
+推送要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`；没配就只构建、日志里告警，不会让
+tag 构建失败。master 上推完还会自动上线，见下一节。
 
 镜像到底能不能用，只跑一遍才知道：`deploy/docker-smoke.sh` 把镜像当服务起在 `18076`（不占 8006），
 走完「/health 200 → geo 补进卷 → 导订阅后内核 core_alive → 端口条目的 listener 在听 → 容器自检 healthy」，
@@ -341,6 +345,23 @@ PR 改到镜像相关文件时只构建不推。推送要仓库 secrets `DOCKERH
 ```bash
 docker build -t mihomo-pool:local . && ./deploy/docker-smoke.sh mihomo-pool:local
 ```
+
+### 生产部署（NAS）：合并 master 即上线
+
+线上跑在 NAS（`xrznas`，192.168.1.4）的 docker compose 里，**本机不再做生产**。部署件在
+[`deploy/nas/`](deploy/nas/)：`docker-compose.yml` 是给 NAS 的那份，`README.md` 写全了首次部署
+（建目录、写 `.env`、从旧机搬 `runtime/`+`configs/`、改端口段、挪已有条目的端口）、手动上线与回滚。
+NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml`、`.env` 与 `runtime/`、
+`configs/` 两个持久目录，没有源码；镜像 tag 就是 `.env` 里的 `MPOOL_TAG`。
+
+**合并 master 即上线**：master 上任何一次 push（含合并 PR）都会构建、冒烟、推
+`xirizhi/mihomo-pool:<sha12>`，然后 CI 发一条 `mihomopool.deploy` 事件，NAS 把 `MPOOL_TAG`
+改成这个 sha 重启容器；CI 只在 NAS 回「上线了…」或「没事可做…」时算成功，回「没上线：…」就红。
+PR 不推镜像、不上线；没配 `AUTOLOOP_HOOK_URL` / `AUTOLOOP_SOURCE_KEY` 时只告警跳过。
+
+回滚 = 把 NAS 上 `.env` 的 `MPOOL_TAG` 改回上一版（上一个 sha12）再 `docker compose up -d`，
+数据（`runtime/`、`configs/`）不动；命令在 [`deploy/nas/README.md`](deploy/nas/README.md)。
+注意回滚是临时的：下一次合并 master 又会把最新版推上去。
 
 ## 同一台机器跑第二个实例
 

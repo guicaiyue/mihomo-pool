@@ -8,6 +8,14 @@
 #    alpine 系能拉、Debian 系不稳定（story 那边同样的经验）。
 FROM python:3.12-alpine
 
+# 版本戳：CI 构建时传 `--build-arg GIT_SHA=<commit sha>`，在镜像里写成 OCI 标签。
+# NAS 上的版本漂移监控读 revision 标签判断「容器跑的是不是 master 最新那一版」——
+# 只有标签没有 ARG 时它恒为空，看起来有、其实问不出任何东西。
+ARG GIT_SHA=
+LABEL org.opencontainers.image.title="mihomo-pool" \
+      org.opencontainers.image.source="https://github.com/guicaiyue/mihomo-pool" \
+      org.opencontainers.image.revision="${GIT_SHA}"
+
 ARG MIHOMO_VERSION=v1.19.34
 ARG MIHOMO_BASE=https://github.com/MetaCubeX/mihomo/releases/download
 ARG GEO_BASE=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest

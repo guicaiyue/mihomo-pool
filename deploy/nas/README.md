@@ -1,0 +1,224 @@
+# NAS 生产部署（xrznas，192.168.1.4）
+
+线上跑在 NAS 的 docker compose 里，**本机（arch-desktop）不再做生产**。这份目录是部署侧的全部文件：
+NAS 上只需要 `docker-compose.yml`（存成 NAS 上的 `docker-compose.yaml`）和 `.env`，加上两个持久目录。
+
+```
+/vol1/1000/docker/mihomo-pool/
+├── docker-compose.yaml   # 本目录的 docker-compose.yml
+├── .env                  # MPOOL_TAG / MPOOL_TOKEN / 端口段
+├── runtime/              # 面板的运行态：端口条目、内核日志、geo 库、设置（bind）
+└── configs/              # 来源与合并产物：sources/、source.yaml、ports.conf（bind）
+```
+
+没有源码：镜像由 GitHub Actions 构建推 Docker Hub（`xirizhi/mihomo-pool:<sha12>`），
+NAS 只 `pull`。部署目录里出现源码目录就说明谁把老办法又搬回来了。
+
+## 首次部署
+
+### 1. 建目录、放 compose
+
+```sh
+# NAS 上
+ssh xrznas
+mkdir -p /vol1/1000/docker/mihomo-pool/{runtime,configs}
+```
+
+```sh
+# 开发机上（本仓库根目录）：把部署件抄过去，在 NAS 上就叫 docker-compose.yaml
+scp deploy/nas/docker-compose.yml xrznas:/vol1/1000/docker/mihomo-pool/docker-compose.yaml
+```
+
+`docker compose` 认 `docker-compose.yaml` / `docker-compose.yml` 两个名字；这里统一用 `.yaml`，
+nas-ops 那边的上线脚本也是按 `-f docker-compose.yaml` 找的。
+
+### 2. 写 .env
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+cat > .env <<'EOF'
+MPOOL_TAG=<要部署的 sha12，见下>
+MPOOL_TOKEN=<自己的 token>
+MPOOL_PORT=8006
+MPOOL_PORT_RANGE=21000-21999
+MPOOL_CONTROLLER=127.0.0.1:9095
+EOF
+chmod 600 .env
+```
+
+- **MPOOL_TAG**：镜像 tag，就是某个 commit 的前 12 位。取法：GitHub 上 `docker` workflow 最近一次
+  成功的 run，或者 `docker image ls xirizhi/mihomo-pool` 看本机已有哪个。没设时 `docker compose` 直接报
+  `MPOOL_TAG 未设置` 退出，不会静默起一个错的版本。
+- **MPOOL_TOKEN**：面板令牌。**从旧机无缝迁移就沿用旧机 `.env` 里那个**（已是 `MPOOL_TOKEN=<值>` 行），
+  客户端和书签里的 token 一字不用改；新装一台就用
+  `openssl rand -hex 24`（或 `python3 -c 'import secrets;print(secrets.token_urlsafe(32))'`）生成一个。
+  反正 `.env` 权限 600，别进任何提交。
+- `MPOOL_PORT` / `MPOOL_CONTROLLER` 在 compose 里是写死的（面板 8006、内核控制口 9095），`.env` 里
+  留着这两行只是让「这台机器开哪些口」一眼看全；真要改得同时改 compose。
+- `MPOOL_PORT_RANGE` 只是给 `configs/ports.conf` 缺失时的兜底，**迁移时它会被旧文件盖掉**，见第 4 步。
+
+### 3. 从旧机搬 runtime/ 与 configs/
+
+```sh
+# 旧机（arch-desktop）上先停面板：别让两份同时写同一批文件
+cd ~/Projects/mihomo-pool && ./stop.sh
+# 只搬这两个目录。bin/（镜像里已有内核）与 .env（token 写进 NAS 的 .env）都不搬
+rsync -a runtime configs xrznas:/vol1/1000/docker/mihomo-pool/
+```
+
+搬完在旧机上把 unit 停掉，别两边都跑：
+
+```sh
+# 旧机
+systemctl --user disable --now mihomo-pool
+ss -ltnp | grep -E '8006|9095' || echo "旧机已经不占口了"
+```
+
+### 4. 把端口段改成 21000-21999（**迁移必做**，否则第 5 步白做）
+
+端口段的来源优先级是 `configs/ports.conf` 的 `range` > 环境变量 `MPOOL_PORT_RANGE` > 内置默认
+20000-20999（`mihomo_mgr.py` 的 `_load_port_range`）。旧机搬过来的那份 `ports.conf` 写着
+`range = 20000-20999`，于是 `.env` 里的 `MPOOL_PORT_RANGE=21000-21999` 被**静默忽略**：
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+grep range configs/ports.conf                     # 旧机：range = 20000-20999
+sed -i 's/^range *=.*/range = 21000-21999/' configs/ports.conf
+grep range configs/ports.conf                     # 现在：range = 21000-21999
+```
+
+只删掉 `range` 那一行**不解决**：文件存在时环境变量就不再生效，会退回默认的 20000-20999
+（真要让环境变量说话，得把整个 `configs/ports.conf` 删掉）。改这一行最省事。
+
+### 5. 把已有端口条目的端口挪出 20000-20999
+
+`runtime/port_entries.json` 里的端口是**绝对数字**，不跟着端口段走：旧机的三条在
+`20001-20003`，而 NAS 上 `20000-20031` 被另一个 mihomo 占着。撞上的表现很间接：内核加载配置时报
+`bind: address already in use`（在 `runtime/mihomo.log` 里），面板这边只是「条目应用失败」或
+「内核没起来」，`/health` 照样 200。
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+cp runtime/port_entries.json runtime/port_entries.json.bak-$(date +%F)
+python3 - <<'PY'
+import json
+p = "runtime/port_entries.json"
+d = json.load(open(p, encoding="utf-8"))
+entries = d["entries"] if isinstance(d, dict) else d
+for e in entries:
+    if 20000 <= int(e["port"]) <= 20999:      # 整段 +1000 → 21000-21999
+        e["port"] = int(e["port"]) + 1000
+entries.sort(key=lambda e: int(e["port"]))
+json.dump({"entries": entries}, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+print("已挪：", [e["port"] for e in entries])
+PY
+```
+
+也可以进面板一条条挪，但面板里编辑条目时端口是只读的（「端口就是身份」），等于按新端口新建一条、
+删掉旧的——sticky/specify 条目的账号密码得手抄过去。批量搬的时候改文件更稳，改完重启容器原样生效。
+
+### 6. 起容器
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+docker compose pull          # 拉 MPOOL_TAG 指向的那个镜像
+docker compose up -d
+docker compose ps            # STATUS 里 health: starting，25 秒后变 healthy
+curl -fsS http://127.0.0.1:8006/health
+```
+
+面板在 <http://192.168.1.4:8006/>。首次 `up` 之后进面板确认三件事：端口条目还在、订阅来源都在、
+设置（门限/关键词/自动测速）没丢——这三样正是 bind 挂载要保住的东西。
+
+## 合并 master 即上线
+
+master 上任何一次 push（含合并 PR）都会自动上线：
+
+1. `.github/workflows/docker.yml` 构建镜像、跑冒烟（`deploy/docker-smoke.sh`）；
+2. 推 `xirizhi/mihomo-pool:<sha12>` 与 `:latest`；
+3. 发一条 `mihomopool.deploy:guicaiyue/mihomo-pool:<完整 sha>` 事件，`detail` 里带
+   `sha`（12 位，就是 NAS 要写的 `MPOOL_TAG`）、`ref`、`repo`、`message`、`paths`；
+4. NAS 侧（nas-ops 仓库的规则）把 `.env` 的 `MPOOL_TAG` 改成这个 sha，`pull` + `up -d` + 验收；
+5. CI 轮询这条事件的运行摘要，**首行以「上线了」或「没事可做」开头才算成功**，回「没上线：…」
+   就 `::error::` 退 1。
+
+第 5 步的判据窄得有点丑，但它是被事故逼出来的：NAS 侧部署失败时回的是「没上线：…」，中台只把
+「没跑成」/「FAILED」当失败，于是那一轮 state 是 done——CI 绿了、生产停在旧版本上，只有一张
+Telegram 卡片说真话。
+
+PR 不推镜像、不上线。没配 `AUTOLOOP_HOOK_URL` / `AUTOLOOP_SOURCE_KEY` 时只 `::warning::` 跳过，
+fork 或还没接中台的仓库不会因为上线炸掉 CI。
+
+## 手动上线与回滚
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+
+# 现在跑的是哪一版（= 容器标签 = MPOOL_TAG）
+grep '^MPOOL_TAG=' .env
+
+# 手动上线某一版（不用等 CI）
+sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<sha12>/' .env
+docker compose pull && docker compose up -d && docker compose ps
+
+# 回滚：把 MPOOL_TAG 写回上一版，再 up -d
+docker image ls --format '{{.Tag}}\t{{.CreatedSince}}' xirizhi/mihomo-pool | head   # 本机已有哪几版
+sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<上一版 sha12>/' .env
+docker compose up -d              # 镜像本地已有，不必 pull（缺了会自动拉）
+docker compose ps && curl -fsS http://127.0.0.1:8006/health
+```
+
+回滚不改 `runtime/` 和 `configs/`：换个镜像重起同一份数据，订阅、端口条目、设置都留着。
+如果新版把数据写坏了（改过 `runtime/*.json` 的结构），回滚镜像也回不去数据——那种情况先把
+`runtime/` 整个备份出来再查。
+
+回滚是临时的：下一次合并 master 又会上线最新版。要么尽快修掉再合，要么先关掉这条链路：
+`gh workflow disable docker -R guicaiyue/mihomo-pool`（关掉前记得告诉等这次上线的人）。
+
+## 为什么默认端口段是 21000-21999
+
+NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999` 一起就会撞，而且撞得不明显：
+面板自己能起来，`/health` 照样 200（这个端点恒回 `ok:true`，内核死没死看里面的 `runtime_ok`），
+只有那几条落在 `20000-20031` 的 listener 起不来，客户端那边是「有的端口能用、有的超时」。
+所以这台机器的条目段整体挪到 `21000` 起（`20000-20999 + 1000`），可用数量还是一千个，只是换了位置。
+
+`20000-20031` 那段是谁的不归本仓库管，别去打它的主意；真需要时先问人。
+
+## host 网络下的注意点
+
+- **面板 8006 直接是宿主机 8006**，没有端口映射，`docker compose ps` 里看不到 `PORTS` 一列是正常的。
+- **内核控制口 9095 只绑 127.0.0.1，但那是宿主机的 127.0.0.1**：NAS 上任何能登进来的进程/用户都能
+  调内核（改配置、切节点）。别把 9095 转发出去，`MPOOL_CONTROLLER` 也别改成 0.0.0.0。
+- **内核是面板的子进程**：容器里 PID 1 是入口脚本 `exec` 出来的 python，mihomo 是它拉起来的子进程。
+  `docker stop` / 重建容器时整组一起收，不会留一个孤儿 mihomo 占着 21000+ 的口（systemd 那边的
+  `KillMode=control-group` 管的就是这件事，容器里由内核的 cgroup 管）。反过来说，面板进程崩了，
+  容器就退出，靠 `restart: unless-stopped` 整容器重来——不是内核单独活着。
+- **内核日志在容器里**：`runtime/mihomo.log`（bind 到宿主机，直接 `tail -f`）；容器 stdout 只有面板日志
+  （`docker compose logs -f`），已限制 `json-file` 3×20m。
+- **健康检查只证明面板活着**：compose 的 healthcheck 打 `/health`，而这个端点恒回 200 + `ok:true`，
+  内核状态在 `runtime_ok` 字段里。所以 `healthy` 不等于「内核在跑」——查内核看
+  `curl -fsS http://127.0.0.1:8006/health` 的 `runtime_ok` 与 `runtime/mihomo.log`。
+- **还要占的宿主端口**（host 网络，容器里的监听就是宿主机的监听）：
+  `7893` 本地直连 mixed（绑 0.0.0.0）、`17990` 本地 vmess（绑 0.0.0.0）、`7894` 纯度探测（仅 127.0.0.1），
+  加上条目段 `21000-21999`。起之前先看一眼：
+  `ss -ltnp | grep -E '8006|9095|7893|7894|17990'`（没有 `ss` 就用 `netstat -tlnp`）。
+- **容器里没有 sing-box**（镜像只有 mihomo + geo 库），所以 CF-WS 桥接（8443）不会起；要用就在宿主或
+  另一个容器里跑，再把地址给面板。
+- **subconverter 也不在容器里**：host 网络下 `.env` 写 `MPOOL_SUBCONVERTER=127.0.0.1:25500` 就能复用
+  宿主装的那个（容器里的 127.0.0.1 就是宿主）。
+
+## 排障
+
+```sh
+cd /vol1/1000/docker/mihomo-pool
+docker compose ps                                        # 起来了没、health 什么状态
+docker compose logs --tail 100                           # 面板日志（成功标志：serving on 0.0.0.0:8006）
+docker inspect --format '{{.State.Health.Status}}' mihomo-pool
+tail -n 100 runtime/mihomo.log                           # 内核日志
+ss -ltnp | grep -E '8006|9095|21[0-9]{3}'                # 口被谁占了
+```
+
+- `error while interpolating ... required variable MPOOL_TAG is missing a value`：`.env` 没写或不在当前
+  目录，`docker compose` 是从当前目录读 `.env` 的。
+- 面板 401 / 全是 401：`.env` 的 `MPOOL_TOKEN` 与客户端用的不一致（迁移时最容易发生）。
+- 端口条目应用报「不在允许范围」：第 4 步没做，`configs/ports.conf` 还是 20000-20999。
