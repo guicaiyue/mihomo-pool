@@ -27,7 +27,7 @@ services:
     # 回滚的全部操作就是改这一个值。
     image: xirizhi/mihomo-pool:${MPOOL_TAG:?MPOOL_TAG 未设置}
     container_name: mihomo-pool
-    # 端口条目是运行期动态开的（默认 21000-21999，上千个），逐个 publish 没有意义，
+    # 端口条目是运行期动态开的（默认 22000-22999，上千个），逐个 publish 没有意义，
     # 也容易把 iptables 撑坏；host 网络上面板直接听 8006，容器里的 127.0.0.1 就是宿主的。
     network_mode: host
     restart: unless-stopped
@@ -36,10 +36,11 @@ services:
       MPOOL_TOKEN: ${MPOOL_TOKEN:?MPOOL_TOKEN 未设置}
       MPOOL_PORT: "8006"
       MPOOL_CONTROLLER: "127.0.0.1:9095"
-      # NAS 上 20000-20031 被另一个 mihomo 占着，默认段必须避开它。
+      # NAS 上 20000-20031 被另一个 mihomo 占着、21063 被 Home Assistant 占着（2026-12-13 实测），
+      # 默认段两个都得避开：前者整段撞，后者会让那一条 listener 起不来、看起来像「端口时好时坏」。
       # 注意 configs/ports.conf 里的 range 优先级更高：旧机搬过来的那份写着
       # 20000-20999 时，这个环境变量会被静默忽略（见 deploy/nas/README.md）。
-      MPOOL_PORT_RANGE: "${MPOOL_PORT_RANGE:-21000-21999}"
+      MPOOL_PORT_RANGE: "${MPOOL_PORT_RANGE:-22000-22999}"
       # 容器里没有 subconverter；host 网络下填 127.0.0.1:25500 可以复用宿主装的那个
       MPOOL_SUBCONVERTER: "${MPOOL_SUBCONVERTER:-}"
     volumes:
