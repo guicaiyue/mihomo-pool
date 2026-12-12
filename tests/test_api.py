@@ -186,6 +186,46 @@ class FakePool:
         return {"filename": safe, "content": "proxies: []\n", "count": len(names)}
 
 
+class _AnsweringPort:
+    """在 127.0.0.1:<port> 上冒充这个口上的应答者（真 socket，真的回话）。
+
+    「端口被占」只 bind 不 accept 是判不出「是谁在应答」的（``listener_answer``
+    会超时判成 ``unknown``），要分得清 foreign 就必须真回一句。
+    """
+
+    def __init__(self, port, reply):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(8)
+        self.reply = reply
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(1.0)
+                conn.recv(64)
+                conn.sendall(self.reply)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class TestApi(unittest.TestCase):
     httpd = None
     port = None
@@ -356,6 +396,61 @@ class TestApi(unittest.TestCase):
         code, data = self.req("/api/v1/pick?port=20099")
         self.assertEqual(code, 409)
         self.assertIn("20099", data["error"])
+
+    def test_pick_on_a_port_someone_else_answers_is_409(self):
+        # 端到端（真 Pool + 真回话的 socket）：pick 递出去的是程序真会拿去用的
+        # proxy_url。口上是别人的服务时不能递——不然流量、sticky/specify 连凭据
+        # 一起交给对方，而调用方（只看 200 和地址）以为什么都正常。
+        with tempfile.TemporaryDirectory() as d:
+            pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
+            pool.log = lambda msg: None
+            pool.node_list = ["a"]
+            old = srv.POOL
+            srv.POOL = pool
+            peer = None
+            try:
+                code, data = self.req("/api/v1/portentries/save", "POST",
+                                      json.dumps({"port": 20096, "name": "被别人占着",
+                                                  "mode": "random", "members": ["a"]}))
+                self.assertEqual(code, 200, data)
+                # 内核启动那一刻没建成 listener（配置照样收下），所以「该问这个口」。
+                pool.runtime_ok = True
+                peer = _AnsweringPort(20096, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                code, data = self.req("/api/v1/pick?port=20096")
+                self.assertEqual(code, 409, "口上是别人的服务，pick 不该把地址给出去")
+                self.assertIn("20096", data.get("error", ""))
+                self.assertIn("别人的服务", data.get("error", ""))
+                self.assertNotIn("proxy_url", data, "拒绝之后不该还带着能用的地址")
+            finally:
+                srv.POOL = old
+                if peer is not None:
+                    peer.close()
+
+    def test_pick_on_our_own_listener_still_hands_out_the_url(self):
+        # 反证：同一个口上是本池内核（回 05 00）时 pick 照旧 200 且带 proxy_url，
+        # 这道门不能把正常取路拦死。
+        with tempfile.TemporaryDirectory() as d:
+            pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
+            pool.log = lambda msg: None
+            pool.node_list = ["a"]
+            old = srv.POOL
+            srv.POOL = pool
+            peer = None
+            try:
+                code, data = self.req("/api/v1/portentries/save", "POST",
+                                      json.dumps({"port": 20094, "name": "自己的口",
+                                                  "mode": "random", "members": ["a"]}))
+                self.assertEqual(code, 200, data)
+                pool.runtime_ok = True
+                peer = _AnsweringPort(20094, b"\x05\x00")
+                code, data = self.req("/api/v1/pick?port=20094")
+                self.assertEqual(code, 200, data)
+                self.assertTrue(data["proxy_url"].endswith(":20094"))
+                self.assertEqual(data["port"], 20094)
+            finally:
+                srv.POOL = old
+                if peer is not None:
+                    peer.close()
 
     def test_pick_signature_has_no_legacy_params(self):
         # 把 keywords/max_ms 加回 pick() 就是重新开一条「传了但不生效」的路：

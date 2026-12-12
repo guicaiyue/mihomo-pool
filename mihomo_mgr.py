@@ -1178,6 +1178,24 @@ class Pool:
             state = listener_answer(port)
         return state
 
+    def _ensure_our_listener(self, port):
+        """``pick`` 出手之前先问一句：这个口上应答的是不是本池内核。
+
+        ``pick`` 递出去的是**程序会真的拿去用**的地址（路由拼成 ``proxy_url``），
+        与「测通」、面板「连接」对话框是同一类东西：口上不是我们的时候，把地址交出去
+        等于把用户的流量交给别人的服务，sticky / specify 还会连代理凭据一起交出去。
+        而内核在端口被占时照样回 204、只在 ``runtime/mihomo.log`` 打一行 ``listen
+        err``，所以「条目在 plan 里」证不出这个口由我们应答。
+
+        判据与 ``_probe_listener_state`` 同源（一次 SOCKS5 握手），取舍也一样：只在
+        ``foreign`` / ``none`` 这两个证据确凿的故障上下手，``unknown``（超时 / 判不了）
+        照旧放行——不能拿一次超时把正常的取路拦死，内核重建 listener 那几秒天天超时。
+        """
+        state = self._probe_listener_state(port)
+        if state in (LISTENER_FOREIGN, LISTENER_NONE):
+            raise PoolError(_listen_note(port, state))
+        return state
+
     def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         """从本机经这条端口条目发一次请求，回出口 IP 与耗时。
 
@@ -3627,11 +3645,26 @@ class Pool:
         v1 的 ``keywords`` / ``max_ms`` 参数在 v2 里没有语义（成员由你在条目里选，
         门限只管「可用」判据与自动取路），已从签名里删掉：调用方传了就在
         ``/api/v1/pick`` 路由上报 400，不悄悄忽略。
+
+        还有一道比「选哪个成员」更靠前的门：**这个口上是谁在应答**
+        （``_ensure_our_listener``）。口被别人的服务占着（或根本没建成）时不许把地址
+        递出去——那等于把流量交给对方，而调用方只会觉得「代理能用」。这道门只在
+        内核已经把配置收下之后（``runtime_ok``）才问：还没加载过配置时根本没有
+        listener 可言，那是「没查」（面板同样按「没查」渲染、不报警），此时的故障
+        由 ``runtime_ok`` / ``last_error`` 说，不在这里冒充端口故障。
         """
         if not self.node_list:
             raise PoolError("运行时未就绪，先导入配置")
         with self._lock:
-            item = self._resolve_pick_entry(port)
+            target = self._resolve_pick_entry(port)["port"]
+            core_has_config = bool(getattr(self, "runtime_ok", False))
+        if core_has_config:
+            # 握手最坏 0.5s（判到故障还要隔 150ms 复问一次），所以出锁做：别让一次
+            # 网络 I/O 占住 _lock 挡住 reload / 测速 / 建条目。
+            self._ensure_our_listener(target)
+        with self._lock:
+            # 中间可能被删了：重新解析一遍，拿到的还是同一条（端口就是身份）。
+            item = self._resolve_pick_entry(target)
             members = item["members"]
             mode = item["mode"]
             if mode == "sticky" and not key:
