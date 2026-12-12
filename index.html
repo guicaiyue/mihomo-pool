@@ -854,12 +854,16 @@ async function applyChainPlans(only){
     loadPortEntries();loadChainSuggest();
   }catch(e){toast(e.message,1)}
 }
+// 成员列 = 生效成员数/条目成员数：「生效」只表示这个成员还在节点名单里（被删掉的节点进
+// dropped_members，不再参与）。它既不是门限内「可用」，也不是接口的 alive（成员里有测速
+// 数值的个数）——那两者都在状态列/接口里，别把「3 个成员生效 2 个」读成「2 个能用」。
 function entryRows(list,withAct,emptyText){
+  const MEMBERS_TIP='生效成员数/条目成员数：还在节点名单里的成员（被删掉的节点记在 dropped_members，不算）。这不是「可用性」——门限内可用看节点页「可用」列，成员有无测速数值看接口的 alive。';
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">'+(emptyText||'还没有端口条目，先在下面建一条')+'</td></tr>';
   return list.map(e=>{
     const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
     const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-probe" data-port="${e.port}">测通</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
-    return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
+    return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members" title="${esc(MEMBERS_TIP)}">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
   }).join('');
 }
 // 国家分区表：国家、阈值内节点数/该国家节点总数、阈值、端口（没分配就写「未分配」）。
@@ -891,7 +895,7 @@ async function loadPortEntries(){
     :'国家分区没开：去「设置」页打开 country_zones（或点上面的「立即同步」先看会分几个国家）。';
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
     +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。';
-  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
 }
 async function syncZones(){
   try{

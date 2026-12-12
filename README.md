@@ -128,6 +128,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 > `pick` 在 v2 里**只按端口条目成员选**，没有关键词/门限过滤：`keywords` / `max_ms` 这两个 v1 参数已从路由和 `pick()` 里删掉，**传了直接 400**（错误里会指路 `/api/v1/nodes`），不会悄悄忽略——旧调用方传 `max_ms=200` 却拿到一个 1500ms 的节点，比报错更难查。要按关键词/门限筛节点，用 `GET /api/v1/nodes`（`available: true` 就是门限内可用）。
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里**有延迟结果**的个数（成员池的活跃度，**不是**「门限内可用」的个数，也不筛成员）。
+  `members_active` / `dropped_members` 又是另一层口径：前者是**成员里还留在节点名单**的那些（面板「成员」列显示的就是 `members_active` 个数 / `members` 个数），被删掉的节点进 `dropped_members`；它只说明「这条条目还认得几个成员」，**既不是可用性、也不是 `alive`**——门限内可用看 `GET /api/v1/nodes` 的 `available`。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
