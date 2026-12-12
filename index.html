@@ -874,15 +874,30 @@ function entryRows(list,withAct,emptyText){
   }).join('');
 }
 // 国家分区表：国家、阈值内节点数/该国家节点总数、阈值、端口（没分配就写「未分配」）。
+// 「没在跑」有三种不同原因，别都写成「阈值内没有可用节点」：zones_view 不看
+// country_zones 开关，关闭时也照样按阈值算出 members/total（那只是预算，不会建条目）；
+// 开关开着但还没同步出条目时，阈值内明明有节点。关闭状态另在端口格给一个行内标记，
+// 否则「5/8 + 未分配」只能靠 hover 的 title 才看得懂。
 function zoneRows(list,enabled){
   if(!list.length)return '<tr><td colspan="4" class="muted">'+(enabled?'还没有国家分区：等下一轮自动测速，或点「立即同步」':'国家分区没开：设置页打开后每轮自动测速完会同步')+'</td></tr>';
   return list.map(z=>{
     const port=z.port?String(z.port):'<span class="muted">未分配</span>';
-    const why=z.active?'':'阈值内没有可用节点，这条分区当前不生成 listener';
+    let why='';
+    let flag='';
+    if(z.active){
+      why='';
+    }else if(!enabled){
+      why='country_zones 开关没开：这张表只是按当前阈值算的预算，去「设置」页打开 country_zones 才会建条目、生成 listener';
+      flag=' <span class="muted" style="font-size:11px">分区关闭</span>';
+    }else if(z.members>0){
+      why='开关已开，这条分区还没生成条目：等下一轮自动测速跑完，或点上面的「立即同步」';
+    }else{
+      why='阈值内没有可用节点，这条分区当前不生成 listener';
+    }
     return '<tr class="'+(z.active?'':'node-disabled')+'" title="'+esc(why)+'">'
       +'<td class="name">'+esc(z.label)+' <span class="muted" style="font-size:11px">'+esc(z.code)+'</span></td>'
       +'<td>'+z.members+'<span class="muted">/'+z.total+'</span></td>'
-      +'<td>'+z.threshold_ms+'</td><td>'+port+'</td></tr>';
+      +'<td>'+z.threshold_ms+'</td><td>'+port+flag+'</td></tr>';
   }).join('');
 }
 async function loadPortEntries(){

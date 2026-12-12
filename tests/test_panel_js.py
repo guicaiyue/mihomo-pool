@@ -17,6 +17,11 @@
 2026-12-13（item 53）：同一族的最后一处——端口条目表把「成员还留在节点名单里的个数」
 写成「当前可用/条目成员数」。第四组用例（`TestPortEntriesWording`）真跑 `entryRows`
 断言成员格的可见文字与口径 title。
+
+2026-12-13（item 59）：国家分区表把「没在跑」的三种原因写成同一句「阈值内没有可用
+节点」——关闭开关时 `zones_view` 照样按阈值算出 members/total（只是预算，不建条目），
+开关开着但还没同步出条目时阈值内也有节点。第五组用例（`TestZoneRowsWording`）真跑
+`zoneRows` 按状态断言 title/行内标记，改回旧话术就红。
 """
 import os
 import re
@@ -431,3 +436,101 @@ class TestZonePreviewText(unittest.TestCase):
                       "关闭状态同步的 toast 要按实际语义写（只清条目，不是「已同步 0 个国家」）")
         self.assertIn("d.enabled===false", html,
                       "关闭状态要靠 enabled 分支区分文案，别一律报「已同步」")
+
+
+# ── item 59：国家分区行「为什么没在跑」的三种原因 ──────────────────────────────
+# zones_view 不看 country_zones 开关：关闭状态下 members/total 照样按阈值算出来
+# （只是预算，不建条目），所以「5/8 + 未分配」不等于「阈值内没有可用节点」。
+# 旧代码把三种原因写成同一句，这里真跑 zoneRows 按状态断言，改回去就红。
+ZONE_ROWS_DRIVER = DRIVER_HEAD + """
+function rowText(html) { return html.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim(); }
+function rowTitle(html) { const m = html.match(/title="([^"]*)"/); return m ? m[1] : null; }
+const HK = {code: 'HK', label: '香港', members: 5, total: 8, threshold_ms: 800, port: 0, active: false};
+
+// ── 1 开关关闭：members>0 只是预算，行内要看得见「分区关闭」 ──
+const off = zoneRows([HK], false);
+const offText = rowText(off), offTitle = rowTitle(off);
+check(!offText.includes('阈值内没有可用节点'),
+      '关闭状态可见文字不许说「阈值内没有可用节点」 → ' + offText);
+check(offTitle !== null && !offTitle.includes('阈值内没有可用节点'),
+      '关闭状态 title 不许说「阈值内没有可用节点」 → ' + offTitle);
+check(/country_zones|开关/.test(offTitle), '关闭状态 title 要点明开关 → ' + offTitle);
+check(offTitle.includes('预算'), '关闭状态 title 要说清这只是预算 → ' + offTitle);
+check(offTitle.includes('设置'), '关闭状态 title 要指出去「设置」页打开 → ' + offTitle);
+check(offText.includes('分区关闭'),
+      '关闭状态行内要有可见的「分区关闭」标记（别只藏在 hover 的 title） → ' + offText);
+check(offText.includes('未分配'), '关闭状态端口格仍写「未分配」 → ' + offText);
+check(off.includes('class="node-disabled"'), '关闭状态行要置灰（node-disabled） → ' + off);
+
+// ── 2 开关已开、还没同步出条目（members>0）：不是「阈值内没有可用节点」 ──
+const pending = zoneRows([HK], true);
+const pendingText = rowText(pending), pendingTitle = rowTitle(pending);
+check(!pendingText.includes('阈值内没有可用节点'),
+      '已开启未同步的可见文字不许说「阈值内没有可用节点」 → ' + pendingText);
+check(pendingTitle !== null && !pendingTitle.includes('阈值内没有可用节点'),
+      '已开启未同步的 title 不许说「阈值内没有可用节点」 → ' + pendingTitle);
+check(pendingTitle.includes('立即同步') && pendingTitle.includes('测速'),
+      '已开启未同步的 title 要指向下一轮自动测速 / 立即同步 → ' + pendingTitle);
+check(!pendingText.includes('分区关闭'),
+      '开关开着时不该出现「分区关闭」标记 → ' + pendingText);
+check(pending.includes('class="node-disabled"'), '未建条目的行仍要置灰 → ' + pending);
+
+// ── 3 开关已开、阈值内真 0 个：这句话本来是对的，必须保留 ──
+const zero = zoneRows([{code: 'JP', label: '日本', members: 0, total: 3,
+                        threshold_ms: 800, port: 0, active: false}], true);
+const zeroTitle = rowTitle(zero);
+check(zeroTitle === '阈值内没有可用节点，这条分区当前不生成 listener',
+      '阈值内 0 个节点的理由要保持原话 → ' + zeroTitle);
+check(!rowText(zero).includes('分区关闭'), '开关开着时不该出现「分区关闭」标记 → ' + rowText(zero));
+
+// ── 4 active 行：不受影响（不置灰、不带停用理由） ──
+const active = zoneRows([{code: 'JP', label: '日本', members: 5, total: 8,
+                          threshold_ms: 800, port: 20000, active: true}], true);
+const activeText = rowText(active), activeTitle = rowTitle(active);
+check(!active.includes('node-disabled'), 'active 行不该带停用样式 → ' + active);
+check(activeTitle === '', 'active 行不该带停用理由 → ' + activeTitle);
+check(!activeText.includes('分区关闭'), 'active 行不该出现「分区关闭」标记 → ' + activeText);
+check(activeText.includes('20000'), 'active 行仍要显示占用端口 → ' + activeText);
+check(!/阈值内没有可用节点|立即同步/.test(active), 'active 行不该出现停用理由 → ' + active);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('zone rows wording: all checks passed');
+"""
+
+
+class TestZoneRowsWording(unittest.TestCase):
+    """国家分区行「为什么没在跑」：真跑 index.html 的 zoneRows，按状态断言（item 59）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_zone_rows_explain_each_reason(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过分区行动机文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in ("esc", "zoneRows"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ZONE_ROWS_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "分区行动机文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_zone_rows_follow_the_real_switch(self):
+        # 行文按状态分了，但渲染时把开关写死成 true，关闭状态的行内标记永远不会出现。
+        html = self._index()
+        self.assertIn("$('#zones-body').innerHTML=zoneRows(ZONES,ZONE_ENABLED)", html,
+                      "国家分区表必须用真开关渲染（zoneRows(ZONES,ZONE_ENABLED)）")
+        self.assertIn("ZONE_ENABLED=!!d.zone_enabled", html,
+                      "ZONE_ENABLED 要从 /api/v1/portentries 的 zone_enabled 取值")
+        self.assertNotIn("zoneRows(ZONES,true)", html, "别把开关写死成 true")
+        self.assertNotIn("zoneRows(ZONES,false)", html, "别把开关写死成 false")
