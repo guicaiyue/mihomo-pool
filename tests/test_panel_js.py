@@ -195,7 +195,7 @@ SOURCE_DRIVER = DRIVER_HEAD + """
 const snap = {id: 'clash', name: 'clash', url: 'https://x/sub', node_count: 307,
   alive_count: 64, measured_count: 64, usable_count: 2,
   enabled: true, imported_at: '2026-12-12'};
-const cells = sourceDelayCells(snap, 500);
+const cells = sourceDelayCells(snap, 500, 180);
 const cellsText = visible({html: cells}).trim();
 check(/^64\\s+2$/.test(cellsText), '两个数分开给：测出延迟 64 / 门限内可用 2 → ' + cellsText);
 check(!/存活/.test(cellsText), '来源行不出现「存活」');
@@ -205,24 +205,40 @@ check(cells.includes('有测速结果') && cells.includes('不是「可用」'),
 check(cells.includes('500ms') && cells.includes('同一判据'),
       '「门限内可用」列 title 写明门限值与「与节点页可用列同一判据」');
 
+// ── 这两个数是哪一轮测速的（delays_age_s）──
+// 线上每次上线都重启：重启后到首轮测速之间用的还是上一个进程落盘的那批数。不说时间
+// 就等于把它当此刻的事实；说不出来时要写「不知道」，不许编一句「刚测的」。
+check(cells.includes('3 分钟前') && cells.includes('不是此刻的事实'),
+      '两个数的 title 都写明是哪一刻测的 → ' + cells);
+const noAgeCells = sourceDelayCells(snap, 500, null);
+check(noAgeCells.includes('不知道这批数字是哪次测的'),
+      '给不出时刻时 title 写「不知道是哪次测的」 → ' + noAgeCells);
+check(!/0 秒|刚测/.test(noAgeCells), '给不出时刻时不许编成「0 秒/刚测的」 → ' + noAgeCells);
+
 // 整行渲染也要一致：节点数 307 与两个计数都在，且没有旧列名的数。
-const row = visible({html: sourceRowHtml(snap, 500)});
+const row = visible({html: sourceRowHtml(snap, 500, 180)});
 check(row.includes('307'), '来源行带节点数 307 → ' + row);
 check(/\\b64\\b/.test(row) && /\\b2\\b/.test(row), '来源行带测出延迟 64 与门限内可用 2');
 check(!/存活/.test(row), '来源整行不出现「存活」');
 check(!/可用\\s*64/.test(row), '来源整行不出现「可用 64」');
 
 // 老服务端只给 alive_count（没有 usable_count）：宁可显示「—」，也不能把它挂到可用列。
-const legacy = sourceDelayCells({node_count: 307, alive_count: 64}, 500);
+const legacy = sourceDelayCells({node_count: 307, alive_count: 64}, 500, 180);
 const legacyText = visible({html: legacy}).trim();
 check(/^64\\s+—$/.test(legacyText), '缺 usable_count 时可用列显示「—」 → ' + legacyText);
 check(!/可用\\s*64/.test(legacyText), '缺 usable_count 时不许把 64 写成可用数');
 
-// 来源表 hint：两列各自的口径 + 都写清不是「能不能用」的结论。
-const hint = sourcesHint(500);
+// 来源表 hint：两列各自的口径 + 都写清不是「能不能用」的结论 + 是哪一刻的测速。
+const hint = sourcesHint(500, 180);
 check(hint.includes('测出延迟') && hint.includes('门限内可用'), '来源表 hint 写清两列 → ' + hint);
 check(hint.includes('500ms') && hint.includes('同一判据'), '来源表 hint 带门限值与节点页可用列的关系');
 check(!/存活/.test(hint), '来源表 hint 不出现「存活」');
+check(hint.includes('3 分钟前那次测速') && hint.includes('不是此刻的事实'),
+      '来源表 hint（看得见的那一行）写明这批数字是哪一刻测的 → ' + hint);
+const noAgeHint = sourcesHint(500, null);
+check(noAgeHint.includes('不知道那次是多久以前'),
+      '来源表 hint 给不出时刻时明说不知道 → ' + noAgeHint);
+check(!/0 秒|刚测/.test(noAgeHint), '来源表 hint 给不出时刻时不许编时间 → ' + noAgeHint);
 
 // ── 设置页门限提示：只写门限真正影响的三处 + 不影响的两处 ──
 const mh = maxMsHint();
@@ -325,8 +341,8 @@ class TestSourcePageText(unittest.TestCase):
             self.skipTest("没有 node，跳过来源页文案断言")
         html = self._index()
         funcs = "\n".join(panel_function(html, name)
-                          for name in ("esc", "maxMsHint", "sourceDelayCells",
-                                       "sourceRowHtml", "sourcesHint"))
+                          for name in ("esc", "ageText", "delayStampTip", "maxMsHint",
+                                       "sourceDelayCells", "sourceRowHtml", "sourcesHint"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_DRIVER)
             path = fh.name
@@ -358,10 +374,14 @@ class TestSourcePageText(unittest.TestCase):
         html = self._index()
         self.assertIn("$('#s-max-hint').textContent=maxMsHint()", html,
                       "刷新设置页时要渲染门限提示")
-        self.assertIn("hint.textContent=sourcesHint(maxMs)", html,
-                      "来源列表加载时要渲染两列口径的 hint")
-        self.assertIn("list.map(s=>sourceRowHtml(s,maxMs))", html,
+        self.assertIn("hint.textContent=sourcesHint(maxMs,ageS)", html,
+                      "来源列表加载时要渲染两列口径的 hint（连这批数字的年龄）")
+        self.assertIn("list.map(s=>sourceRowHtml(s,maxMs,ageS))", html,
                       "来源行必须由 sourceRowHtml 渲染（别把两列口径抄回内联模板）")
+        self.assertIn("(typeof d.delays_age_s==='number')?d.delays_age_s:null", html,
+                      "年龄要用服务端给的那个（delays_age_s），别按下发时刻现算")
+        self.assertNotIn("sourcesHint(maxMs)", html, "hint 不许再退回只传门限的旧写法")
+        self.assertNotIn("sourceRowHtml(s,maxMs)", html, "来源行不许再漏掉测量时刻")
         # 旧文案留着就算上了新函数也白搭。
         self.assertNotIn("只认 ≤ 该值的节点", html)
         self.assertNotIn("pick 与存活统计都会避开超时节点", html)

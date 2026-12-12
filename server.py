@@ -542,7 +542,10 @@ class Handler(BaseHTTPRequestHandler):
                 history.append({"file": name, "size": os.path.getsize(fp)})
             return self._json(200, {"ok": True, "source": POOL.source_meta, "runtime_ok": POOL.runtime_ok, "last_error": POOL.last_error, "history": history})
         if path == "/api/v1/sources":
-            return self._json(200, {"ok": True, "sources": POOL.sources_view()})
+            # 来源页两个数都是某一轮测速的结果：时刻与数据必须出自同一个视图
+            # （delays_ts/delays_age_s 由 sources_view 连同数字一起给），
+            # 路由这层别再另算一次「多久以前」。
+            return self._json(200, {"ok": True, **POOL.sources_view()})
         if path == "/api/v1/chains/suggest":
             limit = (query.get("limit") or ["10"])[0]
             res = POOL.suggest_chains(limit=int(limit) if str(limit).isdigit() else 10)

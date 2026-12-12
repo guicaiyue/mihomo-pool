@@ -1431,6 +1431,26 @@ class TestPortModel(unittest.TestCase):
         self.assertIn("20999", {str(x["port"]) for x in view["skipped"]})
         self.assertIn("范围", [x["reason"] for x in view["skipped"] if x["port"] == 20999][0])
 
+    def test_view_alive_speaks_from_the_same_round_as_the_nodes_page(self):
+        # 重启（= 每次上线）之后到首轮测速之间：内存缓存空的，上一轮的数在 last_delays 里。
+        # 以前这里只认内存缓存，alive 一律 0——「成员全死了」；节点页同一时刻是有数的。
+        # 现在两处读同一批延迟，回执还把「是哪一轮」一起给出来（给不出就是 null）。
+        p = self._pool(entries=[self._entry(20001, "random", ["a", "b"])])
+        p.runtime_ok = False
+        p.cache = m.DelayCache()
+        p.last_delays = {"a": 120, "b": "x"}
+        p.last_delays_ts = time.time() - 900
+        view = p.port_entries_view()
+        self.assertEqual(1, view["entries"][0]["alive"],
+                         "成员里有测速数值的个数与节点表同源（旧代码这里是 0）")
+        self.assertAlmostEqual(900, view["delays_age_s"], delta=5)
+        # 给不出时点：字段是 null，不是 0（0 会被读成「刚测的」）。
+        p.last_delays_ts = None
+        view = p.port_entries_view()
+        self.assertEqual(1, view["entries"][0]["alive"])
+        self.assertIsNone(view["delays_ts"])
+        self.assertIsNone(view["delays_age_s"])
+
     def test_apply_rebuilds_from_source_without_piling_up_rules(self):
         import yaml
         with tempfile.TemporaryDirectory() as d:
@@ -2126,7 +2146,7 @@ class TestMultiSource(unittest.TestCase):
             p.settings = dict(m.DEFAULT_SETTINGS)
             # 整数=测通，'x'=超时。超时的不能算「有测速结果」。
             p.last_delays = {"hk-01": 120, "hk-02": "x"}
-            view = p.sources_view()
+            view = p.sources_view()["sources"]
             self.assertEqual(view[0]["node_count"], 2)
             self.assertEqual(view[0]["measured_count"], 1)
             self.assertEqual(view[0]["alive_count"], 1)  # 老字段名，语义 = measured
@@ -2147,15 +2167,87 @@ class TestMultiSource(unittest.TestCase):
             p.last_delays = {names[0]: 100, names[1]: 400, names[2]: 900,
                              names[3]: 1500, names[4]: "x"}
             p.disabled_nodes = {names[2]}
-            view = p.sources_view()
+            view = p.sources_view()["sources"]
             self.assertEqual(view[0]["node_count"], 10)
             self.assertEqual(view[0]["measured_count"], 4)
             self.assertEqual(view[0]["usable_count"], 2)
             # 门限必须真的参与：把 max_ms 调到 1000 只会多出 names[2]，但它已停用。
             p.settings["max_ms"] = 1000
-            self.assertEqual(p.sources_view()[0]["usable_count"], 2)
+            self.assertEqual(p.sources_view()["sources"][0]["usable_count"], 2)
             p.disabled_nodes = set()
-            self.assertEqual(p.sources_view()[0]["usable_count"], 3)
+            self.assertEqual(p.sources_view()["sources"][0]["usable_count"], 3)
+
+    # ---- 这两个数是哪一轮测速的：与节点表同源同刻 ----
+
+    def test_sources_view_reads_the_same_delays_as_the_nodes_page(self):
+        # 以前这份视图自己挑数据：逐节点「内存缓存里有整数就用，否则退回上次落盘的旧值」。
+        # 于是同一个节点可以在节点页显示「未测」、在来源页被算进「测出延迟」——同一份
+        # 测速在两页各挑一份，两个数互相打脸。现在只由 _visible_delays_with_ts 判一次。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01", "hk-02", prefix="a"), "a.yaml")
+            p.node_list = ["hk-01", "hk-02"]
+            p.cache = m.DelayCache()
+            p.settings = dict(m.DEFAULT_SETTINGS)
+            p.last_delays = {"hk-01": 120, "hk-02": 300}   # 上一轮（甚至上个进程）的结果
+            p.cache.put("hk-01", 120)                      # 本轮只测到了 hk-01
+            seen, _ts = p._visible_delays_with_ts()
+            view = p.sources_view()
+            self.assertEqual({"hk-01"}, set(seen), "节点表看到的就是这份数据")
+            self.assertEqual(1, view["sources"][0]["measured_count"],
+                             "只数节点表也认的那些节点（旧代码会把 hk-02 的旧值算进来 = 2）")
+            self.assertTrue(view["sources"][0]["tested"], "来源页「测过没有」同样看这一份")
+
+    def test_sources_view_reports_when_the_numbers_were_measured(self):
+        # 「有一批数字」不等于「知道它是哪一刻的」：年龄跟着「正在用的那批数」走。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01", prefix="a"), "a.yaml")
+            p.node_list = ["hk-01"]
+            p.cache = m.DelayCache()
+            p.settings = dict(m.DEFAULT_SETTINGS)
+            p.last_delays = {"hk-01": 120}
+            p.last_delays_ts = None
+            p.cache.put("hk-01", 120)
+            view = p.sources_view()
+            self.assertEqual(1, view["sources"][0]["measured_count"])
+            self.assertEqual(p.cache.newest_ts(), view["delays_ts"],
+                             "时刻必须与这批数字出自同一次读取")
+            self.assertIsInstance(view["delays_age_s"], int)
+            self.assertLess(view["delays_age_s"], 60)
+            # 重启之后（还没测过速）：数字来自上次落盘的记录，就报那个文件的时间，不报现在。
+            p.cache = m.DelayCache()
+            p.last_delays_ts = time.time() - 7200
+            view = p.sources_view()
+            self.assertEqual(1, view["sources"][0]["measured_count"])
+            self.assertAlmostEqual(7200, view["delays_age_s"], delta=5)
+            # 确实给不出时点：两个都必须是 None——写 0 会被面板读成「刚测的」。
+            p.last_delays_ts = None
+            view = p.sources_view()
+            self.assertEqual(1, view["sources"][0]["measured_count"])
+            self.assertIsNone(view["delays_ts"])
+            self.assertIsNone(view["delays_age_s"], "给不出时点就是 None，绝不写 0")
+
+    def test_sources_view_time_and_numbers_come_from_one_read(self):
+        # 数据与时刻分两次取，中间跑完一轮测速，就会出现「表里是刚测的、页头说两小时前」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01", prefix="a"), "a.yaml")
+            p.node_list = ["hk-01"]
+            p.cache = m.DelayCache()
+            p.settings = dict(m.DEFAULT_SETTINGS)
+            p.last_delays = {}
+            p.last_delays_ts = None
+            stamp = time.time() - 3600
+            with unittest.mock.patch.object(
+                    p, "_visible_delays_with_ts",
+                    return_value=({"hk-01": 120}, stamp)) as one_read:
+                view = p.sources_view()
+            self.assertEqual(1, one_read.call_count,
+                             "只许读一次：数字与时刻必须来自同一次读取")
+            self.assertEqual(1, view["sources"][0]["measured_count"])
+            self.assertEqual(stamp, view["delays_ts"])
+            self.assertAlmostEqual(3600, view["delays_age_s"], delta=5)
 
     def test_source_file_name_has_single_extension(self):
         # _source_file() 会补 .yaml，来源 id 若自带扩展名就成了 x.yaml.yaml。

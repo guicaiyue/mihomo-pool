@@ -2549,12 +2549,20 @@ class Pool:
         2026-12-12 线上快照是 ``node_count=307、alive_count=64``，同一时刻
         ``max_ms=500`` 下真可用只有 2：把 measured 叫「存活/可用」会放大 32 倍，
         运维据此判断该不该停用一个来源就会判断错。
+
+        这两个数既然是**某一轮测速**的结果，就还得说清是哪一轮：来源页常和节点页
+        对着看，同一份测速在两页各挑一份数据、各给一个时点，等于让两个数互相打脸。
+        所以这里返回 ``{"sources", "delays_ts", "delays_age_s"}``——时刻与数据出自
+        同一次读取；给不出时刻时两者都是 ``None``（不写 0，0 会被读成「刚测的」）。
         """
         loaded = set(getattr(self, "node_list", []))
-        # 内存缓存是本次进程内的实测结果；进程刚起来时它是空的，此时退回
-        # 上次落盘的延迟记录，否则面板会显示「测出延迟 0」而节点其实好好的。
-        fresh = self.cache.fresh(self.settings.get("ttl_s", 30)) or self.cache.all()
-        persisted = getattr(self, "last_delays", None) or {}
+        # 这批延迟是什么时候的，以及三级来源（ttl 内结果 → 本轮结果 → 上次落盘的
+        # 记录）到底取哪一份，只由 `_visible_delays_with_ts` 判一次——节点表读的
+        # 也是它。各页各挑一份，就会出现「节点页说这个节点未测、来源页把它算进测
+        # 出延迟」；这份视图以前正是逐节点从内存缓存退回上次落盘的旧值。
+        # 它同时给不出测量时刻时是 None，所以面板能说「不知道是哪次测的」，而不是
+        # 拿此刻冒充（写 0 = 「刚测的」是最坏的一种假话）。
+        delays_now, ts = self._visible_delays_with_ts()
         max_ms = int(self.settings.get("max_ms") or 500)
         disabled = set(getattr(self, "disabled_nodes", None) or ())
         out = []
@@ -2567,16 +2575,21 @@ class Pool:
             # 只有整数才算「有测速结果」，否则超时节点也会被算进这个数。
             delays = {}
             for n in names:
-                val = fresh.get(n) if isinstance(fresh.get(n), int) else persisted.get(n)
+                val = delays_now.get(n)
                 if isinstance(val, int):
                     delays[n] = val
             item["measured_count"] = len(delays)
             item["alive_count"] = len(delays)  # 老字段名，语义同上，不当可用读
             item["usable_count"] = sum(
                 1 for n, val in delays.items() if n not in disabled and val <= max_ms)
-            item["tested"] = bool(delays) or any(n in fresh for n in names)
+            item["tested"] = any(n in delays_now for n in names)
             out.append(item)
-        return out
+        return {
+            "sources": out,
+            # 与两份视图同源同刻：时间跟着「正在用的那批数」走，不是跟着文件或此刻走。
+            "delays_ts": ts if isinstance(ts, (int, float)) else None,
+            "delays_age_s": self._age_since(ts),
+        }
 
     def _source_doc(self, src):
         try:
@@ -3274,7 +3287,9 @@ class Pool:
           ``_chain_state``），``warn_reason`` 写「为什么不是纯绿」，``alive`` 只有
           「实测不通」才是 0——测速超门限 / timeout / 没测过一律不算死（线上 20004
           就是测速说死、实测 3.8s 通）。
-        · 其余模式：``alive`` 是成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
+        · 其余模式：``alive`` 是成员里当前有测速数值的个数（成员池的活跃度，不是可用性）。
+          与节点表读同一批延迟，所以整份回执带 ``delays_ts``/``delays_age_s``：
+          「有 2 个成员有测速数值」只有在说清是哪一轮测速时才是个事实。
 
         另外三个「这条端口到底存不存在」的字段别混：
         · ``skip_reason``：这一轮根本没生成（成员没了 / 端口越界）；
@@ -3295,7 +3310,11 @@ class Pool:
                 core_up = True
             except ControllerError:
                 proxies = {}
-        fresh = self.cache.fresh(self.settings["ttl_s"]) or self.cache.all()
+        # 「成员里有测速数值的个数」和节点表是同一份数据：三级来源（ttl 内结果 →
+        # 本轮结果 → 上次落盘的记录）只由 `_visible_delays_with_ts` 判一次，时刻也由
+        # 它给。以前这里只认内存缓存，于是重启后到首轮测速之间表里一律是 0，被读成
+        # 「成员全死了」，而节点页同一时刻明明有数；这批数也没有任何时间说明。
+        fresh, delays_ts = self._visible_delays_with_ts()
         first, last = self.port_range
         probe_budget = LISTEN_PROBE_BUDGET_S
         out = []
@@ -3383,6 +3402,10 @@ class Pool:
             "range": {"first": first, "last": last, "source": self.port_range_source},
             "entries": out,
             "skipped": [{"port": p, "reason": r} for p, r in sorted(skips.items()) if r != "已停用"],
+            # 这批「有测速数值」的个数是哪一轮测速的：与节点表同源同刻，给不出就是
+            # null（绝不写 0 = 刚测的）。
+            "delays_ts": delays_ts if isinstance(delays_ts, (int, float)) else None,
+            "delays_age_s": self._age_since(delays_ts),
             # 国家分区与手写条目共用同一张表：auto_country 非空的那些是自动条目，
             # 面板按这个字段把两张表分开渲染。
             "zones": zone["zones"],

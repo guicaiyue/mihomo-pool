@@ -181,8 +181,13 @@ class FakePool:
             res["user"] = str(user)
         return res
 
+    # 来源页两个数也是某一轮测速的结果：视图连同「这批数字是哪一刻的」一起给。
+    delays_stamp_for_sources = {"ts": None, "age_s": None}
+
     def sources_view(self):
-        return list(self.sources)
+        return {"sources": list(self.sources),
+                "delays_ts": FakePool.delays_stamp_for_sources["ts"],
+                "delays_age_s": FakePool.delays_stamp_for_sources["age_s"]}
 
     def remove_source(self, source_id):
         if source_id != "s1":
@@ -348,6 +353,26 @@ class TestApi(unittest.TestCase):
         code, _ = self.req("/api/v1/nodes?keywords=hk&dedupe=1")
         self.assertEqual(code, 200)
         self.assertEqual(FakePool.nodes_kwargs, {"keywords": "hk", "dedupe": True})
+
+    def test_sources_payload_says_what_time_its_numbers_are_from(self):
+        # 来源页的「测出延迟 / 门限内可用」与节点页同一份测速：两页对着看时，时刻必须
+        # 由服务端连数字一起给，面板不许按下发时刻现算。
+        FakePool.delays_stamp_for_sources = {"ts": 1_700_000_000, "age_s": 7200}
+        try:
+            code, data = self.req("/api/v1/sources")
+        finally:
+            FakePool.delays_stamp_for_sources = {"ts": None, "age_s": None}
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertIsInstance(data["sources"], list, "envelope 里 sources 仍是列表")
+        self.assertEqual(data["delays_age_s"], 7200)
+        self.assertEqual(data["delays_ts"], 1_700_000_000)
+
+        # 给不出时刻时是 null，不是 0（0 会被面板读成「刚测的」）。
+        code, data = self.req("/api/v1/sources")
+        self.assertEqual(code, 200)
+        self.assertIsNone(data["delays_age_s"])
+        self.assertIsNone(data["delays_ts"])
 
     def test_api_requires_token(self):
         code, _ = self.req("/api/v1/status", token=None)
