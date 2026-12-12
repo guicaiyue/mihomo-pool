@@ -38,5 +38,23 @@ class TestReadmeCoversRoutes(unittest.TestCase):
         self.assertIn("/api/v1/status", routes)
 
 
+class TestZoneTableColumns(unittest.TestCase):
+    """390 窄屏不许裁列：国家分区表的四列（国家/节点/阈值/端口）必须都留着。
+
+    只做结构断言：列头是这四列、且 CSS 里没有把 zones 表某一列 display:none 的规则
+    （上一轮端口表就是靠窄屏隐列才不用横滚，这张表列少，隐了列反而看不见端口）。
+    """
+
+    HEAD = "<thead><tr><th>国家</th><th>节点</th><th>阈值</th><th>端口</th></tr></thead>"
+
+    def test_zone_table_keeps_all_four_columns(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(self.HEAD, html)
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertNotRegex(css, r"zones[^{]*\{[^}]*display:\s*none")
+
+
 if __name__ == "__main__":
     unittest.main()

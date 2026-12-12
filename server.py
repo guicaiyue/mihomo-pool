@@ -484,6 +484,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "nodes": POOL.nodes_view(keywords, dedupe=dedupe)})
         if path == "/api/v1/portentries":
             return self._json(200, {"ok": True, **POOL.port_entries_view()})
+        if path == "/api/v1/zones":
+            return self._json(200, {"ok": True, **POOL.zones_view()})
         if path == "/api/v1/pick" or path == "/api/v1/assign":
             keywords = (query.get("keywords") or [""])[0]
             max_ms = (query.get("max_ms") or [""])[0]
@@ -571,6 +573,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/portentries/toggle":
             body = self._json_body()
             res = POOL.toggle_port_entry(body.get("port"), bool(body.get("enabled", True)))
+            return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/zones/sync":
+            res = POOL.sync_country_zones()
             return self._json(200, {"ok": True, **res})
         if path == "/api/v1/reload":
             res = POOL.reload()

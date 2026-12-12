@@ -90,6 +90,64 @@ COUNTRY_CENTROID = {
     "UZ": (41.4, 64.6), "VE": (8.0, -66.0), "VN": (16.0, 108.0), "ZA": (-29.0, 24.0),
 }
 
+# 国家分区的展示名。键必须和 COUNTRY_CENTROID 一致：节点能算出地理位置才谈得上
+# 「这个国家」，两张表各写各的会造出「能分区但估不出 RTT」的幽灵国家。
+COUNTRY_LABELS = {
+    "AE": "阿联酋", "AR": "阿根廷", "AT": "奥地利", "AU": "澳大利亚", "BE": "比利时",
+    "BG": "保加利亚", "BO": "玻利维亚", "BR": "巴西", "CA": "加拿大", "CH": "瑞士",
+    "CL": "智利", "CN": "中国", "CO": "哥伦比亚", "CZ": "捷克", "DE": "德国",
+    "DK": "丹麦", "EE": "爱沙尼亚", "EG": "埃及", "ES": "西班牙", "FI": "芬兰",
+    "FR": "法国", "GB": "英国", "GE": "格鲁吉亚", "GR": "希腊", "HK": "香港",
+    "HR": "克罗地亚", "HU": "匈牙利", "ID": "印度尼西亚", "IE": "爱尔兰", "IL": "以色列",
+    "IN": "印度", "IR": "伊朗", "IT": "意大利", "JP": "日本", "KE": "肯尼亚",
+    "KH": "柬埔寨", "KR": "韩国", "KZ": "哈萨克斯坦", "LA": "老挝", "LK": "斯里兰卡",
+    "LT": "立陶宛", "LU": "卢森堡", "LV": "拉脱维亚", "MA": "摩洛哥", "MD": "摩尔多瓦",
+    "MM": "缅甸", "MN": "蒙古", "MX": "墨西哥", "MY": "马来西亚", "NG": "尼日利亚",
+    "NL": "荷兰", "NO": "挪威", "NP": "尼泊尔", "NZ": "新西兰", "PA": "巴拿马",
+    "PE": "秘鲁", "PH": "菲律宾", "PK": "巴基斯坦", "PL": "波兰", "PT": "葡萄牙",
+    "PY": "巴拉圭", "QA": "卡塔尔", "RO": "罗马尼亚", "RS": "塞尔维亚", "RU": "俄罗斯",
+    "SA": "沙特阿拉伯", "SE": "瑞典", "SG": "新加坡", "SI": "斯洛文尼亚", "SK": "斯洛伐克",
+    "TH": "泰国", "TR": "土耳其", "TW": "台湾", "UA": "乌克兰", "US": "美国",
+    "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VE": "委内瑞拉", "VN": "越南", "ZA": "南非",
+}
+
+# 纯度探测走 ip-api，它给的是英文全名（Hong Kong / Japan / United States），
+# 而名字兜底给的是两位码（HK）——不折成同一套键，同一个国家会被拆成两个分区。
+COUNTRY_NAME_CODES = {
+    "hong kong": "HK", "hongkong": "HK", "hong kong sar": "HK",
+    "japan": "JP", "singapore": "SG", "taiwan": "TW", "china": "CN",
+    "mainland china": "CN", "south korea": "KR", "korea": "KR", "republic of korea": "KR",
+    "united states": "US", "united states of america": "US", "usa": "US",
+    "united kingdom": "GB", "great britain": "GB", "england": "GB", "uk": "GB",
+    "russia": "RU", "russian federation": "RU", "ukraine": "UA",
+    "netherlands": "NL", "the netherlands": "NL", "germany": "DE", "france": "FR",
+    "italy": "IT", "spain": "ES", "portugal": "PT", "switzerland": "CH",
+    "austria": "AT", "belgium": "BE", "denmark": "DK", "sweden": "SE",
+    "norway": "NO", "finland": "FI", "poland": "PL", "czechia": "CZ",
+    "czech republic": "CZ", "slovakia": "SK", "slovenia": "SI", "hungary": "HU",
+    "romania": "RO", "bulgaria": "BG", "greece": "GR", "croatia": "HR",
+    "serbia": "RS", "estonia": "EE", "latvia": "LV", "lithuania": "LT",
+    "luxembourg": "LU", "ireland": "IE", "georgia": "GE", "moldova": "MD",
+    "canada": "CA", "mexico": "MX", "brazil": "BR", "argentina": "AR",
+    "chile": "CL", "colombia": "CO", "peru": "PE", "venezuela": "VE",
+    "uruguay": "UY", "paraguay": "PY", "bolivia": "BO", "panama": "PA",
+    "australia": "AU", "new zealand": "NZ", "india": "IN", "indonesia": "ID",
+    "malaysia": "MY", "thailand": "TH", "vietnam": "VN", "viet nam": "VN",
+    "philippines": "PH", "turkey": "TR", "turkiye": "TR", "türkiye": "TR",
+    "israel": "IL", "united arab emirates": "AE", "uae": "AE", "qatar": "QA",
+    "saudi arabia": "SA", "egypt": "EG", "morocco": "MA", "nigeria": "NG",
+    "kenya": "KE", "south africa": "ZA", "uzbekistan": "UZ", "kazakhstan": "KZ",
+    "nepal": "NP", "pakistan": "PK", "sri lanka": "LK", "cambodia": "KH",
+    "laos": "LA", "mongolia": "MN", "myanmar": "MM", "iran": "IR",
+}
+COUNTRY_LABEL_CODES = {label: code for code, label in COUNTRY_LABELS.items()}
+
+# 国家分区条目的可见状态前缀：失败写进 last_error（面板顶部与来源卡片都会显示），
+# 成功时只清自己写进去的那条，不动 reload 留下的错误。
+ZONE_ERR_PREFIX = "国家分区同步失败："
+# 自动条目的名字前缀；auto_country 才是身份，名字只是给人看的。
+ZONE_NAME_PREFIX = "自动分区 · "
+
 # 光纤往返约 100km/ms；再给每条链加一个固定握手开销（中转要再拨一次上游）。
 KM_PER_MS = 100.0
 CHAIN_OVERHEAD_MS = 60.0
@@ -116,6 +174,72 @@ def name_region_hint(name):
     return head if head in COUNTRY_CENTROID else ""
 
 
+def country_code(name, info=None):
+    """节点属于哪个国家（两位码，空串 = 算不出）。
+
+    实测出口国家优先、名字里的地区码兜底。三种写法都要折成同一把键：ip-api 给英文
+    全名（Hong Kong）、ipapi.is 给两位码、面板/节点名给中文名或两位码。不折的话同一个
+    国家会被拆成两个分区，端口也就白白多占一个。
+    """
+    raw = str((info or {}).get("country") or "").strip() if isinstance(info, dict) else ""
+    if raw:
+        key = raw.lower()
+        if key in COUNTRY_NAME_CODES:
+            return COUNTRY_NAME_CODES[key]
+        if raw in COUNTRY_LABEL_CODES:
+            return COUNTRY_LABEL_CODES[raw]
+        head = raw.upper()
+        if head in COUNTRY_CENTROID:
+            return head
+    return name_region_hint(name)
+
+
+def country_label(code):
+    """国家码 → 中文展示名；不认识的原样返回（两位码总比空白强）。"""
+    code = str(code or "").upper()
+    return COUNTRY_LABELS.get(code) or code
+
+
+def clean_country_bindings(raw, port_range, strict=False):
+    """国家→端口绑定：只收两位国家码 + 落在端口范围里的整数端口。
+
+    返回**新 dict**。两个调用点都要它：读 settings（宽容，坏行丢掉）与写 settings
+    （严格，坏行报错）。DEFAULT_SETTINGS 里的 {} 是模块级可变默认值，dict() 只复制
+    引用——所以任何地方都不许原地改，一律换成这里造的新 dict。
+    """
+    out = {}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        if strict:
+            raise PoolError("country_bindings 要写成 {国家码: 端口}")
+        return out
+    first, last = port_range
+    for code, port in raw.items():
+        code = str(code or "").strip().upper()
+        if code not in COUNTRY_CENTROID:
+            if strict:
+                raise PoolError("country_bindings 里的国家码 %r 不认识（用两位码，如 JP）" % code)
+            continue
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            if strict:
+                raise PoolError("country_bindings 里 %s 的端口不是整数：%r" % (code, port)) from None
+            continue
+        if not (first <= port <= last):
+            if strict:
+                raise PoolError("country_bindings 里 %s 的端口 %d 不在允许范围 %d-%d 内"
+                                % (code, port, first, last))
+            continue
+        if port in out.values() and strict:
+            # 一个端口只能属于一个国家：绑重了要么静默丢一个，要么两条 listener 撞口。
+            other = next(k for k, v in out.items() if v == port)
+            raise PoolError("country_bindings 里 %s 和 %s 都绑到了端口 %d" % (other, code, port))
+        out[code] = port
+    return out
+
+
 def backoff_delay(attempt, base_s, cap_s):
     """第 attempt 次（从 1 开始）连续失败后等多久再试。"""
     attempt = max(1, int(attempt))
@@ -131,6 +255,12 @@ DEFAULT_SETTINGS = {
     "auto_test_s": 300,
     "ipq_enabled": 1,
     "ipq_ipapi_key": "",
+    # 国家分区（item 44）：开着就每轮自动测速后按国家重算自动端口条目。
+    # country_bindings 是可变对象（{}），dict(DEFAULT_SETTINGS) 只复制引用，
+    # 所以任何写入都必须整体替换成新 dict，绝不原地改——否则会污染模块默认值。
+    "country_zones": 0,
+    "country_threshold_ms": 1000,
+    "country_bindings": {},
 }
 
 
@@ -540,6 +670,11 @@ class Pool:
             "via": str(raw.get("via") or "").strip(),
             "note": str(raw.get("note") or "").strip()[:200],
             "enabled": bool(raw.get("enabled", True)),
+            # 自动分区条目：两位国家码就是身份，名字只是给人看的。空串 = 手写条目。
+            # 不认识的国家码按手写处理，免得生成一条谁也同步不到的僵尸条目。
+            "auto_country": (str(raw.get("auto_country") or "").strip().upper()
+                             if str(raw.get("auto_country") or "").strip().upper() in COUNTRY_CENTROID
+                             else ""),
         }
 
     def _load_port_entries(self):
@@ -592,6 +727,11 @@ class Pool:
                 raise PoolError("请求体要是一条端口条目")
             port = self._require_port(patch.get("port"))
             existing = self._find_entry(port)
+            if existing and existing.get("auto_country"):
+                raise PoolError(
+                    "端口 %d 是国家分区「%s」的自动条目：成员由同步维护，不能手改。"
+                    "要改分区去设置页（开关 / 阈值 / 国家→端口绑定），或换一个没被占用的端口"
+                    % (port, country_label(existing["auto_country"])))
             mode = str(patch.get("mode", existing["mode"] if existing else "random") or "").strip().lower()
             if mode not in ENTRY_MODES:
                 raise PoolError("mode 只能是 %s" % " / ".join(ENTRY_MODES))
@@ -642,6 +782,8 @@ class Pool:
                 "via": via if mode == "chain" else "",
                 "note": str(patch.get("note", existing["note"] if existing else "") or "").strip()[:200],
                 "enabled": bool(patch.get("enabled", existing["enabled"] if existing else True)),
+                # 面板/API 建的一律是手写条目；自动条目只由 sync_country_zones 生成。
+                "auto_country": "",
             }
             before = [dict(e) for e in self.port_entries]
             if existing is None:
@@ -889,6 +1031,7 @@ class Pool:
             entry = self._find_entry(port)
             if entry is None:
                 raise PoolError("没有端口 %d 的条目" % port)
+            self._reject_auto_entry(entry, "删除")
             before = [dict(e) for e in self.port_entries]
             self.port_entries.remove(entry)
             self._save_port_entries()
@@ -906,6 +1049,7 @@ class Pool:
             entry = self._find_entry(port)
             if entry is None:
                 raise PoolError("没有端口 %d 的条目" % port)
+            self._reject_auto_entry(entry, "停用 / 启用")
             before = [dict(e) for e in self.port_entries]
             entry["enabled"] = bool(enabled)
             self._save_port_entries()
@@ -916,6 +1060,184 @@ class Pool:
                 self._save_port_entries()
                 raise
             return {"port": port, "enabled": entry["enabled"], "applied": applied}
+
+    # ---- 国家分区（item 44）：一个国家一条自动端口条目 ----
+
+    def _reject_auto_entry(self, entry, action):
+        """自动条目的成员/启停只能由同步改：手写删掉或停用只撑到下一轮同步。"""
+        code = (entry or {}).get("auto_country")
+        if not code:
+            return
+        raise PoolError(
+            "端口 %d 是国家分区「%s」的自动条目，不支持手写%s：成员和启停都由同步维护"
+            "（关掉设置里的国家分区会整体清掉）"
+            % (entry["port"], country_label(code), action))
+
+    def _zone_threshold(self):
+        """阈值（毫秒）：延迟 ≤ 它的节点才进分区；配坏了退回默认 1000。"""
+        try:
+            val = int(self.settings.get("country_threshold_ms"))
+        except (TypeError, ValueError):
+            return int(DEFAULT_SETTINGS["country_threshold_ms"])
+        return val if val > 0 else int(DEFAULT_SETTINGS["country_threshold_ms"])
+
+    def _node_country(self, name):
+        q = self.node_quality.get(name) if isinstance(getattr(self, "node_quality", None), dict) else None
+        return country_code(name, q if isinstance(q, dict) else None)
+
+    def _country_groups(self, threshold=None):
+        """国家 → 阈值内成员（按延迟排）。
+
+        禁用 / 测速超时（`"x"`）/ 超阈值的节点都不进组：分区要的是「现在能用」的节点，
+        留一个已经挂掉的成员只会让整条分区的出口时好时坏。
+        """
+        threshold = self._zone_threshold() if threshold is None else int(threshold)
+        groups = {}
+        for name in self.node_list:
+            if name in getattr(self, "disabled_nodes", set()):
+                continue
+            delay = self.last_delays.get(name)
+            if not isinstance(delay, int) or delay > threshold:
+                continue
+            code = self._node_country(name)
+            if not code:
+                continue
+            groups.setdefault(code, []).append((delay, name))
+        return {code: [n for _, n in sorted(rows)] for code, rows in groups.items()}
+
+    def _country_totals(self):
+        """国家 → 节点总数（含超阈值的），面板「节点」列显示 可用/总数。"""
+        totals = {}
+        for name in self.node_list:
+            code = self._node_country(name)
+            if code:
+                totals[code] = totals.get(code, 0) + 1
+        return totals
+
+    def _allocate_zone_port(self, used, bindings, code):
+        """给一个国家找端口：绑定的先试（没被占就复用），否则取范围内最小的空闲口。"""
+        bound = bindings.get(code)
+        if isinstance(bound, int) and self.port_in_range(bound) and bound not in used:
+            return bound
+        first, last = self.port_range
+        for port in range(first, last + 1):
+            if port not in used:
+                return port
+        raise PoolError("端口范围 %d-%d 已经用满，没法定国家分区" % (first, last))
+
+    def _set_zone_error(self, exc):
+        line = ZONE_ERR_PREFIX + str(exc)
+        keep = [ln for ln in str(getattr(self, "last_error", "") or "").splitlines()
+                if ln.strip() and not ln.startswith(ZONE_ERR_PREFIX)]
+        self.last_error = "\n".join(keep + [line])
+        self.log("country zones: %s" % line)
+
+    def _clear_zone_error(self):
+        # 只清自己写的那一行：reload / 内核看护留下的错误还归它们管。
+        lines = [ln for ln in str(getattr(self, "last_error", "") or "").splitlines()
+                 if ln.strip() and not ln.startswith(ZONE_ERR_PREFIX)]
+        self.last_error = "\n".join(lines)
+
+    def zones_view(self):
+        """面板用：每个国家几条成员、阈值多少、当前占哪个端口。"""
+        threshold = self._zone_threshold()
+        members = self._country_groups(threshold)
+        totals = self._country_totals()
+        bindings = dict(self.settings.get("country_bindings") or {})
+        entries = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
+        rows = []
+        for code in sorted(set(totals) | set(entries) | set(bindings)):
+            entry = entries.get(code)
+            rows.append({
+                "code": code,
+                "label": country_label(code),
+                "members": len(members.get(code) or []),
+                "total": totals.get(code, 0),
+                "threshold_ms": threshold,
+                "port": int(entry["port"]) if entry else int(bindings.get(code) or 0),
+                "active": bool(entry and entry.get("enabled", True) and members.get(code)),
+            })
+        return {
+            "enabled": bool(int(self.settings.get("country_zones") or 0)),
+            "threshold_ms": threshold,
+            "bindings": {k: int(v) for k, v in bindings.items()},
+            "zones": rows,
+        }
+
+    def sync_country_zones(self):
+        """按国家重算自动端口条目；自动测速之后跑（阈值只对刚测出来的延迟有意义）。
+
+        - 每个国家一条 `random` 条目，身份是 `auto_country`，名字只是给人看的；
+        - 阈值内没有节点（超时 / 超阈值 / 全被禁用）就删条目，端口随之归还；
+        - 国家→端口已绑定就复用；绑定的口被手写条目占了就换一个空闲口并改绑定；
+        - 失败写 last_error（ZONE_ERR_PREFIX 前缀）并回滚条目与绑定，成功只清自己那行。
+        """
+        with self._lock:
+            threshold = self._zone_threshold()
+            enabled = bool(int(self.settings.get("country_zones") or 0))
+            wanted = self._country_groups(threshold) if enabled else {}
+            manual = [e for e in self.port_entries if not e.get("auto_country")]
+            old_auto = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
+            before_entries = [dict(e) for e in self.port_entries]
+            before_bindings = dict(self.settings.get("country_bindings") or {})
+            # 绑定表永远整体替换成新 dict：模块默认值是可变对象，原地改会污染默认值。
+            # 只留「这一轮还有条目」的国家：国家归零就删条目、连绑定一起放掉，
+            # 端口才算真的归还；留一条指向已被别人占用的端口的死绑定只会让面板同号两行。
+            bindings = {code: int(port) for code, port in before_bindings.items()
+                        if code in wanted}
+            used = {e["port"] for e in manual}
+            entries = list(manual)
+            ports = {}
+            try:
+                for code in sorted(wanted):
+                    members = wanted[code]
+                    prev = old_auto.get(code)
+                    if prev is not None:
+                        port = int(prev["port"])
+                        if port in used:  # 手写条目或别的国家已经占了（手改过文件才会发生）
+                            port = self._allocate_zone_port(used, {}, code)
+                    else:
+                        port = self._allocate_zone_port(used, bindings, code)
+                    used.add(port)
+                    bindings[code] = port
+                    ports[code] = port
+                    entries.append({
+                        "port": port,
+                        "name": ZONE_NAME_PREFIX + country_label(code),
+                        "mode": "random",
+                        "members": list(members),
+                        "users": {},
+                        "via": "",
+                        "note": "阈值 %dms 内 %d 个节点，自动维护" % (threshold, len(members)),
+                        "enabled": True,
+                        "auto_country": code,
+                    })
+                entries.sort(key=lambda e: e["port"])
+                changed = entries != before_entries or bindings != before_bindings
+                self.port_entries = entries
+                self.settings["country_bindings"] = bindings
+                if changed:
+                    self._save_port_entries()
+                    self.save_settings()
+                    try:
+                        applied = self.apply_port_entries()
+                    except Exception:
+                        self.port_entries = before_entries
+                        self.settings["country_bindings"] = before_bindings
+                        self._save_port_entries()
+                        self.save_settings()
+                        raise
+                else:
+                    applied = {"applied": False, "reason": "无变化"}
+            except Exception as exc:  # noqa: BLE001 - 同步失败只报错，不打断自动测速线程
+                self._set_zone_error(exc)
+                return {"ok": False, "error": str(exc), "enabled": enabled,
+                        "zones": 0, "threshold_ms": threshold, "removed": [], "ports": {}}
+            self._clear_zone_error()
+            removed = sorted(set(old_auto) - set(wanted))
+            return {"ok": True, "enabled": enabled, "zones": len(wanted),
+                    "threshold_ms": threshold, "removed": removed, "ports": ports,
+                    "applied": applied}
 
     def _load_disabled(self):
         """Names of nodes the operator disabled.
@@ -1484,6 +1806,12 @@ class Pool:
                 for key, default in DEFAULT_SETTINGS.items():
                     if key in data:
                         self.settings[key] = data[key]
+            # 绑定表读进来先折成新 dict：文件里可能是手改过的坏行，也可能直接是
+            # DEFAULT_SETTINGS 里那个 {} 的引用（dict() 只复制一层）。端口范围此时可能
+            # 还没读（__init__ 里 settings 先于 ports.conf），退回默认范围校验。
+            self.settings["country_bindings"] = clean_country_bindings(
+                self.settings.get("country_bindings"),
+                getattr(self, "port_range", DEFAULT_PORT_RANGE))
         except (OSError, ValueError):
             pass
 
@@ -1524,8 +1852,29 @@ class Pool:
                 clean["test_url"] = val
             if "node_name" in patch:
                 clean["node_name"] = str(patch["node_name"] or "").strip()[:60]
+            zone_keys = ("country_zones", "country_threshold_ms", "country_bindings")
+            if "country_zones" in patch:
+                clean["country_zones"] = 1 if patch["country_zones"] in (1, True, "1", "true", "on") else 0
+            if "country_threshold_ms" in patch:
+                try:
+                    val = int(patch["country_threshold_ms"])
+                except (TypeError, ValueError):
+                    raise PoolError("country_threshold_ms 需为整数（毫秒）") from None
+                if not 50 <= val <= 10000:
+                    raise PoolError("country_threshold_ms 需在 50-10000 之间")
+                clean["country_threshold_ms"] = val
+            if "country_bindings" in patch:
+                clean["country_bindings"] = clean_country_bindings(
+                    patch["country_bindings"], self.port_range, strict=True)
             self.settings.update(clean)
             self.save_settings()
+            # 三个分区设置任一变，就按新口径重算一次：开关关掉等于清掉自动条目，
+            # 改阈值等于当场改成员。同步自己吞异常写 last_error，不连累设置保存。
+            if any(k in clean for k in zone_keys):
+                try:
+                    self.sync_country_zones()
+                except Exception as exc:  # noqa: BLE001 - 设置已经存下，别让它回滚
+                    self.log("country zones sync error: %s" % exc)
             return dict(self.settings)
 
     def _scan_source_meta(self):
@@ -2377,10 +2726,16 @@ class Pool:
                     })
             view["credentials"] = creds
             out.append(view)
+        zone = self.zones_view()
         return {
             "range": {"first": first, "last": last, "source": self.port_range_source},
             "entries": out,
             "skipped": [{"port": p, "reason": r} for p, r in sorted(skips.items()) if r != "已停用"],
+            # 国家分区与手写条目共用同一张表：auto_country 非空的那些是自动条目，
+            # 面板按这个字段把两张表分开渲染。
+            "zones": zone["zones"],
+            "zone_enabled": zone["enabled"],
+            "zone_threshold_ms": zone["threshold_ms"],
         }
 
     @staticmethod
@@ -2699,6 +3054,11 @@ class Pool:
                     "auto-test: %d/%d ok%s"
                     % (len(ok), len(self.node_list), (" best=%dms" % min(ok)) if ok else "")
                 )
+                # 国家分区只认「刚测出来的延迟」：放在测速之后，阈值才有意义。
+                if int(self.settings.get("country_zones") or 0):
+                    zones = self.sync_country_zones()
+                    if zones.get("ok"):
+                        self.log("auto-zones: %d 个国家分区" % zones.get("zones", 0))
             except Exception as exc:
                 # 连不上内核时别每 30s 刷一行：指数退避，稳态最多 5 分钟一条。
                 self._auto_fail += 1

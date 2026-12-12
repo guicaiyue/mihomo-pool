@@ -26,6 +26,16 @@
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
+### 国家分区（自动条目）
+
+开关 `country_zones`（默认关）打开后，每轮**自动测速跑完**会按国家重算一次自动端口条目：
+
+- 每个国家一条 `random` 条目，名字是 `自动分区 · <国家名>`，身份字段是 `auto_country`（两位码）；同一个国家在实测出口国家、中文国名、节点名地区码三种写法下都折成同一把键（`jp-Tokyo` / `Japan` / `日本` 都是 `JP`）。
+- 成员 = 延迟 ≤ `country_threshold_ms`（默认 1000ms）且未禁用的节点；超阈值、超时、被禁用都会移出，回来了再收进。
+- 端口：`country_bindings`（国家→端口）绑定过就复用；没绑定就在允许范围里取最小的空闲端口。某国家阈值内 0 个节点 → 删掉该条目、把端口还回空闲池（绑定也随之放掉，免得面板两个国家同号）。
+- 自动条目和手写条目互不越界：分配端口时跳过手写条目已用的端口；手写保存/停用/删除到自动条目身上一律 409（成员与启停只能由同步维护）。关掉开关等于清掉全部自动条目，手写条目不动。
+- 同步失败写进 `last_error`，前缀 `国家分区同步失败：`；成功只清自己那行，不动 reload 留下的错误。手动触发见 `POST /api/v1/zones/sync`，端口页「国家分区」块也有「立即同步」。
+
 ## 出口端口怎么用（外部调用示例）
 
 先在面板「端口」页建一条条目（例如端口 20001、模式 random、成员 3 个节点），再用这个端口：
@@ -99,7 +109,9 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、存活成员数、跳过原因、sticky/specify 的账号密码）。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
-- `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。
+- `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
+- `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
+- `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。
 - `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
 - `POST /api/v1/chains/apply {"pairs":[{"target":"节点A","transit":"节点B"}]}`：按推荐批量建链式条目，端口取范围内空闲的第一个；建完照样用 `portentries/probe` 打真实延迟。
 - `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。
@@ -112,7 +124,9 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 ```
 GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url）
 GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
-GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态
+GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块）
+GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
+POST /api/v1/zones/sync                      立即重算国家分区（自动测速后本来也会跑）
 POST /api/v1/portentries/save                新增/修改一条（越界 409）
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
@@ -122,7 +136,7 @@ POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测�
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
 GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive）
-GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s
+GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）

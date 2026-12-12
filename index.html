@@ -210,7 +210,7 @@
           <div class="sub">一个端口 = 一条端口条目；端口只能开在允许范围 <span id="port-range">20000-20999</span> 内（改 configs/ports.conf 的 range，重启生效）</div>
         </div>
         <div class="box">
-          <h3>条目列表</h3>
+          <h3>手写条目</h3>
           <div class="tbl">
             <table>
               <thead><tr><th>端口</th><th>名称</th><th class="col-mode">模式</th><th class="col-members">成员</th><th>状态</th><th class="act"></th></tr></thead>
@@ -218,6 +218,21 @@
             </table>
           </div>
           <div class="muted narrow-only" style="font-size:11px;margin-top:6px">窄屏下这张表可左右滑动，编辑/连接/停用/删除在最右侧。</div>
+          <div class="hint">国家分区自动生成的那几条不在这一块，在下面「国家分区」里；它们只能由同步维护。</div>
+        </div>
+        <div class="box">
+          <h3>国家分区</h3>
+          <div class="row">
+            <button class="btn gray" onclick="syncZones()">立即同步</button>
+            <span class="muted" id="zones-msg" title="后台每轮自动测速跑完也会同步一次">按当前延迟重算一遍</span>
+          </div>
+          <div class="tbl">
+            <table>
+              <thead><tr><th>国家</th><th>节点</th><th>阈值</th><th>端口</th></tr></thead>
+              <tbody id="zones-body"><tr><td colspan="4" class="muted">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="hint" id="zones-hint"></div>
         </div>
         <div class="box">
           <h3>链式推荐</h3>
@@ -303,7 +318,14 @@
             <label class="f">IP 质量检测（对节点查 ip-api 免费源，纯度高的优先）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
             <label class="f">测速 URL<input id="s-url"></label>
             <label class="f">端口范围（只读，来自 configs/ports.conf 的 range）<input id="s-range" readonly></label>
+            <label class="f">国家分区 country_zones（开启后每轮自动测速完按国家重算自动端口条目）
+              <select id="s-zones"><option value="1">开启</option><option value="0">关闭</option></select>
+            </label>
+            <label class="f">分区阈值 country_threshold_ms（延迟 ≤ 它的节点才收进分区）<input type="number" id="s-zone-ms" min="50" max="10000"></label>
           </div>
+          <label class="f">国家→端口绑定 country_bindings（每行一条 <code>JP=20010</code>；留空=自动分配空闲端口，端口要在允许范围里）
+            <textarea id="s-zone-bind" placeholder="JP=20010&#10;HK=20011"></textarea>
+          </label>
           <div class="row" style="margin-bottom:0"><button class="btn" onclick="saveSettings()">保存设置</button><span id="set-msg" class="muted"></span></div>
         </div>
         <div class="box">
@@ -316,6 +338,7 @@
             自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；pick 与存活统计都会避开超时节点。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
             纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。<br>
+            国家分区：开启后每轮自动测速完按国家重算——延迟 ≤ country_threshold_ms 的节点收进该国分区，超阈值 / 超时 / 禁用移出；国家零节点就删条目、把端口还回去；国家→端口绑定过就复用，没绑定就取范围内最小的空闲端口。自动条目的成员和启停只能由同步改（手写保存/停用/删除会 409），关掉开关会整体清掉。<br>
             后台独立性：自动测速在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>）。
           </div>
         </div>
@@ -536,6 +559,8 @@ async function refresh(){
     $('#src-err').textContent=s.last_error||'';
     const st=await api('/api/v1/settings');const x=st.settings;
     $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);
+    $('#s-zones').value=String(x.country_zones??0);$('#s-zone-ms').value=x.country_threshold_ms??1000;
+    $('#s-zone-bind').value=bindingsText(x.country_bindings||{});
     const pr=s.port_range||{};
     $('#s-range').value=(pr.first&&pr.last)?(pr.first+'-'+pr.last):'';
     loadPortEntries().catch(()=>{});
@@ -741,6 +766,8 @@ async function toggleNode(btn){
 // 端口是条目的身份：列表按端口排，编辑时端口不可改（要换端口就新建一条）。
 // 成员、账号、via 都从服务端拿，前端只负责拼请求。
 let PORTENTRIES=[],PORTMETA={first:20000,last:20999,source:'default'},PORT_NODES=[],EDIT_PORT=null;
+// 国家分区：国家清单来自 /api/v1/portentries 的 zones 块；自动条目是 PORTENTRIES 里 auto_country 非空的那几条。
+let ZONES=[],ZONE_ENABLED=false;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
@@ -779,23 +806,51 @@ async function applyChainPlans(only){
     loadPortEntries();loadChainSuggest();
   }catch(e){toast(e.message,1)}
 }
-function entryRows(list,withAct){
-  if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">还没有端口条目，先在下面建一条</td></tr>';
+function entryRows(list,withAct,emptyText){
+  if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">'+(emptyText||'还没有端口条目，先在下面建一条')+'</td></tr>';
   return list.map(e=>{
     const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
     const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-probe" data-port="${e.port}">测通</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
     return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
   }).join('');
 }
+// 国家分区表：国家、阈值内节点数/该国家节点总数、阈值、端口（没分配就写「未分配」）。
+function zoneRows(list,enabled){
+  if(!list.length)return '<tr><td colspan="4" class="muted">'+(enabled?'还没有国家分区：等下一轮自动测速，或点「立即同步」':'国家分区没开：设置页打开后每轮自动测速完会同步')+'</td></tr>';
+  return list.map(z=>{
+    const port=z.port?String(z.port):'<span class="muted">未分配</span>';
+    const why=z.active?'':'阈值内没有可用节点，这条分区当前不生成 listener';
+    return '<tr class="'+(z.active?'':'node-disabled')+'" title="'+esc(why)+'">'
+      +'<td class="name">'+esc(z.label)+' <span class="muted" style="font-size:11px">'+esc(z.code)+'</span></td>'
+      +'<td>'+z.members+'<span class="muted">/'+z.total+'</span></td>'
+      +'<td>'+z.threshold_ms+'</td><td>'+port+'</td></tr>';
+  }).join('');
+}
 async function loadPortEntries(){
   const d=await api('/api/v1/portentries');
   PORTENTRIES=d.entries||[];PORTMETA=d.range||PORTMETA;
+  ZONES=d.zones||[];ZONE_ENABLED=!!d.zone_enabled;
   $('#port-range').textContent=PORTMETA.first+'-'+PORTMETA.last;
   $('#port-range-2').textContent=PORTMETA.first+'-'+PORTMETA.last;
-  $('#ports-body').innerHTML=entryRows(PORTENTRIES,true);
+  // 两块分开画：手写条目能编辑/删除，自动条目只能由同步维护，混在一张表里迟早有人点错。
+  const manual=PORTENTRIES.filter(e=>!e.auto_country);
+  $('#ports-body').innerHTML=entryRows(manual,true, PORTENTRIES.length?'手写条目还没有，自动分区在下面':'还没有端口条目，先在下面建一条');
   $('#home-entries').innerHTML=entryRows(PORTENTRIES,false);
+  $('#zones-body').innerHTML=zoneRows(ZONES,ZONE_ENABLED);
+  const auto=PORTENTRIES.filter(e=>e.auto_country).length;
+  $('#zones-hint').textContent=ZONE_ENABLED
+    ?('阈值 '+(d.zone_threshold_ms??1000)+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+auto+' 个国家有端口。')
+    :'国家分区没开：去「设置」页打开 country_zones（或点上面的「立即同步」先看会分几个国家）。';
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。';
-  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」。':'还没有条目，去「端口」页建一条。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的。':'还没有条目，去「端口」页建一条。';
+}
+async function syncZones(){
+  try{
+    const d=await api('/api/v1/zones/sync',{method:'POST',body:'{}'});
+    const removed=(d.removed||[]).length?('，停用 '+(d.removed||[]).join('、')):'';
+    toast('国家分区已同步：'+d.zones+' 个国家'+removed);
+    await refresh();
+  }catch(e){toast(e.message,1)}
 }
 // 301 个节点塞进一个原生多选框根本没法用：加一层筛选，选择状态单独存，
 // 筛选只影响「看得见哪些」，不影响「已经选了哪些」。
@@ -989,8 +1044,23 @@ async function loadHistory(){
   }catch(e){}
 }
 async function restore(f){try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});toast('已恢复：'+d.reload.nodes+' 节点');refresh()}catch(e){toast(e.message,1)}}
+// 绑定表按行写 JP=20010：解析坏行不静默丢，交给后端报错（少一条绑定比报错更难查）。
+function bindingsText(b){
+  return Object.keys(b||{}).sort().map(k=>k+'='+b[k]).join('\n');
+}
+function parseBindings(text){
+  const out={};
+  String(text||'').split(/\n+/).forEach(line=>{
+    line=line.trim();
+    if(!line)return;
+    const m=line.match(/^([A-Za-z]{2})\s*[=: ]\s*(\d{4,5})$/);
+    if(m)out[m[1].toUpperCase()]=+m[2];
+    else out[line]=0; // 坏行原样留下当键，后端校验会把它指出来
+  });
+  return out;
+}
 async function saveSettings(){
-  try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
+  try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
 }
 async function loadLocal(){
   try{
