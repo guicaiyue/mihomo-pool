@@ -8,8 +8,10 @@
 
 判据只认文件里真的写了什么，不认注释里的说法。
 """
+import json
 import os
 import re
+import subprocess
 import unittest
 
 import yaml
@@ -447,6 +449,54 @@ class TestTagPushDeploys(unittest.TestCase):
         # paths 是数组：拼成逗号串的话 NAS 侧 json.loads 后类型就不对了
         self.assertIn("--argjson paths", run)
         self.assertIn("https://github.com/${REPO}/commit/${SHA}", run)
+
+    def test_detail_is_json_text_not_an_object(self):
+        """detail 得是**一段 JSON 文本**，不是内联对象——这是 NAS 侧解析的前提。
+
+        消费端 xrznas/mihomopool/deploy/run.sh：`ctx_field detail` 取到的就是这个字段本身，
+        再 `json.load` 一次拿 ref/sha/repo。中台对对象字段打印的是 Python repr（单引号），
+        于是 json.load 失败、SHA 为空，每一次上线都退成「事件 detail 里没有 sha」——而 CI 这边
+        看起来一切正常（事件发出去了）。所以「用 --arg 传文本」要和字段名一起钉住。
+        """
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        self.assertIn('--arg detail "$detail"', run,
+                      "detail 要用 --arg 传 JSON 文本；换成 --argjson 会把事件字段变成对象，NAS 侧解不出来")
+        self.assertNotIn("--argjson detail", run)
+
+    def test_detail_text_parses_back_into_the_nas_side_fields(self):
+        """真的跑一遍那两段 jq：detail 拼出来的文本必须能 json.load 成 dict，且字段类型对。
+
+        上一条只钉写法，这条钉行为——把 run 块里构造 detail / payload 的那几行原样抽出来喂假值，
+        看发出去的 JSON 里 detail 是不是字符串、解回来是不是带 12 位 sha 与数组 paths 的对象。
+        """
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        start = run.index('detail=$(jq -cn')
+        end = run.index("resp=$(curl")
+        block = run[start:end]
+        script = "\n".join([
+            "set -euo pipefail",
+            "REPO=guicaiyue/mihomo-pool",
+            "REF=refs/tags/v0.0.1",
+            "SHA=0123456789abcdef0123456789abcdef01234567",
+            'short="${SHA:0:12}"',
+            "message=m",
+            'paths=\'["README.md"]\'',
+            'id="mihomopool.deploy:${REPO}:${SHA}"',
+            block,
+            'printf %s "$payload"',
+        ])
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        payload = json.loads(out.stdout)
+        for key in ["id", "type", "subject", "summary", "detail", "link"]:
+            self.assertIn(key, payload, "事件少了 %s" % key)
+        self.assertIsInstance(payload["detail"], str, "detail 必须是文本，不是对象")
+        inner = json.loads(payload["detail"])
+        self.assertEqual(inner["sha"], "0123456789ab")
+        self.assertEqual(len(inner["sha"]), 12)
+        self.assertEqual(inner["repo"], "guicaiyue/mihomo-pool")
+        self.assertEqual(inner["ref"], "refs/tags/v0.0.1")
+        self.assertIsInstance(inner["paths"], list)
 
     def test_success_is_judged_by_the_first_line(self):
         run = self.step("deploy", "mihomopool.deploy")["run"]
