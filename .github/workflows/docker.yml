@@ -170,6 +170,10 @@ jobs:
           [ -n "$message" ] || message="镜像已推送"
 
           id="mihomopool.deploy:${REPO}:${SHA}"
+          # detail 必须是**一段 JSON 文本**（字符串），不能是内联对象：NAS 侧
+          # `ctx_field detail` 拿到的是这个字段本身，再 json.load 一次取 ref/sha/repo
+          # （xrznas/mihomopool/deploy/run.sh）。给成对象的话 ctx_field 打印的是 Python
+          # repr（单引号），json.load 直接失败，每次上线都会退成「事件 detail 里没有 sha」。
           detail=$(jq -cn --arg repo "$REPO" --arg ref "$REF" --arg sha "$short" \
             --arg message "$message" --argjson paths "$paths" \
             '{repo:$repo, ref:$ref, sha:$sha, message:$message, paths:$paths}')
