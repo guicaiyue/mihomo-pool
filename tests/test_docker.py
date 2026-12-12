@@ -534,6 +534,29 @@ class TestTagPushDeploys(unittest.TestCase):
         self.assertIn("::error::", run)
         self.assertIn("exit 1", run)
 
+    def test_deploy_waits_out_a_queued_hub_run(self):
+        """等 NAS 的时间要压在 job 超时之内，而且按墙上时间截止、每次请求封顶。
+
+        2026-12-13 实测：中台每个 Agent 同时只跑一轮，同机的「运维：ops 失败检修」占着执行槽，
+        上线那轮排了 18 分钟队才轮到。旧写法是 225 次「sleep 4 + 一次不带 --max-time 的 curl」，
+        请求耗时串在预算外面：900 秒的预算跑成 17.8 分钟，而日志里两百多行都是 state=queued，
+        没人分得清「还在排队」和「部署失败」。
+        """
+        step = self.step("deploy", "mihomopool.deploy")
+        wait = int(step["env"]["WAIT"])
+        self.assertGreaterEqual(wait, 1200, "等 15 分钟不够：排队十几分钟是常态")
+        self.assertGreaterEqual(self.jobs["deploy"]["timeout-minutes"] * 60, wait + 600,
+                                "job 超时要给等待留 10 分钟余量，否则结论还没打印就被 cancel")
+        code = shell_code(step["run"])
+        self.assertIn("deadline=$(( $(date +%s) + WAIT ))", code)
+        self.assertIn('while [ "$(date +%s)" -lt "$deadline" ]', code)
+        for line in code.splitlines():
+            if "curl " in line:
+                self.assertIn("--max-time", line, "deploy 的每次请求都要 --max-time：" + line)
+        # 排队不是失败：日志里要说出来，结尾也要说清「没轮到执行、生产没被碰过」
+        self.assertIn("state=queued", code)
+        self.assertIn("还在中台排队", code)
+
     def test_missing_secrets_warn_instead_of_failing(self):
         run = self.step("deploy", "mihomopool.deploy")["run"]
         self.assertIn("AUTOLOOP_HOOK_URL", run)
