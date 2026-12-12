@@ -11,9 +11,10 @@
 #   ├── runtime/              # 面板写的运行态：端口条目、内核日志、geo 库、设置
 #   └── configs/              # 来源与合并产物：sources/、source.yaml、ports.conf
 #
-# 镜像由 GitHub Actions 构建推 Docker Hub（tag = commit 前 12 位），合并 master 即上线：
+# 镜像由 GitHub Actions 构建推 Docker Hub（tag = commit 前 12 位），**打 v* tag 才上线**：
 # .github/workflows/docker.yml 推完镜像发一条 mihomopool.deploy 事件，NAS 把 .env 里的
-# MPOOL_TAG 换成这个 sha 再 `up -d`。回滚 = 把 MPOOL_TAG 改回上一版再 `up -d`。
+# MPOOL_TAG 换成这个 sha 再 `up -d`；合并 master 只构建 + 冒烟，不推、不上线。
+# 回滚 = 把 MPOOL_TAG 改回上一版再 `up -d`。
 #
 # 这份文件本身不启动任何东西：改它不会动线上，得真跑 `docker compose up -d` 才算。
 name: mihomo-pool

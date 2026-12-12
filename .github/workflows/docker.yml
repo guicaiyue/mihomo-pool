@@ -1,13 +1,20 @@
 name: docker
 
-# 镜像：master 上的每次 push（含合并 PR）与 v* tag 都构建并推 Docker Hub；PR 只构建不推
-# （验 Dockerfile 还能用，不产出镜像）。
+# 镜像与上线（2026-12-13 起）：
 #
-# 合并 master 即上线（2026-12-13 起）：推上去之后 deploy job 发一条 mihomopool.deploy 事件，
-# NAS（xrznas）把 /vol1/1000/docker/mihomo-pool/.env 里的 MPOOL_TAG 换成这次推送的 sha、
-# 重启容器并回一条运行摘要。摘要首行不是「上线了…」/「没事可做…」就判这一轮失败——
-# story 2026-11-18 #236 的教训：NAS 侧回「没上线：…」，中台把 state 判成 done，CI 绿了、
-# 生产停在旧版本上没人知道。
+#   推 master     → 只构建 + 冒烟，**不推镜像、不发事件**（尽早发现 Dockerfile 坏掉）
+#   打 v* tag     → 构建 + 冒烟 → 推 :<sha12> / :latest → 发 mihomopool.deploy 并等 NAS 回话
+#   手动 workflow_dispatch 勾 publish → 等价于打 tag
+#   PR            → 只构建 + 冒烟
+#
+# 为什么不是「合并 master 即上线」：story 2026-12-01 的实测——合并即上线会让串行合并把生产
+# 推着走，人也没有「这一版可以发」的决定点，纯文档改动也会重建镜像再重启生产。打 tag 才是
+# 那个决定点，正好是本仓库「发布」那一环在做的事（git tag + git push origin v*）。
+#
+# 上线链路：deploy job 发一条 mihomopool.deploy 事件，NAS（xrznas）把
+# /vol1/1000/docker/mihomo-pool/.env 里的 MPOOL_TAG 换成这次 tag 指向的 sha、重启容器并回一条
+# 运行摘要。摘要首行不是「上线了…」/「没事可做…」就判这一轮失败——story 2026-11-18 #236 的
+# 教训：NAS 侧回「没上线：…」，中台把 state 判成 done，CI 绿了、生产停在旧版本上没人知道。
 #
 # 要仓库 secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（推镜像）、
 # AUTOLOOP_HOOK_URL / AUTOLOOP_SOURCE_KEY（发上线事件）。没配不报错：构建照跑、
@@ -28,6 +35,11 @@ on:
       - tests/fixtures/**
       - .github/workflows/docker.yml
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "构建、推镜像并发上线事件（等价于打 v* tag）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,7 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      # 只有真把镜像推上去了才上线：缺 Docker secret 时 pushed=false，deploy 整个跳过
+      # 只有真把镜像推上去了才上线：master push / PR / 缺 Docker secret 时 pushed=false，
+      # deploy 整个跳过
       pushed: ${{ steps.push.outputs.pushed }}
     steps:
       - uses: actions/checkout@v7
@@ -49,15 +62,19 @@ jobs:
         env:
           DOCKER_IMAGE: ${{ vars.DOCKER_IMAGE }}
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           name="${DOCKER_IMAGE:-${DH_USER:-xirizhi}/mihomo-pool}"
-          # 什么时候推镜像：master push（合并即上线）与 v* tag。
-          # PR 的 GITHUB_REF 是 refs/pull/N/merge，手动跑的其它分支也不匹配——都不推。
+          # 什么时候推镜像：只有 v* tag——以及手动勾了 publish 的那次（等价打 tag）。
+          # 合并进 master（refs/heads/master）、PR（refs/pull/N/merge）都只构建、不推、不上线。
           push=false
           case "$GITHUB_REF" in
-            refs/heads/master|refs/tags/v*) push=true ;;
+            refs/tags/v*) push=true ;;
           esac
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${PUBLISH:-false}" = "true" ]; then
+            push=true
+          fi
           {
             echo "image=$name"
             echo "sha=${GITHUB_SHA:0:12}"
@@ -88,7 +105,7 @@ jobs:
           docker run --rm "$img" /app/bin/mihomo -v
           ./deploy/docker-smoke.sh "$img"
 
-      - name: 推送（master push 与 v* tag；缺 secret 时只告警不失败）
+      - name: 推送（仅 v* tag 与手动 publish；缺 secret 时只告警不失败）
         id: push
         if: steps.meta.outputs.push == 'true'
         env:
@@ -108,7 +125,8 @@ jobs:
           echo "pushed=true" >> "$GITHUB_OUTPUT"
 
   # ③ 上线：NAS 上 docker compose 换 MPOOL_TAG 重启容器。
-  # 只跟着 master push / v* tag 走（PR 不推镜像，也就没有可上的版本）；推送被跳过时整段不跑。
+  # 只跟着 v* tag / 手动 publish 走：合并 master 与 PR 都不推镜像，也就没有可上的版本；
+  # 推送被跳过（缺 Docker secret）时整段不跑。
   deploy:
     needs: [build]
     if: needs.build.outputs.pushed == 'true'

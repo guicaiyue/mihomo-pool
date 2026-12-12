@@ -14,6 +14,9 @@ NAS 上只需要 `docker-compose.yml`（存成 NAS 上的 `docker-compose.yaml`�
 没有源码：镜像由 GitHub Actions 构建推 Docker Hub（`xirizhi/mihomo-pool:<sha12>`），
 NAS 只 `pull`。部署目录里出现源码目录就说明谁把老办法又搬回来了。
 
+`docker-compose.yaml` 是**手工副本**，仓库改了它不会自己过去（story 就漏同步过一个卷声明，
+重拉镜像后页面配置丢了）。改完仓库这份就跑 `deploy/nas/sync.sh` 对齐，见下面「compose 同步」。
+
 ## 首次部署
 
 ### 1. 建目录、放 compose
@@ -130,11 +133,15 @@ curl -fsS http://127.0.0.1:8006/health
 面板在 <http://192.168.1.4:8006/>。首次 `up` 之后进面板确认三件事：端口条目还在、订阅来源都在、
 设置（门限/关键词/自动测速）没丢——这三样正是 bind 挂载要保住的东西。
 
-## 合并 master 即上线
+## 打 v* tag 才上线
 
-master 上任何一次 push（含合并 PR）都会自动上线：
+合并 master **不会**上线——它只构建镜像 + 跑冒烟（`deploy/docker-smoke.sh`），验完就扔，不推。
+这是 story 2026-12-01 定下来的：合并即上线会让串行合并把生产推着走，人也没有「这一版可以发」
+的决定点，纯文档改动还会顺带重建镜像、重启生产。**打 tag 才是那个决定点**。
 
-1. `.github/workflows/docker.yml` 构建镜像、跑冒烟（`deploy/docker-smoke.sh`）；
+打上 `v*` tag 之后：
+
+1. `.github/workflows/docker.yml` 构建镜像、跑冒烟；
 2. 推 `xirizhi/mihomo-pool:<sha12>` 与 `:latest`；
 3. 发一条 `mihomopool.deploy:guicaiyue/mihomo-pool:<完整 sha>` 事件，`detail` 里带
    `sha`（12 位，就是 NAS 要写的 `MPOOL_TAG`）、`ref`、`repo`、`message`、`paths`；
@@ -146,8 +153,26 @@ master 上任何一次 push（含合并 PR）都会自动上线：
 「没跑成」/「FAILED」当失败，于是那一轮 state 是 done——CI 绿了、生产停在旧版本上，只有一张
 Telegram 卡片说真话。
 
-PR 不推镜像、不上线。没配 `AUTOLOOP_HOOK_URL` / `AUTOLOOP_SOURCE_KEY` 时只 `::warning::` 跳过，
-fork 或还没接中台的仓库不会因为上线炸掉 CI。
+手动跑 workflow 时勾上 `publish` 等价于打 tag（同样的构建、推送、上线事件），用来重推某一版或
+演练。PR 不推镜像、不上线。没配 `AUTOLOOP_HOOK_URL` / `AUTOLOOP_SOURCE_KEY` 时只 `::warning::`
+跳过，fork 或还没接中台的仓库不会因为上线炸掉 CI。
+
+## compose 同步：`deploy/nas/sync.sh`
+
+NAS 上那份 compose 是仓库文件的**手工副本**，改仓库不会自动生效（story 的教训：漏同步一个卷
+声明，重拉镜像之后页面配置就丢了）。这个脚本专治这件事，只碰 `docker-compose.yaml` 一个文件：
+
+```sh
+deploy/nas/sync.sh                  # 默认只看：打印 NAS 上与仓库这份的 diff，什么都不改
+deploy/nas/sync.sh --apply          # 备份 .bak-<时间戳> → 写入 → docker compose config -q 校验
+NAS_HOST=别的别名 deploy/nas/sync.sh # 换机器只换 ssh 别名（默认 xrznas，不写死 IP）
+```
+
+- `--apply` 写完会用 `docker compose --env-file .env -f docker-compose.yaml config -q` 在 NAS 上
+  校验；校验不过自动回滚到备份并退非零，不会留一份起不来的 compose。
+- 只写 compose：**不读不写 `.env`**（线上 token）、不碰 `runtime/` 与 `configs/` 里的数据、
+  不重启容器。同步完容器仍按旧文件跑，要生效得 `cd /vol1/1000/docker/mihomo-pool && docker compose up -d`。
+- 写入是先传成同目录的 `docker-compose.yaml.new.<时间戳>` 再 `mv`，断线不会留下半份文件。
 
 ## 手动上线与回滚
 
@@ -172,7 +197,7 @@ docker compose ps && curl -fsS http://127.0.0.1:8006/health
 如果新版把数据写坏了（改过 `runtime/*.json` 的结构），回滚镜像也回不去数据——那种情况先把
 `runtime/` 整个备份出来再查。
 
-回滚是临时的：下一次合并 master 又会上线最新版。要么尽快修掉再合，要么先关掉这条链路：
+回滚是临时的：下一个 `v*` tag 上线又会上线最新版。要么尽快修掉再发，要么先关掉这条链路：
 `gh workflow disable docker -R guicaiyue/mihomo-pool`（关掉前记得告诉等这次上线的人）。
 
 ## 为什么默认端口段是 21000-21999
@@ -187,6 +212,13 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
 ## host 网络下的注意点
 
 - **面板 8006 直接是宿主机 8006**，没有端口映射，`docker compose ps` 里看不到 `PORTS` 一列是正常的。
+- **`ports:` 在 host 网络下是无效声明**：docker 会忽略它（启动时顶多告警），端口冲突 compose 也
+  看不见——两个容器抢同一个口不会在 `docker compose up` 时报错，只会有一个在运行时 bind 失败。
+  所以别靠 `ports:` 记端口，启动前用 `ss -ltn` 自己查一遍（见下面「还要占的宿主端口」）。
+- **host 网络容器不在 `traefik-public` 网里**：它拿不到 traefik 的 label 路由，面板要域名 + TLS
+  得另配（traefik 的 file provider 指到 NAS 的 8006，或者把面板绑到 Tailscale 地址上直连），
+  别指望挂个 label 就能出 HTTPS。反过来说，host 网络也不进任何 bridge 网络，容器之间要互访只能
+  走宿主端口。
 - **内核控制口 9095 只绑 127.0.0.1，但那是宿主机的 127.0.0.1**：NAS 上任何能登进来的进程/用户都能
   调内核（改配置、切节点）。别把 9095 转发出去，`MPOOL_CONTROLLER` 也别改成 0.0.0.0。
 - **内核是面板的子进程**：容器里 PID 1 是入口脚本 `exec` 出来的 python，mihomo 是它拉起来的子进程。
@@ -202,6 +234,10 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
   `7893` 本地直连 mixed（绑 0.0.0.0）、`17990` 本地 vmess（绑 0.0.0.0）、`7894` 纯度探测（仅 127.0.0.1），
   加上条目段 `21000-21999`。起之前先看一眼：
   `ss -ltnp | grep -E '8006|9095|7893|7894|17990'`（没有 `ss` 就用 `netstat -tlnp`）。
+- **条目段没有容器级隔离**：`21000-21999` 是宿主机的端口段，NAS 上任何容器/进程都能绑，kernel
+  也只按条目分账号，不分「谁来连」。放行口径按「只在内网」写：面板 `8006` 与条目段只对
+  `192.168.0.0/16`（以及 Tailscale 网段）放行，公网别开原始端口——对外的正经入口是面板
+  「本地节点」页给的 CF 节点。要改这个口径，改的是 NAS 防火墙/安全组，不是这份 compose。
 - **容器里没有 sing-box**（镜像只有 mihomo + geo 库），所以 CF-WS 桥接（8443）不会起；要用就在宿主或
   另一个容器里跑，再把地址给面板。
 - **subconverter 也不在容器里**：host 网络下 `.env` 写 `MPOOL_SUBCONVERTER=127.0.0.1:25500` 就能复用

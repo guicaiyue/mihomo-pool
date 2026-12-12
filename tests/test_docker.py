@@ -27,12 +27,23 @@ SMOKE_SUB = os.path.join(ROOT, "tests", "fixtures", "smoke-sub.yaml")
 NAS_DIR = os.path.join(ROOT, "deploy", "nas")
 NAS_COMPOSE = os.path.join(NAS_DIR, "docker-compose.yml")
 NAS_README = os.path.join(NAS_DIR, "README.md")
+NAS_SYNC = os.path.join(NAS_DIR, "sync.sh")
 GEO_FILES = ["geoip.metadb", "geosite.dat"]
 
 
 def read(path):
     with open(path, encoding="utf-8") as fh:
         return fh.read()
+
+
+def shell_code(block):
+    """去掉 shell 块里的注释行：门禁只认真会执行的那几行，不认注释里的说法。
+
+    本文件开头那条原则（「判据只认文件里真的写了什么，不认注释里的说法」）对 workflow
+    的 run 块同样成立：注释里出现 refs/heads/master 不等于它会推镜像。
+    """
+    return "\n".join(line for line in str(block).splitlines()
+                      if line.strip() and not line.strip().startswith("#"))
 
 
 def ignore_entries():
@@ -363,15 +374,20 @@ class TestNasReadme(unittest.TestCase):
     def test_manual_release_and_rollback_are_documented(self):
         self.assertIn("回滚", self.src)
         self.assertIn("docker compose up -d", self.src)
-        # 新增的行为要写在部署文档里，不能只写在 workflow 注释里
-        self.assertIn("合并 master 即上线", self.src)
+        # 新增的触发点要写在部署文档里，不能只写在 workflow 注释里：
+        # 打 tag 才上线、合并 master 只构建验证
+        self.assertIn("打 v* tag 才上线", self.src)
+        self.assertIn("合并 master", self.src)
 
 
-class TestMasterPushDeploys(unittest.TestCase):
-    """合并 master 即上线：docker workflow 是 CI 与 NAS 之间唯一的契约。
+class TestTagPushDeploys(unittest.TestCase):
+    """打 v* tag 才上线：docker workflow 是 CI 与 NAS 之间唯一的契约。
 
-    2026-12-13 补的门禁。三件事缺一条就回到「CI 绿、生产没上线」：
-    - master push 要真的推镜像，不然 NAS 拉不到那个 tag；
+    2026-12-13 定的触发点（story 2026-12-01 的实测）：合并 master 只构建 + 冒烟，
+    **不推镜像、不发事件**——否则串行合并会把生产推着走，人也没有「这一版可以发」的决定点，
+    纯文档合并还会顺带重启生产。打 v* tag（或手动勾 publish）才是那个决定点。
+    这几件事缺一条就回到「CI 绿、生产没上线」：
+    - tag 要真的推镜像，不然 NAS 拉不到那个 tag；
     - 事件 id 与 detail 字段是 NAS 侧唯一的信息来源（detail.sha 就是 MPOOL_TAG）；
     - 判成功只能看摘要首行：NAS 侧失败时回「没上线：…」，中台把那一轮 state 判成 done。
     """
@@ -388,19 +404,33 @@ class TestMasterPushDeploys(unittest.TestCase):
                 return step
         self.fail("%s 里找不到步骤 %r" % (job, needle))
 
-    def test_master_push_builds_and_pushes(self):
+    def test_master_push_only_builds(self):
+        # 合并 master 要跑（尽早发现 Dockerfile 坏掉），但只到冒烟为止
         self.assertIn("master", self.on["push"]["branches"])
-        # v* tag 的老行为保留：镜像发布还走 tag
-        self.assertIn("v*", self.on["push"]["tags"])
         meta = self.step("build", "meta")
-        # 推不推只看这两个触发源；PR 的 ref 是 refs/pull/N/merge，不匹配
-        self.assertIn("refs/heads/master", meta["run"])
+        self.assertNotIn("refs/heads/master", shell_code(meta["run"]),
+                         "合并 master 不该推镜像：上线是打 tag 那个决定点")
         self.assertIn("refs/tags/v*", meta["run"])
+
+    def test_tag_push_pushes_the_image(self):
+        # v* tag 是唯一的自动上线触发点
+        self.assertIn("v*", self.on["push"]["tags"])
         push = self.step("build", "push")
         self.assertIn("docker push", push["run"])
         self.assertIn("steps.meta.outputs.push", str(push.get("if")))
         # 缺 Docker secret 时只告警并退出 0：没配 secret 的仓库不能因为推不了镜像就红
         self.assertRegex(push["run"], r"::warning::[^\n]*\n\s*exit 0")
+
+    def test_manual_publish_is_equivalent_to_a_tag(self):
+        # 手动跑时要有个「等价于打 tag」的口子：story 也有，重推某一版/演练都靠它
+        wd = self.on["workflow_dispatch"]
+        self.assertIn("publish", wd["inputs"])
+        self.assertEqual(wd["inputs"]["publish"]["type"], "boolean")
+        meta = self.step("build", "meta")
+        self.assertIn("inputs.publish", str(meta.get("env")))
+        code = shell_code(meta["run"])
+        self.assertIn("workflow_dispatch", code)
+        self.assertIn("PUBLISH", code)
 
     def test_build_carries_the_commit_sha(self):
         build = self.step("build", "构建")
@@ -437,9 +467,64 @@ class TestMasterPushDeploys(unittest.TestCase):
     def test_deploy_only_follows_a_real_push(self):
         deploy = self.jobs["deploy"]
         self.assertIn("build", deploy["needs"])
-        # 推上去了才上线：没推（缺 Docker secret）时整段跳过，而不是拿个不存在的 tag 去部署
+        # 推上去了才上线：没推（合并 master / PR / 缺 Docker secret）时整段跳过，
+        # 而不是拿个不存在的 tag 去部署
         self.assertIn("pushed", str(deploy["if"]))
         self.assertNotIn("pull_request", str(deploy["if"]))
+
+
+class TestNasComposeSync(unittest.TestCase):
+    """NAS 上那份 compose 是手工副本：仓库改了不会自己过去，story 漏同步过一个卷声明，
+    重拉镜像后页面配置丢了。`deploy/nas/sync.sh` 就是这条同步链，所以它自己也得钉住：
+
+    - 默认只看 diff，`--apply` 才写（误跑一次不能把线上 compose 改掉）；
+    - 写之前备份、写之后用 docker compose 校验，校验不过要能回滚；
+    - 只碰 docker-compose.yaml 一个文件：不读不写 .env，不碰 runtime/configs 里的数据。
+    """
+
+    def setUp(self):
+        self.src = read(NAS_SYNC)
+
+    def test_script_is_runnable(self):
+        self.assertTrue(os.path.exists(NAS_SYNC), "缺 deploy/nas/sync.sh")
+        self.assertTrue(os.access(NAS_SYNC, os.X_OK), "同步脚本要可执行（chmod +x）")
+        self.assertTrue(self.src.startswith("#!/bin/sh"))
+
+    def test_dry_run_by_default(self):
+        self.assertIn("APPLY=0", self.src)
+        # 只有 --apply 会把开关打开，而且「没给 --apply 就退出」必须挡在任何写入之前
+        self.assertIn("--apply) APPLY=1 ;;", self.src)
+        guard = '[ "$APPLY" -ne 1 ]'
+        self.assertIn(guard, self.src)
+        self.assertLess(self.src.index(guard), self.src.index('cat > '),
+                        "默认只看：APPLY 的闸门必须在写 NAS 之前")
+        self.assertIn("diff -u", self.src)
+
+    def test_apply_backs_up_then_validates(self):
+        # 备份 → 写入 → 校验的顺序不能反：先校验再写等于没校验
+        self.assertIn(".bak-", self.src)
+        self.assertIn("docker compose --env-file .env -f docker-compose.yaml config -q", self.src)
+        self.assertLess(self.src.index(".bak-"), self.src.index("config -q"),
+                        "备份要在校验之前（校验失败才有东西可回滚）")
+        self.assertIn("mv ", self.src)
+
+    def test_goes_through_the_ssh_alias(self):
+        # 走 ssh 别名，不写死 IP：换机器只改别名
+        self.assertIn("ssh ", self.src)
+        self.assertIn("xrznas", self.src)
+        self.assertNotRegex(self.src, r"\b\d{1,3}(\.\d{1,3}){3}\b", "脚本里不该出现 IP")
+        self.assertIn("/vol1/1000/docker/mihomo-pool", self.src)
+
+    def test_touches_only_the_compose_file(self):
+        # 逐行看非注释行：.env 只许作为 --env-file 交给 compose，数据目录一个字都不许出现
+        for line in shell_code(self.src).splitlines():
+            code = line.strip()
+            if not code or code.startswith("#"):
+                continue
+            if ".env" in code:
+                self.assertIn("--env-file .env", code, ".env 只许交给 compose 校验，不许读写：%s" % code)
+            for forbidden in ("runtime", "configs", "port_entries", "sources"):
+                self.assertNotIn(forbidden, code, "同步脚本不该碰 %s：%s" % (forbidden, code))
 
 
 if __name__ == "__main__":
