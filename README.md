@@ -388,6 +388,9 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。
 - 运行时配置 `runtime/config.yaml` 是生成的，别手改；`configs/source.yaml` 也是合并产物，改来源请用面板或 `configs/sources/` 下的单文件。
-- **端口占用要面板自己查，别信内核**：开端口前面板在本进程里对 `0.0.0.0:port`（和 `[::]:port` best-effort，没有 IPv6 就跳过）各做一次 `bind`，成功立刻 close；不用 `ss` / `/proc`（镜像里不一定有，而且要跨环境可用）。为什么必须自己查——mihomo v1.19.33 实测（2026-12-13）：`0.0.0.0:20998` 已被普通 socket 占着时，`PUT /configs?force=true` **照样回 204**，只在 `runtime/mihomo.log` 里打一行 `level=error msg="Listener PORT-20998 listen err: listen tcp 0.0.0.0:20998: bind: address already in use"`，面板会以为条目开通了并 `os.replace` 落盘。同类事故：NAS 上 21063 被 Home Assistant 占着、而端口段是整段 21000-21999，首次上线被部署预检拦下。检查只发生在**新建条目**和**分区分配候选口**时，按候选口查，不做全范围扫描（那会把「保存一条」变成 1000 个口的探测，而且 reload 是热路径）。
+- **端口占用要面板自己查，别信内核**：开端口前面板在本进程里对 `0.0.0.0:port`（和 `[::]:port` best-effort，没有 IPv6 就跳过）各做一次 `bind`，成功立刻 close；不用 `ss` / `/proc`（镜像里不一定有，而且要跨环境可用）。为什么必须自己查——mihomo v1.19.33 实测（2026-12-13）：`0.0.0.0:20998` 已被普通 socket 占着时，`PUT /configs?force=true` **照样回 204**，只在 `runtime/mihomo.log` 里打一行 `level=error msg="Listener PORT-20998 listen err: listen tcp 0.0.0.0:20998: bind: address already in use"`，面板会以为条目开通了并 `os.replace` 落盘。同类事故：NAS 上 21063 被 Home Assistant 占着、而端口段是整段 21000-21999，首次上线被部署预检拦下。检查只发生在**新建条目**、**停用→启用**（`portentries/toggle` 启用，或对已停用条目 `save` 时带 `enabled: true`）
+和**分区分配候选口**时，按候选口查，不做全范围扫描（那会把「保存一条」变成 1000 个口的探测，而且 reload 是热路径）。
+停用过的条目要单独查一次：停用期间那条 listener 不在内核里、端口是空着的，宿主上别的进程可以在这段时间把它占走；
+已经是启用态的条目不用查——那个口正是自己的 mihomo 在听，查了必然误报成「被外人占用」。
 - 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。
