@@ -1065,6 +1065,7 @@ class TestPortModel(unittest.TestCase):
 
     def test_chain_generates_a_dialer_proxy_copy(self):
         p = self._pool(entries=[self._entry(20004, "chain", ["a", "b"], via="c")])
+        p.last_delays = {"c": 120}  # via 健康才会被拼进拨号链（item 47）
         doc = self._doc()
         p._phase1_doc(doc)
         p._phase2_doc(doc, ["a", "b", "c"])
@@ -1076,6 +1077,123 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(group["proxies"], ["POOL-20004-CHAIN", "DIRECT"])
         listener = next(l for l in doc["listeners"] if l["name"] == "PORT-20004")
         self.assertEqual(listener["proxy"], "POOL-20004")
+
+    # ---- chain 的 via 健康（item 47）：中转死了不许把整条链一起拖死 ----
+    # 判据与 resolve_path 同一套：last_delays 里有整数延迟、且 ≤ max_ms（默认 500）。
+
+    CHAIN_NAMES = ("a", "b", "c")
+
+    def _chain_generate(self, p, names=None):
+        """生成一遍配置，返回 (doc, stats, 该端口的 -CHAIN 代理)。"""
+        names = list(names or self.CHAIN_NAMES)
+        doc = self._doc(tuple(names))
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, names)
+        chain = next(x for x in doc["proxies"] if x["name"] == "POOL-20004-CHAIN")
+        return doc, stats, chain
+
+    def _chain_pool(self, delays, members=("a",), via="c", names=None):
+        p = self._pool(entries=[self._entry(20004, "chain", list(members), via=via)],
+                       nodes=tuple(names or self.CHAIN_NAMES))
+        p.last_delays = dict(delays)
+        return p
+
+    def test_chain_keeps_a_healthy_via(self):
+        # 回归：via 健康时和改之前一模一样，也不该凭空多出一条原因。
+        p = self._chain_pool({"a": 200, "c": 120})
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertEqual(chain["dialer-proxy"], "c")
+        self.assertEqual(stats["entry_reasons"], [])
+        self.assertEqual(stats["skipped_entries"], [])
+        self.assertEqual(p.entry_skips, {})
+
+    def test_chain_skips_a_timed_out_via_and_says_why(self):
+        # 线上 20004 的 via 就是这个形态：available:false / timeout，但以前照样拼进拨号链。
+        p = self._chain_pool({"a": 200, "c": "x"})
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertNotIn("dialer-proxy", chain, "死 via 不许再拼进拨号链")
+        self.assertEqual(chain["server"], "a.example.com", "落点不变，退化成落点直连")
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "reason": "via 不可用已跳过：c（timeout）"}])
+        # 不能静默降级：条目照样生成（listener 还在），只是原因写得出来。
+        self.assertEqual(stats["port_entries"], 1)
+        self.assertEqual(stats["skipped_entries"], [])
+
+    def test_chain_skips_a_via_over_the_threshold(self):
+        p = self._chain_pool({"a": 200, "c": 900})  # 测通了，但 900ms > 门限 500ms
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertNotIn("dialer-proxy", chain)
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "reason": "via 不可用已跳过：c（timeout，900ms > 门限 500ms）"}])
+
+    def test_chain_skips_an_untested_via(self):
+        p = self._chain_pool({"a": 200})  # c 没测过
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertNotIn("dialer-proxy", chain)
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "reason": "via 不可用已跳过：c（untested）"}])
+
+    def test_chain_degrades_to_the_landing_path_when_the_via_is_dead(self):
+        # 落点自己慢（超门限）但有健康中转：via 死了要退化成落点自己的最短路径，不是硬直连。
+        # 注意落点超门限本身也算不可用，所以原因里两条都要有——正是这里要区分的地方。
+        names = ("US-LA-1", "TH-Bangkok-h", "JP-Tokyo-2")
+        p = self._chain_pool({"US-LA-1": 900, "TH-Bangkok-h": "x", "JP-Tokyo-2": 100},
+                             members=("US-LA-1",), via="TH-Bangkok-h", names=names)
+        _doc, stats, chain = self._chain_generate(p, names)
+        self.assertEqual(chain["dialer-proxy"], "JP-Tokyo-2", "退化成落点自己的最短路径")
+        reason = stats["entry_reasons"][0]["reason"]
+        self.assertIn("via 不可用已跳过：TH-Bangkok-h（timeout）", reason)
+        self.assertIn("落点不可用：US-LA-1（timeout，900ms > 门限 500ms）", reason)
+
+    def test_chain_keeps_a_healthy_via_even_when_the_landing_is_dead(self):
+        # 落点不可用是另一条原因：via 健康就照拼，手写 via 不许被悄悄改写。
+        p = self._chain_pool({"a": "x", "c": 120})
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertEqual(chain["dialer-proxy"], "c")
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "reason": "落点不可用：a（timeout）"}])
+
+    def test_chain_reason_separates_landing_from_via(self):
+        p = self._chain_pool({"a": "x", "c": "x"})
+        _doc, stats, chain = self._chain_generate(p)
+        self.assertNotIn("dialer-proxy", chain)
+        self.assertEqual(
+            stats["entry_reasons"],
+            [{"port": 20004,
+              "reason": "落点不可用：a（timeout）；via 不可用已跳过：c（timeout）"}])
+
+    def test_chain_alive_means_the_landing_and_the_via_are_both_healthy(self):
+        # 「成员里活着几个」不是「这条端口能用」：chain 要落点 + 生效的 via 都健康才活。
+        p = self._chain_pool({"a": 200, "c": 120})
+        p.runtime_ok = True
+
+        class Ctrl:
+            def proxies(self):
+                return {"POOL-20004": {"type": "Selector", "now": "POOL-20004-CHAIN"}}
+
+        p.ctrl = Ctrl()
+        p.cache.put("a", 200)
+        p.cache.put("c", 120)
+
+        def entry():
+            return next(e for e in p.port_entries_view()["entries"] if e["port"] == 20004)
+
+        healthy = entry()
+        self.assertEqual((healthy["alive"], healthy["skip_reason"]), (1, ""))
+        self.assertTrue(healthy["listener_ok"])
+
+        # via 死了：成员（落点）还活着，但这条端口不能用 —— 以前这里 alive 还是 1。
+        p.last_delays = {"a": 200, "c": "x"}
+        dead_via = entry()
+        self.assertEqual(dead_via["alive"], 0)
+        self.assertEqual(dead_via["skip_reason"], "via 不可用已跳过：c（timeout）")
+        self.assertTrue(dead_via["listener_ok"], "条目照样生成，只是状态不再报绿")
+
+        # 落点死了：同样是 0，但原因不同。
+        p.last_delays = {"a": "x", "c": 120}
+        dead_landing = entry()
+        self.assertEqual(dead_landing["alive"], 0)
+        self.assertEqual(dead_landing["skip_reason"], "落点不可用：a（timeout）")
 
     def test_disabled_members_are_dropped_and_empty_entries_skipped(self):
         p = self._pool(entries=[
@@ -1428,6 +1546,8 @@ class TestPortModel(unittest.TestCase):
             self._entry(20003, "specify", ["a", "b"]),
             self._entry(20004, "chain", ["a", "b"], via="c"),
         ])
+        # via 健康，配置里才会真的出现 dialer-proxy（item 47 之后死 via 会被摘掉）。
+        p.last_delays = {"c": 120}
         doc = self._doc()
         p._phase1_doc(doc)
         p._phase2_doc(doc, ["a", "b", "c"])

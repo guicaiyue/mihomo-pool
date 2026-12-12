@@ -2474,8 +2474,50 @@ class Pool:
         cache[key] = key
         return key
 
+    def _node_health(self, name):
+        """一个节点「现在能不能当出口/中转」：判据与 resolve_path 完全一致。
+
+        只看 ``last_delays`` + ``max_ms``：必须有测过的整数延迟且 ≤ 门限，没测过
+        （缺记录）和测速超时（``"x"``）都算不健康。返回 ``(ok, 可读原因)``，
+        原因是面板同款词汇：ok / timeout（超时，或超门限时补上数值）/ untested / disabled。
+        """
+        settings = getattr(self, "settings", None) or {}
+        max_ms = int(settings.get("max_ms") or 500)
+        delays = getattr(self, "last_delays", None) or {}
+        delay = delays.get(name)
+        disabled = name in (getattr(self, "disabled_nodes", None) or ())
+        ok, reason = node_availability(delay, max_ms, disabled, name in delays)
+        if not ok and reason == "timeout" and isinstance(delay, int):
+            # 测通了但超过门限：和「真超时」分开写，否则看面板的人分不清慢还是死。
+            reason = "timeout，%dms > 门限 %dms" % (delay, max_ms)
+        return ok, reason
+
+    @staticmethod
+    def _chain_reason(landing, landing_reason, via, via_reason):
+        """chain 条目的可读原因：落点不可用和 via 不可用分开写，别混成一句。"""
+        parts = []
+        if landing_reason:
+            parts.append("落点不可用：%s（%s）" % (landing, landing_reason))
+        if via_reason:
+            parts.append("via 不可用已跳过：%s（%s）" % (via, via_reason))
+        return "；".join(parts)
+
+    @staticmethod
+    def _reasons_log(stats):
+        """生成成功但不可用的条目写进日志：不开面板也能看见原因，不静默降级。"""
+        reasons = (stats or {}).get("entry_reasons") or []
+        if not reasons:
+            return ""
+        return "，不可用 " + " | ".join(
+            "%d %s" % (r["port"], r["reason"]) for r in reasons)
+
     def _entry_plan(self, names=None):
-        """把 port_entries 解析成可生成的条目；不可用的逐条记原因。"""
+        """把 port_entries 解析成可生成的条目；不可用的逐条记原因。
+
+        chain 条目额外判「落点」和「via」各自的健康度（判据见 ``_node_health``）：
+        via 不健康时生成阶段会把它从拨号链里摘掉（见 ``_phase2_doc``），原因记在
+        该条目的 ``reason`` 里，面板与 ``port_entries_view`` 直接显示。
+        """
         names = set(self.node_list if names is None else names)
         first, last = self.port_range
         plan = []
@@ -2504,6 +2546,7 @@ class Pool:
                 skips[port] = "成员都被禁用或不可用"
                 continue
             via = entry.get("via") or ""
+            landing_ok, landing_reason, via_ok, via_reason = True, "", True, ""
             if mode == "chain":
                 if not via and len(members) > 1:
                     via = members[1]
@@ -2516,6 +2559,11 @@ class Pool:
                 if via == members[0]:
                     skips[port] = "via 与落点节点相同"
                     continue
+                landing_ok, landing_reason = self._node_health(members[0])
+                via_ok, via_reason = self._node_health(via)
+                # 健康的那个不留原因：reason 非空就等于「这条不能正常用」。
+                landing_reason = "" if landing_ok else landing_reason
+                via_reason = "" if via_ok else via_reason
             plan.append({
                 "entry": entry,
                 "port": port,
@@ -2525,6 +2573,11 @@ class Pool:
                 "users": dict(entry.get("users") or {}),
                 "via": via,
                 "dropped": dropped,
+                # 生成成功但不可用（chain 的落点 / via 挂了）：reason 非空即要在面板上写明。
+                "landing_ok": landing_ok,
+                "via_ok": via_ok,
+                "reason": self._chain_reason(
+                    members[0], landing_reason, via, via_reason) if mode == "chain" else "",
             })
         return plan, skips
 
@@ -2584,10 +2637,19 @@ class Pool:
                 # 落点节点自己也有最短路径时，把这条链接在它后面：
                 # [落点, 自动中转…] + [手写 via] → 最多 AUTO_PATH_MAX_HOPS 跳。
                 path = self.resolve_path(members[0])
-                via_eff = eff(item["via"])
-                if via_eff not in path:
-                    path = path + [via_eff]
-                chained["dialer-proxy"] = path[1] if len(path) > 1 else item["via"]
+                if item["via_ok"]:
+                    via_eff = eff(item["via"])
+                    if via_eff not in path:
+                        path = path + [via_eff]
+                # via 不健康（超时 / 超门限 / 没测过）就**不拼**：把它接进拨号链等于让
+                # 整条链跟着死（线上 20004：落点 882ms 正常，via 已 timeout，整条打不通）。
+                # 退化成落点自己的最短路径，原因写进 entry_reasons 由面板显示，不静默降级。
+                if len(path) > 1:
+                    chained["dialer-proxy"] = path[1]
+                else:
+                    # 落点直连：连节点自带的 dialer-proxy 也一并摘掉，否则等于绕回一条
+                    # 没经过健康判据的跳。
+                    chained.pop("dialer-proxy", None)
                 proxies.append(chained)
                 groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
@@ -2644,6 +2706,10 @@ class Pool:
         return {
             "port_entries": len(made),
             "skipped_entries": [{"port": p, "reason": r} for p, r in sorted(skips.items())],
+            # 生成成功但不可用的条目（目前只有 chain 的落点 / via 挂了）：不是 skip，
+            # listener 照样在，只是这条端口按现在的节点状态用不了。
+            "entry_reasons": [{"port": item["port"], "reason": item["reason"]}
+                              for item in made if item.get("reason")],
         }
 
     def apply_port_entries(self):
@@ -2674,11 +2740,20 @@ class Pool:
                     pass
                 raise
             os.replace(tmp, self.runtime_path)
-            self.log("port entries applied: %d listeners" % stats["port_entries"])
+            self.log("port entries applied: %d listeners%s" % (
+                stats["port_entries"], self._reasons_log(stats)))
             return {"applied": True, **stats}
 
     def port_entries_view(self):
-        """条目列表 + 当前实际状态（组是否存在、存活成员、凭据）。"""
+        """条目列表 + 当前实际状态（组是否存在、这条端口能不能用、凭据）。
+
+        ``alive`` 的口径分两种，别混着看：
+
+        · chain：1 = 落点 + 生效的 via 都健康（和生成时同一套判据，见 ``_node_health``）。
+          「成员里还活着几个」不代表这条端口能用——线上 20004 就是成员活着、via 已
+          timeout，面板却报 alive:1。
+        · 其余模式：成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
+        """
         plan, skips = self._entry_plan()
         by_port = {item["port"]: item for item in plan}
         proxies = {}
@@ -2696,9 +2771,15 @@ class Pool:
             view["group"] = item["group"] if item else ""
             view["members_active"] = list(item["members"]) if item else []
             view["dropped_members"] = list(item["dropped"]) if item else []
-            view["skip_reason"] = skips.get(entry["port"], "")
-            view["alive"] = sum(
-                1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
+            # 生成成功但不可用（chain 的落点 / via 挂了）也要有原因：面板据此出黄条，
+            # 不再出现「面板绿、真打红」。
+            view["skip_reason"] = skips.get(entry["port"], "") or (
+                item["reason"] if item else "")
+            if item and item["mode"] == "chain":
+                view["alive"] = 1 if (item["landing_ok"] and item["via_ok"]) else 0
+            else:
+                view["alive"] = sum(
+                    1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
             # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
             view["listener_ok"] = bool(item and item["group"] in proxies)
             now = ""
@@ -2805,14 +2886,15 @@ class Pool:
                 self._ever_ok = True
                 self._ensure_autotest()
                 self.log(
-                    "reload ok: %d nodes, %d port entries, skipped=%d, removed inbounds=%s dropped_listeners=%d"
+                    "reload ok: %d nodes, %d port entries, skipped=%d, removed inbounds=%s dropped_listeners=%d%s"
                     % (len(names), stats["port_entries"], len(stats["skipped_entries"]),
-                       sorted(removed), dropped_listeners)
+                       sorted(removed), dropped_listeners, self._reasons_log(stats))
                 )
                 return {
                     "nodes": len(names),
                     "port_entries": stats["port_entries"],
                     "skipped_entries": stats["skipped_entries"],
+                    "entry_reasons": stats["entry_reasons"],
                     "removed_inbounds": sorted(removed),
                     "dropped_listeners": dropped_listeners,
                 }
