@@ -769,11 +769,16 @@ let PORTENTRIES=[],PORTMETA={first:20000,last:20999,source:'default'},PORT_NODES
 // 国家分区：国家清单来自 /api/v1/portentries 的 zones 块；自动条目是 PORTENTRIES 里 auto_country 非空的那几条。
 let ZONES=[],ZONE_ENABLED=false;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
+// chain 条目有三态（可用 / 慢但可用 / 实测不通）：测速不达标只算「慢但可用」，
+// 出口路径没变；只有「测通」明确失败才是「实测不通」。原因可能很长，限宽省略、全文进 title。
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
-  // 原因可能很长（chain 的落点 + via 两条）：限宽省略，全文在 title 里。
   if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
+  if(e.state==='dead'||e.state==='degraded'){
+    const txt=(e.state_label?e.state_label+' · ':'')+(e.state_reason||e.state_label||'');
+    return '<span class="badge '+(e.state==='dead'?'off':'warn')+' clip" title="'+esc(txt)+'">'+esc(txt)+'</span>';
+  }
   return '<span class="badge on">运行中</span>';
 }
 let CHAIN_SUGGEST=[];
@@ -843,8 +848,8 @@ async function loadPortEntries(){
     ?('阈值 '+(d.zone_threshold_ms??1000)+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+auto+' 个国家有端口。')
     :'国家分区没开：去「设置」页打开 country_zones（或点上面的「立即同步」先看会分几个国家）。';
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
-    +'chain 条目的状态看「落点 + via 都健康」：via 超时 / 超门限 / 没测过会被跳过，状态列写明原因（手写的 via 不会被改写）。';
-  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态按「落点 + via 都健康」算。':'还没有条目，去「端口」页建一条。';
+    +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「当前可用/条目成员数」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
 }
 async function syncZones(){
   try{
