@@ -22,18 +22,17 @@
 | `random` | 一个 listener 绑一个轮询组，请求依次落到成员节点；不需要账号 |
 | `sticky` | 同一个端口上按账号做一致性哈希，同一账号恒定同一节点；账号→节点映射写成 IN-USER 规则（组做未映射账号的兜底），账号密码由服务端派生（面板「连接信息」可复制） |
 | `specify` | 每个成员一个用户名，用不同用户名打同一个端口即可指定节点；不认识的用户名走该端口的池组兜底 |
-| `chain` | 落点节点（第一个成员）经 `via` 中转，出口是落点节点的 IP；`via` 不健康（超时 / 超门限 / 没测过）时**不拼进拨号链**，退化成落点自己的最短路径，原因写进条目的 `skip_reason`（不静默降级，也不改写手写的 `via`） |
+| `chain` | 落点节点（第一个成员）经 `via` 中转，出口是落点节点的 IP；手写的 `via` 一律照拼，只有「`via` 不在本次节点名单」才整条跳过，测速不达标只写提示、不改出口路径 |
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
-`chain` 条目的 `via` 在**生成配置时**就判健康，判据与节点的最短路径同一个（`last_delays` + `max_ms`）：有测过的整数延迟、≤ 门限、未禁用才算健康。
+`chain` 条目的判据分两层——**测速不达标不等于死**（线上 20004 反证：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok，3.7–3.8s，出口 `138.199.35.198` 正是落点自己的 IP）：
 
-- `via` 健康 → 行为不变，照旧拼进 `dialer-proxy`。
-- `via` 不健康 → 不拼它，退化成落点自己的最短路径；原因写进生成结果的 `entry_reasons` 与该条目的 `skip_reason`，形如 `via 不可用已跳过：TH-Bangkok-h-471533-xxmu（timeout）`（超门限会带上数值：`timeout，900ms > 门限 500ms`；没测过是 `untested`）。
-- 落点自己不可用是**另一条**原因：`落点不可用：<节点>（…）`。两条可以同时出现，用 `；` 分开。落点不可用时手写的 `via` 不会被改写（健康就照拼），因为那不是这一轮要动的东西。
-- `chain` 条目的 `alive` 跟着这个口径走：落点 + 生效的 `via` 都健康才是 `1`，否则 `0`。**不再用「成员里活着几个」冒充「这条端口能用」**——线上 20004 就是成员活着、`via` 已 `timeout`，面板却报 `alive: 1`。
-- `alive: 0` 不等于「这条端口一定打不通」：`via` 被跳过时端口走的是落点自己的最短路径，可能仍然通；但**你配的那条链**已经不成立了，状态列会写明原因。判断「现在通不通」仍然以「测通」（`portentries/probe`）为准。
-- `skip_reason` 是**按当前延迟实时算**的：`via` 一挂面板立刻出黄条；真正的拨号链在下一次生成（保存条目 / 停用启用 / 重载配置 / 分区同步）时才跟着改。
+- **硬杀（确凿死）只给名单**：`via` 不在本次加载的节点名单里 → 整条条目跳过，原因 `via 节点不可用: <节点>`，`skip_reason` 直接显示。
+- **测速不达标只提示**：`via` 测速超门限 / timeout / 没测过 → **照旧拼进 `dialer-proxy`**，出口路径一个字节都不改，提示写进生成结果的 `entry_reasons` 与条目的 `state_reason`：`via 偏慢：TH-Bangkok-h-471533-xxmu（测速 timeout，门限 500ms）`、`via 偏慢：<节点>（1127ms > 门限 500ms）`、`via 未测速：<节点>`。落点自己测速不达标是**另一条**提示（`落点偏慢：…`），两条可以同时出现，用 `；` 分开。
+- **三态**（`state` / `state_label` / `state_reason`，面板状态列直接显示）：`ok` 可用 / `degraded` 慢但可用（测速不达标但照拼，`alive` 仍是 1）/ `dead` 实测不通（`alive` 0）。`dead` 只认「测通」明确失败、且结果在 `PROBE_STATE_TTL_S`（600s）内——不额外探活，也不拿一次旧失败把条目永远钉死；过期就退回测速口径。重启后 `probe` 记录清空，要重新点一次「测通」。
+- 「测通」成功是比测速更硬的证据：只要有新鲜的 `ok` 结果，条目就是 `可用`，不管测速怎么说（线上 20004 就是这一态）。
+- 其余模式 `alive` 仍是「成员里当前有延迟结果的个数」，`state` 为空——那是成员池的活跃度，不是可用性。
 
 ### 国家分区（自动条目）
 
@@ -116,14 +115,14 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 > `pick` 的 `keywords` / `max_ms` 参数在 v2 里**不再生效**：成员范围由端口条目自己决定，接口仍接受这两个参数只为不打断老调用方。
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
-- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、sticky/specify 的账号密码）。`chain` 的 `alive` 是「落点 + 生效的 `via` 都健康」（1/0），其余模式是成员里有延迟结果的个数；生成成功但不可用的 `chain`（落点或 `via` 挂了）也会在 `skip_reason` 里写明原因，面板状态列直接显示，不会再出现「面板绿、真打红」。
+- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`state`/`state_label`/`state_reason`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` 不在节点名单）。其余模式 `alive` 是成员里有延迟结果的个数、`state` 为空。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
 - `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。
 - `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
 - `POST /api/v1/chains/apply {"pairs":[{"target":"节点A","transit":"节点B"}]}`：按推荐批量建链式条目，端口取范围内空闲的第一个；建完照样用 `portentries/probe` 打真实延迟。
-- `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。条目状态与这里口径一致：`chain` 的 `alive` / `skip_reason` 已经按「落点 + `via` 都健康」算，`via` 已死时面板不会再报绿。
+- `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。每次结果都记进该条目的 `probe`（最近一次，内存里），并直接决定 `chain` 条目的第三态：新鲜的成功 → `可用`，新鲜的失败 → `实测不通`（600s 内有效），过期退回测速口径。
 - `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
 - `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
 - 面板「重载配置」= 重新读合并来源、按条目重建全部 listener 并热重载（测速缓存清空）。

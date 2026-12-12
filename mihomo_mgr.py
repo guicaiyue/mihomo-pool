@@ -154,6 +154,11 @@ CHAIN_OVERHEAD_MS = 60.0
 # 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
 AUTO_PATH_MAX_HOPS = 3
 
+# chain 条目的三态（面板状态列直接用）：测速不达标只落「慢但可用」，出口路径不变；
+# 「实测不通」只认「测通」明确失败，且结果要在这个秒数内（过期就退回测速口径）。
+PROBE_STATE_TTL_S = 600
+CHAIN_STATE_LABELS = {"ok": "可用", "degraded": "慢但可用", "dead": "实测不通"}
+
 
 def haversine_km(a, b):
     """两点大圆距离（km）。a/b 都是 (lat, lon)。"""
@@ -564,6 +569,8 @@ class Pool:
         # 生成运行配置时，被跳过的条目（端口 → 原因）与端口 → 组名，供面板展示。
         self.entry_skips = {}
         self.entry_groups = {}
+        # 端口 → 最近一次「测通」结果（内存里，重启就没了；判「实测不通」的唯一凭据）。
+        self._last_probes = {}
         self.singbox_proc = None
         self.ctrl = Controller(controller_addr, self.secret)
         self.cache = DelayCache()
@@ -1015,15 +1022,23 @@ class Pool:
             if "407" in reason:
                 reason = ("条目要账号密码，认证没过（%s）" % reason) if creds else (
                     "条目要账号密码，但条目里还没有账号可用")
-            return {"ok": False, "port": port, "ms": ms, "error": reason,
-                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
+            out = {"ok": False, "port": port, "ms": ms, "error": reason,
+                   "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
+            self._record_probe(port, out)
+            return out
         ms = int((time.time() - started) * 1000)
         if not ip or not looks_like_ip(ip):
-            return {"ok": False, "port": port, "ms": ms, "error": "回包不是 IP: %r" % ip[:40],
-                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
-        return {"ok": True, "port": port, "ip": ip, "ms": ms,
-                "mode": entry.get("mode"), "name": entry.get("name") or "",
-                "user": (creds or {}).get("user", "")}
+            out = {"ok": False, "port": port, "ms": ms,
+                   "error": "回包不是 IP: %r" % ip[:40],
+                   "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
+            self._record_probe(port, out)
+            return out
+        out = {"ok": True, "port": port, "ip": ip, "ms": ms,
+               "mode": entry.get("mode"), "name": entry.get("name") or "",
+               "user": (creds or {}).get("user", "")}
+        # 记下来给条目状态用：「实测不通」只能靠这个证据，不额外探活。
+        self._record_probe(port, out)
+        return out
 
     def remove_port_entry(self, port):
         with self._lock:
@@ -2474,12 +2489,14 @@ class Pool:
         cache[key] = key
         return key
 
-    def _node_health(self, name):
-        """一个节点「现在能不能当出口/中转」：判据与 resolve_path 完全一致。
+    def _delay_state(self, name):
+        """测速口径的状态：``(measured_ok, 可读片段)``，片段空串表示测速达标。
 
-        只看 ``last_delays`` + ``max_ms``：必须有测过的整数延迟且 ≤ 门限，没测过
-        （缺记录）和测速超时（``"x"``）都算不健康。返回 ``(ok, 可读原因)``，
-        原因是面板同款词汇：ok / timeout（超时，或超门限时补上数值）/ untested / disabled。
+        **这不是生死判据。** 线上反证（2026-12-12）：条目 20004 的落点与 via 在
+        节点表里都是 ``delay_ms: null / availability: timeout``，实测 3.7s 仍然通，
+        出口还是落点自己的 IP。测速一次打 301 个节点、超时 3s 就记 ``"x"``，慢节点
+        很容易被记成超时——所以这里的结果只用来写「偏慢 / 未测速」的提示，不用来
+        决定要不要把 via 从拨号链里摘掉。判据与 ``resolve_path`` 的选路口径一致。
         """
         settings = getattr(self, "settings", None) or {}
         max_ms = int(settings.get("max_ms") or 500)
@@ -2487,36 +2504,101 @@ class Pool:
         delay = delays.get(name)
         disabled = name in (getattr(self, "disabled_nodes", None) or ())
         ok, reason = node_availability(delay, max_ms, disabled, name in delays)
-        if not ok and reason == "timeout" and isinstance(delay, int):
-            # 测通了但超过门限：和「真超时」分开写，否则看面板的人分不清慢还是死。
-            reason = "timeout，%dms > 门限 %dms" % (delay, max_ms)
-        return ok, reason
+        if ok:
+            return True, ""
+        if reason == "disabled":
+            return False, "已停用：%s" % name
+        if reason == "untested":
+            return False, "未测速：%s" % name
+        if isinstance(delay, int):
+            return False, "偏慢：%s（%dms > 门限 %dms）" % (name, delay, max_ms)
+        return False, "偏慢：%s（测速 timeout，门限 %dms）" % (name, max_ms)
 
     @staticmethod
-    def _chain_reason(landing, landing_reason, via, via_reason):
-        """chain 条目的可读原因：落点不可用和 via 不可用分开写，别混成一句。"""
+    def _chain_hint(landing_hint, via_hint):
+        """chain 条目的可读提示：落点和 via 各自写一句，别合并成一句。"""
         parts = []
-        if landing_reason:
-            parts.append("落点不可用：%s（%s）" % (landing, landing_reason))
-        if via_reason:
-            parts.append("via 不可用已跳过：%s（%s）" % (via, via_reason))
+        if landing_hint:
+            parts.append("落点" + landing_hint)
+        if via_hint:
+            parts.append("via " + via_hint)
         return "；".join(parts)
 
     @staticmethod
     def _reasons_log(stats):
-        """生成成功但不可用的条目写进日志：不开面板也能看见原因，不静默降级。"""
+        """生成结果里的提示写进日志：不开面板也能看见原因，不静默。"""
         reasons = (stats or {}).get("entry_reasons") or []
         if not reasons:
             return ""
-        return "，不可用 " + " | ".join(
+        return "，提示 " + " | ".join(
             "%d %s" % (r["port"], r["reason"]) for r in reasons)
+
+    def _probe_of(self, port):
+        """该端口上一次「测通」的结果（本次进程内，重启就没了）。"""
+        probes = getattr(self, "_last_probes", None)
+        if probes is None:
+            probes = self._last_probes = {}
+        return probes.get(int(port)) or {}
+
+    def _record_probe(self, port, result):
+        """记下「测通」的结果：这是判「实测不通」唯一凭据，不额外探活。
+
+        只存最近一次、只在内存里（重启后要重新测一次）；条目状态按
+        ``PROBE_STATE_TTL_S`` 判它新不新鲜，过期就退回测速口径，免得一条旧失败
+        把条目永远钉死。
+        """
+        probes = getattr(self, "_last_probes", None)
+        if probes is None:
+            probes = self._last_probes = {}
+        probes[int(port)] = {
+            "ok": bool(result.get("ok")),
+            "ms": int(result.get("ms") or 0),
+            "ip": str(result.get("ip") or ""),
+            "error": str(result.get("error") or ""),
+            "ts": time.time(),
+        }
+
+    @staticmethod
+    def _probe_age_text(age_s):
+        return "%d 秒前" % age_s if age_s < 90 else "%d 分钟前" % (age_s // 60)
+
+    def _probe_says_ok(self, port):
+        """「测通」成功且还新鲜：比测速可信，条目算可用、也不必再喊「偏慢」。"""
+        probe = self._probe_of(port)
+        if not probe or not probe.get("ok"):
+            return False
+        return time.time() - float(probe.get("ts") or 0) <= PROBE_STATE_TTL_S
+
+    def _chain_state(self, item, probe):
+        """chain 条目的三态：``(state, 可读依据, alive)``。
+
+        · ``dead``（实测不通）：只认「测通」明确失败、且结果还在 ``PROBE_STATE_TTL_S``
+          内。这是唯一能说「这条路真的不通」的证据。
+        · ``degraded``（慢但可用）：测速超门限 / timeout / 没测过。**出口路径不变**，
+          只是把依据写出来——测速不达标不等于死（线上 20004）。
+        · ``ok``（可用）：测速达标，或「测通」成功（实测比测速可信）。
+
+        两种「测通」结果都按 TTL 判新鲜：过期的既不能判死，也不能一直冒充可用，
+        一律退回测速口径。
+        """
+        if probe:
+            age = int(max(0, time.time() - float(probe.get("ts") or 0)))
+            if age <= PROBE_STATE_TTL_S:
+                if probe.get("ok"):
+                    return "ok", "", 1
+                return "dead", "实测不通：%s（%s测的）" % (
+                    probe.get("error") or "未知原因", self._probe_age_text(age)), 0
+        if item.get("reason"):
+            return "degraded", item["reason"], 1
+        return "ok", "", 1
 
     def _entry_plan(self, names=None):
         """把 port_entries 解析成可生成的条目；不可用的逐条记原因。
 
-        chain 条目额外判「落点」和「via」各自的健康度（判据见 ``_node_health``）：
-        via 不健康时生成阶段会把它从拨号链里摘掉（见 ``_phase2_doc``），原因记在
-        该条目的 ``reason`` 里，面板与 ``port_entries_view`` 直接显示。
+        chain 条目的生死判据只有一条：via 还在不在本次加载的节点名单里（不在就整条
+        跳过，原因「via 节点不可用」）。测速不达标只记 ``reason`` 提示（「via 偏慢：
+        <节点>（测速 timeout，门限 500ms）」），**不改出口路径**——测速 timeout 不等于
+        死，线上 20004 就是测速说死、实测 3.8s 通的。
         """
         names = set(self.node_list if names is None else names)
         first, last = self.port_range
@@ -2546,7 +2628,7 @@ class Pool:
                 skips[port] = "成员都被禁用或不可用"
                 continue
             via = entry.get("via") or ""
-            landing_ok, landing_reason, via_ok, via_reason = True, "", True, ""
+            landing_hint = via_hint = ""
             if mode == "chain":
                 if not via and len(members) > 1:
                     via = members[1]
@@ -2559,11 +2641,9 @@ class Pool:
                 if via == members[0]:
                     skips[port] = "via 与落点节点相同"
                     continue
-                landing_ok, landing_reason = self._node_health(members[0])
-                via_ok, via_reason = self._node_health(via)
-                # 健康的那个不留原因：reason 非空就等于「这条不能正常用」。
-                landing_reason = "" if landing_ok else landing_reason
-                via_reason = "" if via_ok else via_reason
+                # 只要提示文本：测速口径**不用来**决定 via 的去留（见 _delay_state）。
+                _, landing_hint = self._delay_state(members[0])
+                _, via_hint = self._delay_state(via)
             plan.append({
                 "entry": entry,
                 "port": port,
@@ -2573,11 +2653,8 @@ class Pool:
                 "users": dict(entry.get("users") or {}),
                 "via": via,
                 "dropped": dropped,
-                # 生成成功但不可用（chain 的落点 / via 挂了）：reason 非空即要在面板上写明。
-                "landing_ok": landing_ok,
-                "via_ok": via_ok,
-                "reason": self._chain_reason(
-                    members[0], landing_reason, via, via_reason) if mode == "chain" else "",
+                # 测速口径只写成提示文本（不改出口路径）：空串 = 测速达标。
+                "reason": self._chain_hint(landing_hint, via_hint) if mode == "chain" else "",
             })
         return plan, skips
 
@@ -2637,19 +2714,14 @@ class Pool:
                 # 落点节点自己也有最短路径时，把这条链接在它后面：
                 # [落点, 自动中转…] + [手写 via] → 最多 AUTO_PATH_MAX_HOPS 跳。
                 path = self.resolve_path(members[0])
-                if item["via_ok"]:
-                    via_eff = eff(item["via"])
-                    if via_eff not in path:
-                        path = path + [via_eff]
-                # via 不健康（超时 / 超门限 / 没测过）就**不拼**：把它接进拨号链等于让
-                # 整条链跟着死（线上 20004：落点 882ms 正常，via 已 timeout，整条打不通）。
-                # 退化成落点自己的最短路径，原因写进 entry_reasons 由面板显示，不静默降级。
-                if len(path) > 1:
-                    chained["dialer-proxy"] = path[1]
-                else:
-                    # 落点直连：连节点自带的 dialer-proxy 也一并摘掉，否则等于绕回一条
-                    # 没经过健康判据的跳。
-                    chained.pop("dialer-proxy", None)
+                # 手写 via 一律照拼：测速不达标（超门限 / timeout / 没测过）**不摘它**。
+                # 线上 20004 反证过——两个节点测速都 timeout，实测 3.7s 仍通，出口还是
+                # 落点自己的 IP；摘掉 via 等于把一条能用的链静默换成别的出口路径。
+                # 只有「via 不在本次节点名单」才是确凿死，那一步在 _entry_plan 里整条跳过。
+                via_eff = eff(item["via"])
+                if via_eff not in path:
+                    path = path + [via_eff]
+                chained["dialer-proxy"] = path[1] if len(path) > 1 else item["via"]
                 proxies.append(chained)
                 groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
                 listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
@@ -2706,10 +2778,12 @@ class Pool:
         return {
             "port_entries": len(made),
             "skipped_entries": [{"port": p, "reason": r} for p, r in sorted(skips.items())],
-            # 生成成功但不可用的条目（目前只有 chain 的落点 / via 挂了）：不是 skip，
-            # listener 照样在，只是这条端口按现在的节点状态用不了。
+            # 生成成功但测速口径不达标的条目（目前只有 chain）：不是 skip，listener
+            # 照样在、出口路径也不变，只是把「偏慢 / 未测速」的依据写出来。
+            # 「测通」已经证明能用的条目不再喊「偏慢」：两处口径别打架。
             "entry_reasons": [{"port": item["port"], "reason": item["reason"]}
-                              for item in made if item.get("reason")],
+                              for item in made
+                              if item.get("reason") and not self._probe_says_ok(item["port"])],
         }
 
     def apply_port_entries(self):
@@ -2749,10 +2823,10 @@ class Pool:
 
         ``alive`` 的口径分两种，别混着看：
 
-        · chain：1 = 落点 + 生效的 via 都健康（和生成时同一套判据，见 ``_node_health``）。
-          「成员里还活着几个」不代表这条端口能用——线上 20004 就是成员活着、via 已
-          timeout，面板却报 alive:1。
-        · 其余模式：成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
+        · chain：``state`` 给三态（可用 / 慢但可用 / 实测不通，依据见 ``_chain_state``），
+          ``alive`` 只有「实测不通」才是 0——测速超门限 / timeout / 没测过一律不算死
+          （线上 20004 就是测速说死、实测 3.8s 通）。
+        · 其余模式：``alive`` 是成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
         """
         plan, skips = self._entry_plan()
         by_port = {item["port"]: item for item in plan}
@@ -2771,13 +2845,25 @@ class Pool:
             view["group"] = item["group"] if item else ""
             view["members_active"] = list(item["members"]) if item else []
             view["dropped_members"] = list(item["dropped"]) if item else []
-            # 生成成功但不可用（chain 的落点 / via 挂了）也要有原因：面板据此出黄条，
-            # 不再出现「面板绿、真打红」。
-            view["skip_reason"] = skips.get(entry["port"], "") or (
-                item["reason"] if item else "")
-            if item and item["mode"] == "chain":
-                view["alive"] = 1 if (item["landing_ok"] and item["via_ok"]) else 0
+            # 条目没生成才叫 skip；生成成功但测速不达标走 state/state_reason，
+            # 两个概念别混——前者是「这条端口不存在」，后者是「存在但偏慢」。
+            view["skip_reason"] = skips.get(entry["port"], "")
+            probe = self._probe_of(entry["port"])
+            if probe:
+                age = int(max(0, time.time() - float(probe.get("ts") or 0)))
+                view["probe"] = dict(probe, age_s=age)
             else:
+                view["probe"] = {}
+            if item and item["mode"] == "chain":
+                state, state_reason, alive = self._chain_state(item, probe)
+                view["state"] = state
+                view["state_label"] = CHAIN_STATE_LABELS[state]
+                view["state_reason"] = state_reason
+                view["alive"] = alive
+            else:
+                view["state"] = ""
+                view["state_label"] = ""
+                view["state_reason"] = ""
                 view["alive"] = sum(
                     1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
             # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
