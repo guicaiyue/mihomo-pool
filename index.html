@@ -561,6 +561,43 @@ function autoCardText(at){
 }
 // 卡片正文 = 主行 + 副行；两张概览卡共用，别各拼各的（拼法不一致时副行样式会走样）。
 function cardLine(t){return t.html+(t.sub?('<span class="sub">'+t.sub+'</span>'):'')}
+// 「端口条目」卡：以前只数条数（来自 /status.port_entries），于是「运行中 · 3」在
+// 一条 listener 被宿主上别的服务占走时照样这么写——条目表挂红徽标是后面才有的
+// （listener_state），可是概览才是先看的那一页。判据与 port_entries_view 同源：
+// 只读 /portentries 已经带回来的证据，不在这里自己探测（一个口一轮只握手一次）。
+// 三种「这条端口不存在」分开说，别混成一句「异常」：
+// · 口上是别人的服务（foreign）/ 没在监听（none）：listener 没建成，配置却被收下了；
+// · 没生成（skip_reason，除了「已停用」）：成员没了 / 端口越界，这条口根本不在内核里。
+// unknown 与 null（没查 / 停用 / 内核没应答）一律不报警：那是「判不了」，内核重建
+// listener 的那几秒天天有，拿它报警就是假故障。
+function entryCardText(entries,fallback){
+  const base='条数来自 /status；口上是谁在应答要看「端口」页';
+  const title='口上是别人的服务 / 没在监听 = 内核没建成这条 listener（配置仍被收下）；'
+    +'没生成 = 成员没了或端口越界。明细见「端口」页';
+  if(!Array.isArray(entries)){
+    const n=(typeof fallback==='number'&&fallback>=0)?fallback:0;
+    return {html:esc(String(n)),sub:'',title:base};
+  }
+  const live=e=>e.enabled!==false;
+  const foreign=entries.filter(e=>live(e)&&e.listener_state==='foreign');
+  const none=entries.filter(e=>live(e)&&e.listener_state==='none');
+  const missing=entries.filter(e=>live(e)&&e.listener_state!=='foreign'&&e.listener_state!=='none'
+    &&!!e.skip_reason&&e.skip_reason!=='已停用');
+  const parts=[];
+  if(foreign.length)parts.push(foreign.length+' 条口上是别人的服务');
+  if(none.length)parts.push(none.length+' 条端口没在监听');
+  if(missing.length)parts.push(missing.length+' 条没生成');
+  const html=esc(String(entries.length));
+  if(!parts.length)return {html,sub:'',title};
+  const detail=[].concat(
+    foreign.map(e=>e.port+' 口上是别人的服务'),
+    none.map(e=>e.port+' 没在监听'),
+    missing.map(e=>e.port+' 没生成'+(e.skip_reason?('（'+e.skip_reason+'）'):''))
+  ).join('；');
+  // 副行走 innerHTML（要转义）；title 走 el.title 属性赋值，那里的文本不再解码，
+  // 转义了反而会把 &quot; 这类实体原样显示在 tooltip 里。
+  return {html,sub:'<span class="err">⚠ '+esc(parts.join(' · '))+'</span>',title:title+'：'+detail};
+}
 // 缓存卡：正文只认 cache_usable（未停用且 ≤ 门限），分母是节点总数（与「上次测速」卡一致）。
 // cache_fresh 是老的「有测速记录数」——线上 301 条记录里真正可用的只有 2，
 // 把它当可用数写就是这张卡以前和「2/301 可用」互相打脸的原因。
@@ -582,6 +619,14 @@ function renderCacheCard(st){
   el.title=t.title;
   el.innerHTML=cardLine(t);
 }
+// 概览「端口条目」卡：拿到 /portentries 之后按同一份 listener 证据重画（探不了的不报警）。
+function renderEntryCard(entries,fallback){
+  const el=$('#c-entries');
+  if(!el)return;
+  const t=entryCardText(entries,fallback);
+  el.title=t.title;
+  el.innerHTML=cardLine(t);
+}
 function renderAutoCard(at){
   const el=$('#c-auto');
   el.title='可用 = 未停用且延迟 ≤ 门限；测出数值 = 本轮拿到延迟数字的节点数（超时不计）。自动测速在服务器后台运行，与本网页是否打开无关';
@@ -600,7 +645,10 @@ async function refresh(){
       :(s.core_alive===false?'<span class="err">内核已退出·自动重启中</span>':'<span class="err">未就绪</span>');
     $('#c-run').title=s.last_error||'';
     $('#c-nodes').textContent=s.node_count;
-    $('#c-entries').textContent=s.port_entries??0;
+    // 条目数只是兜底：还没拿到 /portentries 之前先显示条数；拿到之后由
+    // loadPortEntries 用同一份 listener 证据重画（这里再写一次会把 ⚠ 副行抹掉，
+    // 每次轮询闪一下，反而看不出故障）。
+    if(!PORTENTRIES.length)$('#c-entries').textContent=s.port_entries??0;
     renderCacheCard(s);
     const at=s.last_auto_test;
     renderAutoCard(at);
@@ -942,6 +990,9 @@ async function loadPortEntries(){
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
     +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。';
   $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
+  // 概览那张卡跟条目表用同一份证据重画：refresh() 先用 /status 的条数兜底，
+  // 这里拿到 listener_state 之后才有资格说「有一条口上是别人的服务」。
+  renderEntryCard(PORTENTRIES,PORTENTRIES.length);
 }
 // 关闭状态那句提示以前让人去点「立即同步」看预算——那条路径（sync_country_zones）在关闭时
 // wanted 恒空，只会把已有自动条目清掉并回「0 个国家」，一个预算数都给不出来。现在写实话：
