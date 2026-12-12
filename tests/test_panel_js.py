@@ -115,6 +115,38 @@ const realText = visible(real);
 check(realText.includes('2/301 可用'), '缓存卡（线上快照）正文含「2/301 可用」 → ' + realText);
 check(real.sub.includes('64 个有测速记录'), '缓存卡（线上快照）副行带 64 个有数值的记录 → ' + real.sub);
 
+// ── 缓存卡：多久以前的测速（cache_age_s）必须写在看得见的地方 ──
+// 重启（= 每次上线）之后这批数字是上一个进程写下的；不写时间就等于把它当此刻的事实。
+const aged = cacheCardText({cache_usable: 5, cache_measured: 107, node_count: 301, cache_age_s: 3 * 3600});
+check(aged.sub.includes('3 小时前'), '缓存卡 副行写明多久以前测的 → ' + aged.sub);
+const agedText = visible(aged);
+check(agedText.includes('5/301 可用') && !bareUsable(agedText, 107), '缓存卡 带时间时口径不变');
+
+// ── 时间不知道就别编：cache_age_s 不是数字时不许出现「0 秒前」 ──
+const noAge = cacheCardText({cache_usable: 5, cache_measured: 107, node_count: 301, cache_age_s: null});
+check(!/\\d+ 秒前/.test(noAge.sub), '缓存卡 不知道时间时不许编成「0 秒前」 → ' + noAge.sub);
+check(noAge.sub.includes('107 个有测速记录'), '缓存卡 不知道时间也照样给记录数 → ' + noAge.sub);
+
+// ── 一条记录都没有：不许写「0/0 可用」给一个看起来正常的数 ──
+const none = cacheCardText({cache_usable: 0, cache_measured: 0, node_count: 0, cache_age_s: null});
+check(none.html === '—', '缓存卡 没有测速记录时主行是「—」而不是 0/0 → ' + none.html);
+check(none.sub.includes('还没有测速记录'), '缓存卡 没有记录时说清是还没有 → ' + none.sub);
+
+// ── 缓存里留着已不在名单的节点：单独说一句，不混进上面两个数 ──
+const stale = cacheCardText({cache_usable: 2, cache_measured: 2, node_count: 2, cache_age_s: 900, cache_stale: 4});
+check(stale.sub.includes('另有 4 条已不在名单'), '缓存卡 副行报出不在名单的旧记录 → ' + stale.sub);
+check(stale.html === '2/2 可用', '缓存卡 主行只数当前名单（旧记录不算可用） → ' + stale.html);
+check(stale.title.includes('不在节点名单'), '缓存卡 title 也说明旧记录不计入 → ' + stale.title);
+
+// ── 上次测速卡：不是今天的那次要给日期，否则「03:41」看着像今早 ──
+const longAgo = Math.floor(new Date('2026-01-02T03:41:00').getTime() / 1000);
+const old = autoCardText({ts: longAgo, total: 301, measured: 64, usable: 2});
+const oldText = visible(old);
+check(oldText.includes('1/2'), '上次测速卡 跨天时补上月/日 → ' + oldText);
+check(oldText.startsWith('上次 1/2 03:41'), '上次测速卡 跨天时写作「月/日 时:分」 → ' + oldText);
+const today = autoCardText({ts: Math.floor(Date.now() / 1000), total: 301, measured: 64, usable: 2});
+check(/上次 \\d\\d:\\d\\d ·/.test(visible(today)), '上次测速卡 同一天仍只写时分 → ' + visible(today));
+
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
@@ -133,7 +165,8 @@ class TestPanelCardText(unittest.TestCase):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
-                          for name in ("esc", "cardLine", "autoCardText", "cacheCardText"))
+                          for name in ("esc", "cardLine", "ageText", "clockText",
+                                       "autoCardText", "cacheCardText"))
         script = funcs + DRIVER_HEAD + DRIVER_BODY
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(script)
@@ -381,6 +414,24 @@ const setOn = zoneSettingHint({enabled: true, zones: [{code: 'JP'}]});
 check(setOn.includes('开启中'), '开启时设置页提示写「开启中」 → ' + setOn);
 check(!/只是预算/.test(setOn), '开启时不该再说「只是预算」 → ' + setOn);
 
+// ── 这些成员数是按哪一次测速算的：有年龄就说，没年龄就不许编 ──
+const aged = {enabled: false, zone_threshold_ms: 1000, zones: [{code: 'JP'}],
+              delays_ts: 1700000000, delays_age_s: 2 * 3600};
+check(zoneSettingHint(aged).includes('2 小时前'), '设置页提示带测速时间 → ' + zoneSettingHint(aged));
+check(zonesHint(aged, 0).includes('2 小时前'), '分区表提示带测速时间 → ' + zonesHint(aged, 0));
+check(zonePreviewLine(aged).includes('2 小时前'), '预览 toast 带测速时间 → ' + zonePreviewLine(aged));
+const unknown = {enabled: false, zone_threshold_ms: 1000, zones: [{code: 'JP'}], delays_age_s: null};
+check(!/前测的|前选|前算/.test(zoneSettingHint(unknown) + zonesHint(unknown, 0) + zonePreviewLine(unknown)),
+      '不知道测速时间时不许编一句「刚测的」');
+check(!/前测的/.test(zoneSettingHint({enabled: false, zones: []})), '没给 delays_age_s 时同样不编');
+
+// ── 链式推荐：中转按哪批延迟选的 ──
+const chainAged = chainHintText({alive: 64, delays_age_s: 90}, 3);
+check(chainAged.includes('有测速数值的中转 64 个'), '链式提示仍带「有测速数值的中转」 → ' + chainAged);
+check(/2 分钟前的延迟选/.test(chainAged), '链式提示带测速时间（别叠出两个「的」） → ' + chainAged);
+check(!/活着的/.test(chainAged), '链式提示不许把 alive 说成「活着的」 → ' + chainAged);
+check(!/前选/.test(chainHintText({alive: 64}, 3)), '链式提示没有时间就不编');
+
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
@@ -402,8 +453,8 @@ class TestZonePreviewText(unittest.TestCase):
             self.skipTest("没有 node，跳过分区预览文案断言")
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in
-                          ("zonesHint", "zonePreviewLine", "zonePreviewRows",
-                           "zoneSettingHint"))
+                          ("ageText", "delaysStampText", "zonesHint", "zonePreviewLine",
+                           "zonePreviewRows", "zoneSettingHint", "chainHintText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + ZONES_PREVIEW_DRIVER)
             path = fh.name
