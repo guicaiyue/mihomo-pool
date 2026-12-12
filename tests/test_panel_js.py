@@ -833,3 +833,126 @@ class TestReloadToastText(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          "重载 toast 断言失败：\n%s\n%s"
                          % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
+# 2026-12-13（item 71）：同一族的最后一处——概览「端口条目」卡只报条数。条目表早就挂了
+# listener_state 的红徽标，但概览是主人先看的那一页：一条 listener 被宿主的服务占走时，
+# 首页仍然只写「运行中 · 3」。这个驱动真跑 entryCardText，按三种「这条端口不存在」分别断言。
+ENTRY_CARD_DRIVER = r"""
+const okRows = [
+  {port: 22001, enabled: true, listener_state: 'ok', skip_reason: ''},
+  {port: 22002, enabled: true, listener_state: 'ok', skip_reason: ''},
+  {port: 22003, enabled: true, listener_state: 'ok', skip_reason: ''},
+];
+
+// ── 一切正常：卡上就只有条数，不许冒出告警字样（不然天天见的红就没人看了）──
+const ok = entryCardText(okRows, 3);
+check(ok.html === '3', '全正常时主行只放条数 → ' + ok.html);
+check(ok.sub === '', '全正常时没有副行告警 → ' + JSON.stringify(ok.sub));
+check(!/⚠/.test(ok.sub), '全正常时不许挂 ⚠');
+
+// ── 口上是别人的服务（NAS 上 HA 占 21063 那种）：卡上要说清楚是哪一条 ──
+const foreign = okRows.slice();
+foreign[1] = {port: 22002, enabled: true, listener_state: 'foreign', skip_reason: ''};
+const f = entryCardText(foreign, 3);
+const fText = (f.html + ' ' + f.sub).replace(/<[^>]*>/g, ' ');
+check(/1 条口上是别人的服务/.test(fText), '口上是别人时要写明「1 条口上是别人的服务」 → ' + fText);
+check(/class="err"/.test(f.sub), '告警副行要用 err 样式（红）→ ' + f.sub);
+check(/22002 口上是别人的服务/.test(f.title), 'title 要落到具体端口 → ' + f.title);
+check(f.html === '3', '告警时主行仍是条数（390 窄屏主行放不下长句）→ ' + f.html);
+
+// ── 没人听：内核没建成这条 listener，与「被别人占」是两回事，别用同一句话 ──
+const none = okRows.slice();
+none[2] = {port: 22003, enabled: true, listener_state: 'none', skip_reason: ''};
+const nText = (t => (t.html + ' ' + t.sub).replace(/<[^>]*>/g, ' '))(entryCardText(none, 3));
+check(/1 条端口没在监听/.test(nText), '没人听时写「端口没在监听」 → ' + nText);
+check(!/别人的服务/.test(nText), '没人听不许说成「别人的服务」 → ' + nText);
+
+// ── 没生成（成员没了 / 端口越界）：这条口根本不在内核里，也算条数之外的真话 ──
+const skipped = okRows.slice();
+skipped[2] = {port: 22003, enabled: true, listener_state: null,
+              skip_reason: '成员都被禁用或不可用'};
+const sCard = entryCardText(skipped, 3);
+const sText = (sCard.html + ' ' + sCard.sub).replace(/<[^>]*>/g, ' ');
+check(/1 条没生成/.test(sText), '没生成要单独说 → ' + sText);
+check(/22003 没生成（成员都被禁用或不可用）/.test(sCard.title),
+      'title 要带端口与后端给的原因 → ' + sCard.title);
+
+// ── 停用条目不是故障：skip_reason 写着「已停用」、listener_state 是 null，一律不许报警 ──
+const disabled = okRows.concat([{port: 22004, enabled: false, listener_state: null,
+                                 skip_reason: '已停用'}]);
+const dCard = entryCardText(disabled, 4);
+check(dCard.sub === '', '停用条目不许报警 → ' + JSON.stringify(dCard.sub));
+check(dCard.html === '4', '停用条目也算进条数 → ' + dCard.html);
+
+// ── 判不了就不许叫：unknown（超时、回复不认识）与没查（null，内核重建那几秒）──
+const unsure = okRows.concat([
+  {port: 22005, enabled: true, listener_state: 'unknown', skip_reason: ''},
+  {port: 22006, enabled: true, listener_state: null, skip_reason: ''}]);
+const uCard = entryCardText(unsure, 5);
+check(uCard.sub === '', 'unknown / 没查不许报警（内核重建 listener 那几秒天天有）→ '
+      + JSON.stringify(uCard.sub));
+
+// ── 三种一起来：各自说各自的，别合成一句糊话 ──
+const mixed = [
+  {port: 22001, enabled: true, listener_state: 'ok', skip_reason: ''},
+  {port: 22002, enabled: true, listener_state: 'foreign', skip_reason: ''},
+  {port: 22003, enabled: true, listener_state: 'none', skip_reason: ''},
+  {port: 22004, enabled: true, listener_state: null, skip_reason: '端口超出范围 22000-22999'},
+];
+const mText = (t => (t.html + ' ' + t.sub).replace(/<[^>]*>/g, ' '))(entryCardText(mixed, 4));
+check(/1 条口上是别人的服务/.test(mText) && /1 条端口没在监听/.test(mText)
+      && /1 条没生成/.test(mText), '三种故障各自计数 → ' + mText);
+
+// ── 还没拿到 /portentries：退回 /status 的条数，并说清这一页看不出谁在应答 ──
+const fb = entryCardText(undefined, 3);
+check(fb.html === '3', '兜底路径用 /status 的条数 → ' + fb.html);
+check(fb.sub === '', '兜底路径不许瞎告警 → ' + JSON.stringify(fb.sub));
+check(/谁在应答/.test(fb.title), '兜底路径的 title 要说明这一页看不出谁在应答 → ' + fb.title);
+check(entryCardText(null, 0).html === '0', '没有条目时是 0');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('overview entry card: all checks passed');
+"""
+
+
+class TestOverviewEntryCard(unittest.TestCase):
+    """概览「端口条目」卡：真跑 entryCardText，按 listener 证据断言（item 71）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_overview_card_speaks_from_listener_evidence(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过概览条目卡断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in ("esc", "entryCardText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + ENTRY_CARD_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "概览条目卡断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_card_is_wired_and_not_overwritten_by_refresh(self):
+        # 函数写对了但没人调用是这类改动最容易漏的一步；而 refresh() 若还无条件写
+        # textContent，⚠ 副行每次轮询都会被抹掉——这也是故障看不出来的原因。
+        html = self._index()
+        self.assertTrue("renderEntryCard(PORTENTRIES,PORTENTRIES.length)" in html,
+                        "loadPortEntries 要用同一份 listener 证据重画概览卡")
+        self.assertTrue("function renderEntryCard(" in html, "缺少 renderEntryCard")
+        # 单看子串会被新那行的 `if(...)` 前缀骗过（它包含旧语句），所以按整行比：
+        # 旧写法是「无条件」覆盖，会把 ⚠ 副行每次轮询抹掉一次。
+        self.assertIsNone(re.search(r"(?m)^\s*\$\('#c-entries'\)\.textContent=s\.port_entries\?\?0;\s*$", html),
+                          "refresh 不许无条件覆盖概览条目卡（会把 ⚠ 副行抹掉）")
+        self.assertTrue("if(!PORTENTRIES.length)$('#c-entries').textContent=s.port_entries??0;" in html,
+                        "refresh 只该在还没拿到 /portentries 时用条数兜底")
