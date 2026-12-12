@@ -311,12 +311,21 @@ CF 域名自学习：开一次面板即自动记录。共享出口退场后，�
 | `tools/ui-audit.mjs` | 交付前自查：圆角/字号白名单、令牌三块一致性、禁用色、卡片不投影、单色图表、暗色勾选可辨 |
 | `tools/contrast-check.mjs` | 对比度实测（WCAG 公式，逐 token 解析），状态 chip 在普通行与选中行两种底上各量一次 |
 | `tools/listeners-watch.py` | 上线核对 / 监控：问「每个端口上现在是谁在应答」，一次核对或一直看着（只用标准库，退出码是契约） |
+| `tools/panel-nodes-smoke.mjs` | 节点页渲染冒烟：最小 DOM 跑 `index.html` 的脚本，验列头、合并行、勾选真实节点名、每列的测得时刻 |
+| `tools/panel-zones-smoke.mjs` | 端口页渲染冒烟：手写条目表 / 国家分区表 / 绑定解析与保存 |
 
 ```bash
 node tools/ui-audit.mjs        # 检查项数以当次输出为准，退出码 1 = 有 FAIL
 node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求全部 ≥ 4.5:1
 .venv/bin/python tests/run_all.py
 ```
+
+四条命令的**前三条都在 `run_all.py` 里**（`TestDesignGuards` 跑 ui-audit 与 contrast，
+`TestPanelSmokeScripts` 跑两个面板冒烟）：手动跑到不了每一轮，红着也能合进去。
+`run_all.py` 还把 **SKIP 当失败**——没有 node、没有 `bin/mihomo`、不是完整 git 检出时，
+相关用例会 skip，而 `unittest` 默认把 skip 算通过；门禁现在会把它们逐条列出来并退出 1。
+确知是环境限制（源码包、临时容器）时用 `MPOOL_ALLOW_SKIP=1` 显式豁免，它会在输出里
+写明「这一轮这些用例没有验」。
 
 约定与禁令（改样式前先看）：
 
@@ -482,4 +491,4 @@ tools/listeners-watch.py --base-url http://192.168.1.4:8006 \
 已经是启用态的条目不用查——那个口正是自己的 mihomo 在听，查了必然误报成「被外人占用」。
 - **「测通」也要先问这个口上是谁应答**：`POST /api/v1/portentries/probe` 打之前先做同一句 SOCKS5 问候（`listener_answer`），`foreign` / `none` 直接按「这条端口不存在」回并带上原因，不再往别人的服务上发 `CONNECT`——否则对方的 `400` 会被记成这条链的失败依据（`chain` 条目第三态说的也是「端口上是谁在应答」，不是 `URLError`）。判不了（`unknown`）时照旧真打，不误伤一次正常测通。这和「新建前查」「停用→启用查」「列表里问谁在应答」是同一族的三道门，缺一条就会留下一句误导人的话。
 - 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
-- 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。
+- 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准；**SKIP 会让它退出 1**）；节点页与端口页的渲染冒烟由门禁自己跑（`tools/panel-*-smoke.mjs`，无浏览器时用最小 DOM 验列头、合并行与真实节点名勾选）。

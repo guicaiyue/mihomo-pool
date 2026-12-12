@@ -6,7 +6,8 @@
  * 关掉合并走 dedupe=0、勾选合并行会勾上全部真实节点名。
  *
  *   node tools/panel-nodes-smoke.mjs
- * 退出码 1 = 渲染断言失败。它不属于 gate（gate 只管单测与样式自查），交付时手动跑。
+ * 退出码 1 = 渲染断言失败。它在 gate 里（`tests/test_panel_js.py` 的
+ * `TestPanelSmokeScripts` 以子进程真跑它），所以改面板把它跑红就合不进去；也能单独跑。
  */
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -121,3 +122,5 @@ const selected = [...vm.runInContext('SELECTED', context)];
 assert.deepStrictEqual(selected.sort(), ['fast', 'slow']);
 console.log('panel-nodes-smoke: OK · ' + heads.join(' / '));
 console.log('  合并行 2 别名 · 勾选真实名 ' + selected.join(',') + ' · dedupe=0/1 都验过');
+// 行数也印出来：门禁读这行，脚本被掏空成一句 OK 时这里会是空的。
+console.log('  ' + el('#nodes-count').textContent);
