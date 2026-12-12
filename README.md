@@ -144,7 +144,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 ## 分配 API
 
 > `pick` 在 v2 里**只按端口条目成员选**，没有关键词/门限过滤：`keywords` / `max_ms` 这两个 v1 参数已从路由和 `pick()` 里删掉，**传了直接 400**（错误里会指路 `/api/v1/nodes`），不会悄悄忽略——旧调用方传 `max_ms=200` 却拿到一个 1500ms 的节点，比报错更难查。要按关键词/门限筛节点，用 `GET /api/v1/nodes`（`available: true` 就是门限内可用）。
-- `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
+- `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。**出手之前先问一句这个口上是谁在应答**（与「测通」同一个 SOCKS5 握手，见 `listener_state`）：`foreign`（别人的服务占着）/ `none`（listener 没建成）都说明这条端口根本不是我们的，直接 409、不给 `proxy_url`——`pick` 递出去的地址是程序真会拿去用的，以前这种情况下调用方只看到 200 加一个地址，于是把流量（sticky / specify 连代理凭据一起）交给了别人的服务；`unknown`（超时 / 判不了）照旧放行，不拿一次超时拦正常取路。还没加载过配置（`runtime_ok=false`）时不问：那时根本没有 listener 可言，那是「没查」而不是端口故障。
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里**有延迟结果**的个数（成员池的活跃度，**不是**「门限内可用」的个数，也不筛成员）。
   `members_active` / `dropped_members` 又是另一层口径：前者是**成员里还留在节点名单**的那些（面板「成员」列显示的就是 `members_active` 个数 / `members` 个数），被删掉的节点进 `dropped_members`；它只说明「这条条目还认得几个成员」，**既不是可用性、也不是 `alive`**——门限内可用看 `GET /api/v1/nodes` 的 `available`。
   `listener_ok` / `listener_state` 是第四层，问的是「这个口**到底由谁应答**」，别再合并成一句「运行中」：`listener_ok` 只说明内核把配置收下了（组出现在 `/proxies` 里）；端口被别的进程占着时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`，所以面板会绿着说谎（NAS 上 21063 被 Home Assistant 占着就是这种）。`listener_state` 由服务端去那个口上做一次 SOCKS5 握手得出：`ok` 本池 mixed listener（回 `05 00` / `05 02`）、`foreign` 别人的服务在应答（回的不像 SOCKS5）、`none` 根本没人听（listener 没建成）、`unknown` 没问清（超时等，不据此报警）、`null` 没查（停用 / 这一轮没生成 / 内核没应答）。`foreign` 与 `none` 都是证据确凿的故障，面板不再说「运行中」，原因在 `bind_note`。照这份证据改口的有三处，第三处是**用户的动作**：条目表状态列、分区表端口格、以及「连接」对话框——那条链路给出的是能直接粘进客户端的地址，`foreign` / `none` / 已停用时会在地址**前面**插一行 `# ⚠ …` 注释（复制出去也带着，粘进客户端还看得见）并挂红徽标，`unknown` / 没查不报警。不给这行注释，前面的红徽标就白挂了：用户点「连接」把别人的口填进客户端，流量进的是对方的服务。
@@ -163,7 +163,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 鉴权三选一：`Authorization: Bearer <token>` / `X-Token: <token>` / `?token=`。面板打开时先要求输入 Token，`GET /api/v1/auth` 校验通过才进入；输错当场提示，不再出现「进去了但满屏报错」的情况。
 
 ```
-GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url；不接受 keywords/max_ms，传了 400）
+GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url；不接受 keywords/max_ms，传了 400；那个口上不是本池内核时 409，不给地址）
 GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块）
 GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
