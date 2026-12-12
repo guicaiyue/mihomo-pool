@@ -132,7 +132,8 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
-- `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。
+- `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。**国家分区关闭时这条只清自动条目**（`zones: 0`）：开关的语义是「关掉就清干净」，不给预算——要预算用下面的 `zones/preview`。
+- `POST /api/v1/zones/preview {"threshold_ms": 800}`：**只读预算**——按给定阈值（缺省用设置里的 `country_threshold_ms`；越界按设置页同一套 50-10000 校验，409）算会分几个国家、每国阈值内成员数 / 节点总数、会建几条自动条目、预计占哪个端口（`ports` 是国家→端口的映射，与 `zones/sync` 真的会用的那批一致）。**零写入**：不动 `port_entries` / `settings` / `country_bindings`，不调 `apply_port_entries` / `_save_port_entries` / `save_settings`，所以反复试阈值不会改线上分区。返回 `threshold_ms` / `enabled` / `zones`（`code`、`label`、`members`、`total`、`port`）/ `entries` / `ports`。面板「端口」页「国家分区」块的「预览」按钮走这条。
 - `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
 - `POST /api/v1/chains/apply {"pairs":[{"target":"节点A","transit":"节点B"}]}`：按推荐批量建链式条目，端口取范围内空闲的第一个；建完照样用 `portentries/probe` 打真实延迟。
 - `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。每次结果都记进该条目的 `probe`（最近一次，内存里），并直接决定 `chain` 条目的第三态：新鲜的成功 → `可用`，新鲜的失败 → `实测不通`（600s 内有效），过期退回测速口径。
@@ -147,7 +148,8 @@ GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一�
 GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
 GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块）
 GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
-POST /api/v1/zones/sync                      立即重算国家分区（自动测速后本来也会跑）
+POST /api/v1/zones/sync                      立即重算国家分区（自动测速后本来也会跑；关闭状态下只清自动条目）
+POST /api/v1/zones/preview {"threshold_ms":800} 只读预算：该阈值会分几个国家 / 各几条成员 / 占哪些端口（零写入）
 POST /api/v1/portentries/save                新增/修改一条（越界 409）
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）

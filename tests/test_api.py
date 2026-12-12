@@ -65,6 +65,20 @@ class FakePool:
         }
 
     zones_synced = 0
+    preview_calls = []
+
+    def preview_country_zones(self, threshold_ms=None):
+        # 阈值校验走真实实现：路由用例要钉的是「越界就 409、文案跟设置页同一族」，
+        # 在 FakePool 里另写一套校验等于把要验的东西换掉了。
+        threshold = (1000 if threshold_ms in (None, "")
+                     else m.Pool._parse_zone_threshold(threshold_ms))
+        codes = ["HK", "JP"] if threshold < 1000 else ["JP"]
+        FakePool.preview_calls.append(threshold)
+        return {"enabled": True, "threshold_ms": threshold,
+                "zones": [{"code": c, "label": c, "members": 1, "total": 2,
+                           "port": 20000 + i} for i, c in enumerate(codes)],
+                "entries": len(codes),
+                "ports": {c: 20000 + i for i, c in enumerate(codes)}}
 
     def sync_country_zones(self):
         FakePool.zones_synced += 1
@@ -384,6 +398,40 @@ class TestApi(unittest.TestCase):
         self.assertEqual(data["ports"], {"JP": 20002})
         self.assertEqual(FakePool.zones_synced, before + 1)
 
+    def test_zones_preview_endpoint_uses_settings_threshold_when_omitted(self):
+        # 空 body 也要能用：面板「预览」留空阈值 = 用设置里的当前阈值。
+        before_sync = FakePool.zones_synced
+        FakePool.preview_calls = []
+        code, data = self.req("/api/v1/zones/preview", "POST", "{}")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["threshold_ms"], 1000)
+        self.assertEqual(FakePool.preview_calls, [1000])
+        self.assertEqual(data["entries"], 1)
+        self.assertEqual(data["ports"], {"JP": 20000})
+        self.assertEqual(data["zones"][0]["code"], "JP")
+        self.assertEqual(FakePool.zones_synced, before_sync,
+                         "预览不许顺手跑一次同步（关闭状态下那会清条目）")
+
+    def test_zones_preview_endpoint_accepts_explicit_threshold(self):
+        code, data = self.req("/api/v1/zones/preview", "POST",
+                              json.dumps({"threshold_ms": 300}))
+        self.assertEqual(code, 200)
+        self.assertEqual(data["threshold_ms"], 300)
+        self.assertEqual(data["entries"], 2)
+        self.assertEqual(data["ports"], {"HK": 20000, "JP": 20001})
+
+    def test_zones_preview_endpoint_rejects_bad_threshold_409(self):
+        # 与设置页同一套 50-10000 校验：预览报的预算不该来自一个存不下的阈值。
+        for bad in (0, 49, 10001, "abc"):
+            code, data = self.req("/api/v1/zones/preview", "POST",
+                                  json.dumps({"threshold_ms": bad}))
+            self.assertEqual(code, 409, "threshold_ms=%r 该被拒绝" % (bad,))
+        code, data = self.req("/api/v1/zones/preview", "POST", json.dumps({"threshold_ms": 49}))
+        self.assertIn("50-10000", data["error"])
+        code, data = self.req("/api/v1/zones/preview", "POST",
+                              json.dumps({"threshold_ms": "abc"}))
+        self.assertIn("整数", data["error"])
     def test_portentries_save_rejects_out_of_range_409(self):
         code, data = self.req("/api/v1/portentries/save", "POST",
                               json.dumps({"port": 18999, "mode": "random",

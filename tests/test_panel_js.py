@@ -327,3 +327,107 @@ class TestSourcePageText(unittest.TestCase):
         # 旧文案留着就算上了新函数也白搭。
         self.assertNotIn("只认 ≤ 该值的节点", html)
         self.assertNotIn("pick 与存活统计都会避开超时节点", html)
+
+
+# ── item 56：国家分区关闭时的预算 ──────────────────────────────────────────────
+# 「关闭状态下点『立即同步』先看会分几个国家」是假话：sync_country_zones 在关闭时
+# wanted 恒空，只会清自动条目并回「0 个国家」。第四句提示改成真话（表已按当前阈值
+# 算好，预算用「预览」），预览 toast 的原话也钉在这里——`node --check` 拦不住文案。
+ZONES_PREVIEW_DRIVER = DRIVER_HEAD + """
+// ── 关闭状态：不许再让人点「立即同步」看预算 ──
+const off = zonesHint({zone_enabled: false, zone_threshold_ms: 800}, 0);
+check(off.includes('800ms'), '关闭状态提示带当前阈值 → ' + off);
+check(off.includes('下表已按这个阈值算好'), '关闭状态提示写明表已按当前阈值算好 → ' + off);
+check(off.includes('打开「设置」页的 country_zones 才会真的建条目'),
+      '关闭状态提示写明打开开关才会真的建条目 → ' + off);
+check(off.includes('只清掉已有自动条目'), '关闭状态提示说清「立即同步」在关闭时只清条目 → ' + off);
+check(off.includes('「预览」'), '关闭状态提示指向真正的预览入口 → ' + off);
+check(!/立即同步[^。；]*先看会分/.test(off), '关闭状态提示不许再暗示「立即同步」能给预算 → ' + off);
+check(!/打开 country_zones（或点上面的/.test(off), '旧假话「（或点上面的『立即同步』…）」不许留');
+
+// ── 开启状态：原有口径不许丢（阈值 + 当前有几个国家有端口）──
+const on = zonesHint({zone_enabled: true, zone_threshold_ms: 1000}, 2);
+check(on.includes('1000ms'), '开启状态提示仍带阈值 → ' + on);
+check(on.includes('当前 2 个国家有端口'), '开启状态提示仍带「当前 N 个国家有端口」 → ' + on);
+check(!/预览/.test(on), '开启状态不用再提预览（预算已经建出来了）');
+
+// ── 预览 toast 的原话（验收口径）──
+const line = zonePreviewLine({threshold_ms: 800,
+  zones: [{code: 'JP'}, {code: 'HK'}, {code: 'US'}]});
+check(line === '按阈值 800ms 会分 3 个国家（预览，未写入）', '预览 toast 原话 → ' + line);
+const zero = zonePreviewLine({threshold_ms: 500, zones: []});
+check(zero === '按阈值 500ms 会分 0 个国家（预览，未写入）', '零国家也要说清是预览 → ' + zero);
+
+// ── 预览明细：每国阈值内/总数 + 预计端口 ──
+const rows = zonePreviewRows({threshold_ms: 800, zones: [
+  {code: 'JP', label: '日本', members: 2, total: 3, port: 20000},
+  {code: 'HK', label: '香港', members: 1, total: 4, port: 0}]});
+check(rows.includes('日本（JP） 2/3 个节点 → 端口 20000'), '明细给「阈值内/总数 + 端口」 → ' + rows);
+check(rows.includes('香港（HK） 1/4 个节点 → 端口未分配'), '端口为 0 要写「未分配」 → ' + rows);
+check(zonePreviewRows({zones: []}).includes('不会建自动条目'),
+      '零国家时明细要说清不会建条目');
+
+// ── 设置页同阈值预览：写清关闭时只是预算 ──
+const setOff = zoneSettingHint({enabled: false, zones: [{code: 'JP'}, {code: 'HK'}]});
+check(setOff.includes('会分 2 个国家'), '设置页提示带同阈值的国家数 → ' + setOff);
+check(setOff.includes('只是预算') && setOff.includes('打开才会真的建条目'),
+      '设置页提示写清关闭时只是预算 → ' + setOff);
+const setOn = zoneSettingHint({enabled: true, zones: [{code: 'JP'}]});
+check(setOn.includes('开启中'), '开启时设置页提示写「开启中」 → ' + setOn);
+check(!/只是预算/.test(setOn), '开启时不该再说「只是预算」 → ' + setOn);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('zone preview text: all checks passed');
+"""
+
+
+class TestZonePreviewText(unittest.TestCase):
+    """关闭状态的预算文案：真跑 index.html 里的函数，喂假数据断言（item 56）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_zones_hint_and_preview_wording(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过分区预览文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in
+                          ("zonesHint", "zonePreviewLine", "zonePreviewRows",
+                           "zoneSettingHint"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ZONES_PREVIEW_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "分区预览文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_panel_wires_the_zone_preview(self):
+        # 文案改对了但没人调用/没有入口，等于没改。
+        html = self._index()
+        self.assertIn("$('#zones-hint').textContent=zonesHint(d,auto)", html,
+                      "端口页分区提示必须由 zonesHint 渲染（别把文案抄回内联三元）")
+        self.assertIn('id="zone-preview-ms"', html,
+                      "「端口」页要给预览入口一个阈值输入框")
+        self.assertIn('id="zone-preview-hint"', html,
+                      "预览结果要落在页面上，不能只有 toast")
+        self.assertIn('onclick="previewZones()"', html, "预览入口按钮没接上 previewZones")
+        self.assertIn("'/api/v1/zones/preview'", html,
+                      "预览要走只读路由（别调 zones/sync）")
+        self.assertIn("$('#zone-preview-hint').textContent=zonePreviewRows(d)", html,
+                      "预览结果要展示逐国明细")
+        self.assertIn("previewZoneSettingHint()", html, "刷新设置页时要渲染同阈值预览数")
+        self.assertIn('id="s-zone-ms-hint"', html, "设置页分区阈值旁要能显示预览数")
+        self.assertNotIn("（或点上面的「立即同步」先看会分几个国家）", html)
+        self.assertIn("同步只清掉自动条目", html,
+                      "关闭状态同步的 toast 要按实际语义写（只清条目，不是「已同步 0 个国家」）")
+        self.assertIn("d.enabled===false", html,
+                      "关闭状态要靠 enabled 分支区分文案，别一律报「已同步」")

@@ -227,6 +227,12 @@
             <button class="btn gray" onclick="syncZones()">立即同步</button>
             <span class="muted" id="zones-msg" title="后台每轮自动测速跑完也会同步一次">按当前延迟重算一遍</span>
           </div>
+          <div class="row">
+            <span class="muted">预览阈值（毫秒，50-10000）</span>
+            <input type="number" id="zone-preview-ms" min="50" max="10000" placeholder="留空=当前阈值">
+            <button class="btn gray" onclick="previewZones()">预览</button>
+            <span class="muted" id="zone-preview-hint" style="font-size:12px;line-height:1.7">只读预算：按这个阈值算会分几个国家、各几条成员、占哪些端口，不改任何条目（关闭状态下也能算）。</span>
+          </div>
           <div class="tbl">
             <table>
               <thead><tr><th>国家</th><th>节点</th><th>阈值</th><th>端口</th></tr></thead>
@@ -322,7 +328,7 @@
             <label class="f">国家分区 country_zones（开启后每轮自动测速完按国家重算自动端口条目）
               <select id="s-zones"><option value="1">开启</option><option value="0">关闭</option></select>
             </label>
-            <label class="f">分区阈值 country_threshold_ms（延迟 ≤ 它的节点才收进分区）<input type="number" id="s-zone-ms" min="50" max="10000"></label>
+            <label class="f"><span>分区阈值 country_threshold_ms（延迟 ≤ 它的节点才收进分区）</span><input type="number" id="s-zone-ms" min="50" max="10000" aria-describedby="s-zone-ms-hint" onchange="previewZoneSettingHint()"><span class="muted" id="s-zone-ms-hint" style="font-size:11px;line-height:1.7;font-weight:400"></span></label>
           </div>
           <label class="f">国家→端口绑定 country_bindings（每行一条 <code>JP=20010</code>；留空=自动分配空闲端口，端口要在允许范围里）
             <textarea id="s-zone-bind" placeholder="JP=20010&#10;HK=20011"></textarea>
@@ -601,6 +607,7 @@ async function refresh(){
     $('#s-max-hint').textContent=maxMsHint();
     $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);
     $('#s-zones').value=String(x.country_zones??0);$('#s-zone-ms').value=x.country_threshold_ms??1000;
+    previewZoneSettingHint();
     $('#s-zone-bind').value=bindingsText(x.country_bindings||{});
     const pr=s.port_range||{};
     $('#s-range').value=(pr.first&&pr.last)?(pr.first+'-'+pr.last):'';
@@ -890,18 +897,78 @@ async function loadPortEntries(){
   $('#home-entries').innerHTML=entryRows(PORTENTRIES,false);
   $('#zones-body').innerHTML=zoneRows(ZONES,ZONE_ENABLED);
   const auto=PORTENTRIES.filter(e=>e.auto_country).length;
-  $('#zones-hint').textContent=ZONE_ENABLED
-    ?('阈值 '+(d.zone_threshold_ms??1000)+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+auto+' 个国家有端口。')
-    :'国家分区没开：去「设置」页打开 country_zones（或点上面的「立即同步」先看会分几个国家）。';
+  $('#zones-hint').textContent=zonesHint(d,auto);
   $('#ports-hint').textContent='端口范围来自 configs/ports.conf 的 range（'+PORTMETA.first+'-'+PORTMETA.last+'，'+(PORTMETA.source==='file'?'文件':'默认')+'）；越界保存会被拒绝。'
     +'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；手写的 via 不会被改写。';
   $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
+}
+// 关闭状态那句提示以前让人去点「立即同步」看预算——那条路径（sync_country_zones）在关闭时
+// wanted 恒空，只会把已有自动条目清掉并回「0 个国家」，一个预算数都给不出来。现在写实话：
+// 表已经按当前阈值算好（阈值内/总数），预算要用上面的「预览」，它只读、不写入。
+function zonesHint(d,autoCount){
+  const thr=(d&&d.zone_threshold_ms)??1000;
+  if(d&&d.zone_enabled){
+    return '阈值 '+thr+'ms：延迟 ≤ 阈值的节点收进分区，超阈值 / 超时 / 禁用自动移出；一个国家为零个节点就删条目、把端口还回去。当前 '+autoCount+' 个国家有端口。';
+  }
+  return '阈值 '+thr+'ms：下表已按这个阈值算好每个国家阈值内有几个节点（阈值内/总数），打开「设置」页的 country_zones 才会真的建条目。'
+    +'关闭状态下「立即同步」只清掉已有自动条目、不给预算——要看会分几个国家，用上面的「预览」（只读，不写入）。';
+}
+// 预览 toast 的正文（验收口径原话）；逐国明细放在下面的 zonePreviewRows 里。
+function zonePreviewLine(d){
+  const rows=(d&&d.zones)||[];
+  return '按阈值 '+d.threshold_ms+'ms 会分 '+rows.length+' 个国家（预览，未写入）';
+}
+function zonePreviewRows(d){
+  const rows=(d&&d.zones)||[];
+  if(!rows.length)return '这个阈值下没有任何国家有节点：不会建自动条目。';
+  return rows.map(z=>z.label+'（'+z.code+'） '+z.members+'/'+z.total+' 个节点 → '+(z.port?'端口 '+z.port:'端口未分配')).join('；');
+}
+// 设置页分区阈值旁的提示：同阈值会分几个国家。写清「关闭时只是预算」，别让人以为已经建了。
+function zoneSettingHint(d){
+  const rows=(d&&d.zones)||[];
+  return '按这个阈值会分 '+rows.length+' 个国家'
+    +(d&&d.enabled?'（开启中，每轮自动测速完会同步）':'（country_zones 关闭：只是预算，打开才会真的建条目）');
+}
+async function previewZones(){
+  const raw=($('#zone-preview-ms')?.value||'').trim();
+  let body='{}';
+  if(raw){
+    const ms=Number(raw);
+    if(!Number.isInteger(ms)){return toast('阈值要填整数毫秒（50-10000）',1)}
+    if(ms<50||ms>10000){return toast('阈值需在 50-10000 之间',1)}
+    body=JSON.stringify({threshold_ms:ms});
+  }
+  try{
+    const d=await api('/api/v1/zones/preview',{method:'POST',body});
+    toast(zonePreviewLine(d));
+    $('#zone-preview-hint').textContent=zonePreviewRows(d);
+  }catch(e){toast(e.message,1)}
+}
+async function loadZoneSettingHint(ms){
+  try{
+    const body=(ms==null||ms==='')?'{}':JSON.stringify({threshold_ms:+ms});
+    const d=await api('/api/v1/zones/preview',{method:'POST',body});
+    $('#s-zone-ms-hint').textContent=zoneSettingHint(d);
+  }catch(e){$('#s-zone-ms-hint').textContent='预览不可用：'+e.message}
+}
+// 设置页：按输入框里当前这个阈值算一次预算（不保存也能看）。越界只写提示，不发请求。
+function previewZoneSettingHint(){
+  const raw=($('#s-zone-ms')?.value||'').trim();
+  const ms=raw===''?null:Number(raw);
+  if(ms!==null&&(!Number.isInteger(ms)||ms<50||ms>10000)){
+    $('#s-zone-ms-hint').textContent='阈值需在 50-10000 之间';
+    return;
+  }
+  loadZoneSettingHint(ms);
 }
 async function syncZones(){
   try{
     const d=await api('/api/v1/zones/sync',{method:'POST',body:'{}'});
     const removed=(d.removed||[]).length?('，停用 '+(d.removed||[]).join('、')):'';
-    toast('国家分区已同步：'+d.zones+' 个国家'+removed);
+    // 关闭状态同步只清条目：说「已同步 0 个国家」会被读成分区坏了，按实际语义写。
+    toast(d.enabled===false
+      ?('国家分区没开：同步只清掉自动条目（没建任何分区）'+removed+'；要看会分几个国家用「预览」')
+      :('国家分区已同步：'+d.zones+' 个国家'+removed));
     await refresh();
   }catch(e){toast(e.message,1)}
 }

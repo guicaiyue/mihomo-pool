@@ -582,6 +582,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/zones/sync":
             res = POOL.sync_country_zones()
             return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/zones/preview":
+            # 只读预算：不给 threshold_ms 就用设置里的当前阈值。越界按设置页同一套
+            # 50-10000 校验，错误走 PoolError → 409，文案与 update_settings 一致。
+            body = self._json_body()
+            res = POOL.preview_country_zones(body.get("threshold_ms"))
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/reload":
             res = POOL.reload()
             return self._json(200, {"ok": True, **res})
