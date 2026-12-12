@@ -12,7 +12,7 @@
 | 20000-20999 | **端口条目**：面板「端口」页新建，一个端口一条 listener；范围由 `configs/ports.conf` 的 `range` 决定（默认 20000-20999，5 位数，越界 409） |
 | 7893 | **本地直连 HTTP/SOCKS5**（无认证，出口=本机 DIRECT），`MPOOL_LOCAL_PORT` 可改 |
 | 17990 | **本地直连 vmess 节点**（UUID 认证，出口=本机 DIRECT），给 clash 客户端当节点用，`MPOOL_LOCAL_VLESS_PORT` 可改 |
-| 9090 | mihomo external-controller（仅 127.0.0.1，随机 secret，位于 `runtime/secret`） |
+| 9095 | mihomo external-controller（仅 127.0.0.1，随机 secret，位于 `runtime/secret`） |
 | 7894 | 纯度探测口（**仅 127.0.0.1**，`MPOOL_IPQ_PORT` 可改）：配合内部 HUB-PROBE 组逐节点探测出口 IP，外部请勿依赖 |
 
 7890/7891/7892 三个共享出口和 17901+ 逐节点端口已退场：不再有「固定 / 轮换 / 分配」三个固定端口，也不再按节点数开端口。端口条目的四种模式：
@@ -178,7 +178,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 
 现在的行为：
 
-- `GET /api/v1/status` 每次都探一次控制口：`core_alive` 是这次探测的结果，`runtime_ok` = 上次加载成功 **且** 内核此刻还在应答。内核没了就回 `runtime_ok: false` + `last_error`（如 `内核未运行（127.0.0.1:9090 连不上）`）。
+- `GET /api/v1/status` 每次都探一次控制口：`core_alive` 是这次探测的结果，`runtime_ok` = 上次加载成功 **且** 内核此刻还在应答。内核没了就回 `runtime_ok: false` + `last_error`（如 `内核未运行（127.0.0.1:9095 连不上）`）。
 - 后台线程每 5 秒看护一次：内核应答消失就重新拉起 mihomo 并重新载入 `runtime/config.yaml`，日志写 `core lost: ...` / `core restarted: mihomo pid=N，已重新载入 config.yaml`。
 - 重启失败按指数退避（10s → 20s → 40s → … 上限 5 分钟一次），不会每 30 秒刷一行日志。没导入过配置时不看护（内核本来就不该在）。
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
@@ -325,7 +325,7 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 - **配置走环境变量**：面板先读根目录 `.env`、再用真实环境变量覆盖，所以 `docker run -e MPOOL_TOKEN=...`
   直接生效，不必往镜像里塞 `.env`（`.dockerignore` 明确排除 `.env`，别把线上 token 打进镜像）。
 - **默认 host 网络**：端口条目是运行期动态开的（默认 20000-20999），逐个 publish 上千个端口既没必要
-  也会把 iptables 撑坏；host 网络上面板直接听 8006，容器里绑 `127.0.0.1` 的控制器（9090）与探测口
+  也会把 iptables 撑坏；host 网络上面板直接听 8006，容器里绑 `127.0.0.1` 的控制器（9095）与探测口
   也仍只在本机可达。macOS/Windows 或不想用 host 网络时，改成 `ports:` 只映射面板端口与你实际用的出口端口段。
 - **换内核版本**：`--build-arg MIHOMO_VERSION=v1.19.34`（compose 里改 `args`）。
 - **被墙环境构建**：内核与 geo 库在构建期从 GitHub 取，直连会被 reset，用前缀跳过：
@@ -376,7 +376,7 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `MPOOL_PORT` | 8006 | 面板端口 |
-| `MPOOL_CONTROLLER` | 127.0.0.1:9090 | mihomo 控制器 |
+| `MPOOL_CONTROLLER` | 127.0.0.1:9095 | mihomo 控制器 |
 | `MPOOL_LOCAL_PORT` | 7893 | 本地直连 mixed |
 | `MPOOL_LOCAL_VLESS_PORT` | 17990 | 本地 vmess |
 | `MPOOL_CFWS_PORT` | 8443 | CF-WS 桥接（装了 sing-box 时） |
