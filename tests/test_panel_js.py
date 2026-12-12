@@ -13,6 +13,10 @@
 叫「存活」（线上 307 个节点测出 64 个、门限 500ms 下真可用只有 2），设置页则写
 「pick 与端口条目的存活统计只认 ≤ 门限」，而 pick 早就按条目成员选、成员也不看延迟。
 第三组用例（`TestSourcePageText`）把来源页行渲染与提示文案抽出来跑假数据，改回旧文案/旧列名就红。
+
+2026-12-13（item 53）：同一族的最后一处——端口条目表把「成员还留在节点名单里的个数」
+写成「当前可用/条目成员数」。第四组用例（`TestPortEntriesWording`）真跑 `entryRows`
+断言成员格的可见文字与口径 title。
 """
 import os
 import re
@@ -202,6 +206,72 @@ if (problems.length) {
 }
 console.log('panel source page text: all checks passed');
 """
+
+
+# ── item 53：端口条目表的「成员」列是多少个成员还在名单里，不是「可用」 ──────────
+# 两个数字（members_active / members）原本的抬头写「当前可用/条目成员数」，读者会当成
+# 「3 个成员里 2 个能用」；而接口的 alive（成员里有测速数值的个数）跟门限内可用又是另外
+# 两回事。用例断言面板真跑的那段渲染，改回旧话术或删掉口径 title 都要红。
+ENTRY_ROWS_DRIVER = DRIVER_HEAD + """
+const rows = entryRows([{port: 20001, name: 'random3', mode: 'random', enabled: true,
+  listener_ok: true, skip_reason: '', state: '', state_label: '', warn_reason: '',
+  members: ['A', 'B', 'C'], members_active: ['A', 'B'], dropped_members: ['C'], note: ''}], false, '');
+const text = rows.replace(/<[^>]*>/g, ' ');
+check(/2\\/3/.test(text), '成员列仍给「生效成员/条目成员」两个数（2/3） → ' + text.trim());
+check(!/当前可用/.test(text), '条目表不许把成员数叫「当前可用」 → ' + text.trim());
+check(!/可用/.test(rows.replace(/<[^>]*title="[^"]*"[^>]*>/g, '')),
+      '成员格的可见文字里不出现「可用」（口径只进 title）');
+check(/title="[^"]*生效成员[^"]*"/.test(rows), '成员格 title 写明「生效成员」口径 → ' + rows);
+check(/不是「可用性」/.test(rows), '成员格 title 明写不是「可用性」 → ' + rows);
+check(/dropped_members/.test(rows), '成员格 title 说清被删掉的节点记在 dropped_members');
+
+// 停用的条目也要带同样的口径（别只在启用的那条上写 title）。
+const off = entryRows([{port: 20002, name: 's', mode: 'sticky', enabled: false,
+  listener_ok: false, skip_reason: '', state: '', members: ['A'], members_active: [], note: ''}], false, '');
+check(/title="[^"]*生效成员[^"]*"/.test(off), '停用条目的成员格也带口径 title → ' + off);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('entry rows wording: all checks passed');
+"""
+
+
+class TestPortEntriesWording(unittest.TestCase):
+    """条目表「成员」列的口径：真跑 entryRows，喂假条目断言（item 53）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_entry_rows_call_members_what_they_are(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过条目表文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "modeText", "entryState", "entryRows"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ENTRY_ROWS_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "条目表文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_hint_does_not_say_current_usable(self):
+        # 静态断言：hint 是直接拼进 _.textContent 的字符串，改回旧话术必须红。
+        html = self._index()
+        self.assertFalse("当前可用/条目成员数" in html,
+                         '条目表 hint 不许再把成员列叫「当前可用/条目成员数」')
+        self.assertTrue("生效成员数/条目成员数" in html,
+                        "条目表 hint 要写「生效成员数/条目成员数」")
+        self.assertTrue("不是「可用性」" in html,
+                        "条目表 hint 要明写成员数不是可用性")
 
 
 class TestSourcePageText(unittest.TestCase):
