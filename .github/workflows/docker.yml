@@ -13,8 +13,9 @@ name: docker
 #
 # 上线链路：deploy job 发一条 mihomopool.deploy 事件，NAS（xrznas）把
 # /vol1/1000/docker/mihomo-pool/.env 里的 MPOOL_TAG 换成这次 tag 指向的 sha、重启容器并回一条
-# 运行摘要。摘要首行不是「上线了…」/「没事可做…」就判这一轮失败——story 2026-11-18 #236 的
-# 教训：NAS 侧回「没上线：…」，中台把 state 判成 done，CI 绿了、生产停在旧版本上没人知道。
+# 运行摘要。判成功看两样：中台判成 nothing（「没事可做：」是状态本身，摘要里只剩后半句），
+# 或者判成 done 且摘要首行是「上线了」。其余都算失败——story 2026-11-18 #236 的教训：NAS 侧回
+# 「没上线：…」，中台把它判成 done（失败前缀只认「没跑成」/「FAILED」），CI 绿了、生产停在旧版本。
 #
 # 要仓库 secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（推镜像）、
 # AUTOLOOP_HOOK_URL / AUTOLOOP_SOURCE_KEY（发上线事件）。没配不报错：构建照跑、
@@ -134,7 +135,9 @@ jobs:
     needs: [build]
     if: needs.build.outputs.pushed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 要比 WAIT 富余十几分钟：中台每个 Agent 同时只跑一轮，同机的长规则（运维检修）会把上线那轮
+    # 压在队列里排队；预算留窄了 job 会在打印结论之前被 GitHub 直接 cancel（2026-12-13 实测）。
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
@@ -149,7 +152,9 @@ jobs:
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
-          WAIT: "900"
+          # 25 分钟。排队的常态：中台每个 Agent 同时只跑一轮，「运维：ops 失败检修」这种长规则
+          # 占着 xrznas 的执行槽时，上线那轮只能等——这不是部署失败，等得起就别急着判红。
+          WAIT: "1500"
           UA: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36
         run: |
           set -euo pipefail
@@ -186,25 +191,34 @@ jobs:
             --arg summary "${REPO} ${short}" --arg detail "$detail" \
             --arg link "https://github.com/${REPO}/commit/${SHA}" \
             '{id:$id, type:$type, subject:$subject, summary:$summary, detail:$detail, link:$link}')
-          resp=$(curl -fsS -A "$UA" -X POST "$HUB/v1/events" -H "Authorization: Bearer $KEY" \
+          resp=$(curl -fsS -A "$UA" --max-time 60 -X POST "$HUB/v1/events" -H "Authorization: Bearer $KEY" \
             -H 'content-type: application/json' -d "$payload")
           echo "$resp"
           event=$(echo "$resp" | jq -r .event)
           echo "已发 ${id}（中台事件 ${event}），最多等 $((WAIT / 60)) 分钟"
 
-          rounds=$(( WAIT / 4 ))
-          for i in $(seq 1 $rounds); do
-            sleep 4
-            body=$(curl -fsS -A "$UA" -H "Authorization: Bearer $KEY" "$HUB/v1/events/$event" || true)
+          # 按**墙上时间**截止，不按轮数：旧写法是 rounds=$((WAIT / 4)) 次「sleep 4 + 一次 curl」，
+          # 每次请求的耗时都串在被等的总时长外面，循环就撑到 job 的 timeout-minutes 之外。2026-12-13
+          # 实测：900 秒的预算跑成 17.8 分钟（这轮上线在中台排了 18 分钟队），而且一次请求都没封顶。
+          # 每次请求都带 --max-time：中台忙的时候一次 GET 能慢到几秒，不封顶同样会吃掉预算。
+          deadline=$(( $(date +%s) + WAIT ))
+          state=none
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 5
+            body=$(curl -fsS -A "$UA" --max-time 20 -H "Authorization: Bearer $KEY" \
+              "$HUB/v1/events/$event" || true)
             [ -n "$body" ] || continue
             state=$(echo "$body" | jq -r '(.runs[0].state) // "none"')
-            echo "第 $i 次：state=$state"
+            elapsed=$(( WAIT - deadline + $(date +%s) ))
             case "$state" in
+              queued)
+                # 排队不是失败：中台每个 Agent 同时只跑一轮，同机的长规则会占着执行槽。
+                echo "[${elapsed}s] state=queued：还在中台排队等执行槽（不是部署失败）" ;;
               nothing)
                 # 中台把「没事可做：…」这条回执的前缀识别成 state=nothing，summary 只剩后半句
                 # （例如「<sha> 已经在跑」）。这一轮不需要做事就是已经上线，不能拿前缀去比，
                 # 否则幂等的那一次必然被判失败（2026-12-13 第一次真上线就撞上：CI 红在生产正常时）。
-                echo "$(echo "$body" | jq -r '.runs[0].summary // ""' | head -n 1)"
+                echo "[${elapsed}s] 没事可做：$(echo "$body" | jq -r '.runs[0].summary // ""' | head -n 1)"
                 exit 0 ;;
               done)
                 # 只认首行，且不认「state 是 done」这件事本身：NAS 侧部署失败时回
@@ -222,7 +236,16 @@ jobs:
                 echo "这一轮被取消了："
                 echo "$body" | jq -c '.runs[0]' | head -c 600
                 exit 1 ;;
+              *)
+                echo "[${elapsed}s] state=$state" ;;
             esac
           done
-          echo "等了 $((WAIT / 60)) 分钟还没结论，去中台看：$id" >&2
+          # 等到的最后一态是排队，说明这一轮压根没轮到执行：生产没被动过，别把它当部署失败去重跑。
+          # 重跑这个 job 本身是安全地盯同一轮（事件 id = mihomopool.deploy:<repo>:<40 位 sha>，中台对
+          # 同一个 id 的重复事件不重复派发），但先要看中台那轮的结论再决定。
+          if [ "$state" = queued ]; then
+            echo "::error::等了 $((WAIT / 60)) 分钟这条上线请求还在中台排队（执行槽被同机的长规则占着），没轮到执行——这不是部署失败，生产没被碰过。先到中台看 ${id} 的结论，别急着重跑。"
+          else
+            echo "::error::等了 $((WAIT / 60)) 分钟还没拿到结论（最后 state=${state}），去中台看：${id}"
+          fi
           exit 1
