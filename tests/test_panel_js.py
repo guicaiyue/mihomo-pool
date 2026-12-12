@@ -1167,3 +1167,67 @@ class TestNodesPageNumbers(unittest.TestCase):
                       "出口 IP 的复用窗口来自服务端，别在面板里写死")
         self.assertIn("IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;", html,
                       "情报的复用窗口来自服务端，别在面板里写死")
+
+
+# ── 「偏慢 / timeout」是某一轮测速的结论：徽标自带时刻，页面那行提示说清去哪看 ──
+# 端口页那行提示以前只写「测速超门限、timeout、没测过」，读起来像此刻的事实；而同一个
+# 结论在换订阅 / 重启 / 几小时不测速之后可能早就不成立。现在服务端把「按 N 分钟前那次
+# 测速 / 不知道是哪次测的」写进原因文字（徽标与 title 都是它），这里钉住两件事：
+# 提示里不再有「此刻的探测」这种口气，且面板不自己再算一次年龄（两处算 = 迟早打脸）。
+PORS_HINT_DRIVER = """
+const hint = portsHint({first: 22000, last: 22999, source: 'file'});
+check(hint.includes('22000-22999') && hint.includes('文件'), '端口范围与来源照旧写出来 → ' + hint);
+check(hint.includes('慢但可用') && hint.includes('实测不通'),
+      '三态判据照旧写出来（可用 / 慢但可用 / 实测不通） → ' + hint);
+check(hint.includes('某一轮测速') && hint.includes('不是此刻的探测'),
+      '说清「偏慢 / timeout」是某一轮测速的结论，不是此刻的探测 → ' + hint);
+check(hint.includes('不知道是哪次测的'),
+      '说清给不出时刻时服务端会明写「不知道」 → ' + hint);
+// 面板不许自己再算一次年龄（两处算 = 迟早互相打脸）：提示里不出现「N 分钟前」。
+check(!/\\d+\\s*(秒|分钟|小时|天)前/.test(hint), '提示不自己算年龄 → ' + hint);
+const def = portsHint({first: 20000, last: 20999, source: 'default'});
+check(def.includes('默认'), '来源缺省时写「默认」 → ' + def);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('ports hint: all checks passed');
+"""
+
+
+class TestPortsHintText(unittest.TestCase):
+    """端口页提示：三态判据 + 「这些提示是哪一轮测速的」（改回旧话术就红）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_ports_hint_explains_the_three_states_and_the_round(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过端口页提示断言")
+        html = self._index()
+        funcs = panel_function(html, "portsHint")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(DRIVER_HEAD + funcs + PORS_HINT_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "端口页提示断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_the_page_actually_calls_it(self):
+        # 函数写对了但接线还是旧的那串内联文字，页面上看不出任何变化。
+        html = self._index()
+        self.assertIn("$('#ports-hint').textContent=portsHint(PORTMETA);", html,
+                      "端口页提示要用 portsHint(PORTMETA)")
+        # 旧写法是按整行比：新代码里若还留着旧的字符串拼接，这句话就不该再出现。
+        self.assertIsNone(
+            re.search(r"(?m)^\s*\+'chain 条目的状态看三态：可用 / 慢但可用（测速超门限、timeout、"
+                      r"没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；"
+                      r"手写的 via 不会被改写。';$", html),
+            "旧的整段内联提示要删掉（否则两条说明并存，一条说错）")

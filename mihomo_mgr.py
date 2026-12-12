@@ -2933,7 +2933,7 @@ class Pool:
         cache[key] = key
         return key
 
-    def _delay_state(self, name):
+    def _delay_state(self, name, batch=None):
         """测速口径的状态：``(measured_ok, 可读片段)``，片段空串表示测速达标。
 
         **这不是生死判据。** 线上反证（2026-12-12）：条目 20004 的落点与 via 在
@@ -2941,10 +2941,19 @@ class Pool:
         出口还是落点自己的 IP。测速一次打 301 个节点、超时 3s 就记 ``"x"``，慢节点
         很容易被记成超时——所以这里的结果只用来写「偏慢 / 未测速」的提示，不用来
         决定要不要把 via 从拨号链里摘掉。判据与 ``resolve_path`` 的选路口径一致。
+
+        ``batch`` 是 ``(延迟, 时刻)``，由调用方一次读好传进来：文字里的
+        「timeout / 偏慢」是一个**测量结论**，而同一个结论在换订阅、重启、几小时不测速
+        之后完全可能是过期的。以前这里读 ``self.last_delays``、节点表读
+        ``_visible_delays_with_ts()``，两处各挑一份：一个节点可以在节点页显示「未测」、
+        在条目表里被判「测速 timeout」。现在同一个函数给同一批数，提示也带上这批数是
+        哪一刻的（给不出时点就写「不知道是哪次测的」，不拿此刻冒充）。
         """
+        delays, stamp = self._visible_delays_with_ts() if batch is None else batch
+        delays = delays or {}
+        when = self._delays_when_text(stamp)
         settings = getattr(self, "settings", None) or {}
         max_ms = int(settings.get("max_ms") or 500)
-        delays = getattr(self, "last_delays", None) or {}
         delay = delays.get(name)
         disabled = name in (getattr(self, "disabled_nodes", None) or ())
         ok, reason = node_availability(delay, max_ms, disabled, name in delays)
@@ -2953,10 +2962,11 @@ class Pool:
         if reason == "disabled":
             return False, "已停用：%s" % name
         if reason == "untested":
-            return False, "未测速：%s" % name
+            # 「没测过」也是这批测速说的事：它是哪一刻的，就得说哪一刻。
+            return False, "未测速：%s（这批测速里没有它的结果%s）" % (name, when)
         if isinstance(delay, int):
-            return False, "偏慢：%s（%dms > 门限 %dms）" % (name, delay, max_ms)
-        return False, "偏慢：%s（测速 timeout，门限 %dms）" % (name, max_ms)
+            return False, "偏慢：%s（%dms > 门限 %dms%s）" % (name, delay, max_ms, when)
+        return False, "偏慢：%s（测速 timeout，门限 %dms%s）" % (name, max_ms, when)
 
     def _entry_reasons(self, made, skips, skip_kinds):
         """条目「不是纯绿」的原因清单，带 kind，面板与自动化不用猜文案。"""
@@ -3005,8 +3015,32 @@ class Pool:
         }
 
     @staticmethod
-    def _probe_age_text(age_s):
-        return "%d 秒前" % age_s if age_s < 90 else "%d 分钟前" % (age_s // 60)
+    def _age_text(age_s):
+        """N 秒/分钟/小时/天前：只回答「是刚才的还是昨天的」，不显示小数。
+
+        「测通」的失败原因与「偏慢」的提示共用这一个函数：同一件事（某个测量距今多久）
+        在两处算，就不能各写一份格式——面板那边也有同名的年龄文案，粒度要对得上。
+        """
+        age_s = int(max(0, age_s or 0))
+        if age_s < 90:
+            return "%d 秒前" % age_s
+        if age_s < 3600:
+            return "%d 分钟前" % (age_s // 60)
+        if age_s < 86400:
+            return "%d 小时前" % (age_s // 3600)
+        return "%d 天前" % (age_s // 86400)
+
+    @classmethod
+    def _delays_when_text(cls, stamp):
+        """这批延迟是哪一刻的，写成能嵌进原因短句的后缀。
+
+        ``"；按 10 分钟前那次测速"``，或者——给不出时点时的 ``"；不知道是哪次测的"``。
+        绝不能退回 ``"；按 0 秒前那次测速"``：那是把「不知道」写成「刚测的」，比不说更坏。
+        """
+        age = cls._age_since(stamp)
+        if age is None:
+            return "；不知道是哪次测的"
+        return "；按 %s那次测速" % cls._age_text(age)
 
     def _probe_says_ok(self, port):
         """「测通」成功且还新鲜：比测速可信，条目算可用、也不必再喊「偏慢」。"""
@@ -3033,12 +3067,12 @@ class Pool:
                 if probe.get("ok"):
                     return "ok", "", 1
                 return "dead", "实测不通：%s（%s测的）" % (
-                    probe.get("error") or "未知原因", self._probe_age_text(age)), 0
+                    probe.get("error") or "未知原因", self._age_text(age)), 0
         if item.get("reason"):
             return "degraded", item["reason"], 1
         return "ok", "", 1
 
-    def _entry_plan(self, names=None):
+    def _entry_plan(self, names=None, batch=None):
         """把 port_entries 解析成可生成的条目：``(plan, skips, skip_kinds)``。
 
         ``skip_kinds`` 给「没生成」的原因一个机器可读的类别（``via_dead`` /
@@ -3046,9 +3080,15 @@ class Pool:
 
         chain 条目的生死判据只有一条：via 还在不在本次加载的节点名单里（不在就整条
         跳过，原因「via 节点不可用」）。测速不达标只记提示（``hints``：「via 偏慢：
-        <节点>（测速 timeout，门限 500ms）」），**不改出口路径**——测速 timeout 不等于
-        死，线上 20004 就是测速说死、实测 3.8s 通的。
+        <节点>（测速 timeout，门限 500ms；按 10 分钟前那次测速）」），**不改出口路径**
+        ——测速 timeout 不等于死，线上 20004 就是测速说死、实测 3.8s 通的。
+
+        ``batch`` 是 ``(延迟, 时刻)``：调用方（``port_entries_view`` / ``_phase2_doc``）
+        若已经为同一份回执读过一次，就传进来，别在这里再读一次——一次回执里的数字与
+        时刻必须出自同一次读取。不传就自己读一次（一次计划只读一遍，301 个条目也是）。
         """
+        if batch is None:
+            batch = self._visible_delays_with_ts()
         names = set(self.node_list if names is None else names)
         first, last = self.port_range
         plan = []
@@ -3098,8 +3138,8 @@ class Pool:
                     skips[port] = "via 与落点节点相同"
                     continue
                 # 只要提示文本：测速口径**不用来**决定 via 的去留（见 _delay_state）。
-                _, landing_hint = self._delay_state(members[0])
-                _, via_hint = self._delay_state(via)
+                _, landing_hint = self._delay_state(members[0], batch)
+                _, via_hint = self._delay_state(via, batch)
                 if landing_hint:
                     hints.append(("landing_slow", "落点" + landing_hint))
                 if via_hint:
@@ -3128,7 +3168,10 @@ class Pool:
           · IN-USER 是全局规则，用户名要全局唯一（用端口做前缀）；
           · 同一个端口必须兜底到自己的池组，用 IN-PORT（全局只有一个 MATCH）。
         """
-        plan, skips, skip_kinds = self._entry_plan(names)
+        # 提示文字里的「偏慢 / timeout」是按某一轮测速判的：这一份配置只读一次，
+        # 那批数的时刻跟着进回执（重载 toast / 日志说的都是同一批数）。
+        batch = self._visible_delays_with_ts()
+        plan, skips, skip_kinds = self._entry_plan(names, batch)
         groups = doc.get("proxy-groups")
         if not isinstance(groups, list):
             groups = []
@@ -3244,6 +3287,10 @@ class Pool:
             #   via_dead / landing_dead —— 确凿死，条目没生成（原因同时进 skipped_entries）。
             # 「测通」已经证明能用的条目不再喊「偏慢」：两处口径别打架。
             "entry_reasons": self._entry_reasons(made, skips, skip_kinds),
+            # entry_reasons 里那些「偏慢 / timeout / 未测速」是测量结论：带上这批延迟
+            # 是哪一刻的，程序读回执时才知道该不该信（给不出就是 null，不写 0）。
+            "delays_ts": batch[1] if isinstance(batch[1], (int, float)) else None,
+            "delays_age_s": self._age_since(batch[1]),
         }
 
     def apply_port_entries(self):
@@ -3300,7 +3347,17 @@ class Pool:
           ``unknown`` 判不了、``None`` 没查（停用条目 / 没生成 / 内核没应答）。
           ``foreign`` 与 ``none`` 都是证据确凿的故障：面板不该说「运行中」。
         """
-        plan, skips, _kinds = self._entry_plan()
+        # 「成员里有测速数值的个数」和节点表是同一份数据：三级来源（ttl 内结果 →
+        # 本轮结果 → 上次落盘的记录）只由 `_visible_delays_with_ts` 判一次，时刻也由
+        # 它给。以前这里只认内存缓存，于是重启后到首轮测速之间表里一律是 0，被读成
+        # 「成员全死了」，而节点页同一时刻明明有数；这批数也没有任何时间说明。
+        #
+        # 这一份也传给 `_entry_plan`：chain 条目徽标里的「via 偏慢 / timeout」同样是
+        # 按这批数判的，回执里的时刻与它必须出自同一次读取（否则刷新正好落在两次读
+        # 之间，就会出现「徽标说刚测的、页头说十分钟前」）。
+        batch = self._visible_delays_with_ts()
+        fresh, delays_ts = batch
+        plan, skips, _kinds = self._entry_plan(batch=batch)
         by_port = {item["port"]: item for item in plan}
         proxies = {}
         core_up = False
@@ -3310,11 +3367,6 @@ class Pool:
                 core_up = True
             except ControllerError:
                 proxies = {}
-        # 「成员里有测速数值的个数」和节点表是同一份数据：三级来源（ttl 内结果 →
-        # 本轮结果 → 上次落盘的记录）只由 `_visible_delays_with_ts` 判一次，时刻也由
-        # 它给。以前这里只认内存缓存，于是重启后到首轮测速之间表里一律是 0，被读成
-        # 「成员全死了」，而节点页同一时刻明明有数；这批数也没有任何时间说明。
-        fresh, delays_ts = self._visible_delays_with_ts()
         first, last = self.port_range
         probe_budget = LISTEN_PROBE_BUDGET_S
         out = []
@@ -3622,6 +3674,10 @@ class Pool:
                     "port_entries": stats["port_entries"],
                     "skipped_entries": stats["skipped_entries"],
                     "entry_reasons": stats["entry_reasons"],
+                    # 上面那些「偏慢 / timeout / 未测速」是按哪一轮测速判的：回执的消费方
+                    # （面板 toast、自动化、日志）不该把这批数当成此刻的事实。
+                    "delays_ts": stats.get("delays_ts"),
+                    "delays_age_s": stats.get("delays_age_s"),
                     "removed_inbounds": sorted(removed),
                     "dropped_listeners": dropped_listeners,
                 }
