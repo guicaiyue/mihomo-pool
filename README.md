@@ -333,7 +333,10 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 - geo 库放在镜像的 `/app/geo`、由入口脚本在启动时补进 `runtime/`：`runtime` 一挂卷就会盖掉镜像里的文件，
   那时若订阅带 `GEOSITE` 规则，整份配置会 400（见下面「注意」第一条）。卷里已有同名文件时不覆盖。
 
-镜像发布：**只有打 `v*` tag 才构建并推 Docker Hub**（`<DOCKERHUB_USERNAME>/mihomo-pool:<sha12>`、`:latest`）。
+镜像发布：**只有打 `v*` tag 才构建并推 Docker Hub**（`<DOCKERHUB_USERNAME>/mihomo-pool:<完整 40 位提交号>`、`:latest`）。
+镜像 tag 是**完整 40 位**提交号，不是前 12 位：NAS 的版本漂移监控拿最新 `v*` tag 指向的 40 位提交号
+和 `image:` 里的 tag 比，截短就永远对不上——每打一个 tag 都问一张「有新版本，升级？」。面板与回执里
+只**显示**前 12 位，那只是显示，真正的 tag 与 `MPOOL_TAG` 都是完整的那一串。
 推到 `master` 与 PR 都只构建 + 冒烟、不推镜像：合并 master 是「代码进去了」，打 tag 才是「这一版可以发」。
 推送要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`；没配就只构建、日志里告警，不会让
 tag 构建失败。tag 推完还会自动上线，见下一节。
@@ -356,12 +359,12 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 `configs/` 两个持久目录，没有源码；镜像 tag 就是 `.env` 里的 `MPOOL_TAG`。
 
 **打 `v*` tag 才上线，合并 master 只验证**：推 `master`（含合并 PR）只构建 + 冒烟，不推镜像、
-不发事件；打 `v*` tag（或手动跑 workflow 勾 `publish`）才推 `xirizhi/mihomo-pool:<sha12>` 并让 CI
-发一条 `mihomopool.deploy` 事件，NAS 把 `MPOOL_TAG` 改成这个 sha 重启容器。CI 只在 NAS 回
+不发事件；打 `v*` tag（或手动跑 workflow 勾 `publish`）才推 `xirizhi/mihomo-pool:<完整 40 位提交号>` 并让 CI
+发一条 `mihomopool.deploy` 事件（`detail.sha` 就是这串完整提交号），NAS 把 `MPOOL_TAG` 改成它重启容器。CI 只在 NAS 回
 「上线了…」或「没事可做…」时算成功，回「没上线：…」就红。PR 不推镜像、不上线；没配
 `AUTOLOOP_HOOK_URL` / `AUTOLOOP_SOURCE_KEY` 时只告警跳过。
 
-回滚 = 把 NAS 上 `.env` 的 `MPOOL_TAG` 改回上一版（上一个 sha12）再 `docker compose up -d`，
+回滚 = 把 NAS 上 `.env` 的 `MPOOL_TAG` 改回上一版（上一个完整 40 位提交号）再 `docker compose up -d`，
 数据（`runtime/`、`configs/`）不动；命令在 [`deploy/nas/README.md`](deploy/nas/README.md)。
 注意回滚是临时的：下一个 tag 上线又会把最新版推上去。
 

@@ -3,7 +3,7 @@ name: docker
 # 镜像与上线（2026-12-13 起）：
 #
 #   推 master     → 只构建 + 冒烟，**不推镜像、不发事件**（尽早发现 Dockerfile 坏掉）
-#   打 v* tag     → 构建 + 冒烟 → 推 :<sha12> / :latest → 发 mihomopool.deploy 并等 NAS 回话
+#   打 v* tag     → 构建 + 冒烟 → 推 :<完整 40 位 sha> / :latest → 发 mihomopool.deploy 并等 NAS 回话
 #   手动 workflow_dispatch 勾 publish → 等价于打 tag
 #   PR            → 只构建 + 冒烟
 #
@@ -75,9 +75,12 @@ jobs:
           if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${PUBLISH:-false}" = "true" ]; then
             push=true
           fi
+          # 镜像 tag 必须是**完整 40 位**提交号，不能截短：NAS 上的版本漂移监控用 `tag-sha`
+          # 取目标版本（= 最新 v* tag 指向的 40 位提交号）去和 `image:` 里的 tag 比，截成 12 位
+          # 就永远不相等——每打一个 tag 都问一张「有新版本，升级？」，答完部署又回「没事可做」。
           {
             echo "image=$name"
-            echo "sha=${GITHUB_SHA:0:12}"
+            echo "sha=${GITHUB_SHA}"
             echo "push=$push"
           } >> "$GITHUB_OUTPUT"
 
@@ -156,9 +159,11 @@ jobs:
             exit 0
           fi
 
+          # short 只用于回执与日志里的显示（summary / echo），**不进 detail**：
+          # 镜像 tag 与 MPOOL_TAG 都是完整 40 位，detail.sha 截短就会让 NAS 拉到不存在的 tag。
           short="${SHA:0:12}"
           # detail 是 NAS 侧唯一的信息来源（xrznas 的上线脚本只读它）：
-          #   sha  = 镜像 tag，也就是 .env 里的 MPOOL_TAG（12 位，和推上去的 tag 一致）
+          #   sha  = 完整 40 位提交号，就是镜像 tag，也是 .env 里的 MPOOL_TAG
           #   paths = 这次推送到 master 改到的文件；tag 触发时退化成「这个提交带来了什么」
           paths='[]'
           if [ -n "${BEFORE:-}" ] && git rev-parse -q --verify "${BEFORE}^{commit}" >/dev/null; then
@@ -174,7 +179,7 @@ jobs:
           # `ctx_field detail` 拿到的是这个字段本身，再 json.load 一次取 ref/sha/repo
           # （xrznas/mihomopool/deploy/run.sh）。给成对象的话 ctx_field 打印的是 Python
           # repr（单引号），json.load 直接失败，每次上线都会退成「事件 detail 里没有 sha」。
-          detail=$(jq -cn --arg repo "$REPO" --arg ref "$REF" --arg sha "$short" \
+          detail=$(jq -cn --arg repo "$REPO" --arg ref "$REF" --arg sha "$SHA" \
             --arg message "$message" --argjson paths "$paths" \
             '{repo:$repo, ref:$ref, sha:$sha, message:$message, paths:$paths}')
           payload=$(jq -cn --arg id "$id" --arg type "mihomopool.deploy" --arg subject "$REPO" \
