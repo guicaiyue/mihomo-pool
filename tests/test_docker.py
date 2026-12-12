@@ -303,10 +303,10 @@ class TestNasCompose(unittest.TestCase):
 
     每一条都对应一次「文件看起来对、线上照样出事」：
     - 镜像 tag 必须来自 .env 的 MPOOL_TAG：回滚的全部操作就是改这一个值；
-    - 只能 host 网络：端口条目是运行期动态开的（21000-21999），publish 不出这一千个口；
+    - 只能 host 网络：端口条目是运行期动态开的（22000-22999），publish 不出这一千个口；
     - runtime/configs 必须 bind：匿名卷一删容器，订阅与端口条目就跟着没了；
     - token 必填：默认 token 等于没有 token；
-    - 端口段默认 21000-21999：NAS 上 20000-20031 被另一个 mihomo 占着。
+    - 端口段默认 22000-22999：NAS 上 20000-20031 被另一个 mihomo 占着、21063 被 Home Assistant 占着。
     """
 
     def setUp(self):
@@ -332,8 +332,8 @@ class TestNasCompose(unittest.TestCase):
         self.assertIn(":?", str(env["MPOOL_TOKEN"]))
         self.assertEqual(str(env["MPOOL_PORT"]), "8006")
         self.assertEqual(str(env["MPOOL_CONTROLLER"]), "127.0.0.1:9095")
-        # 默认值就得是 21000-21999，不能沿用 20000-20999
-        self.assertIn("${MPOOL_PORT_RANGE:-21000-21999}", str(env["MPOOL_PORT_RANGE"]))
+        # 默认值就得是 22000-22999，不能沿用 20000-20999
+        self.assertIn("${MPOOL_PORT_RANGE:-22000-22999}", str(env["MPOOL_PORT_RANGE"]))
         self.assertIn("MPOOL_SUBCONVERTER", env)
 
     def test_persistence_is_bind_mounts(self):
@@ -371,7 +371,7 @@ class TestNasReadme(unittest.TestCase):
     def test_migration_traps_are_documented(self):
         self.assertIn("configs/ports.conf", self.src)
         self.assertIn("port_entries.json", self.src)
-        self.assertIn("21000-21999", self.src)
+        self.assertIn("22000-22999", self.src)
 
     def test_manual_release_and_rollback_are_documented(self):
         self.assertIn("回滚", self.src)

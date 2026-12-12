@@ -47,7 +47,7 @@ cat > .env <<'EOF'
 MPOOL_TAG=<要部署的完整提交号（40 位），见下>
 MPOOL_TOKEN=<自己的 token>
 MPOOL_PORT=8006
-MPOOL_PORT_RANGE=21000-21999
+MPOOL_PORT_RANGE=22000-22999
 MPOOL_CONTROLLER=127.0.0.1:9095
 EOF
 chmod 600 .env
@@ -82,17 +82,17 @@ systemctl --user disable --now mihomo-pool
 ss -ltnp | grep -E '8006|9095' || echo "旧机已经不占口了"
 ```
 
-### 4. 把端口段改成 21000-21999（**迁移必做**，否则第 5 步白做）
+### 4. 把端口段改成 22000-22999（**迁移必做**，否则第 5 步白做）
 
 端口段的来源优先级是 `configs/ports.conf` 的 `range` > 环境变量 `MPOOL_PORT_RANGE` > 内置默认
 20000-20999（`mihomo_mgr.py` 的 `_load_port_range`）。旧机搬过来的那份 `ports.conf` 写着
-`range = 20000-20999`，于是 `.env` 里的 `MPOOL_PORT_RANGE=21000-21999` 被**静默忽略**：
+`range = 20000-20999`，于是 `.env` 里的 `MPOOL_PORT_RANGE=22000-22999` 被**静默忽略**：
 
 ```sh
 cd /vol1/1000/docker/mihomo-pool
 grep range configs/ports.conf                     # 旧机：range = 20000-20999
-sed -i 's/^range *=.*/range = 21000-21999/' configs/ports.conf
-grep range configs/ports.conf                     # 现在：range = 21000-21999
+sed -i 's/^range *=.*/range = 22000-22999/' configs/ports.conf
+grep range configs/ports.conf                     # 现在：range = 22000-22999
 ```
 
 只删掉 `range` 那一行**不解决**：文件存在时环境变量就不再生效，会退回默认的 20000-20999
@@ -114,8 +114,8 @@ p = "runtime/port_entries.json"
 d = json.load(open(p, encoding="utf-8"))
 entries = d["entries"] if isinstance(d, dict) else d
 for e in entries:
-    if 20000 <= int(e["port"]) <= 20999:      # 整段 +1000 → 21000-21999
-        e["port"] = int(e["port"]) + 1000
+    if 20000 <= int(e["port"]) <= 20999:      # 整段 +2000 → 22000-22999
+        e["port"] = int(e["port"]) + 2000
 entries.sort(key=lambda e: int(e["port"]))
 json.dump({"entries": entries}, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 print("已挪：", [e["port"] for e in entries])
@@ -205,14 +205,19 @@ docker compose ps && curl -fsS http://127.0.0.1:8006/health
 回滚是临时的：下一个 `v*` tag 上线又会上线最新版。要么尽快修掉再发，要么先关掉这条链路：
 `gh workflow disable docker -R guicaiyue/mihomo-pool`（关掉前记得告诉等这次上线的人）。
 
-## 为什么默认端口段是 21000-21999
+## 为什么默认端口段是 22000-22999
 
 NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999` 一起就会撞，而且撞得不明显：
 面板自己能起来，`/health` 照样 200（这个端点恒回 `ok:true`，内核死没死看里面的 `runtime_ok`），
 只有那几条落在 `20000-20031` 的 listener 起不来，客户端那边是「有的端口能用、有的超时」。
-所以这台机器的条目段整体挪到 `21000` 起（`20000-20999 + 1000`），可用数量还是一千个，只是换了位置。
+所以这台机器的条目段整体挪到 `22000` 起（`20000-20999 + 2000`），可用数量还是一千个，只是换了位置。
 
-`20000-20031` 那段是谁的不归本仓库管，别去打它的主意；真需要时先问人。
+为什么不是 `21000-21999`：2026-12-13 第一次真上线时，部署脚本的端口预检在 `21063` 上抓到了
+**Home Assistant**（`python3 -m homeassistant`，已跑 24 天）。条目端口是面板按「自己条目里没被占用」
+顺序分配的，**不检查操作系统层**——它迟早会把 `21063` 分给某条条目，那条 listener 起不来。所以
+整段再挪一次，先扫一遍确认干净：`ss -ltn | grep -E ':22[0-9]{3} '` 应该是空的（自己的条目除外）。
+
+`20000-20031`（另一个 mihomo）与 `21063`（Home Assistant）不归本仓库管，别去打它们的主意；真需要时先问人。
 
 ## host 网络下的注意点
 
@@ -227,7 +232,7 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
 - **内核控制口 9095 只绑 127.0.0.1，但那是宿主机的 127.0.0.1**：NAS 上任何能登进来的进程/用户都能
   调内核（改配置、切节点）。别把 9095 转发出去，`MPOOL_CONTROLLER` 也别改成 0.0.0.0。
 - **内核是面板的子进程**：容器里 PID 1 是入口脚本 `exec` 出来的 python，mihomo 是它拉起来的子进程。
-  `docker stop` / 重建容器时整组一起收，不会留一个孤儿 mihomo 占着 21000+ 的口（systemd 那边的
+  `docker stop` / 重建容器时整组一起收，不会留一个孤儿 mihomo 占着 22000+ 的口（systemd 那边的
   `KillMode=control-group` 管的就是这件事，容器里由内核的 cgroup 管）。反过来说，面板进程崩了，
   容器就退出，靠 `restart: unless-stopped` 整容器重来——不是内核单独活着。
 - **内核日志在容器里**：`runtime/mihomo.log`（bind 到宿主机，直接 `tail -f`）；容器 stdout 只有面板日志
@@ -237,9 +242,9 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
   `curl -fsS http://127.0.0.1:8006/health` 的 `runtime_ok` 与 `runtime/mihomo.log`。
 - **还要占的宿主端口**（host 网络，容器里的监听就是宿主机的监听）：
   `7893` 本地直连 mixed（绑 0.0.0.0）、`17990` 本地 vmess（绑 0.0.0.0）、`7894` 纯度探测（仅 127.0.0.1），
-  加上条目段 `21000-21999`。起之前先看一眼：
+  加上条目段 `22000-22999`。起之前先看一眼：
   `ss -ltnp | grep -E '8006|9095|7893|7894|17990'`（没有 `ss` 就用 `netstat -tlnp`）。
-- **条目段没有容器级隔离**：`21000-21999` 是宿主机的端口段，NAS 上任何容器/进程都能绑，kernel
+- **条目段没有容器级隔离**：`22000-22999` 是宿主机的端口段，NAS 上任何容器/进程都能绑，kernel
   也只按条目分账号，不分「谁来连」。放行口径按「只在内网」写：面板 `8006` 与条目段只对
   `192.168.0.0/16`（以及 Tailscale 网段）放行，公网别开原始端口——对外的正经入口是面板
   「本地节点」页给的 CF 节点。要改这个口径，改的是 NAS 防火墙/安全组，不是这份 compose。
