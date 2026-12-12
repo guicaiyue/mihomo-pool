@@ -2604,3 +2604,122 @@ class TestCountryZones(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
         self.assertIn("test is successful", proc.stdout + proc.stderr)
         self.assertEqual(port, p.port_entries[0]["port"])
+
+
+class TestAutoTestMetric(unittest.TestCase):
+    """自动测速的两个口径：measured（测出数值）≠ usable（未停用且 ≤ 门限）。
+
+    item 50 的线上事故：`_auto_loop` 把「这一轮拿到延迟数字的节点数」写进 status 的
+    ok，面板照着渲染成「64/301 可用」，而真正 ≤ max_ms(500) 的只有 2 个 —— 差 32 倍。
+    这里钉住三件事：两个数分开算、status 两个都发、日志措辞不再把 measured 说成 ok。
+    """
+
+    MAX_MS = 500
+
+    def _pool(self, delays, names=None, disabled=()):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["auto_test_s"] = 300
+        p.settings["max_ms"] = self.MAX_MS
+        p.node_list = list(names if names is not None else delays)
+        p.disabled_nodes = set(disabled)
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = dict(delays)
+        p.node_quality = {}
+        p.node_types = {}
+        p.cache = m.DelayCache()
+        for name, val in delays.items():
+            if isinstance(val, int):
+                p.cache.put(name, val)
+            else:
+                p.cache.put(name, None)
+        p.runtime_ok = True
+        p.proc = None
+        p._auto_fail = 0
+        p._next_auto = 0.0
+        p._auto_thread = None
+        p.logs = []
+        p.log = p.logs.append
+        p._lock = threading.RLock()
+        p._core_lost = lambda: None
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.side_effect = m.ControllerError("内核不在")
+        # 测速只看数据、不碰网络：直接把这份结果当作 refresh_delays() 的返回。
+        p.refresh_delays = lambda timeout_ms=None: dict(delays)
+        p._supervise = lambda: None
+        return p
+
+    @staticmethod
+    def _run_one_auto_round(p):
+        """跑 _auto_loop 的一轮：wait() 第一次 False 进循环，第二次 True 退出。"""
+        ticks = []
+
+        class Stop:
+            def wait(self, _timeout):
+                ticks.append(1)
+                return len(ticks) > 1
+
+        p._auto_stop = Stop()
+        p._auto_loop()
+
+    def test_measured_is_not_usable(self):
+        # 验收钉的那个例子：200 能用（≤500）、900 测出来了但超门限、"x" 没测出数值。
+        measured, usable = m.auto_test_counts({"a": 200, "b": 900, "c": "x"}, self.MAX_MS)
+        self.assertEqual(3, len({"a": 200, "b": 900, "c": "x"}))
+        self.assertEqual(2, measured, "measured 该是拿到数字的 2 个")
+        self.assertEqual(1, usable, "usable 只算 ≤ 门限的 1 个")
+        self.assertNotEqual(measured, usable)
+
+    def test_all_timeout_is_zero_and_does_not_raise(self):
+        measured, usable = m.auto_test_counts({"a": "x", "b": "x", "c": "x"}, self.MAX_MS)
+        self.assertEqual((0, 0), (measured, usable))
+        self.assertEqual((0, 0), m.auto_test_counts({}, self.MAX_MS), "空结果不该炸")
+
+    def test_disabled_node_is_measured_but_not_usable(self):
+        measured, usable = m.auto_test_counts(
+            {"on": 100, "off": 80}, self.MAX_MS, names=("on", "off"), disabled={"off"})
+        self.assertEqual((2, 1), (measured, usable))
+
+    def test_names_limit_which_nodes_are_counted(self):
+        measured, usable = m.auto_test_counts(
+            {"kept": 100, "gone": 100}, self.MAX_MS, names=("kept",))
+        self.assertEqual((1, 1), (measured, usable))
+
+    def test_auto_loop_publishes_both_numbers(self):
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        self._run_one_auto_round(p)
+        at = p.last_auto_test
+        self.assertEqual(3, at["total"])
+        self.assertEqual(2, at["measured"])
+        self.assertEqual(1, at["usable"])
+        self.assertEqual(2, at["ok"], "ok 是老字段，值等于 measured，只为兼容保留")
+
+    def test_auto_loop_all_timeout_still_reports(self):
+        p = self._pool({"a": "x", "b": "x", "c": "x"})
+        self._run_one_auto_round(p)
+        self.assertEqual((0, 0), (p.last_auto_test["measured"], p.last_auto_test["usable"]))
+        self.assertEqual(3, p.last_auto_test["total"])
+        self.assertNotIn("error", p.last_auto_test)
+
+    def test_status_carries_usable_and_measured(self):
+        # 面板读的是 /api/v1/status 的 last_auto_test，所以真的走一遍 status()。
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        self._run_one_auto_round(p)
+        at = p.status()["last_auto_test"]
+        self.assertEqual(1, at["usable"])
+        self.assertEqual(2, at["measured"])
+        self.assertEqual(3, at["total"])
+
+    def test_log_says_measured_and_usable_not_ok(self):
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        self._run_one_auto_round(p)
+        line = next(x for x in p.logs if x.startswith("auto-test:"))
+        self.assertIn("measured 2/3", line)
+        self.assertIn("usable 1/3", line)
+        self.assertNotIn("ok", line, "日志别再把 measured 叫 ok：那正是被读成可用数的口径")

@@ -538,6 +538,22 @@ document.getElementById('nav').addEventListener('click',e=>{
   if(b.dataset.p==='local')loadLocal();
 });
 let STATUS={};
+// 「可用」只认服务端的 usable（未停用且延迟 ≤ 门限）。ok 是老字段，语义其实是
+// measured（本轮测出数值的节点数，超时记 "x" 不算）——线上两者差 32 倍，
+// 把 measured 当可用数读就是那张卡以前说错话的原因。
+function autoCardText(at){
+  const measured=typeof at.measured==='number'?at.measured:at.ok;
+  const usable=typeof at.usable==='number'?at.usable:null;
+  const when='上次 '+new Date(at.ts*1000).toLocaleTimeString();
+  if(usable===null)return {html:esc(when+' · '+measured+'/'+at.total+' 测出数值'),sub:''};
+  return {html:esc(when+' · '+usable+'/'+at.total+' 可用'),sub:measured+' 个测出数值'};
+}
+function renderAutoCard(at){
+  const el=$('#c-auto');
+  el.title='可用 = 未停用且延迟 ≤ 门限；测出数值 = 本轮拿到延迟数字的节点数（超时不计）。自动测速在服务器后台运行，与本网页是否打开无关';
+  if(at&&!at.error){const t=autoCardText(at);el.innerHTML=t.html+(t.sub?('<span class="sub">'+t.sub+'</span>'):'');return;}
+  el.textContent=at?('上次出错: '+at.error):((STATUS.settings&&STATUS.settings.auto_test_s===0)?'已关闭（设置里可开）':'等待首轮…');
+}
 async function refresh(){
   try{
     const d=await api('/api/v1/status');STATUS=d.status;const s=d.status;
@@ -553,8 +569,7 @@ async function refresh(){
     $('#c-entries').textContent=s.port_entries??0;
     $('#c-fresh').textContent=s.cache_fresh;
     const at=s.last_auto_test;
-    $('#c-auto').textContent=(STATUS.settings&&STATUS.settings.auto_test_s===0)&&!at?'已关闭（设置里可开）':(at?(at.error?('上次出错: '+at.error):(`上次 ${new Date(at.ts*1000).toLocaleTimeString()} · ${at.ok}/${at.total} 可用`)):'等待首轮…');
-    $('#c-auto').title='自动测速在服务器后台运行，与本网页是否打开无关';
+    renderAutoCard(at);
     if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
     $('#src-err').textContent=s.last_error||'';
     const st=await api('/api/v1/settings');const x=st.settings;

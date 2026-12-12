@@ -421,6 +421,30 @@ def node_availability(delay_ms, max_ms, disabled=False, tested=False):
     return False, "timeout"
 
 
+def auto_test_counts(delays, max_ms, names=None, disabled=()):
+    """把一轮测速结果拆成两个口径：measured（测出数值）与 usable（真可用）。
+
+    `refresh_delays()` 把测速超时的节点记成字符串 "x"，只有拿到数字的才进
+    measured；usable 再叠一条门限：未停用且 delay_ms <= max_ms。两者不是一回事
+    ——2026-12-12 的线上快照是 total=301、measured=64、usable=2，把 measured
+    当 usable 读会把可用数放大 32 倍（面板「64/301 可用」就是这么来的）。
+
+    names 给了就只统计这些节点（node_list），否则按 delays 的键统计。
+    """
+    names = list(delays) if names is None else list(names)
+    off = set(disabled or ())
+    measured = usable = 0
+    limit = int(max_ms)
+    for name in names:
+        val = delays.get(name)
+        if not isinstance(val, int):
+            continue
+        measured += 1
+        if name not in off and val <= limit:
+            usable += 1
+    return measured, usable
+
+
 def stable_index(key, n):
     if n <= 0:
         raise PoolError("没有可用节点")
@@ -3234,12 +3258,20 @@ class Pool:
                     continue
                 self._next_auto = now + period
                 res = self.refresh_delays()
-                ok = [v for v in res.values() if isinstance(v, int)]
-                self.last_auto_test = {"ts": time.time(), "total": len(self.node_list), "ok": len(ok)}
+                max_ms = int(self.settings.get("max_ms") or 500)
+                measured, usable = auto_test_counts(
+                    res, max_ms, names=self.node_list,
+                    disabled=getattr(self, "disabled_nodes", None))
+                # 两个口径都写进 status：measured = 测出数值，usable = 未停用且 ≤ 门限。
+                # ok 是 measured 的老名字，只为兼容老调用方保留，别当可用数读。
+                self.last_auto_test = {"ts": time.time(), "total": len(self.node_list),
+                                       "ok": measured, "measured": measured, "usable": usable}
                 self._auto_fail = 0
+                delays = [v for v in res.values() if isinstance(v, int)]
                 self.log(
-                    "auto-test: %d/%d ok%s"
-                    % (len(ok), len(self.node_list), (" best=%dms" % min(ok)) if ok else "")
+                    "auto-test: measured %d/%d usable %d/%d（门限 %dms）%s"
+                    % (measured, len(self.node_list), usable, len(self.node_list), max_ms,
+                       (" best=%dms" % min(delays)) if delays else "")
                 )
                 # 国家分区只认「刚测出来的延迟」：放在测速之后，阈值才有意义。
                 if int(self.settings.get("country_zones") or 0):
