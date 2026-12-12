@@ -1955,19 +1955,45 @@ class TestMultiSource(unittest.TestCase):
 
     def test_sources_view_counts_alive_from_persisted_delays(self):
         # 进程刚起来时内存缓存是空的，若只认内存就会把一屋子活节点报成
-        # 「存活 0」，运维据此会误停一个正常来源。
+        # 「测出延迟 0」，运维据此会误停一个正常来源。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
             p.add_source(self._cfg("hk-01", "hk-02", prefix="a"), "a.yaml")
             p.node_list = ["hk-01", "hk-02"]
             p.cache = m.DelayCache()
             p.settings = dict(m.DEFAULT_SETTINGS)
-            # 整数=测通，'x'=超时。超时的不能算存活。
+            # 整数=测通，'x'=超时。超时的不能算「有测速结果」。
             p.last_delays = {"hk-01": 120, "hk-02": "x"}
             view = p.sources_view()
             self.assertEqual(view[0]["node_count"], 2)
-            self.assertEqual(view[0]["alive_count"], 1)
+            self.assertEqual(view[0]["measured_count"], 1)
+            self.assertEqual(view[0]["alive_count"], 1)  # 老字段名，语义 = measured
             self.assertEqual(view[0]["loaded_count"], 2)
+
+    def test_sources_view_separates_measured_from_usable(self):
+        # 2026-12-12 线上快照：node_count=307、有测速结果 64、门限 500ms 下真可用 2。
+        # 三个数必须分开给：把 measured 当可用就是那张「存活 64」的来源列。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            names = ["n%d" % i for i in range(10)]
+            p.add_source(self._cfg(*names, prefix="a"), "a.yaml")
+            p.node_list = list(names)
+            p.cache = m.DelayCache()
+            p.settings = dict(m.DEFAULT_SETTINGS)
+            p.settings["max_ms"] = 500
+            # 4 个测出数值：100、400（≤ 门限可用）、900（超门限）、1500（超门限且已停用）
+            p.last_delays = {names[0]: 100, names[1]: 400, names[2]: 900,
+                             names[3]: 1500, names[4]: "x"}
+            p.disabled_nodes = {names[2]}
+            view = p.sources_view()
+            self.assertEqual(view[0]["node_count"], 10)
+            self.assertEqual(view[0]["measured_count"], 4)
+            self.assertEqual(view[0]["usable_count"], 2)
+            # 门限必须真的参与：把 max_ms 调到 1000 只会多出 names[2]，但它已停用。
+            p.settings["max_ms"] = 1000
+            self.assertEqual(p.sources_view()[0]["usable_count"], 2)
+            p.disabled_nodes = set()
+            self.assertEqual(p.sources_view()[0]["usable_count"], 3)
 
     def test_source_file_name_has_single_extension(self):
         # _source_file() 会补 .yaml，来源 id 若自带扩展名就成了 x.yaml.yaml。

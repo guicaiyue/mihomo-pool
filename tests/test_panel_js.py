@@ -8,6 +8,11 @@
 这种口径错——概览「缓存」卡把 301 个有记录的节点写成可用数，语法照样绿。
 第二组用例（`TestPanelCardText`）沿用同一个 node 子进程思路，把 index.html 里
 真正跑的文案函数抽出来，喂假数据断言输出。
+
+2026-12-13 的教训（item 52）：同一族误标还在两处——来源页把「有测速结果」的节点数
+叫「存活」（线上 307 个节点测出 64 个、门限 500ms 下真可用只有 2），设置页则写
+「pick 与端口条目的存活统计只认 ≤ 门限」，而 pick 早就按条目成员选、成员也不看延迟。
+第三组用例（`TestSourcePageText`）把来源页行渲染与提示文案抽出来跑假数据，改回旧文案/旧列名就红。
 """
 import os
 import re
@@ -139,3 +144,116 @@ class TestPanelCardText(unittest.TestCase):
         self.assertTrue("renderCacheCard(s)" in html, "概览刷新要调 renderCacheCard")
         self.assertFalse("$('#c-fresh').textContent=s.cache_fresh" in html,
                          "缓存卡不许再直接写 cache_fresh（那是有记录数，不是可用数）")
+
+
+# ── item 52：来源页两列与设置页门限提示 ────────────────────────────────────────
+# 只断言「不会读成可用」这类口径，不复制面板逻辑：被测函数全部来自 index.html。
+SOURCE_DRIVER = DRIVER_HEAD + """
+// ── 线上快照：307 个节点、64 个有测速结果、门限 500ms 下真可用 2 ──
+const snap = {id: 'clash', name: 'clash', url: 'https://x/sub', node_count: 307,
+  alive_count: 64, measured_count: 64, usable_count: 2,
+  enabled: true, imported_at: '2026-12-12'};
+const cells = sourceDelayCells(snap, 500);
+const cellsText = visible({html: cells}).trim();
+check(/^64\\s+2$/.test(cellsText), '两个数分开给：测出延迟 64 / 门限内可用 2 → ' + cellsText);
+check(!/存活/.test(cellsText), '来源行不出现「存活」');
+check(!/可用\\s*64/.test(cellsText), '不把 64 个有测速结果的节点写成「可用 64」 → ' + cellsText);
+check(cells.includes('有测速结果') && cells.includes('不是「可用」'),
+      '「测出延迟」列自己带 title 说明口径（有测速结果 ≠ 可用）');
+check(cells.includes('500ms') && cells.includes('同一判据'),
+      '「门限内可用」列 title 写明门限值与「与节点页可用列同一判据」');
+
+// 整行渲染也要一致：节点数 307 与两个计数都在，且没有旧列名的数。
+const row = visible({html: sourceRowHtml(snap, 500)});
+check(row.includes('307'), '来源行带节点数 307 → ' + row);
+check(/\\b64\\b/.test(row) && /\\b2\\b/.test(row), '来源行带测出延迟 64 与门限内可用 2');
+check(!/存活/.test(row), '来源整行不出现「存活」');
+check(!/可用\\s*64/.test(row), '来源整行不出现「可用 64」');
+
+// 老服务端只给 alive_count（没有 usable_count）：宁可显示「—」，也不能把它挂到可用列。
+const legacy = sourceDelayCells({node_count: 307, alive_count: 64}, 500);
+const legacyText = visible({html: legacy}).trim();
+check(/^64\\s+—$/.test(legacyText), '缺 usable_count 时可用列显示「—」 → ' + legacyText);
+check(!/可用\\s*64/.test(legacyText), '缺 usable_count 时不许把 64 写成可用数');
+
+// 来源表 hint：两列各自的口径 + 都写清不是「能不能用」的结论。
+const hint = sourcesHint(500);
+check(hint.includes('测出延迟') && hint.includes('门限内可用'), '来源表 hint 写清两列 → ' + hint);
+check(hint.includes('500ms') && hint.includes('同一判据'), '来源表 hint 带门限值与节点页可用列的关系');
+check(!/存活/.test(hint), '来源表 hint 不出现「存活」');
+
+// ── 设置页门限提示：只写门限真正影响的三处 + 不影响的两处 ──
+const mh = maxMsHint();
+check(mh.includes('可用') && mh.includes('节点页「可用」列'),
+      '门限提示写清「可用」判据（节点页可用列） → ' + mh);
+check(mh.includes('自动链式取路') && mh.includes('链式推荐'),
+      '门限提示写清自动取路与链式推荐默认目标');
+check(mh.includes('端口条目') && mh.includes('不看门限'),
+      '门限提示写清端口条目成员由你选的节点决定、不看门限');
+check(mh.includes('有测速数值') && mh.includes('≠'),
+      '门限提示写清「有测速数值」≠「可用」');
+check(!/pick/.test(mh), '门限提示不再说 pick 认门限 → ' + mh);
+check(!/存活统计/.test(mh), '门限提示不再说「存活统计」');
+check(!/只认\\s*≤\\s*该值/.test(mh), '门限提示不再说「只认 ≤ 该值的节点」');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('panel source page text: all checks passed');
+"""
+
+
+class TestSourcePageText(unittest.TestCase):
+    """来源页两列的文案与设置页门限提示：真跑 index.html 里的函数，喂假数据断言。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_source_columns_and_threshold_hint(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源页文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "maxMsHint", "sourceDelayCells",
+                                       "sourceRowHtml", "sourcesHint"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + SOURCE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "来源页/门限文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_sources_table_header_names_the_two_counts(self):
+        # 列头在静态 HTML 里，用例直读：改回「存活」直接红。
+        html = self._index()
+        head = re.search(r"<thead><tr>(?:(?!</tr>).)*?测出延迟.*?</tr></thead>", html, re.S)
+        self.assertIsNotNone(head, "来源表表头找不到「测出延迟」列")
+        # <thead> 自己也以 <th 开头，所以只从 <tr> 之后开始扫 <th>，别把 <thead> 当列头。
+        row = re.search(r"<tr>(.*?)</tr>", head.group(0), re.S).group(1)
+        ths = re.findall(r"<th[^>]*>(.*?)</th>", row, re.S)
+        self.assertEqual(["来源", "节点", "测出延迟", "门限内可用", "订阅地址", ""], ths,
+                         "来源表列头 = 来源/节点/测出延迟/门限内可用/订阅地址/动作")
+        self.assertNotIn("存活", head.group(0), "来源表列头不许再出现「存活」")
+        # 列头六列，空态与错误行的 colspan 必须一起改（少一格表格会错位）。
+        self.assertIn('id="src-list"><tr><td colspan="6"', html)
+        self.assertNotIn('<th>存活</th>', html)
+
+    def test_panel_wires_the_new_texts(self):
+        # 函数写对了但没人调用是这类改动最容易漏的一步。
+        html = self._index()
+        self.assertIn("$('#s-max-hint').textContent=maxMsHint()", html,
+                      "刷新设置页时要渲染门限提示")
+        self.assertIn("hint.textContent=sourcesHint(maxMs)", html,
+                      "来源列表加载时要渲染两列口径的 hint")
+        self.assertIn("list.map(s=>sourceRowHtml(s,maxMs))", html,
+                      "来源行必须由 sourceRowHtml 渲染（别把两列口径抄回内联模板）")
+        # 旧文案留着就算上了新函数也白搭。
+        self.assertNotIn("只认 ≤ 该值的节点", html)
+        self.assertNotIn("pick 与存活统计都会避开超时节点", html)

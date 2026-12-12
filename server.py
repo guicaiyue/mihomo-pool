@@ -487,12 +487,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/zones":
             return self._json(200, {"ok": True, **POOL.zones_view()})
         if path == "/api/v1/pick" or path == "/api/v1/assign":
-            keywords = (query.get("keywords") or [""])[0]
-            max_ms = (query.get("max_ms") or [""])[0]
+            # v2 起按端口条目成员选：keywords / max_ms 在这条路由上没有语义（v1 的
+            # 遗留参数，pick() 早就不看它们了）。传了就明确拒绝——老客户端传
+            # max_ms=200 却拿到一个 1500ms 的节点，比报错更难查。
+            for legacy in ("keywords", "max_ms"):
+                if ((query.get(legacy) or [""])[0] or "").strip():
+                    return self._error(
+                        400, "v2 起 /api/v1/pick 按端口条目成员选，不接受 %s；"
+                             "要按关键词/门限筛节点请用 /api/v1/nodes" % legacy)
             key = (query.get("key") or [""])[0]
             port = (query.get("port") or [""])[0]
-            res = POOL.pick(keywords=keywords, max_ms=int(max_ms) if max_ms.isdigit() else None,
-                            key=key or None, port=port or None)
+            res = POOL.pick(key=key or None, port=port or None)
             host = announce_host(self.headers)
             auth = ""
             if res.get("user"):

@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -87,9 +89,12 @@ class FakePool:
             raise m.PoolError("没有端口 %s 的条目" % port)
         return {"port": 20001, "enabled": bool(enabled), "applied": {"applied": False}}
 
-    def pick(self, keywords="", max_ms=None, key=None, port=None):
-        if keywords == "nowhere":
-            raise m.PoolError("门限内没有可用出口")
+    pick_kwargs = {}
+
+    def pick(self, key=None, port=None):
+        # 记下路由真正传了什么：v2 起 pick 只接受 key/port，keywords/max_ms 连
+        # 转发都不该发生（路由层就 400 了），这条断言把「悄悄透传」钉住。
+        FakePool.pick_kwargs = {"key": key, "port": port}
         port = int(port) if port not in (None, "") else None
         if port not in (None, 20001):
             raise m.PoolError("没有端口 %s 的条目" % port)
@@ -275,13 +280,50 @@ class TestApi(unittest.TestCase):
         self.assertTrue(pv["commit"] or pv["date"])
 
     def test_pick_returns_proxy_url(self):
-        from urllib.parse import quote
-        code, data = self.req("/api/v1/pick?keywords=" + quote("香港") + "&max_ms=500")
+        code, data = self.req("/api/v1/pick")
         self.assertEqual(code, 200)
         self.assertEqual(data["node"], "a")
         self.assertFalse(data["sticky"])
         self.assertEqual(data["port"], 20001)
         self.assertTrue(data["proxy_url"].endswith(":20001"))
+        # 路由不再把 keywords/max_ms 往 pick() 里塞（v2 起按条目成员选）。
+        self.assertEqual(FakePool.pick_kwargs, {"key": None, "port": None})
+
+    def test_pick_rejects_legacy_keywords(self):
+        # v1 的 keywords 参数在 v2 没有语义。静默忽略会让调用方以为筛选生效了，
+        # 所以路由层明确 400，并在错误里指路 /api/v1/nodes。
+        FakePool.pick_kwargs = {}
+        code, data = self.req("/api/v1/pick?keywords=" + quote("香港"))
+        self.assertEqual(code, 400)
+        self.assertIn("keywords", data["error"])
+        self.assertIn("/api/v1/nodes", data["error"])
+        self.assertEqual(FakePool.pick_kwargs, {}, "拒绝后不该调用 pick()")
+
+    def test_pick_rejects_legacy_max_ms(self):
+        code, data = self.req("/api/v1/pick?max_ms=200")
+        self.assertEqual(code, 400)
+        self.assertIn("max_ms", data["error"])
+
+    def test_assign_alias_rejects_legacy_params_too(self):
+        # /api/v1/assign 是 pick 的兼容旧名，参数口径必须完全一样。
+        code, data = self.req("/api/v1/assign?max_ms=200&port=20001")
+        self.assertEqual(code, 400)
+        self.assertIn("max_ms", data["error"])
+        code, data = self.req("/api/v1/assign?port=20001")
+        self.assertEqual(code, 200)
+
+    def test_pick_without_any_entry_maps_409(self):
+        class NoEntryPool(FakePool):
+            def pick(self, key=None, port=None):
+                raise m.PoolError("没有可用的端口条目（先在「端口」页建一条）")
+
+        old_pool, srv.POOL = srv.POOL, NoEntryPool()
+        try:
+            code, data = self.req("/api/v1/pick")
+        finally:
+            srv.POOL = old_pool
+        self.assertEqual(code, 409)
+        self.assertIn("没有可用的端口条目", data["error"])
 
     def test_pick_with_port_and_key_is_sticky_with_credentials(self):
         code, data = self.req("/api/v1/pick?port=20001&key=acc")
@@ -298,10 +340,16 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertIn("20099", data["error"])
 
-    def test_pick_no_candidate_conflict(self):
-        code, data = self.req("/api/v1/pick?keywords=nowhere")
-        self.assertEqual(code, 409)
-        self.assertFalse(data["ok"])
+    def test_pick_signature_has_no_legacy_params(self):
+        # 把 keywords/max_ms 加回 pick() 就是重新开一条「传了但不生效」的路：
+        # 直接钉住签名，别只在路由层拦。
+        self.assertEqual(list(inspect.signature(m.Pool.pick).parameters)[1:],
+                         ["key", "port"])
+
+    def test_v1_gate_helper_is_gone(self):
+        # v1「按关键词+门限筛节点」的 gate() 没有调用方也没有路由，留着只会让
+        # 文案继续暗示「pick 认门限」。删掉这条，加回来就红。
+        self.assertFalse(hasattr(m.Pool, "gate"), "gate() 已删，别再加回死代码")
 
     def test_portentries_list_includes_range_and_status(self):
         code, data = self.req("/api/v1/portentries")
@@ -412,10 +460,6 @@ class TestApi(unittest.TestCase):
                               json.dumps({"node": "nope", "disabled": True}))
         self.assertEqual(code, 409)
 
-    def test_pick_no_candidate_conflict(self):
-        code, data = self.req("/api/v1/pick?keywords=nowhere")
-        self.assertEqual(code, 409)
-        self.assertFalse(data["ok"])
 
     def test_settings_error_maps_409(self):
         code, _ = self.req("/api/v1/settings", "POST", json.dumps({"max_ms": 1}))

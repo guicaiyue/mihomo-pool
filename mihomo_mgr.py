@@ -2145,17 +2145,25 @@ class Pool:
         return {"source": dict(target)}
 
     def sources_view(self):
-        """面板用的来源列表。
+        """面板用的来源列表（三个计数口径各不相同，别互相替代）。
 
-        ``node_count`` 是来源里的节点数，``alive_count`` 是实测有延迟结果的
-        数量——按「已载入」算会把死节点也报成存活，运维据此判断该不该停用
-        一个来源就会判断错。
+        · ``node_count``：来源文件里的节点数；
+        · ``measured_count``：**有测速结果**（拿到整数延迟）的节点数，测速超时的不算。
+          ``alive_count`` 是这个数的老名字，只留兼容，**不能当「可用」读**；
+        · ``usable_count``：其中**未停用且延迟 ≤ max_ms** 的节点数——与节点页「可用」
+          列同一判据，这才是「现在能从来源里真用出去几个」。
+
+        2026-12-12 线上快照是 ``node_count=307、alive_count=64``，同一时刻
+        ``max_ms=500`` 下真可用只有 2：把 measured 叫「存活/可用」会放大 32 倍，
+        运维据此判断该不该停用一个来源就会判断错。
         """
         loaded = set(getattr(self, "node_list", []))
         # 内存缓存是本次进程内的实测结果；进程刚起来时它是空的，此时退回
-        # 上次落盘的延迟记录，否则面板会显示「存活 0」而节点其实好好的。
+        # 上次落盘的延迟记录，否则面板会显示「测出延迟 0」而节点其实好好的。
         fresh = self.cache.fresh(self.settings.get("ttl_s", 30)) or self.cache.all()
         persisted = getattr(self, "last_delays", None) or {}
+        max_ms = int(self.settings.get("max_ms") or 500)
+        disabled = set(getattr(self, "disabled_nodes", None) or ())
         out = []
         for s in self.sources:
             item = dict(s)
@@ -2163,11 +2171,17 @@ class Pool:
             item["node_count"] = len(names)
             item["loaded_count"] = len([n for n in names if n in loaded])
             # last_delays 的约定：整数=测通延迟，'x'=测过但超时。
-            # 只有整数才算存活，否则超时节点也会被算进「存活」。
-            alive = [n for n in names
-                     if isinstance(fresh.get(n), int) or isinstance(persisted.get(n), int)]
-            item["alive_count"] = len(alive)
-            item["tested"] = bool(alive) or any(n in fresh for n in names)
+            # 只有整数才算「有测速结果」，否则超时节点也会被算进这个数。
+            delays = {}
+            for n in names:
+                val = fresh.get(n) if isinstance(fresh.get(n), int) else persisted.get(n)
+                if isinstance(val, int):
+                    delays[n] = val
+            item["measured_count"] = len(delays)
+            item["alive_count"] = len(delays)  # 老字段名，语义同上，不当可用读
+            item["usable_count"] = sum(
+                1 for n, val in delays.items() if n not in disabled and val <= max_ms)
+            item["tested"] = bool(delays) or any(n in fresh for n in names)
             out.append(item)
         return out
 
@@ -3216,24 +3230,6 @@ class Pool:
                     self.log("ipq error: %s | %s" % (exc, " § ".join(tb[-4:])))
             return {n: res[n] for n in self.node_list if n in res}
 
-    def gate(self, keywords=None, max_ms=None, refresh=False):
-        kw = self.settings["keywords"] if keywords is None else keywords
-        max_ms = int(self.settings["max_ms"] if max_ms is None else max_ms)
-        fresh = self.cache.fresh(self.settings["ttl_s"])
-        if refresh and not fresh:
-            self.refresh_delays()
-            fresh = self.cache.fresh(self.settings["ttl_s"])
-        if not fresh:
-            fresh = self.cache.all()
-        return [
-            n
-            for n in self.node_list
-            if n in fresh
-            and isinstance(fresh[n], int)
-            and fresh[n] <= max_ms
-            and keywords_match(n, kw)
-        ]
-
     def _ensure_autotest(self):
         if self._auto_thread and self._auto_thread.is_alive():
             return
@@ -3307,14 +3303,18 @@ class Pool:
             raise PoolError("端口 %d 的条目不可用：%s" % (want, reason))
         raise PoolError("没有端口 %d 的条目" % want)
 
-    def pick(self, keywords="", max_ms=None, key=None, port=None):
-        """按端口条目选一个出口。
+    def pick(self, key=None, port=None):
+        """按端口条目选一个出口（v2 起**只认条目成员**，没有关键词/门限过滤）。
 
         - 指定 port 用该条目；不给用第一个可用条目。
         - 给了 key 就在条目成员里用 stable_index 稳定选；sticky 会记住
           账号→节点，新账号自动补进 listener。
         - user/password 是客户端要用的凭据：specify 每个节点一个用户名、
           sticky 是账号本身；random / chain 不需要认证，返回空。
+
+        v1 的 ``keywords`` / ``max_ms`` 参数在 v2 里没有语义（成员由你在条目里选，
+        门限只管「可用」判据与自动取路），已从签名里删掉：调用方传了就在
+        ``/api/v1/pick`` 路由上报 400，不悄悄忽略。
         """
         if not self.node_list:
             raise PoolError("运行时未就绪，先导入配置")
