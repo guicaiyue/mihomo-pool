@@ -3577,6 +3577,191 @@ class TestPortOccupancy(unittest.TestCase):
                 [x for x in rows if x["state"] in (m.LISTENER_FOREIGN, m.LISTENER_NONE)], [])
 
 
+class TestListenersSweep(unittest.TestCase):
+    """给程序的那扇门（`GET /api/v1/listeners`）：一次问全「这个口上是谁在应答」。
+
+    前面那些轮修的都是**眼睛看得见的**地方（条目表、分区表、概览卡、「连接」对话框、
+    重载 toast），加上程序会用的两个动作（pick、测通）。但一个只关心健康状况的调用方
+    ——上线核对脚本、监控、自动化——仍然没有地方问：`status` 只报 `port_entries: 3`，
+    `/health` 只报进程活没活，两个都答不出「这三个口里有一个其实由别人的服务在应答」。
+    它以前只能去 curl 那张给眼睛看的大表（要算组状态、成员、凭据、分区）。
+
+    这里钉住这条入口的四件事：证据是真的（真 socket）、没查的不冒充健康、没生成的
+    条目说得清为什么、握手不在锁里。
+    """
+
+    # 借用端口占用那组用例的脚手架（同一个 `_pool` / `_reload_pool`），不重写一套。
+    _pool = TestPortOccupancy._pool
+    _reload_pool = TestPortOccupancy._reload_pool
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _answering(port, reply):
+        """在 `<port>` 上冒充那个口上的应答者（真 socket，真回一句话）。"""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except (socket.timeout, OSError):
+                    continue
+                try:
+                    conn.recv(16)
+                    conn.sendall(reply)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield srv
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_our_own_listener_is_ok_and_someone_elses_is_a_problem(self):
+        # 一对真 socket 走同一条判据：回 05 00 的是本池内核，回 HTTP 400 的是别人。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [
+                {"port": 20811, "name": "自己的口", "members": ["a"]},
+                {"port": 20812, "name": "别人的口", "members": ["a"]},
+                {"port": 20813, "name": "空口", "members": ["a"]},
+            ])
+            p.runtime_ok = True
+            with self._answering(20811, b"\x05\x00"), \
+                 self._answering(20812, b"HTTP/1.1 400 Bad Request\r\n\r\n"):
+                res = p.listeners_view()
+            states = {row["port"]: row["state"] for row in res["listeners"]}
+            self.assertEqual(states[20811], m.LISTENER_OK)
+            self.assertEqual(states[20812], m.LISTENER_FOREIGN)
+            self.assertEqual(states[20813], m.LISTENER_NONE)
+            self.assertEqual([row["port"] for row in res["problems"]], [20812, 20813],
+                             "problems 只圈确凿故障，ok 不算")
+            self.assertEqual(res["unchecked"], [])
+            self.assertEqual(res["count"], 3)
+            self.assertIn("别人的服务", res["problems"][0]["note"])
+
+    def test_a_port_it_could_not_check_is_unchecked_not_healthy(self):
+        # 预算完不成 = 没查。让它冒充「已核对」就是这一族问题最初的样子。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20814, "name": "a", "members": ["a"]},
+                                      {"port": 20815, "name": "b", "members": ["a"]}])
+
+            p.runtime_ok = True
+
+            def slow(port, timeout=0.5):
+                time.sleep(0.6)  # 一个「接得上却不回话」的口就是这个量级
+                return m.LISTENER_OK
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=slow):
+                res = p.listeners_view(budget=0.5)
+            self.assertEqual([row["state"] for row in res["listeners"]],
+                             [m.LISTENER_OK, None])
+            self.assertEqual(res["unchecked"], [20815])
+            self.assertEqual(res["problems"], [], "没查不是故障——不许拿它报警")
+
+    def test_entries_that_were_never_generated_say_why(self):
+        # 没生成的口不该出现在 listeners 里（去了会报 none，等于假故障），
+        # 但也不能就这样消失：调用方要能分清「没生成」和「生成坏了」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [
+                {"port": 20816, "name": "停用", "members": ["a"], "enabled": False},
+                {"port": 20817, "name": "落点没了", "members": ["没这个节点"]},
+            ])
+            res = p.listeners_view()
+            self.assertEqual(res["listeners"], [], "一条都没生成，就一条都不探")
+            self.assertEqual(res["problems"], [], "没生成不是端口故障")
+            kinds = {row["port"]: row["kind"] for row in res["skipped"]}
+            self.assertEqual(kinds[20816], "disabled")
+            self.assertEqual(kinds[20817], "not_generated")
+            reasons = {row["port"]: row["reason"] for row in res["skipped"]}
+            self.assertEqual(reasons[20816], "已停用")
+            self.assertIn("成员都被禁用或不可用", reasons[20817])
+
+    def test_the_sweep_does_not_hold_the_lock(self):
+        # 握手是网络 I/O：占着 _lock 会挡住 reload / 测速 / 建条目（与 pick 同一条理由）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20818, "name": "x", "members": ["a"]}])
+            real = p._listeners_report
+            seen = {}
+
+            def spy(ports, budget=None):
+                got = []
+
+                def grab():
+                    got.append(p._lock.acquire(timeout=0.5))
+                    if got[-1]:
+                        p._lock.release()
+
+                thread = threading.Thread(target=grab)
+                thread.start()
+                thread.join()
+                seen["free"] = bool(got and got[0])
+                return real(ports, budget)
+
+            p.runtime_ok = True
+            p._listeners_report = spy
+            p.listeners_view()
+            self.assertTrue(seen.get("free"), "探测必须在锁外做：另一个线程要抢得到锁")
+
+    def test_the_sweep_is_read_only(self):
+        # 监控会一直调它：它绝对不能落盘、改条目或顺手重载一次。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20819, "name": "x", "members": ["a"]}])
+            with open(p._entries_path, "r", encoding="utf-8") as fh:
+                before = fh.read()
+            entries_before = [dict(e) for e in p.port_entries]
+            p.runtime_ok = True
+            p.reload = lambda *a, **k: self.fail("listeners_view 不该触发 reload")
+            p.listeners_view()
+            with open(p._entries_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before)
+            self.assertEqual(p.port_entries, entries_before)
+
+    def test_a_dead_core_means_unchecked_not_broken(self):
+        # 内核不在时每个口都会答「没人听」：照实报就是「三条 listener 全坏了」，
+        # 而真正的故障是内核没起来（status 的 core_alive / /health 已经在说）。
+        # 这条入口只许说「没查」，并且要说清为什么没查。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [{"port": 20820, "name": "x", "members": ["a"]}])
+            p.runtime_ok = True
+
+            class Dead:
+                def version(self, timeout=1.5):
+                    raise m.ControllerError("内核不在")
+
+            p.ctrl = Dead()
+            res = p.listeners_view()
+            self.assertFalse(res["core_up"])
+            self.assertEqual([row["state"] for row in res["listeners"]], [None])
+            self.assertEqual(res["unchecked"], [20820])
+            self.assertEqual(res["problems"], [], "内核没起来不该被报成端口故障")
+
+    def test_budget_is_clamped_and_echoed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._reload_pool(d, [])
+            p.runtime_ok = True
+            p._listeners_report = lambda ports, budget=None: []
+            self.assertEqual(p.listeners_view()["budget_s"], m.LISTEN_PROBE_BUDGET_S)
+            self.assertEqual(p.listeners_view("3")["budget_s"], 3.0)
+            self.assertEqual(p.listeners_view(99)["budget_s"], m.LISTEN_SWEEP_MAX_S,
+                             "一个 GET 不能凭参数把线程挂几分钟：越界夹紧")
+            self.assertEqual(p.listeners_view(0.01)["budget_s"], m.LISTEN_SWEEP_MIN_S)
+            with self.assertRaises(ValueError) as ctx:
+                p.listeners_view("abc")
+            self.assertIn("budget", str(ctx.exception))
+            self.assertEqual(p.listeners_view("")["budget_s"], m.LISTEN_PROBE_BUDGET_S)
+
+
 class TestAutoTestMetric(unittest.TestCase):
     """自动测速的两个口径：measured（测出数值）≠ usable（未停用且 ≤ 门限）。
 

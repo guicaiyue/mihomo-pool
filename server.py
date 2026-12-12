@@ -497,6 +497,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "nodes": POOL.nodes_view(keywords, dedupe=dedupe)})
         if path == "/api/v1/portentries":
             return self._json(200, {"ok": True, **POOL.port_entries_view()})
+        if path == "/api/v1/listeners":
+            # 给程序（监控 / 上线核对 / 自动化）的证据入口：每个口现在是谁在应答。
+            # budget 是可选的秒数；解析与校验在 Pool 里（非数字 400，越界夹到 0.5-10s
+            # 并把生效值回在 budget_s 里，别让调用方以为自己传的生效了）。
+            budget = (query.get("budget") or [""])[0].strip()
+            return self._json(200, {"ok": True, **POOL.listeners_view(budget or None)})
         if path == "/api/v1/zones":
             return self._json(200, {"ok": True, **POOL.zones_view()})
         if path == "/api/v1/pick" or path == "/api/v1/assign":
