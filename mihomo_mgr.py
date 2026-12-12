@@ -401,13 +401,18 @@ def listener_answer(port, timeout=0.5):
 
 
 def _listen_note(port, state):
-    """``listener_state`` 的人话解释（空串 = 没什么要说的）。"""
+    """``listener_state`` 的人话解释（空串 = 没什么要说的）。
+
+    这段文本有两个去处，都不是 Markdown 渲染：面板的 ``title`` 属性（原样显示）与
+    「测通」的 toast / 条目的 ``warn_reason``。所以这里不写 ``**加粗**``——那样只会
+    在 tooltip 里看见两个星号。
+    """
     if state == LISTENER_NONE:
         return ("端口 %d 上没有任何进程在监听：内核这次没建成这条 listener"
                 "（这个口在启动那一刻被别人占了，或内核还没加载完）。"
                 "看 runtime/mihomo.log 里的 `listen err`；重启内核或换个端口" % port)
     if state == LISTENER_FOREIGN:
-        return ("端口 %d 上是**别人的服务**在应答（回话不是本池内核的 SOCKS5 握手）："
+        return ("端口 %d 上是别人的服务在应答（回话不是本池内核的 SOCKS5 握手）："
                 "内核这条 listener 没建成，配置却已经收下了。"
                 "先停掉占着这个口的服务再重启内核，或给这条条目换个端口——"
                 "现在连到 %d 的不是本池的出口" % (port, port))
@@ -1155,6 +1160,24 @@ class Pool:
                 failed.append({"target": target, "error": str(exc)})
         return {"created": created, "failed": failed}
 
+    def _probe_listener_state(self, port):
+        """「测通」前的第一问：这个口上到底是本池内核、别人的服务，还是没人听。
+
+        ``foreign`` / ``none`` 都说明这条 listener 没建成。这时再经这个口打一次 HTTP，
+        报回来的是别人的服务给的错误——线上实测（NAS 上 Home Assistant 占着 21063）：
+        「测通」回 ``URLError: Tunnel connection failed: 400 Bad Request``，看着像
+        「这条链不通」，于是去换节点，诊断方向整个错掉；更糟的是万一对面也是个能
+        CONNECT 的代理，它给的出口 IP 会被当成这条条目的出口。
+
+        判据与 ``port_entries_view`` 同源（``listener_answer`` 的 SOCKS5 握手）；判到
+        故障先隔 150ms 再问一次，别把 reload 拆了重建的那一瞬间当故障。
+        """
+        state = listener_answer(port)
+        if state in (LISTENER_FOREIGN, LISTENER_NONE):
+            time.sleep(0.15)
+            state = listener_answer(port)
+        return state
+
     def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         """从本机经这条端口条目发一次请求，回出口 IP 与耗时。
 
@@ -1162,6 +1185,10 @@ class Pool:
         via 可能挂了。面板给一个「测通」按钮，答案只能来自真打一次。
         走 127.0.0.1:<port> 的 mixed 口；sticky / specify 的 listener 要账号密码，
         没显式给就按条目自己的账号带上（_probe_credentials），否则永远只会拿到 407。
+
+        还有一层比「在听」更靠前：这个口上**是谁**在听（``_probe_listener_state``）。
+        别人的服务占着这个口时，真打一次只会拿到对方的错误码，把「这条端口不存在」
+        说成「这条链不通」；所以那两种情况直接按故障回，不再往别人的服务上发 CONNECT。
         """
         port = self._require_port(port)
         entry = self._find_entry(port)
@@ -1169,6 +1196,18 @@ class Pool:
             raise PoolError("没有端口 %d 的条目" % port)
         if not entry.get("enabled", True):
             raise PoolError("端口 %d 的条目已停用" % port)
+        started = time.time()
+        listener_state = self._probe_listener_state(port)
+        if listener_state in (LISTENER_FOREIGN, LISTENER_NONE):
+            out = {"ok": False, "port": port,
+                   "ms": int((time.time() - started) * 1000),
+                   "error": _listen_note(port, listener_state),
+                   "listener_state": listener_state,
+                   "mode": entry.get("mode"), "user": ""}
+            # 这条失败也是「实测不通」的证据：chain 条目的第三态据此变红，
+            # warn_reason 里说的就是「端口上是谁在应答」，而不是一条看不懂的 URLError。
+            self._record_probe(port, out)
+            return out
         creds = self._probe_credentials(entry)
         if user is not None:
             user = str(user)
@@ -1197,6 +1236,7 @@ class Pool:
                 reason = ("条目要账号密码，认证没过（%s）" % reason) if creds else (
                     "条目要账号密码，但条目里还没有账号可用")
             out = {"ok": False, "port": port, "ms": ms, "error": reason,
+                   "listener_state": listener_state,
                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
             self._record_probe(port, out)
             return out
@@ -1204,11 +1244,13 @@ class Pool:
         if not ip or not looks_like_ip(ip):
             out = {"ok": False, "port": port, "ms": ms,
                    "error": "回包不是 IP: %r" % ip[:40],
+                   "listener_state": listener_state,
                    "mode": entry.get("mode"), "user": (creds or {}).get("user", "")}
             self._record_probe(port, out)
             return out
         out = {"ok": True, "port": port, "ip": ip, "ms": ms,
                "mode": entry.get("mode"), "name": entry.get("name") or "",
+               "listener_state": listener_state,
                "user": (creds or {}).get("user", "")}
         # 记下来给条目状态用：「实测不通」只能靠这个证据，不额外探活。
         self._record_probe(port, out)

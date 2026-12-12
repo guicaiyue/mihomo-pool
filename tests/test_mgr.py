@@ -1580,9 +1580,12 @@ class TestPortModel(unittest.TestCase):
         return build
 
     def test_probe_sends_entry_credentials_in_the_proxy_url(self):
+        # 这三条只关心「凭据怎么拼」：先声明这个口上是本池内核，否则测通会先问一句
+        # 谁在应答（见 test_probe_says_who_answers_before_blaming_the_chain）。
         p = self._pool(entries=[self._entry(20003, "specify", ["a", "b"])])
         sink = {}
-        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+        with unittest.mock.patch.object(m, "listener_answer", return_value=m.LISTENER_OK), \
+             unittest.mock.patch.object(m.urllib.request, "build_opener",
                                         self._fake_opener(sink)):
             res = p.probe_port_entry(20003)
         self.assertTrue(res["ok"], res)
@@ -1595,7 +1598,8 @@ class TestPortModel(unittest.TestCase):
     def test_probe_leaves_open_entries_without_credentials(self):
         p = self._pool(entries=[self._entry(20001, "random", ["a"])])
         sink = {}
-        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+        with unittest.mock.patch.object(m, "listener_answer", return_value=m.LISTENER_OK), \
+             unittest.mock.patch.object(m.urllib.request, "build_opener",
                                        self._fake_opener(sink)):
             res = p.probe_port_entry(20001)
         self.assertTrue(res["ok"], res)
@@ -1607,7 +1611,8 @@ class TestPortModel(unittest.TestCase):
             20002, "sticky", ["a", "b"], users={"acct-1": "a"})])
         err = __import__("urllib.error", fromlist=["URLError"]).URLError(
             "Tunnel connection failed: 407 Proxy Authentication Required")
-        with unittest.mock.patch.object(m.urllib.request, "build_opener",
+        with unittest.mock.patch.object(m, "listener_answer", return_value=m.LISTENER_OK), \
+             unittest.mock.patch.object(m.urllib.request, "build_opener",
                                        self._fake_opener({}, error=err)):
             res = p.probe_port_entry(20002)
         self.assertFalse(res["ok"])
@@ -2977,6 +2982,89 @@ class TestPortOccupancy(unittest.TestCase):
             self.assertEqual(view["listener_state"], m.LISTENER_FOREIGN)
             self.assertIn("别人的服务", view["bind_note"])
             self.assertIn("不是本池的出口", view["bind_note"])
+
+    # ---- 第四道门：连「测通」也要先说清这个口上是谁 ----
+    # 面板绿着只是第四层证据的一部分：用户看到故障徽标后按的第一个按钮就是「测通」，
+    # 而测通以前会往别人的服务上发一次 CONNECT，把对方的 400 报成「这条链不通」。
+
+    def test_probe_does_not_send_a_request_to_a_foreign_service(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "被占", "members": ["a"]})
+
+            def no_request(*a, **kw):
+                raise AssertionError("端口上是别人的服务，不该再往它身上发 CONNECT")
+
+            with self._socks_listener(20001), \
+                 unittest.mock.patch.object(m.urllib.request, "build_opener", no_request):
+                res = p.probe_port_entry(20001)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["listener_state"], m.LISTENER_FOREIGN)
+            self.assertIn("别人的服务", res["error"])
+            self.assertIn("不是本池的出口", res["error"])
+            # 同一条证据要进「最近一次测通」：chain 条目的第三态与 warn_reason 都读它。
+            self.assertIn("别人的服务", p._probe_of(20001)["error"])
+
+    def test_probe_says_nobody_listens_instead_of_a_url_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "空口", "members": ["a"]})
+            res = p.probe_port_entry(20001)   # 这个口上真没人听
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["listener_state"], m.LISTENER_NONE)
+            self.assertIn("没有任何进程在监听", res["error"])
+            self.assertIn("listen err", res["error"], "要指路到日志里的那一行")
+            self.assertNotIn("URLError", res["error"], "别把「listener 没建成」说成链的问题")
+
+    def test_probe_still_runs_when_the_answer_is_unclear(self):
+        # unknown 是「判不了」，不是故障：照旧真打一次，别拿它拦掉一次正常的测通。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            sink = {}
+
+            class _Resp:
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, *a):
+                    return False
+
+                def read(self_inner):
+                    return b"203.0.113.7"
+
+            class _Opener:
+                def open(self_inner, req, timeout=None):
+                    return _Resp()
+
+            def build(*handlers):
+                for h in handlers:
+                    if getattr(h, "proxies", None):
+                        sink.update(h.proxies)
+                return _Opener()
+
+            with unittest.mock.patch.object(m, "listener_answer", return_value=m.LISTENER_UNKNOWN), \
+                 unittest.mock.patch.object(m.urllib.request, "build_opener", build):
+                res = p.probe_port_entry(20001)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["listener_state"], m.LISTENER_UNKNOWN)
+            self.assertEqual(sink["https"], "http://127.0.0.1:20001")
+
+    def test_probe_failure_is_reported_as_the_port_not_the_chain(self):
+        # 链式条目：端口被别人占着时，第三态要按「端口上是谁在应答」说，
+        # 而不是甩一句 Tunnel connection failed 让人去换中转节点。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            p.save_port_entry({"port": 20001, "name": "链", "mode": "chain",
+                               "members": ["a"], "via": "b"})
+            self._view_with_ctrl(p)
+            with self._socks_listener(20001):
+                res = p.probe_port_entry(20001)
+                view = p.port_entries_view()["entries"][0]
+            self.assertFalse(res["ok"])
+            self.assertEqual(view["state"], "dead")
+            self.assertIn("别人的服务", view["warn_reason"])
+            self.assertNotIn("Tunnel connection failed", view["warn_reason"])
 
     def test_probe_budget_keeps_the_view_fast(self):
         # 分区多起来（一个国家一条）时，13 条「接得上却不回话」的口能把面板拖 6 秒。

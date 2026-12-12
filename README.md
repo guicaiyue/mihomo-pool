@@ -137,7 +137,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `POST /api/v1/zones/preview {"threshold_ms": 800}`：**只读预算**——按给定阈值（缺省用设置里的 `country_threshold_ms`；越界按设置页同一套 50-10000 校验，409）算会分几个国家、每国阈值内成员数 / 节点总数、会建几条自动条目、预计占哪个端口（`ports` 是国家→端口的映射，与 `zones/sync` 真的会用的那批一致）。**零写入**：不动 `port_entries` / `settings` / `country_bindings`，不调 `apply_port_entries` / `_save_port_entries` / `save_settings`，所以反复试阈值不会改线上分区。返回 `threshold_ms` / `enabled` / `zones`（`code`、`label`、`members`、`total`、`port`）/ `entries` / `ports`。面板「端口」页「国家分区」块的「预览」按钮走这条。
 - `GET /api/v1/chains/suggest?limit=N`：**链式推荐**——对超时或「链式能变快」的节点，按 `估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 60ms 握手` 排序给出前 3 个中转。位置优先用实测出口 IP 的经纬度，没有就按节点名里的地区码（`AE-slow`、`JP-…`）取国家质心。估算只是排序依据，真实值要用「测通」打一次。
 - `POST /api/v1/chains/apply {"pairs":[{"target":"节点A","transit":"节点B"}]}`：按推荐批量建链式条目，端口取范围内空闲的第一个；建完照样用 `portentries/probe` 打真实延迟。
-- `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。每次结果都记进该条目的 `probe`（最近一次，内存里），并直接决定 `chain` 条目的第三态：新鲜的成功 → `可用`，新鲜的失败 → `实测不通`（600s 内有效），过期退回测速口径。
+- `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。**打之前先问一句这个口上是谁在应答**（与 `GET /api/v1/portentries` 同一个 SOCKS5 握手）：`foreign`（别人的服务占着）/ `none`（没人听，listener 没建成）都说明这条端口根本不存在，直接按故障回（`error` 就是那句人话解释，`listener_state` 带上判据），**不再往别人的服务上发 CONNECT**——以前这一步会把对方的 `400 Bad Request` 报成「这条链不通」，让人去换节点，诊断方向整个错掉；判不了（`unknown`，超时等）照旧真打一次，不拿它拦正常测通。每次结果都记进该条目的 `probe`（最近一次，内存里），返回里带 `listener_state`，并直接决定 `chain` 条目的第三态：新鲜的成功 → `可用`，新鲜的失败 → `实测不通`（600s 内有效，原因里写的是「端口上是谁在应答」而不是一句 `URLError`），过期退回测速口径。
 - `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
 - `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
 - 面板「重载配置」= 重新读合并来源、按条目重建全部 listener 并热重载（测速缓存清空）。
@@ -154,7 +154,7 @@ POST /api/v1/zones/preview {"threshold_ms":800} 只读预算：该阈值会分�
 POST /api/v1/portentries/save                新增/修改一条（越界 409；新建时端口被别的进程占着 409）
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
-POST /api/v1/portentries/probe {"port":20001} 测通：真经这条条目打一次，回出口 IP 与耗时
+POST /api/v1/portentries/probe {"port":20001} 测通：先问这个口上是谁，再真经它打一次，回出口 IP 与耗时
 GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
@@ -393,5 +393,6 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 和**分区分配候选口**时，按候选口查，不做全范围扫描（那会把「保存一条」变成 1000 个口的探测，而且 reload 是热路径）。
 停用过的条目要单独查一次：停用期间那条 listener 不在内核里、端口是空着的，宿主上别的进程可以在这段时间把它占走；
 已经是启用态的条目不用查——那个口正是自己的 mihomo 在听，查了必然误报成「被外人占用」。
+- **「测通」也要先问这个口上是谁应答**：`POST /api/v1/portentries/probe` 打之前先做同一句 SOCKS5 问候（`listener_answer`），`foreign` / `none` 直接按「这条端口不存在」回并带上原因，不再往别人的服务上发 `CONNECT`——否则对方的 `400` 会被记成这条链的失败依据（`chain` 条目第三态说的也是「端口上是谁在应答」，不是 `URLError`）。判不了（`unknown`）时照旧真打，不误伤一次正常测通。这和「新建前查」「停用→启用查」「列表里问谁在应答」是同一族的三道门，缺一条就会留下一句误导人的话。
 - 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。
