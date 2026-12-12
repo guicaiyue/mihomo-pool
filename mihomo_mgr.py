@@ -4,6 +4,7 @@
 一个端口 = 一条端口条目（random / sticky / specify / chain）；端口只在
 ``configs/ports.conf`` 的 ``range``（默认 20000-20999）里开，数量不随节点数增长。
 """
+import errno
 import hashlib
 import ipaddress
 import traceback
@@ -12,6 +13,7 @@ import os
 import random
 import re
 import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -296,6 +298,47 @@ def parse_port_range(text, default=DEFAULT_PORT_RANGE):
             "端口范围 %d-%d 非法：两端都要是 5 位数且在 %d-%d 之间，first 不能大于 last"
             % (first, last, PORT_RANGE_MIN, PORT_RANGE_MAX))
     return (first, last), found
+
+
+def host_port_busy(port):
+    """端口是不是已经被宿主上**别的**进程占着。
+
+    为什么要自己查：mihomo v1.19.33 实测（2026-12-13），listener 端口被外人占着时
+    ``PUT /configs?force=true`` **照样回 204**，只在日志里打一行
+    ``Listener PORT-20998 listen err: listen tcp 0.0.0.0:20998: bind: address already
+    in use``——面板会以为条目开通了、把配置落盘，而那个端口上应答的是别人的服务。
+    同一天 NAS 上 Home Assistant 占着 21063，也是这一类。
+
+    做法：在本进程里对 ``0.0.0.0:port`` 和 ``[::]:port``（best-effort，没有 IPv6 就跳过）
+    各做一次 ``bind + listen``，成功立刻 close 并返回 False；``EADDRINUSE`` 返回 True。
+    不读 ``ss`` / ``/proc``：镜像里不一定有，而且要跨环境可用。
+
+    两个细节：
+    - 只认 ``EADDRINUSE``。其他 errno（权限、协议不支持……）说明「判断不了」，
+      这时返回 False：查不清就把人挡在门外，比漏查更糟。
+    - 设 ``SO_REUSEADDR`` 而不是 ``SO_REUSEPORT``：前者让 TIME_WAIT 不算占用
+      （刚关掉的口不该被当成别人的），后者会让我们和真监听者一起 bind 成功、
+      把「已占用」误报成空闲。
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:  # 没有 IPv6 协议栈
+            continue
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((addr, port))
+            sock.listen(1)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+        finally:
+            sock.close()
+    return False
 
 
 _IPQ_KW = (
@@ -763,6 +806,13 @@ class Pool:
                     "端口 %d 是国家分区「%s」的自动条目：成员由同步维护，不能手改。"
                     "要改分区去设置页（开关 / 阈值 / 国家→端口绑定），或换一个没被占用的端口"
                     % (port, country_label(existing["auto_country"])))
+            if existing is None and host_port_busy(port):
+                # 只对新条目查：本池任何一条现有条目占着的口都不进这个分支——那种「占用」
+                # 是我们自己 mihomo 的 listener，属于正常。抛在改表/落盘之前，
+                # 所以被占的端口既不动现有条目，也不会写 port_entries.json。
+                # 为什么必须自己查（而不是信内核）：见 host_port_busy 的注释——内核回 204。
+                raise PoolError("端口 %d 已被别的进程占用（本池没有这个端口上的条目）："
+                                "换个端口，或先停掉占着它的服务" % port)
             mode = str(patch.get("mode", existing["mode"] if existing else "random") or "").strip().lower()
             if mode not in ENTRY_MODES:
                 raise PoolError("mode 只能是 %s" % " / ".join(ENTRY_MODES))
@@ -1154,13 +1204,24 @@ class Pool:
         return totals
 
     def _allocate_zone_port(self, used, bindings, code):
-        """给一个国家找端口：绑定的先试（没被占就复用），否则取范围内最小的空闲口。"""
+        """给一个国家找端口：绑定的先试（没被占就复用），否则取范围内最小的空闲口。
+
+        「空闲」是两道闸：``used``（本池已有条目 / 本轮已分配）与 ``host_port_busy()``
+        （宿主上别的进程占着）。后一道不能省：内核不会因为 listener 端口被占就回滚，
+        ``PUT /configs`` 照样回 204（见 ``host_port_busy`` 的注释），把一个别人正在应答
+        的口分给某个国家，等于让面板说谎。
+        """
         bound = bindings.get(code)
-        if isinstance(bound, int) and self.port_in_range(bound) and bound not in used:
+        if (isinstance(bound, int) and self.port_in_range(bound)
+                and bound not in used
+                # 绑定口是「上次定的口」：本池有条目在用（我们自己的 listener 让 bind
+                # 失败，那是正常的）就照用；不归我们且被别人占着才换口，换完
+                # ``_zone_plan`` 会把新口写回绑定表。
+                and (self._find_entry(bound) is not None or not host_port_busy(bound))):
             return bound
         first, last = self.port_range
         for port in range(first, last + 1):
-            if port not in used:
+            if port not in used and not host_port_busy(port):
                 return port
         raise PoolError("端口范围 %d-%d 已经用满，没法定国家分区" % (first, last))
 

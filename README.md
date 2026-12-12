@@ -9,7 +9,7 @@
 | 端口 | 用途 |
 |---|---|
 | 8006 | 管理面板 + 分配 API（`.env` 里 `MPOOL_PORT` 可改） |
-| 20000-20999 | **端口条目**：面板「端口」页新建，一个端口一条 listener；范围由 `configs/ports.conf` 的 `range` 决定（默认 20000-20999，5 位数，越界 409） |
+| 20000-20999 | **端口条目**：面板「端口」页新建，一个端口一条 listener；范围由 `configs/ports.conf` 的 `range` 决定（默认 20000-20999，5 位数，越界 409）。新建条目前面板自己先 `bind` 一次查这个口有没有被宿主上别的进程占着（占着 409，见「注意」） |
 | 7893 | **本地直连 HTTP/SOCKS5**（无认证，出口=本机 DIRECT），`MPOOL_LOCAL_PORT` 可改 |
 | 17990 | **本地直连 vmess 节点**（UUID 认证，出口=本机 DIRECT），给 clash 客户端当节点用，`MPOOL_LOCAL_VLESS_PORT` 可改 |
 | 9090 | mihomo external-controller（仅 127.0.0.1，随机 secret，位于 `runtime/secret`） |
@@ -52,7 +52,7 @@
 
 - 每个国家一条 `random` 条目，名字是 `自动分区 · <国家名>`，身份字段是 `auto_country`（两位码）；同一个国家在实测出口国家、中文国名、节点名地区码三种写法下都折成同一把键（`jp-Tokyo` / `Japan` / `日本` 都是 `JP`）。
 - 成员 = 延迟 ≤ `country_threshold_ms`（默认 1000ms）且未禁用的节点；超阈值、超时、被禁用都会移出，回来了再收进。
-- 端口：`country_bindings`（国家→端口）绑定过就复用；没绑定就在允许范围里取最小的空闲端口。某国家阈值内 0 个节点 → 删掉该条目、把端口还回空闲池（绑定也随之放掉，免得面板两个国家同号）。
+- 端口：`country_bindings`（国家→端口）绑定过就复用；没绑定就在允许范围里取最小的空闲端口。**被宿主上别的进程占着的端口不算空闲**——候选口先过 `used`（本池条目）再过一次本机 `bind` 探测，外人占着就跳过，绝不分给某个国家；绑定口如果不是本池条目的口且被别人占着，就换一个口并把新口写回绑定表。某国家阈值内 0 个节点 → 删掉该条目、把端口还回空闲池（绑定也随之放掉，免得面板两个国家同号）。
 - 自动条目和手写条目互不越界：分配端口时跳过手写条目已用的端口；手写保存/停用/删除到自动条目身上一律 409（成员与启停只能由同步维护）。关掉开关等于清掉全部自动条目，手写条目不动。
 - 同步失败写进 `last_error`，前缀 `国家分区同步失败：`；成功只清自己那行，不动 reload 留下的错误。手动触发见 `POST /api/v1/zones/sync`，端口页「国家分区」块也有「立即同步」。
 
@@ -129,7 +129,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
 - `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里**有延迟结果**的个数（成员池的活跃度，**不是**「门限内可用」的个数，也不筛成员）。
   `members_active` / `dropped_members` 又是另一层口径：前者是**成员里还留在节点名单**的那些（面板「成员」列显示的就是 `members_active` 个数 / `members` 个数），被删掉的节点进 `dropped_members`；它只说明「这条条目还认得几个成员」，**既不是可用性、也不是 `alive`**——门限内可用看 `GET /api/v1/nodes` 的 `available`。
-- `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
+- `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。**新建**条目时还会先查这个端口有没有被宿主上别的进程占着（本池任何一条现有条目占着的口不算冲突），占了返回 409「端口 N 已被别的进程占用」，且不写盘、不动现有条目；改自己已有条目不受这条影响。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
 - `POST /api/v1/zones/sync`：立即按当前延迟与设置重算一遍国家分区（自动测速跑完本来也会同步一次）。返回 `zones`（建了几条）、`removed`（哪些国家被停用）、`ports`（国家→端口）、`applied`；失败时 `ok:false` 且错误同时写进 `last_error`。**国家分区关闭时这条只清自动条目**（`zones: 0`）：开关的语义是「关掉就清干净」，不给预算——要预算用下面的 `zones/preview`。
@@ -150,7 +150,7 @@ GET  /api/v1/portentries                     端口条目列表 + 范围 + 当�
 GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
 POST /api/v1/zones/sync                      立即重算国家分区（自动测速后本来也会跑；关闭状态下只清自动条目）
 POST /api/v1/zones/preview {"threshold_ms":800} 只读预算：该阈值会分几个国家 / 各几条成员 / 占哪些端口（零写入）
-POST /api/v1/portentries/save                新增/修改一条（越界 409）
+POST /api/v1/portentries/save                新增/修改一条（越界 409；新建时端口被别的进程占着 409）
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
 POST /api/v1/portentries/probe {"port":20001} 测通：真经这条条目打一次，回出口 IP 与耗时
@@ -388,5 +388,6 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 
 - 首次导入含 `GEOIP` 规则的机场配置时，mihomo 会自动下载 geoip 数据库（走 GitHub），第一次重载会慢几秒。**离线/被墙环境**会报 `can't download MMDB` 并让整份配置加载失败，此时把 `geoip.metadb`（8.4MB）与 `geosite.dat`（4.4MB）预先放到 `runtime/` 即可，mihomo 会优先读本地文件。
 - 运行时配置 `runtime/config.yaml` 是生成的，别手改；`configs/source.yaml` 也是合并产物，改来源请用面板或 `configs/sources/` 下的单文件。
+- **端口占用要面板自己查，别信内核**：开端口前面板在本进程里对 `0.0.0.0:port`（和 `[::]:port` best-effort，没有 IPv6 就跳过）各做一次 `bind`，成功立刻 close；不用 `ss` / `/proc`（镜像里不一定有，而且要跨环境可用）。为什么必须自己查——mihomo v1.19.33 实测（2026-12-13）：`0.0.0.0:20998` 已被普通 socket 占着时，`PUT /configs?force=true` **照样回 204**，只在 `runtime/mihomo.log` 里打一行 `level=error msg="Listener PORT-20998 listen err: listen tcp 0.0.0.0:20998: bind: address already in use"`，面板会以为条目开通了并 `os.replace` 落盘。同类事故：NAS 上 21063 被 Home Assistant 占着、而端口段是整段 21000-21999，首次上线被部署预检拦下。检查只发生在**新建条目**和**分区分配候选口**时，按候选口查，不做全范围扫描（那会把「保存一条」变成 1000 个口的探测，而且 reload 是热路径）。
 - 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准）；节点页渲染冒烟 `node tools/panel-nodes-smoke.mjs`（无浏览器时验列头、合并行与真实节点名勾选）。

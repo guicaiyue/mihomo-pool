@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import socket
 import sys
 import threading
 import shutil
@@ -2761,6 +2763,154 @@ class TestCountryZones(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
         self.assertIn("test is successful", proc.stdout + proc.stderr)
         self.assertEqual(port, p.port_entries[0]["port"])
+
+
+class TestPortOccupancy(unittest.TestCase):
+    """item 61：开端口前先查宿主占用。
+
+    mihomo v1.19.33 实测：端口被别的进程占着时 `PUT /configs?force=true` 照样回 204，
+    只在日志里打一行 `Listener PORT-20998 listen err: listen tcp 0.0.0.0:20998:
+    bind: address already in use`。「内核会报错」这条假设不成立——所以面板自己开端口
+    之前先 bind 一次，被占着就不开。用例里真占一个口来钉，不 mock 到「假装 busy」为止
+    （只有「自己条目不受影响」那条必须 mock：我们自己的 listener 天天占着那些口）。
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _pool(self, d, nodes=("a", "b"), delays=None):
+        p = m.Pool.__new__(m.Pool)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.node_list = list(nodes)
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 8443, "cf_base": ""}
+        p.disabled_nodes = set()
+        p.port_entries = []
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = dict(delays or {})
+        p.node_quality = {}
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        # 打开分区同步，_allocate_zone_port 才会被走到。
+        p.settings["country_zones"] = 1
+        p.log = lambda s: None
+        p._lock = threading.RLock()
+        p.cache = m.DelayCache()
+        p._auto_stop = threading.Event()
+        p._auto_thread = None
+        p._next_auto = 0.0
+        p.runtime_dir = d
+        p.cfg_dir = os.path.join(d, "configs")
+        os.makedirs(p.cfg_dir, exist_ok=True)
+        p._entries_path = os.path.join(d, "port_entries.json")
+        p.settings_path = os.path.join(d, "settings.json")
+        return p
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _occupied(port):
+        """真占一个口：普通 socket 在 0.0.0.0:<port> listen，冒充宿主上别人的服务。"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", port))
+            sock.listen(1)
+            yield sock
+        finally:
+            sock.close()
+
+    def test_host_port_busy_sees_a_real_listener_and_a_free_port(self):
+        with self._occupied(20097):
+            self.assertTrue(m.host_port_busy(20097), "自己占着的口要报占用")
+        self.assertFalse(m.host_port_busy(20097), "socket 关了就不该再报占用")
+
+    def test_save_new_entry_on_an_occupied_port_is_a_409_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a",))
+            p.save_port_entry({"port": 20001, "name": "老条目", "members": ["a"]})
+            before_entries = [dict(e) for e in p.port_entries]
+            with open(p._entries_path, "r", encoding="utf-8") as fh:
+                before_file = fh.read()
+            with self._occupied(20098):
+                with self.assertRaises(m.PoolError) as ctx:
+                    p.save_port_entry({"port": 20098, "name": "抢别人的口", "members": ["a"]})
+                self.assertIn("端口 20098 已被别的进程占用", str(ctx.exception))
+                self.assertEqual(p.port_entries, before_entries, "被占的端口不该动现有条目")
+                with open(p._entries_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), before_file, "被占的端口不该写盘")
+                # 同一个进程、同一时刻：没被占的口照建（检查是按端口做的，不是一刀切）
+                res = p.save_port_entry({"port": 20002, "name": "空口", "members": ["a"]})
+                self.assertEqual(res["entry"]["port"], 20002)
+            self.assertEqual([e["port"] for e in p.port_entries], [20001, 20002])
+
+    def test_existing_entry_is_exempt_from_the_occupancy_check(self):
+        # 我们自己的 mihomo listener 天天占着条目端口，那正是「不是别人的」：
+        # 若把这种情况也当冲突，改个名字都会 409，等于把运维锁在门外。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"))
+            p.save_port_entry({"port": 20002, "name": "原名", "members": ["a"]})
+            with unittest.mock.patch.object(m, "host_port_busy", return_value=True) as busy:
+                res = p.save_port_entry({"port": 20002, "name": "改名", "members": ["a", "b"]})
+                self.assertEqual(res["entry"]["name"], "改名")
+                self.assertEqual([e["port"] for e in p.port_entries], [20002])
+                # mock 确实生效：同时新建别人的口仍然被拦住
+                with self.assertRaises(m.PoolError):
+                    p.save_port_entry({"port": 20003, "name": "新口", "members": ["a"]})
+                self.assertGreater(busy.call_count, 0)
+
+    def test_zone_sync_and_preview_skip_a_port_occupied_on_the_host(self):
+        # 20000 是默认范围第一个口，正好是「谁先来谁拿到」的那个。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+            with self._occupied(20000):
+                preview = p.preview_country_zones()
+                res = p.sync_country_zones()
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertNotEqual(res["ports"]["JP"], 20000, "被外人占着的口不许分给国家")
+            self.assertEqual(res["ports"], {"JP": 20001})
+            self.assertEqual(preview["ports"], res["ports"], "预览与同步必须是同一批端口")
+            self.assertEqual([e["port"] for e in p.port_entries], [20001])
+            self.assertEqual(p.settings["country_bindings"], {"JP": 20001})
+            # 再同步一次不该无谓换口（端口被我们自己的条目占着，属于「我们的」）
+            again = p.sync_country_zones()
+            self.assertEqual(again["ports"], {"JP": 20001})
+
+    def test_zone_binding_moves_off_an_occupied_port(self):
+        # 绑定口是「上次定的」，不是「我们的 listener 正在听的」：被别人占了就得换口，
+        # 并把新口写回绑定表，否则下一轮还会回到那个口。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+            p.settings["country_bindings"] = {"JP": 20050}
+            with self._occupied(20050):
+                res = p.sync_country_zones()
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertNotEqual(res["ports"]["JP"], 20050)
+            self.assertEqual(p.settings["country_bindings"], {"JP": res["ports"]["JP"]})
+            self.assertEqual([e["port"] for e in p.port_entries], [res["ports"]["JP"]])
+
+    def test_occupancy_is_checked_per_candidate_not_by_sweeping_the_range(self):
+        # 每次 reload / 每轮自动测速都全范围扫 1000 个口是不可接受的：只查候选的那几个。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+            calls = []
+
+            def fake_busy(port):
+                calls.append(port)
+                return port == 20000
+
+            with unittest.mock.patch.object(m, "host_port_busy", side_effect=fake_busy):
+                res = p.sync_country_zones()
+            self.assertEqual(res["ports"], {"JP": 20001})
+            self.assertEqual(calls, [20000, 20001], "只该查被问到的候选口，不做全范围扫描")
 
 
 class TestAutoTestMetric(unittest.TestCase):
