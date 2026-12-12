@@ -1382,8 +1382,18 @@ class Pool:
                  if ln.strip() and not ln.startswith(ZONE_ERR_PREFIX)]
         self.last_error = "\n".join(lines)
 
-    def zones_view(self):
-        """面板用：每个国家几条成员、阈值多少、当前占哪个端口。"""
+    def zones_view(self, listener=None):
+        """面板用：每个国家几条成员、阈值多少、当前占哪个端口、那个口上是谁在应答。
+
+        ``listener`` 是 ``{国家码: listener_state}``：由 ``port_entries_view`` 把它**已经
+        探到**的那份证据传进来。分区表与条目表画的是同一批 listener，别让这里自己再探
+        一遍——同一个口一轮探两次、还要各分一份超时预算，两处结果还可能不一样。
+
+        ``listener`` 为 ``None``（单独调 ``GET /api/v1/zones``、同步/预览回执）时没有
+        这份证据：``listener_state`` / ``listen_note`` 留 None / 空串，面板按「没查」
+        渲染、不报警。``active`` 只说「条目在、启用着、有成员」，与这个口通不通无关
+        ——那个判断看 ``listener_state``。
+        """
         threshold = self._zone_threshold()
         members = self._country_groups(threshold)
         totals = self._country_totals()
@@ -1392,14 +1402,18 @@ class Pool:
         rows = []
         for code in sorted(set(totals) | set(entries) | set(bindings)):
             entry = entries.get(code)
+            port = int(entry["port"]) if entry else int(bindings.get(code) or 0)
+            state = (listener or {}).get(code)
             rows.append({
                 "code": code,
                 "label": country_label(code),
                 "members": len(members.get(code) or []),
                 "total": totals.get(code, 0),
                 "threshold_ms": threshold,
-                "port": int(entry["port"]) if entry else int(bindings.get(code) or 0),
+                "port": port,
                 "active": bool(entry and entry.get("enabled", True) and members.get(code)),
+                "listener_state": state,
+                "listen_note": _listen_note(port, state) if state else "",
             })
         return {
             "enabled": bool(int(self.settings.get("country_zones") or 0)),
@@ -3169,6 +3183,10 @@ class Pool:
         first, last = self.port_range
         probe_budget = LISTEN_PROBE_BUDGET_S
         out = []
+        # 自动分区条目的 listener 证据：分区表（下面 zones_view）与条目表画的是同一批
+        # 口，把这一轮探到的结果传过去，别让它自己再探一遍（同一轮两次探测、两份预算、
+        # 还可能一个说 foreign 一个说 ok）。
+        zone_listener = {}
         for entry in sorted(self.port_entries, key=lambda e: e["port"]):
             item = by_port.get(entry["port"])
             view = dict(entry)
@@ -3217,6 +3235,8 @@ class Pool:
                 view["listener_state"] = state
                 view["bind_note"] = _listen_note(entry["port"], state)
                 probe_budget -= time.time() - started
+            if entry.get("auto_country"):
+                zone_listener[entry["auto_country"]] = view["listener_state"]
             now = ""
             if item:
                 info = proxies.get(item["group"]) or {}
@@ -3242,7 +3262,7 @@ class Pool:
                     })
             view["credentials"] = creds
             out.append(view)
-        zone = self.zones_view()
+        zone = self.zones_view(zone_listener)
         return {
             "range": {"first": first, "last": last, "source": self.port_range_source},
             "entries": out,

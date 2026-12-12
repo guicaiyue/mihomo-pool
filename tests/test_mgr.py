@@ -3141,6 +3141,77 @@ class TestPortOccupancy(unittest.TestCase):
             self.assertEqual(res["ports"], {"JP": 20001})
             self.assertEqual(calls, [20000, 20001], "只该查被问到的候选口，不做全范围扫描")
 
+    # ── 第五道门：分区表也得说「这个口上是谁在应答」 ──────────────────────────
+    # 条目表按 listener_state 画了故障徽标，但同一份故障在国家分区表里还是正常一行
+    # （zones_view 的 active 只代表「条目在、启用着、有成员」）。两处画的是同一批口，
+    # 证据也必须只有一份：port_entries_view 把探到的结果传进 zones_view，别各探一次。
+
+    def _auto_zone_pool(self, d):
+        p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+        res = p.sync_country_zones()
+        self.assertTrue(res["ok"], res.get("error"))
+        port = res["ports"]["JP"]
+        self._view_with_ctrl(p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
+        return p, port
+
+    def test_zone_rows_carry_the_listener_evidence_from_the_entries_view(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = self._auto_zone_pool(d)
+            with self._socks_listener(port):
+                view = p.port_entries_view()
+            entry = [e for e in view["entries"] if e["port"] == port][0]
+            zone = [z for z in view["zones"] if z["code"] == "JP"][0]
+            self.assertEqual(entry["listener_state"], m.LISTENER_FOREIGN)
+            self.assertEqual(zone["listener_state"], m.LISTENER_FOREIGN,
+                             "分区表要带同一份 listener 证据，不许只有条目表说真话")
+            self.assertEqual(zone["listen_note"], entry["bind_note"], "两处要说同一句话")
+            self.assertIn("别人的服务", zone["listen_note"])
+            self.assertIn("不是本池的出口", zone["listen_note"])
+
+    def test_zones_view_alone_does_not_probe_the_ports(self):
+        # 单独调 GET /api/v1/zones 时没有这份证据：字段留 None、也不额外探测
+        # （探了就是同一个口一轮两次握手，两处结果还可能不一样）。
+        with tempfile.TemporaryDirectory() as d:
+            p, _port = self._auto_zone_pool(d)
+
+            def boom(*a, **kw):
+                raise AssertionError("zones_view 不该自己去探端口")
+
+            with unittest.mock.patch.object(m, "listener_answer", boom):
+                rows = p.zones_view()["zones"]
+            row = [z for z in rows if z["code"] == "JP"][0]
+            self.assertIsNone(row["listener_state"])
+            self.assertEqual(row["listen_note"], "")
+            self.assertTrue(row["active"], "active 只说「条目在、启用着、有成员」，不是「这个口通」")
+
+    def test_the_panel_payload_probes_each_port_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = self._auto_zone_pool(d)
+            probed = []
+
+            def ok(p_port, timeout=0.5):
+                probed.append(p_port)
+                return m.LISTENER_OK
+
+            with unittest.mock.patch.object(m, "listener_answer", side_effect=ok):
+                view = p.port_entries_view()
+            self.assertEqual(probed, [port], "每个口一轮只探一次：分区表的证据从条目表顺过来")
+            zone = [z for z in view["zones"] if z["code"] == "JP"][0]
+            self.assertEqual(zone["listener_state"], m.LISTENER_OK)
+            self.assertEqual(zone["listen_note"], "", "本池应答时没什么好说的")
+
+    def test_a_zone_without_an_entry_has_no_listener_evidence(self):
+        # 开关关着（或还没同步）时表里照样有预算行：没有条目就没有 listener，
+        # 这时 listener_state 留 None，别凭空报「没人听」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+            self._view_with_ctrl(p)
+            view = p.port_entries_view()
+            zone = [z for z in view["zones"] if z["code"] == "JP"][0]
+            self.assertEqual(zone["port"], 0)
+            self.assertIsNone(zone["listener_state"])
+            self.assertEqual(zone["listen_note"], "")
+
 
 class TestAutoTestMetric(unittest.TestCase):
     """自动测速的两个口径：measured（测出数值）≠ usable（未停用且 ≤ 门限）。

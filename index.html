@@ -889,6 +889,10 @@ function entryRows(list,withAct,emptyText){
 // country_zones 开关，关闭时也照样按阈值算出 members/total（那只是预算，不会建条目）；
 // 开关开着但还没同步出条目时，阈值内明明有节点。关闭状态另在端口格给一个行内标记，
 // 否则「5/8 + 未分配」只能靠 hover 的 title 才看得懂。
+// 第四种「没在跑」是端口条目那条线已经查过的事：口上有别人在应答 / 根本没人听。
+// listener_state 与 listen_note 由服务端从 port_entries_view 顺过来（同一轮只探一次），
+// foreign / none 是证据确凿的故障，端口格必须写出来；ok / unknown / 没查（null）不报警
+// ——unknown 是「判不了」，把内核重建 listener 的那几秒报成故障等于天天假报警。
 function zoneRows(list,enabled){
   if(!list.length)return '<tr><td colspan="4" class="muted">'+(enabled?'还没有国家分区：等下一轮自动测速，或点「立即同步」':'国家分区没开：设置页打开后每轮自动测速完会同步')+'</td></tr>';
   return list.map(z=>{
@@ -905,10 +909,18 @@ function zoneRows(list,enabled){
     }else{
       why='阈值内没有可用节点，这条分区当前不生成 listener';
     }
+    let listen='';
+    if(z.listener_state==='foreign'||z.listener_state==='none'){
+      const label=z.listener_state==='foreign'?'端口被别的服务占着':'端口没在监听';
+      const note=z.listen_note||label;
+      listen=' <span class="badge off clip" title="'+esc(note)+'">'+label+'</span>';
+      // 故障在前，原来那句「为什么没在跑」跟在后（开关关着时两件事同时成立）。
+      why=why?note+' '+why:note;
+    }
     return '<tr class="'+(z.active?'':'node-disabled')+'" title="'+esc(why)+'">'
       +'<td class="name">'+esc(z.label)+' <span class="muted" style="font-size:11px">'+esc(z.code)+'</span></td>'
       +'<td>'+z.members+'<span class="muted">/'+z.total+'</span></td>'
-      +'<td>'+z.threshold_ms+'</td><td>'+port+flag+'</td></tr>';
+      +'<td>'+z.threshold_ms+'</td><td>'+port+flag+listen+'</td></tr>';
   }).join('');
 }
 async function loadPortEntries(){
