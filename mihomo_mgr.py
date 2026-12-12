@@ -794,6 +794,25 @@ class Pool:
                 return entry
         return None
 
+    def _check_port_free_on_enable(self, port, was_enabled, will_enable):
+        """「停用 → 启用」这一跳要自己查一次端口占用。
+
+        停用期间那条 listener 不在内核里，端口是空着的：宿主上别的进程可以在这个
+        窗口把它占走（NAS 上 Home Assistant 占着 21063 就是这么被发现的）。内核
+        遇到被占的口照样回 204、只在日志里报一行（见 ``host_port_busy``），所以
+        面板会说「已启用」而那个端口上应答的是别人的服务——和新建条目那条路一样，
+        必须面板自己拦。抛在改表/落盘之前：被占的端口既不落盘，条目也留在停用态。
+
+        已经是启用态的条目不用查：那个口正是我们自己的 mihomo 在听，查了必然
+        误报成「被外人占用」。
+        """
+        if was_enabled or not will_enable:
+            return
+        if host_port_busy(port):
+            raise PoolError(
+                "端口 %d 已被别的进程占用：这条条目停用期间那个口被占走了。"
+                "先停掉占着它的服务再启用，或删掉这条条目换个端口" % port)
+
     def save_port_entry(self, patch):
         """新增或修改一条端口条目（端口就是身份）。越界端口 409。"""
         with self._lock:
@@ -813,6 +832,11 @@ class Pool:
                 # 为什么必须自己查（而不是信内核）：见 host_port_busy 的注释——内核回 204。
                 raise PoolError("端口 %d 已被别的进程占用（本池没有这个端口上的条目）："
                                 "换个端口，或先停掉占着它的服务" % port)
+            if existing is not None:
+                # 停用条目再启用是第二扇门：这时那个口不在内核里，宿主上别的进程可以占走。
+                self._check_port_free_on_enable(
+                    port, existing.get("enabled", True),
+                    bool(patch.get("enabled", existing.get("enabled", True))))
             mode = str(patch.get("mode", existing["mode"] if existing else "random") or "").strip().lower()
             if mode not in ENTRY_MODES:
                 raise PoolError("mode 只能是 %s" % " / ".join(ENTRY_MODES))
@@ -1139,8 +1163,10 @@ class Pool:
             if entry is None:
                 raise PoolError("没有端口 %d 的条目" % port)
             self._reject_auto_entry(entry, "停用 / 启用")
+            enabled = bool(enabled)
+            self._check_port_free_on_enable(port, entry.get("enabled", True), enabled)
             before = [dict(e) for e in self.port_entries]
-            entry["enabled"] = bool(enabled)
+            entry["enabled"] = enabled
             self._save_port_entries()
             try:
                 applied = self.apply_port_entries()
