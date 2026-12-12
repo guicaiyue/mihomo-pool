@@ -200,14 +200,20 @@ jobs:
             state=$(echo "$body" | jq -r '(.runs[0].state) // "none"')
             echo "第 $i 次：state=$state"
             case "$state" in
-              done|nothing)
+              nothing)
+                # 中台把「没事可做：…」这条回执的前缀识别成 state=nothing，summary 只剩后半句
+                # （例如「<sha> 已经在跑」）。这一轮不需要做事就是已经上线，不能拿前缀去比，
+                # 否则幂等的那一次必然被判失败（2026-12-13 第一次真上线就撞上：CI 红在生产正常时）。
+                echo "$(echo "$body" | jq -r '.runs[0].summary // ""' | head -n 1)"
+                exit 0 ;;
+              done)
                 # 只认首行，且不认「state 是 done」这件事本身：NAS 侧部署失败时回
                 # 「没上线：…」，而中台的失败前缀只认「没跑成」/「FAILED」
                 # （worker/contract.ts），于是「没上线」被当成 done。
                 summary=$(echo "$body" | jq -r '.runs[0].summary // ""' | head -n 1)
                 echo "$summary"
                 case "$summary" in
-                  上线了*|没事可做*) exit 0 ;;
+                  上线了*) exit 0 ;;
                   *)
                     echo "::error::NAS 侧没上线（摘要：${summary}），看上面的原因与 Telegram 卡片"
                     exit 1 ;;

@@ -527,7 +527,10 @@ class TestTagPushDeploys(unittest.TestCase):
         # 只有这两句开头才算上线：story 2026-11-18 #236 就是回「没上线」却被判成 done，
         # CI 绿、生产停在旧版本上，只有一张 Telegram 卡片说真话
         self.assertIn("上线了*", run)
-        self.assertIn("没事可做*", run)
+        # state=nothing（中台把「没事可做：…」的前缀吃掉了，summary 只剩后半句）必须直接算成功，
+        # 不能再拿前缀去比——2026-12-13 第一次真上线就因此把一次正常的幂等判成了失败
+        self.assertIn("nothing)", run)
+        self.assertNotIn("没事可做*", run)
         self.assertIn("::error::", run)
         self.assertIn("exit 1", run)
 
