@@ -173,6 +173,9 @@ main{padding:24px;max-width:1320px;width:100%}
   font-variant-numeric:tabular-nums;word-break:break-all;
 }
 .card .v.small{font-size:16px;font-weight:650;letter-spacing:-.01em;line-height:1.35}
+/* 卡片正文的补充口径（如「64 个测出数值」）：另起一行，字号 12，走 ink-2
+   ——ink-3 在 surface 上压不进 4.5:1，次级文字在这里只能用 ink-2。 */
+.card .v .sub{display:block;margin-top:2px;font-size:12px;font-weight:500;letter-spacing:0;color:var(--ink-2)}
 .card .pick{margin-top:12px}
 
 /* ─── 表单控件（高 32 / 圆角 8） ─── */

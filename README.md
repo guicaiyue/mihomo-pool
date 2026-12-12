@@ -155,7 +155,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test: usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -189,6 +189,10 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 - **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感，空 = 不过滤。
 - 缓存 `ttl_s`（默认 30s）内不重复测速；缓存空且开了 refresh 的调用会现场测一次。
 - **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，pick 与条目存活统计自动避开超时节点；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
+- **「上次测速」那张卡读哪个数**：`GET /api/v1/status` 的 `last_auto_test` 有三个数，别混——
+  `usable`（**可用**：未停用且 `delay_ms <= max_ms`）、`measured`（本轮**测出数值**的节点数，测速超时记 `"x"`、不计入）、`total`（节点总数）。
+  面板写的是 `上次 HH:MM:SS · <usable>/<total> 可用（<measured> 个测出数值）`。`ok` 是 `measured` 的老名字，只留兼容，**不能当可用数读**：
+  2026-12-12 的线上快照是 `total=301、measured=64、usable=2`，把两者当同一个数会把可用数放大 32 倍。
 - **面板 Token**：只用于打开面板/API 鉴权，输入一次自动存浏览器 localStorage（输入框掩码显示），刷新/重开不用再输。
 
 ## IP 纯度评分
