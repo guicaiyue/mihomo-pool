@@ -24,12 +24,26 @@ DOCKER_CI = os.path.join(ROOT, ".github", "workflows", "docker.yml")
 README = os.path.join(ROOT, "README.md")
 SMOKE = os.path.join(ROOT, "deploy", "docker-smoke.sh")
 SMOKE_SUB = os.path.join(ROOT, "tests", "fixtures", "smoke-sub.yaml")
+NAS_DIR = os.path.join(ROOT, "deploy", "nas")
+NAS_COMPOSE = os.path.join(NAS_DIR, "docker-compose.yml")
+NAS_README = os.path.join(NAS_DIR, "README.md")
+NAS_SYNC = os.path.join(NAS_DIR, "sync.sh")
 GEO_FILES = ["geoip.metadb", "geosite.dat"]
 
 
 def read(path):
     with open(path, encoding="utf-8") as fh:
         return fh.read()
+
+
+def shell_code(block):
+    """去掉 shell 块里的注释行：门禁只认真会执行的那几行，不认注释里的说法。
+
+    本文件开头那条原则（「判据只认文件里真的写了什么，不认注释里的说法」）对 workflow
+    的 run 块同样成立：注释里出现 refs/heads/master 不等于它会推镜像。
+    """
+    return "\n".join(line for line in str(block).splitlines()
+                      if line.strip() and not line.strip().startswith("#"))
 
 
 def ignore_entries():
@@ -260,6 +274,257 @@ class TestDockerSmoke(unittest.TestCase):
         paths = on["pull_request"]["paths"]
         for needle in ["server.py", "mihomo_mgr.py", "deploy/**"]:
             self.assertIn(needle, paths, "docker workflow 的 paths 少了 %s" % needle)
+
+
+class TestImageRevisionLabel(unittest.TestCase):
+    """镜像得能被问出「我是哪个 commit 变的」：NAS 上的版本漂移监控读 revision 标签。
+
+    2026-12-13 迁 NAS 时补的。只有 LABEL 没有 ARG 的话标签恒为空——文件里看着写了、
+    实际问不出任何东西，而这条链只有到「容器跑的版本对不上」时才发现。所以 ARG 与
+    标签的接线一起钉。
+    """
+
+    def test_takes_the_commit_sha_as_build_arg(self):
+        self.assertRegex(read(DOCKERFILE), r"(?m)^ARG GIT_SHA=")
+
+    def test_writes_the_oci_labels(self):
+        src = read(DOCKERFILE)
+        # revision 必须真的接在 GIT_SHA 上，不是写死的字面量
+        self.assertRegex(src, r'org\.opencontainers\.image\.revision="\$\{GIT_SHA\}"')
+        # source 指向本 fork：从镜像反查代码时不该跑到别人的仓库
+        self.assertIn('org.opencontainers.image.source="https://github.com/guicaiyue/mihomo-pool"', src)
+        self.assertIn("org.opencontainers.image.title=", src)
+
+
+class TestNasCompose(unittest.TestCase):
+    """NAS 生产部署件：合并 master 之后真正落到线上的就是这份文件。
+
+    每一条都对应一次「文件看起来对、线上照样出事」：
+    - 镜像 tag 必须来自 .env 的 MPOOL_TAG：回滚的全部操作就是改这一个值；
+    - 只能 host 网络：端口条目是运行期动态开的（21000-21999），publish 不出这一千个口；
+    - runtime/configs 必须 bind：匿名卷一删容器，订阅与端口条目就跟着没了；
+    - token 必填：默认 token 等于没有 token；
+    - 端口段默认 21000-21999：NAS 上 20000-20031 被另一个 mihomo 占着。
+    """
+
+    def setUp(self):
+        self.src = read(NAS_COMPOSE)
+        self.doc = yaml.safe_load(self.src)
+        self.svc = self.doc["services"]["mihomo-pool"]
+
+    def test_image_tag_is_the_rollback_knob(self):
+        self.assertEqual(self.doc["name"], "mihomo-pool")
+        self.assertTrue(self.svc["image"].startswith("xirizhi/mihomo-pool:"))
+        # `${MPOOL_TAG:?…}`：没设就报错退出，不会静默起一个错的版本
+        self.assertIn("${MPOOL_TAG", self.svc["image"])
+        self.assertIn(":?", self.svc["image"])
+        self.assertNotIn(":latest", self.svc["image"])
+
+    def test_dynamic_ports_need_host_network(self):
+        self.assertEqual(self.svc["network_mode"], "host")
+        # host 网络下 publish 端口没意义，还容易被读成「只开这些口」
+        self.assertNotIn("ports", self.svc)
+
+    def test_environment_contract(self):
+        env = self.svc["environment"]
+        self.assertIn(":?", str(env["MPOOL_TOKEN"]))
+        self.assertEqual(str(env["MPOOL_PORT"]), "8006")
+        self.assertEqual(str(env["MPOOL_CONTROLLER"]), "127.0.0.1:9095")
+        # 默认值就得是 21000-21999，不能沿用 20000-20999
+        self.assertIn("${MPOOL_PORT_RANGE:-21000-21999}", str(env["MPOOL_PORT_RANGE"]))
+        self.assertIn("MPOOL_SUBCONVERTER", env)
+
+    def test_persistence_is_bind_mounts(self):
+        vols = self.svc["volumes"]
+        self.assertIn("./runtime:/app/runtime", vols)
+        self.assertIn("./configs:/app/configs", vols)
+        # 命名卷/匿名卷不行：容器重建就丢订阅、端口条目与设置，而且旧机搬过来是往目录里放文件
+        self.assertNotIn("volumes", self.doc, "NAS 部署不许用命名卷，必须 bind 到部署目录")
+
+    def test_restart_healthcheck_and_log_rotation(self):
+        self.assertEqual(self.svc["restart"], "unless-stopped")
+        self.assertIn("/health", " ".join(self.svc["healthcheck"]["test"]))
+        log = self.svc["logging"]
+        self.assertEqual(log["driver"], "json-file")
+        self.assertEqual(str(log["options"]["max-size"]), "20m")
+        self.assertEqual(str(log["options"]["max-file"]), "3")
+
+
+class TestNasReadme(unittest.TestCase):
+    """NAS 部署说明必须写下迁移时踩到的两个坑，否则下一个人搬完目录起容器会踩回去。
+
+    两个坑都是「配置写对了、实际没生效」：
+    - `configs/ports.conf` 的 range 优先级高于 `MPOOL_PORT_RANGE`，旧机那份会把 .env 里的值静默盖掉；
+    - `runtime/port_entries.json` 里是绝对端口号，旧机的 20001-20003 撞 NAS 上别人的 20000-20031。
+    """
+
+    def setUp(self):
+        self.src = read(NAS_README)
+
+    def test_first_deploy_is_documented(self):
+        for needle in ["/vol1/1000/docker/mihomo-pool", "docker-compose.yaml", "MPOOL_TAG",
+                       "MPOOL_TOKEN", "MPOOL_PORT_RANGE", "MPOOL_CONTROLLER", "runtime", "configs"]:
+            self.assertIn(needle, self.src)
+
+    def test_migration_traps_are_documented(self):
+        self.assertIn("configs/ports.conf", self.src)
+        self.assertIn("port_entries.json", self.src)
+        self.assertIn("21000-21999", self.src)
+
+    def test_manual_release_and_rollback_are_documented(self):
+        self.assertIn("回滚", self.src)
+        self.assertIn("docker compose up -d", self.src)
+        # 新增的触发点要写在部署文档里，不能只写在 workflow 注释里：
+        # 打 tag 才上线、合并 master 只构建验证
+        self.assertIn("打 v* tag 才上线", self.src)
+        self.assertIn("合并 master", self.src)
+
+
+class TestTagPushDeploys(unittest.TestCase):
+    """打 v* tag 才上线：docker workflow 是 CI 与 NAS 之间唯一的契约。
+
+    2026-12-13 定的触发点（story 2026-12-01 的实测）：合并 master 只构建 + 冒烟，
+    **不推镜像、不发事件**——否则串行合并会把生产推着走，人也没有「这一版可以发」的决定点，
+    纯文档合并还会顺带重启生产。打 v* tag（或手动勾 publish）才是那个决定点。
+    这几件事缺一条就回到「CI 绿、生产没上线」：
+    - tag 要真的推镜像，不然 NAS 拉不到那个 tag；
+    - 事件 id 与 detail 字段是 NAS 侧唯一的信息来源（detail.sha 就是 MPOOL_TAG）；
+    - 判成功只能看摘要首行：NAS 侧失败时回「没上线：…」，中台把那一轮 state 判成 done。
+    """
+
+    def setUp(self):
+        self.src = read(DOCKER_CI)
+        self.doc = yaml.safe_load(self.src)
+        self.on = self.doc[True] if True in self.doc else self.doc["on"]
+        self.jobs = self.doc["jobs"]
+
+    def step(self, job, needle):
+        for step in self.jobs[job]["steps"]:
+            if step.get("id") == needle or needle in str(step.get("name", "")):
+                return step
+        self.fail("%s 里找不到步骤 %r" % (job, needle))
+
+    def test_master_push_only_builds(self):
+        # 合并 master 要跑（尽早发现 Dockerfile 坏掉），但只到冒烟为止
+        self.assertIn("master", self.on["push"]["branches"])
+        meta = self.step("build", "meta")
+        self.assertNotIn("refs/heads/master", shell_code(meta["run"]),
+                         "合并 master 不该推镜像：上线是打 tag 那个决定点")
+        self.assertIn("refs/tags/v*", meta["run"])
+
+    def test_tag_push_pushes_the_image(self):
+        # v* tag 是唯一的自动上线触发点
+        self.assertIn("v*", self.on["push"]["tags"])
+        push = self.step("build", "push")
+        self.assertIn("docker push", push["run"])
+        self.assertIn("steps.meta.outputs.push", str(push.get("if")))
+        # 缺 Docker secret 时只告警并退出 0：没配 secret 的仓库不能因为推不了镜像就红
+        self.assertRegex(push["run"], r"::warning::[^\n]*\n\s*exit 0")
+
+    def test_manual_publish_is_equivalent_to_a_tag(self):
+        # 手动跑时要有个「等价于打 tag」的口子：story 也有，重推某一版/演练都靠它
+        wd = self.on["workflow_dispatch"]
+        self.assertIn("publish", wd["inputs"])
+        self.assertEqual(wd["inputs"]["publish"]["type"], "boolean")
+        meta = self.step("build", "meta")
+        self.assertIn("inputs.publish", str(meta.get("env")))
+        code = shell_code(meta["run"])
+        self.assertIn("workflow_dispatch", code)
+        self.assertIn("PUBLISH", code)
+
+    def test_build_carries_the_commit_sha(self):
+        build = self.step("build", "构建")
+        self.assertIn("GIT_SHA=${{ github.sha }}", str(build.get("with")))
+
+    def test_emits_the_deploy_event_with_the_nas_contract(self):
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        self.assertIn("mihomopool.deploy:${REPO}:${SHA}", run)
+        self.assertIn("/v1/events", run)
+        # detail.sha 必须是 12 位（NAS 拿它当 MPOOL_TAG，和推上去的镜像 tag 一致）
+        self.assertIn("${SHA:0:12}", run)
+        for field in ["repo", "ref", "sha", "message", "paths"]:
+            self.assertIn("%s:$%s" % (field, field), run, "detail 少了 %s" % field)
+        # paths 是数组：拼成逗号串的话 NAS 侧 json.loads 后类型就不对了
+        self.assertIn("--argjson paths", run)
+        self.assertIn("https://github.com/${REPO}/commit/${SHA}", run)
+
+    def test_success_is_judged_by_the_first_line(self):
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        self.assertIn("head -n 1", run)
+        # 只有这两句开头才算上线：story 2026-11-18 #236 就是回「没上线」却被判成 done，
+        # CI 绿、生产停在旧版本上，只有一张 Telegram 卡片说真话
+        self.assertIn("上线了*", run)
+        self.assertIn("没事可做*", run)
+        self.assertIn("::error::", run)
+        self.assertIn("exit 1", run)
+
+    def test_missing_secrets_warn_instead_of_failing(self):
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        self.assertIn("AUTOLOOP_HOOK_URL", run)
+        self.assertIn("AUTOLOOP_SOURCE_KEY", run)
+        self.assertRegex(run, r"::warning::[^\n]*\n\s*exit 0")
+
+    def test_deploy_only_follows_a_real_push(self):
+        deploy = self.jobs["deploy"]
+        self.assertIn("build", deploy["needs"])
+        # 推上去了才上线：没推（合并 master / PR / 缺 Docker secret）时整段跳过，
+        # 而不是拿个不存在的 tag 去部署
+        self.assertIn("pushed", str(deploy["if"]))
+        self.assertNotIn("pull_request", str(deploy["if"]))
+
+
+class TestNasComposeSync(unittest.TestCase):
+    """NAS 上那份 compose 是手工副本：仓库改了不会自己过去，story 漏同步过一个卷声明，
+    重拉镜像后页面配置丢了。`deploy/nas/sync.sh` 就是这条同步链，所以它自己也得钉住：
+
+    - 默认只看 diff，`--apply` 才写（误跑一次不能把线上 compose 改掉）；
+    - 写之前备份、写之后用 docker compose 校验，校验不过要能回滚；
+    - 只碰 docker-compose.yaml 一个文件：不读不写 .env，不碰 runtime/configs 里的数据。
+    """
+
+    def setUp(self):
+        self.src = read(NAS_SYNC)
+
+    def test_script_is_runnable(self):
+        self.assertTrue(os.path.exists(NAS_SYNC), "缺 deploy/nas/sync.sh")
+        self.assertTrue(os.access(NAS_SYNC, os.X_OK), "同步脚本要可执行（chmod +x）")
+        self.assertTrue(self.src.startswith("#!/bin/sh"))
+
+    def test_dry_run_by_default(self):
+        self.assertIn("APPLY=0", self.src)
+        # 只有 --apply 会把开关打开，而且「没给 --apply 就退出」必须挡在任何写入之前
+        self.assertIn("--apply) APPLY=1 ;;", self.src)
+        guard = '[ "$APPLY" -ne 1 ]'
+        self.assertIn(guard, self.src)
+        self.assertLess(self.src.index(guard), self.src.index('cat > '),
+                        "默认只看：APPLY 的闸门必须在写 NAS 之前")
+        self.assertIn("diff -u", self.src)
+
+    def test_apply_backs_up_then_validates(self):
+        # 备份 → 写入 → 校验的顺序不能反：先校验再写等于没校验
+        self.assertIn(".bak-", self.src)
+        self.assertIn("docker compose --env-file .env -f docker-compose.yaml config -q", self.src)
+        self.assertLess(self.src.index(".bak-"), self.src.index("config -q"),
+                        "备份要在校验之前（校验失败才有东西可回滚）")
+        self.assertIn("mv ", self.src)
+
+    def test_goes_through_the_ssh_alias(self):
+        # 走 ssh 别名，不写死 IP：换机器只改别名
+        self.assertIn("ssh ", self.src)
+        self.assertIn("xrznas", self.src)
+        self.assertNotRegex(self.src, r"\b\d{1,3}(\.\d{1,3}){3}\b", "脚本里不该出现 IP")
+        self.assertIn("/vol1/1000/docker/mihomo-pool", self.src)
+
+    def test_touches_only_the_compose_file(self):
+        # 逐行看非注释行：.env 只许作为 --env-file 交给 compose，数据目录一个字都不许出现
+        for line in shell_code(self.src).splitlines():
+            code = line.strip()
+            if not code or code.startswith("#"):
+                continue
+            if ".env" in code:
+                self.assertIn("--env-file .env", code, ".env 只许交给 compose 校验，不许读写：%s" % code)
+            for forbidden in ("runtime", "configs", "port_entries", "sources"):
+                self.assertNotIn(forbidden, code, "同步脚本不该碰 %s：%s" % (forbidden, code))
 
 
 if __name__ == "__main__":
