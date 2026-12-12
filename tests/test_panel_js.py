@@ -701,3 +701,135 @@ class TestEntryStateWording(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          "条目状态文案断言失败：\n%s\n%s"
                          % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
+# ── 第四道「用户的动作」：面板递出去的可粘贴地址也要说清这个口上是谁 ────────────
+# 条目表挂了红徽标、测通也会先问一句，但用户真正会照做的是点「连接」把地址粘进客户端。
+# 那条链路一旦给出「可粘贴的地址」却不提「口上是别人的服务」，前面的红徽标就白挂了：
+# 流量进的是对方的服务（NAS 上 Home Assistant 占着端口那种形态）。
+CREDS_DRIVER = DRIVER_HEAD + """
+function base(extra) {
+  return Object.assign({port: 22007, name: '港-01', mode: 'sticky', enabled: true,
+                        credentials: [{user: 'u7', password: 'p7', node: 'HK-01'}],
+                        via: '', listener_state: 'ok'}, extra);
+}
+function warns(e) { return credsWarn(e); }
+
+// 别人的服务占着这个口：警告里必须点名「不是本池的出口」，并且排在那串地址前面。
+const foreign = base({listener_state: 'foreign'});
+const fw = warns(foreign);
+check(/别人的服务在应答/.test(fw), 'foreign 要说「别人的服务在应答」 → ' + fw);
+check(/不是本池的出口/.test(fw), 'foreign 要说明流量进的是别人的出口 → ' + fw);
+const ftext = credsText(foreign, '127.0.0.1');
+check(ftext.indexOf('# \\u26a0') >= 0, '警告要进可复制文本（注释行跟着复制出去）→ ' + ftext.split('\\n')[0]);
+check(ftext.indexOf('# \\u26a0') < ftext.indexOf('http://'),
+      '警告行排在地址前面（复制出去先看见）+ ' + ftext);
+check(/http:\\/\\/u7:p7@127\\.0\\.0\\.1:22007/.test(ftext), 'foreign 也照旧给出带账号的地址 → ' + ftext);
+
+// 根本没人听：另一句话，别和 foreign 混成一句。
+const none = base({listener_state: 'none'});
+check(/没有任何进程在监听/.test(warns(none)), 'none 要说「没有任何进程在监听」→ ' + warns(none));
+check(/listen err/.test(warns(none)), 'none 要指路到日志里的 listen err → ' + warns(none));
+check(warns(none) !== warns(foreign), 'none 与 foreign 不许共用一句话');
+
+// 已停用：这个口上根本没有 listener，连接信息必须说清楚（不是「可能连不上」）。
+const off = base({enabled: false, listener_state: null});
+check(/已停用/.test(warns(off)), '停用条目要说「已停用」→ ' + warns(off));
+check(/启用/.test(warns(off)), '停用条目要给出下一步（点启用）→ ' + warns(off));
+
+// 本池在应答 / 判不了 / 没查：不许叫，也不许改地址。
+check(warns(base({listener_state: 'ok'})) === '', 'ok 不报警');
+check(warns(base({listener_state: 'unknown'})) === '', 'unknown 判不了，不据此报警');
+check(warns(base({listener_state: null})) === '', '没查（null）不报警');
+const okText = credsText(base({listener_state: 'ok'}), '127.0.0.1');
+check(okText.indexOf('\\u26a0') < 0, 'ok 的可复制文本里没有警告行 → ' + okText);
+check(/无需认证/.test(credsText(base({listener_state: 'ok', credentials: []}), '127.0.0.1')),
+      '没有账号时照旧写「无需认证」');
+check(/# via: TH/.test(credsText(base({listener_state: 'ok', via: 'TH-Bangkok'}), '127.0.0.1')),
+      'via 行照旧保留');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('creds dialog: all checks passed');
+"""
+
+
+class TestCredsDialogWording(unittest.TestCase):
+    """「连接」对话框：真跑 credsWarn / credsText，断言四种口状态（第四道门）。"""
+
+    def test_creds_text_says_who_answers_on_the_port(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过连接信息文案断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name)
+                           for name in ("modeText", "credsWarn", "credsText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + CREDS_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "连接信息文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
+# ── 重载 toast 只说「成功」，配置层面已经知道有几条没生成 ──────────────────────
+RELOAD_TOAST_DRIVER = DRIVER_HEAD + """
+// 全部生成：保持原话。
+check(/^重载成功：301 节点 \\/ 3 个端口条目$/.test(reloadToastText({nodes: 301, port_entries: 3,
+      skipped_entries: [{port: 22001, reason: '已停用'}]})),
+      '没有真失败时说「重载成功」（停用不算失败）→ ' +
+      reloadToastText({nodes: 301, port_entries: 3, skipped_entries: [{port: 22001, reason: '已停用'}]}));
+
+// 有真失败：条数、端口、原因都要出来，而且不许再说「重载成功」。
+const bad = {nodes: 301, port_entries: 2, skipped_entries: [
+  {port: 22001, reason: '已停用'},
+  {port: 22003, reason: '成员都被禁用或不可用'}]};
+const badText = reloadToastText(bad);
+check(!/重载成功/.test(badText), '有条目没生成时不许说「重载成功」→ ' + badText);
+check(/1 条没生成/.test(badText), '要说几条没生成（停用的不算）→ ' + badText);
+check(/22003/.test(badText) && /成员都被禁用或不可用/.test(badText),
+      '要带上端口与原因 → ' + badText);
+check(reloadSkipped(bad).length === 1, 'reloadSkipped 只数真失败 → ' + JSON.stringify(reloadSkipped(bad)));
+
+// 多条时说明还有别的（toast 一行放不下），且不报错式地吞掉。
+const many = {nodes: 10, port_entries: 0, skipped_entries: [
+  {port: 22001, reason: 'a'}, {port: 22002, reason: 'b'}]};
+check(/2 条没生成/.test(reloadToastText(many)), '多条时数总数 → ' + reloadToastText(many));
+check(/等/.test(reloadToastText(many)), '只列第一条，其余用「等」→ ' + reloadToastText(many));
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('reload toast: all checks passed');
+"""
+
+
+class TestReloadToastText(unittest.TestCase):
+    """重载 toast：真跑 reloadToastText，断言「没生成」不再被藏起来。"""
+
+    def test_reload_toast_reports_skipped_entries(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过重载 toast 文案断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name)
+                           for name in ("reloadSkipped", "reloadToastText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + RELOAD_TOAST_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "重载 toast 断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
