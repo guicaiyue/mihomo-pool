@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -443,6 +444,35 @@ class TestApi(unittest.TestCase):
                                           "members": ["a"]}))
         self.assertEqual(code, 200)
         self.assertTrue(data["ok"])
+
+    def test_portentries_save_on_an_occupied_port_is_409_and_writes_nothing(self):
+        # 端到端：真 Pool + 真 socket 占着 20098。内核那边不会报错（PUT /configs 回 204），
+        # 所以面板这层必须自己拦住，而且走既有的 PoolError → 409 那条路（不是 500）。
+        with tempfile.TemporaryDirectory() as d:
+            pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
+            pool.log = lambda msg: None
+            holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            holder.bind(("0.0.0.0", 20098))
+            holder.listen(1)
+            old = srv.POOL
+            srv.POOL = pool
+            try:
+                code, data = self.req("/api/v1/portentries/save", "POST",
+                                      json.dumps({"port": 20098, "name": "抢口",
+                                                  "mode": "random", "members": ["a"]}))
+                self.assertEqual(code, 409)
+                self.assertIn("端口 20098 已被别的进程占用", data.get("error", ""))
+                self.assertEqual(pool.port_entries, [])
+                self.assertFalse(os.path.exists(pool._entries_path), "被占的端口不该落盘")
+                code, data = self.req("/api/v1/portentries/save", "POST",
+                                      json.dumps({"port": 20001, "name": "空口",
+                                                  "mode": "random", "members": ["a"]}))
+                self.assertEqual(code, 200)
+                self.assertTrue(data["ok"])
+            finally:
+                srv.POOL = old
+                holder.close()
 
     def test_portentries_probe_unknown_port_is_409(self):
         # 测通只对真实条目有意义：不存在的端口要说清楚，而不是去连一个随机端口。
