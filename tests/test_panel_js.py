@@ -536,6 +536,93 @@ class TestZoneRowsWording(unittest.TestCase):
         self.assertNotIn("zoneRows(ZONES,false)", html, "别把开关写死成 false")
 
 
+# ── item 67：分区表的端口格也要带同一份 listener 证据 ─────────────────────────
+# 条目表已经照 listener_state 改口了，分区表却只有 active（条目在、启用着、有成员），
+# 于是被外人占走的口在分区表里仍是正常一行。这里真跑 zoneRows 断言四态：
+# foreign / none 必须在端口格看得见并给出原因；unknown / 没查（null）不报警。
+ZONE_LISTEN_DRIVER = DRIVER_HEAD + """
+function rowText(html) { return html.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim(); }
+function rowTitle(html) { const m = html.match(/title="([^"]*)"/); return m ? m[1] : null; }
+function zone(extra) {
+  return Object.assign({code: 'JP', label: '\u65e5\u672c', members: 5, total: 8, threshold_ms: 800,
+                        port: 22005, active: true, listener_state: null, listen_note: ''}, extra);
+}
+function render(z, enabled) { return zoneRows([z], enabled === undefined ? true : enabled); }
+
+// \u2500\u2500 1 \u53e3\u4e0a\u662f\u522b\u4eba\u7684\u670d\u52a1\uff1a\u7aef\u53e3\u683c\u770b\u5f97\u89c1\uff0c\u539f\u56e0\u8bf4\u6e05\u300c\u4e0d\u662f\u672c\u6c60\u7684\u51fa\u53e3\u300d \u2500\u2500
+const foreign = render(zone({listener_state: 'foreign',
+  listen_note: '\u7aef\u53e3 22005 \u4e0a\u662f\u522b\u4eba\u7684\u670d\u52a1\u5728\u5e94\u7b54\u2026\u2026\u73b0\u5728\u8fde\u5230 22005 \u7684\u4e0d\u662f\u672c\u6c60\u7684\u51fa\u53e3'}));
+const foreignText = rowText(foreign), foreignTitle = rowTitle(foreign);
+check(foreignText.includes('\u7aef\u53e3\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740'),
+      'foreign \u884c\u7aef\u53e3\u683c\u8981\u6709\u53ef\u89c1\u7684\u300c\u7aef\u53e3\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740\u300d \u2192 ' + foreignText);
+check(foreignTitle && foreignTitle.includes('\u522b\u4eba\u7684\u670d\u52a1'),
+      'foreign \u884c\u7684 title \u8981\u8bf4\u660e\u662f\u8c01\u5728\u5e94\u7b54 \u2192 ' + foreignTitle);
+check(foreignTitle && foreignTitle.includes('\u4e0d\u662f\u672c\u6c60\u7684\u51fa\u53e3'),
+      'foreign \u884c\u7684 title \u8981\u8bf4\u660e\u8fde\u5230\u7684\u4e0d\u662f\u672c\u6c60\u51fa\u53e3 \u2192 ' + foreignTitle);
+check(foreignText.includes('22005'), 'foreign \u884c\u4ecd\u8981\u663e\u793a\u7aef\u53e3\u53f7 \u2192 ' + foreignText);
+
+// \u2500\u2500 2 \u6839\u672c\u6ca1\u4eba\u542c\uff08listener \u6ca1\u5efa\u6210\uff09\uff1a\u53e6\u7ed9\u4e00\u53e5 \u2500\u2500
+const none = render(zone({listener_state: 'none',
+  listen_note: '\u7aef\u53e3 22005 \u4e0a\u6ca1\u6709\u4efb\u4f55\u8fdb\u7a0b\u5728\u76d1\u542c\u2026\u2026\u770b runtime/mihomo.log \u91cc\u7684 listen err'}));
+const noneText = rowText(none), noneTitle = rowTitle(none);
+check(noneText.includes('\u7aef\u53e3\u6ca1\u5728\u76d1\u542c'), 'none \u884c\u7aef\u53e3\u683c\u8981\u6709\u53ef\u89c1\u7684\u300c\u7aef\u53e3\u6ca1\u5728\u76d1\u542c\u300d \u2192 ' + noneText);
+check(!noneText.includes('\u7aef\u53e3\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740'), 'none \u4e0d\u8be5\u8bf4\u6210\u300c\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740\u300d \u2192 ' + noneText);
+check(noneTitle && noneTitle.includes('listen err'), 'none \u884c\u7684 title \u8981\u6307\u8def\u5230\u65e5\u5fd7\u91cc\u7684 listen err \u2192 ' + noneTitle);
+
+// \u2500\u2500 3 unknown\uff1a\u5224\u4e0d\u4e86\uff0c\u4e0d\u662f\u6545\u969c \u2500\u2500
+const unknown = render(zone({listener_state: 'unknown',
+  listen_note: '\u7aef\u53e3 22005 \u6ca1\u95ee\u6e05\u662f\u8c01\u5728\u5e94\u7b54\uff08\u8d85\u65f6\u6216\u56de\u590d\u4e0d\u8ba4\u8bc6\uff09'}));
+const unknownText = rowText(unknown), unknownTitle = rowTitle(unknown);
+check(!/\u7aef\u53e3\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740|\u7aef\u53e3\u6ca1\u5728\u76d1\u542c/.test(unknownText),
+      'unknown \u4e0d\u8bb8\u6302\u6545\u969c\u5fbd\u6807\uff08\u5224\u4e0d\u4e86 \u2260 \u6545\u969c\uff09 \u2192 ' + unknownText);
+check(unknownTitle === '', 'unknown \u7684 active \u884c\u4e0d\u8be5\u5e26\u6545\u969c\u7406\u7531 \u2192 ' + unknownTitle);
+
+// \u2500\u2500 4 \u6ca1\u67e5\uff08null\uff09\uff1a\u4ec0\u4e48\u90fd\u4e0d\u8bb8\u8bf4 \u2500\u2500
+const notAsked = render(zone({}));
+const notAskedText = rowText(notAsked);
+check(!/\u7aef\u53e3\u88ab\u522b\u7684\u670d\u52a1\u5360\u7740|\u7aef\u53e3\u6ca1\u5728\u76d1\u542c/.test(notAskedText),
+      '\u6ca1\u67e5\u7684\u53e3\u4e0d\u8bb8\u8bf4\u6545\u969c \u2192 ' + notAskedText);
+check(rowTitle(notAsked) === '', '\u6ca1\u67e5\u7684 active \u884c title \u8981\u7a7a \u2192 ' + rowTitle(notAsked));
+check(notAskedText.includes('22005'), '\u6ca1\u67e5\u4e5f\u7167\u6837\u663e\u793a\u7aef\u53e3\u53f7 \u2192 ' + notAskedText);
+
+// \u2500\u2500 5 \u6545\u969c\u884c\u540c\u65f6\u5f00\u7740\u300c\u5206\u533a\u5173\u95ed\u300d\uff1a\u4e24\u53e5\u90fd\u4e0d\u8bb8\u4e22 \u2500\u2500
+const both = render(zone({active: false, listener_state: 'foreign',
+  listen_note: '\u7aef\u53e3 22005 \u4e0a\u662f\u522b\u4eba\u7684\u670d\u52a1\u5728\u5e94\u7b54'}), false);
+const bothTitle = rowTitle(both);
+check(bothTitle && bothTitle.includes('\u522b\u4eba\u7684\u670d\u52a1') && bothTitle.includes('country_zones'),
+      '\u5173\u95ed\u72b6\u6001\u4e0e\u6545\u969c\u540c\u65f6\u6210\u7acb\u65f6\uff0c\u4e24\u53e5\u90fd\u8981\u5728 \u2192 ' + bothTitle);
+check(rowText(both).includes('\u5206\u533a\u5173\u95ed'), '\u5173\u95ed\u72b6\u6001\u7684\u884c\u5185\u6807\u8bb0\u4e0d\u8be5\u88ab\u6545\u969c\u5fbd\u6807\u9876\u6389 \u2192 ' + rowText(both));
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('zone listener evidence: all checks passed');
+"""
+
+
+class TestZoneRowsListenerEvidence(unittest.TestCase):
+    """分区表端口格的 listener 证据：真跑 index.html 的 zoneRows 断言四态（item 67）。"""
+
+    def test_zone_rows_carry_the_listener_evidence(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过分区表 listener 证据断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in ("esc", "zoneRows"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ZONE_LISTEN_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "分区表 listener 证据断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
 # ── 第三道门：listener_ok 只是「内核收下了配置」，不是「这个口由本池应答」 ──────
 # item 61 管「开之前查占用」、item 63 管「停用→启用查占用」，但内核 start / 重建
 # listener 的那几秒口是空的：外人占了它，内核 bind 失败只写一行日志、回 204，条目在
