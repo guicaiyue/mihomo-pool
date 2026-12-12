@@ -284,6 +284,7 @@ CF 域名自学习：开一次面板即自动记录。共享出口退场后，�
 | `static/fonts/jetbrains-mono-latin.woff2` | JetBrains Mono latin 子集（40KB），等宽场景用 |
 | `tools/ui-audit.mjs` | 交付前自查：圆角/字号白名单、令牌三块一致性、禁用色、卡片不投影、单色图表、暗色勾选可辨 |
 | `tools/contrast-check.mjs` | 对比度实测（WCAG 公式，逐 token 解析），状态 chip 在普通行与选中行两种底上各量一次 |
+| `tools/listeners-watch.py` | 上线核对 / 监控：问「每个端口上现在是谁在应答」，一次核对或一直看着（只用标准库，退出码是契约） |
 
 ```bash
 node tools/ui-audit.mjs        # 检查项数以当次输出为准，退出码 1 = 有 FAIL
@@ -396,6 +397,27 @@ NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml
 回滚 = 把 NAS 上 `.env` 的 `MPOOL_TAG` 改回上一版（上一个完整 40 位提交号）再 `docker compose up -d`，
 数据（`runtime/`、`configs/`）不动；命令在 [`deploy/nas/README.md`](deploy/nas/README.md)。
 注意回滚是临时的：下一个 tag 上线又会把最新版推上去。
+
+#### 上线核对：一个口一个口问「现在是谁在应答」
+
+「CI 绿了、容器 `(healthy)`」只证明**进程起来了**：一条 listener 的端口被宿主上别的服务占着时，
+内核照样回 204、只在 `runtime/mihomo.log` 里留一行 `listen err`，面板和健康检查都不会红。所以上线
+之后（以及任何时候想确认）跑这条，它问的是 `GET /api/v1/listeners`（服务端现问现答，不做缓存）：
+
+```bash
+tools/listeners-watch.py --base-url http://192.168.1.4:8006 \
+    --token "$MPOOL_TOKEN" --expect-commit <刚上线的 40 位提交号>
+```
+
+它答两件事：**线上跑的是不是这一版**（读 `status.panel_version`，镜像自报的 12 位提交号）、
+**每个口是不是都由本池在应答**。退出码就是判据，不用解析人话：`0` 全绿 · `1` 有端口是别人的服务 /
+没人听，或有条目压根没生成 · `2` 有口没问清（unknown 或预算没轮到，**不是健康**）· `3` 问不到
+（连不上 / 鉴权失败 / 这一版还没有这条路由）· `4` 内核不在（这一轮一条口都没探）· `5` 版本对不上
+（或线上根本没自报版本）。只用标准库，`python3 tools/listeners-watch.py` 就能跑。
+
+加 `--interval 60` 就变成「一直看着」：只在状态变化时打一行，写进日志就是一条可回溯的记录。
+它有一条纪律——**只说自己看到的东西**：不会写「这个口从 03:14 起就坏了」，只会写「本次观察里，
+第一次看到它是别人的服务是 03:14」；没在跑的那段时间发生了什么它不知道，也不猜。
 
 ## 同一台机器跑第二个实例
 

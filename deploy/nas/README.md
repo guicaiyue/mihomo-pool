@@ -205,6 +205,18 @@ docker compose up -d              # 镜像本地已有，不必 pull（缺了会
 docker compose ps && curl -fsS http://127.0.0.1:8006/health
 ```
 
+**上线之后还要核对每个口**：`(healthy)` 只证明进程起来了，一条 listener 的端口被宿主上别的服务
+占着时内核照样回 204、只在 `runtime/mihomo.log` 留一行 `listen err`。在仓库里跑一次这条（只读）：
+
+```sh
+tools/listeners-watch.py --base-url http://192.168.1.4:8006 --token "$MPOOL_TOKEN" \
+    --expect-commit <刚上线的完整 40 位提交号>
+```
+
+版本对不对、每个口是不是都由本池在应答，一次问完；退出码就是判据（`0` 全绿 / `1` 有口不是本池在应答
+或有条目没生成 / `2` 有口没问清 / `3` 问不到 / `4` 内核不在 / `5` 版本对不上）。细节见仓库 README 的
+「上线核对：一个口一个口问现在是谁在应答」。
+
 回滚不改 `runtime/` 和 `configs/`：换个镜像重起同一份数据，订阅、端口条目、设置都留着。
 如果新版把数据写坏了（改过 `runtime/*.json` 的结构），回滚镜像也回不去数据——那种情况先把
 `runtime/` 整个备份出来再查。
