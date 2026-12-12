@@ -98,11 +98,23 @@ def panel_version():
     checkouts looked "the same version" while serving different HTML. Report
     the git short sha plus its commit date so a deployment is identifiable at
     a glance. A source tarball without ``.git`` has no sha; fall back to the
-    file mtime so the field is still non-empty and honest.
+    file mtime, and say the tree's cleanliness is *unknown* instead of
+    reporting ``dirty: false`` — without git there is no evidence either way.
+
+    容器里跑的面板没有 ``.git``（镜像只拷源码），所以「线上跑的是哪一版」只能靠
+    构建期塞进来的 ``MPOOL_BUILD_COMMIT``（``Dockerfile`` 把 CI 的 ``GIT_SHA``
+    build-arg 写成这个环境变量）：那是**镜像构建时**的提交号，比 mtime 准，
+    也让部署能把「我拉的是哪个 sha」和「现在跑的是哪个 sha」对上。
     """
+    build = (os.environ.get("MPOOL_BUILD_COMMIT") or ENV.get("MPOOL_BUILD_COMMIT") or "").strip()
+    if build:
+        # 镜像里的代码不会「改到一半」：拿到构建 sha 就说明跑的就是那一版编译产物。
+        return {"commit": build[:12], "date": "", "source": "image", "dirty": False}
     try:
+        # 12 位而不是 git 默认的 7 位：部署回执、镜像 tag 都用前 12 位，
+        # 两边长度不一致时「对一下版本」全靠人眼数位。
         sha = subprocess.check_output(
-            ["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+            ["git", "-C", ROOT, "rev-parse", "--short=12", "HEAD"],
             stderr=subprocess.DEVNULL, timeout=5,
         ).decode("utf-8", "replace").strip()
         when = subprocess.check_output(
@@ -129,7 +141,8 @@ def panel_version():
         ).strftime("%Y-%m-%d %H:%M")
     except OSError:
         when = ""
-    return {"commit": "", "date": when, "source": "mtime", "dirty": False}
+    # dirty 未知就是 None：没有 .git 时写 false 等于替一棵没查过的树担保。
+    return {"commit": "", "date": when, "source": "mtime", "dirty": None}
 
 
 PANEL_VERSION = panel_version()

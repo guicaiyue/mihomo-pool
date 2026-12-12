@@ -191,6 +191,13 @@ grep '^MPOOL_TAG=' .env
 sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<完整 40 位提交号>/' .env
 docker compose pull && docker compose up -d && docker compose ps
 
+# 核对「现在跑的到底是哪一版」：问容器自己，不用翻部署日志
+curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://127.0.0.1:8006/api/v1/status \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["panel_version"])'
+# {'commit': '04647dba90fd', 'date': '', 'source': 'image', 'dirty': False}
+# commit 必须是 .env 里 MPOOL_TAG 的**前 12 位**；source 是 mtime / commit 为空 =
+# 这个镜像不是仓库 Dockerfile 建的（或构建时没传 GIT_SHA），线上问不出自己是谁。
+
 # 回滚：把 MPOOL_TAG 写回上一版，再 up -d
 docker image ls --format '{{.Tag}}\t{{.CreatedSince}}' xirizhi/mihomo-pool | head   # 本机已有哪几版
 sed -i 's/^MPOOL_TAG=.*/MPOOL_TAG=<上一版的完整 40 位提交号>/' .env

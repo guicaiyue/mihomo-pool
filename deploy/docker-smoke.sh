@@ -68,6 +68,24 @@ say "/health 200（等了 ${i}s）"
 health=$(cat /tmp/smoke-health.json)
 echo "$health" | grep -q '"ok": true' || fail "/health 没回 ok：$health"
 
+# 3.5 镜像得能自报版本：容器里没有 .git，能答「我是哪个 commit 变的」只能靠构建期
+#     塞进去的 MPOOL_BUILD_COMMIT（Dockerfile 从 GIT_SHA 这个 build-arg 写成 ENV）。
+#     CI 打的 tag 就是 40 位提交号，两边对不上 = 构建参数没传或没接上——那种镜像
+#     上线以后，「线上跑的是哪一版」只能翻部署日志，问不到容器自己。
+tag=${IMAGE##*:}
+case "$IMAGE" in
+    *:*) ;;
+    *) tag="" ;;
+esac
+if printf '%s' "$tag" | grep -Eq '^[0-9a-f]{40}$'; then
+    said=$(curl -s --max-time 5 "$BASE/api/v1/status" -H "$AUTH" | json_get status.panel_version.commit || true)
+    want=$(printf '%s' "$tag" | cut -c1-12)
+    [ "$said" = "$want" ] || fail "镜像报不出自己的构建版本：tag 是 $want，容器自报 '$said'（构建时少了 --build-arg GIT_SHA，或 Dockerfile 没把它写成 MPOOL_BUILD_COMMIT）"
+    say "镜像自报版本 = tag 前 12 位（$said）"
+else
+    say "镜像 tag '$tag' 不是 40 位提交号（本地构建），跳过版本自报核对"
+fi
+
 # 4. geo 库必须已经从镜像补进 runtime 卷（订阅带 GEOSITE 时缺了整份配置 400）
 docker exec "$NAME" sh -c 'test -s /app/runtime/geoip.metadb && test -s /app/runtime/geosite.dat' \
     || fail "入口脚本没把 geo 库补进 /app/runtime"

@@ -245,6 +245,18 @@ class TestDockerSmoke(unittest.TestCase):
         # HEALTHCHECK 的命令自己通不通，只有看容器自检状态才知道
         self.assertIn("State.Health.Status", src)
 
+    def test_script_makes_the_image_say_which_build_it_is(self):
+        """tag 是 40 位提交号时，容器自报的版本必须等于 tag 前 12 位。
+
+        只有这样「线上跑的是哪一版」才能从生产里读回来；少了这一步，构建参数断了
+        没人发现，镜像照样上线。
+        """
+        src = read(SMOKE)
+        self.assertIn("status.panel_version.commit", src)
+        self.assertIn("[0-9a-f]{40}", src)          # tag 是不是提交号，先判再说
+        self.assertIn("MPOOL_BUILD_COMMIT", src)    # 失败信息要指向真正的原因
+        self.assertIn("cut -c1-12", src)            # 与部署回执 / status 的前 12 位对齐
+
     def test_script_cleans_up_and_fails_loudly(self):
         src = read(SMOKE)
         self.assertIn("docker rm -f", src)
@@ -288,6 +300,14 @@ class TestImageRevisionLabel(unittest.TestCase):
 
     def test_takes_the_commit_sha_as_build_arg(self):
         self.assertRegex(read(DOCKERFILE), r"(?m)^ARG GIT_SHA=")
+
+    def test_the_running_process_can_name_its_build(self):
+        # LABEL 只有 `docker inspect` 看得到；容器里跑着的进程、部署回执、面板 status
+        # 都只能读环境变量。缺了这一行，线上 `panel_version` 退化成 index.html 的 mtime，
+        # 「线上跑的是哪一版」只能翻部署日志。
+        self.assertRegex(read(DOCKERFILE), r"(?m)^ENV MPOOL_BUILD_COMMIT=\$\{GIT_SHA\}$")
+        # 必须是运行时 ENV，不能只写进 LABEL（那是两回事，这正是本次修的坑）
+        self.assertNotRegex(read(DOCKERFILE), r"(?m)^LABEL[^\n]*MPOOL_BUILD_COMMIT")
 
     def test_writes_the_oci_labels(self):
         src = read(DOCKERFILE)

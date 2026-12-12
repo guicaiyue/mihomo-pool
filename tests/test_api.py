@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -290,7 +291,8 @@ class TestApi(unittest.TestCase):
         self.assertIn("commit", pv)
         self.assertIn("date", pv)
         self.assertIn("source", pv)
-        self.assertIn(pv["source"], ("git", "mtime"))
+        # image = 仓库 Dockerfile 建的镜像（容器里没有 .git，只能靠构建期塞进来的 sha）
+        self.assertIn(pv["source"], ("git", "mtime", "image"))
         # Either a git sha or an mtime date must be present, never both empty.
         self.assertTrue(pv["commit"] or pv["date"])
 
@@ -778,6 +780,51 @@ class TestApi(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 404)
         finally:
             os.unlink(link)
+
+
+class TestPanelVersionSource(unittest.TestCase):
+    """「线上跑的是哪一版」必须问得出来源，而且不能替没查过的树担保。
+
+    2026-12-13 实测线上（NAS 镜像）：`{"commit": "", "source": "mtime", "dirty": false}`
+    ——容器里没有 `.git`，版本只能翻部署日志；`dirty: false` 更是没有证据的判断。
+    """
+
+    def test_image_build_reports_the_commit_it_was_built_from(self):
+        # 容器里的面板没有 .git：CI 的 GIT_SHA build-arg 经 Dockerfile 写成 MPOOL_BUILD_COMMIT，
+        # 这是唯一能问出「我是哪个 commit 变的」的来源。
+        sha = "04647dba90fdee1234567890abcdef1234567890"
+        with mock.patch.dict(os.environ, {"MPOOL_BUILD_COMMIT": sha}, clear=False):
+            pv = srv.panel_version()
+        self.assertEqual(pv["source"], "image")
+        self.assertEqual(pv["commit"], "04647dba90fd")   # 前 12 位，与镜像 tag 对得上
+        self.assertIs(pv["dirty"], False)                # 镜像里的文件就是那一版编译产物
+
+    def test_env_sha_wins_over_a_dirty_checkout(self):
+        # 镜像里同时留着垃圾 .git 时也不能报成 +dirty：构建 sha 才是那一版的真相
+        with mock.patch.dict(os.environ, {"MPOOL_BUILD_COMMIT": "abcdef1234567890"}, clear=False):
+            pv = srv.panel_version()
+        self.assertEqual(pv["commit"], "abcdef123456")
+        self.assertNotIn("+dirty", pv["commit"])
+
+    def test_without_git_the_tree_is_unknown_not_clean(self):
+        # 没有 .git 的源码包：dirty 只能是 None（未知）。写 false = 替没查过的树担保。
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MPOOL_BUILD_COMMIT", None)
+            with mock.patch.object(srv.subprocess, "check_output", side_effect=OSError):
+                pv = srv.panel_version()
+        self.assertEqual(pv["source"], "mtime")
+        self.assertEqual(pv["commit"], "")
+        self.assertIsNone(pv["dirty"])
+
+    def test_git_checkout_reports_twelve_chars(self):
+        # 12 位而不是 git 默认 7 位：部署回执与镜像 tag 都用前 12 位，长度不一致全靠人眼数位
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MPOOL_BUILD_COMMIT", None)
+            pv = srv.panel_version()
+        if pv["source"] != "git":
+            self.skipTest("这份检出没有 .git（源码包）")
+        self.assertEqual(len(pv["commit"].split("+")[0]), 12)
+        self.assertIsInstance(pv["dirty"], bool)
 
 
 class TestDesignGuards(unittest.TestCase):

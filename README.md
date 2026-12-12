@@ -2,7 +2,25 @@
 
 把一个 mihomo 实例变成**多出口代理池**：一个端口 = 一条**端口条目**，条目背后可挂多个节点，支持池内随机 / 按账号粘性 / 按用户名指定节点 / 链式中转；端口只在配置好的范围（默认 20000-20999）里开，数量不随节点数增长。自带管理面板与分配 API。
 
-面板页头同时显示两个版本：`mihomo vX.Y.Z` 是 **mihomo 内核**版本，`面板 <短 sha> · <提交日期>` 是**面板自身**的构建版本（`GET /api/v1/status` 的 `panel_version` 字段；无 `.git` 的源码包回退到 `index.html` 修改时间）。内核版本在不同面板构建间往往相同，核对「两台机器是不是同一份面板」要看后者。
+面板页头同时显示两个版本：`mihomo vX.Y.Z` 是 **mihomo 内核**版本，`面板 <12 位 sha> · <提交日期>` 是**面板自身**的构建版本（`GET /api/v1/status` 的 `panel_version` 字段）。内核版本在不同面板构建间往往相同，核对「两台机器是不是同一份面板」要看后者。
+
+`panel_version` 有三个来源，看 `source` 字段就知道这个 sha 是从哪来的：
+
+| `source` | 什么时候 | `commit` |
+|---|---|---|
+| `image` | 用仓库 `Dockerfile` 建的镜像（CI 传 `--build-arg GIT_SHA=<40 位提交号>`，写成容器里的 `MPOOL_BUILD_COMMIT`） | 构建时的提交号前 12 位 |
+| `git` | 直接跑源码、有 `.git` | `git rev-parse --short=12 HEAD`，改了没提交带 `+dirty` |
+| `mtime` | 无 `.git` 的源码包（不是镜像、也没有仓库） | 空串，`date` 是 `index.html` 的修改时间，`dirty` 是 `null`（**未知**，不是「干净」） |
+
+所以线上（镜像）核对版本不用 SSH、不用翻部署日志：
+
+```sh
+curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/status \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["panel_version"])'
+# {'commit': '04647dba90fd', 'date': '', 'source': 'image', 'dirty': False}
+```
+
+`commit` 应该等于 `.env` 里 `MPOOL_TAG` 的**前 12 位**；对不上就是镜像与 `.env` 不是同一版。
 
 ## 端口拓扑
 
