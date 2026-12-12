@@ -819,15 +819,26 @@ let ZONES=[],ZONE_ENABLED=false;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
 // chain 条目有三态（可用 / 慢但可用 / 实测不通）：测速不达标只算「慢但可用」，
 // 出口路径没变；只有「测通」明确失败才是「实测不通」。原因可能很长，限宽省略、全文进 title。
+// 「未生成」只是「这一轮没生成」；listener_ok 只是「内核把配置收下了」——内核遇到
+// 被占的端口照样回 204、只在日志里打一行 listen err。到底是不是本池在应答，看
+// listener_state（服务端真去那个口上做一次 SOCKS5 握手）：ok=我们、foreign=别人的
+// 服务占着、none=没人听（listener 没建成）、null/unknown=没查清。foreign 与 none
+// 都是证据确凿的故障，这时绝不能说「运行中」。
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
   if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
+  if(e.listener_state==='foreign'||e.listener_state==='none'){
+    const label=e.listener_state==='foreign'?'端口被别的服务占着':'端口没在监听';
+    return '<span class="badge off clip" title="'+esc(e.bind_note||label)+'">'+label+'</span>';
+  }
   if(e.state==='dead'||e.state==='degraded'){
     const txt=(e.state_label?e.state_label+' · ':'')+(e.warn_reason||e.state_label||'');
     return '<span class="badge '+(e.state==='dead'?'off':'warn')+' clip" title="'+esc(txt)+'">'+esc(txt)+'</span>';
   }
-  return '<span class="badge on">运行中</span>';
+  const tip=e.listener_state==='ok'?'这个口由本池内核的 listener 应答（SOCKS5 握手有回应）'
+    :(e.bind_note||'这条的监听状态没查：内核没应答（看 status 的 core_alive），或这次查询超了预算');
+  return '<span class="badge on" title="'+esc(tip)+'">运行中</span>';
 }
 let CHAIN_SUGGEST=[];
 async function loadChainSuggest(){

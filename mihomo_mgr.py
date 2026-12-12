@@ -341,6 +341,82 @@ def host_port_busy(port):
     return False
 
 
+LISTENER_OK = "ok"           # 这个口上是本池内核的 mixed listener 在应答
+LISTENER_FOREIGN = "foreign"  # 有人在听，但不是我们的监听器（别人的服务占着）
+LISTENER_NONE = "none"        # 根本没人听：这条 listener 没建成
+LISTENER_UNKNOWN = "unknown"  # 判不了（连上不回话 / 超时），不据此报警
+# 一次 port_entries_view 里探 listener 的总预算（秒）：探的是 127.0.0.1，本机都是
+# 亚毫秒；只有「接得上却不回话」的端口会各花 0.5s，分区多的时候会把面板拖住。
+# 超出预算的条目留 None（面板按「没查」渲染），下一次轮询再轮到它们。
+LISTEN_PROBE_BUDGET_S = 2.0
+
+
+def listener_answer(port, timeout=0.5):
+    """从 ``127.0.0.1:<port>`` 的应答判断这个口上到底是**谁**在听。
+
+    mihomo 的 ``mixed`` listener 同时说 SOCKS5 与 HTTP，用一句 SOCKS5 问候
+    （``05 01 00`` = 版本 5、1 种方法、无认证）问一句就能分清：
+
+    · 回 ``05 00``（免认证）或 ``05 02``（要账号——sticky / specify 条目就是这种）
+      → 本池内核在前面应答；
+    · 回 ``05 ff`` → 是个 SOCKS5 代理但方法对不上，判不了（``unknown``）；
+    · 回别的字节（HTTP banner、别的协议的乱码）→ 这个口上是**别人的服务**；
+    · 连不上（ECONNREFUSED）→ 根本没人听，这条 listener 没建成；
+    · 连上不回话 / 超时 → 判不了（``unknown``），不据此报警。
+
+    为什么需要它：内核遇到被占的端口照样回 204、只在日志里打一行 ``listen err``
+    （见 ``host_port_busy``），所以「配置收下了」不等于「这个口由我们应答」——
+    NAS 上 Home Assistant 占着 21063 就是这种形态：条目在面板上是绿的，问答的却是 HA。
+    只 bind 一次（判「有没有人在听」）证不出「有人在听的是谁」，而「有别人在听」恰恰
+    是最难发现的那种——start/重启那一刻口被抢走、内核 bind 失败，之后一直静默。
+
+    两种已知局限，都故意选在「不误报」这一侧：
+    · 别人的 SOCKS5 代理（同机另一个 mihomo）问答与我们的完全一样，会被认成本池的；
+      端口段已经避开另一个 mihomo 的那一段，撞上的概率低，但并非不可能。
+    · 超时算 ``unknown``：查不清就不报警，免得内核正在重建 listener 时报一堆假故障。
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return LISTENER_UNKNOWN
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout)
+    except ConnectionRefusedError:
+        return LISTENER_NONE
+    except OSError:
+        return LISTENER_UNKNOWN
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(b"\x05\x01\x00")
+        data = sock.recv(2)
+    except OSError:
+        return LISTENER_UNKNOWN
+    finally:
+        sock.close()
+    if len(data) == 2 and data[0] == 0x05:
+        return LISTENER_OK if data[1] in (0x00, 0x02) else LISTENER_UNKNOWN
+    if not data:
+        return LISTENER_UNKNOWN
+    return LISTENER_FOREIGN
+
+
+def _listen_note(port, state):
+    """``listener_state`` 的人话解释（空串 = 没什么要说的）。"""
+    if state == LISTENER_NONE:
+        return ("端口 %d 上没有任何进程在监听：内核这次没建成这条 listener"
+                "（这个口在启动那一刻被别人占了，或内核还没加载完）。"
+                "看 runtime/mihomo.log 里的 `listen err`；重启内核或换个端口" % port)
+    if state == LISTENER_FOREIGN:
+        return ("端口 %d 上是**别人的服务**在应答（回话不是本池内核的 SOCKS5 握手）："
+                "内核这条 listener 没建成，配置却已经收下了。"
+                "先停掉占着这个口的服务再重启内核，或给这条条目换个端口——"
+                "现在连到 %d 的不是本池的出口" % (port, port))
+    if state == LISTENER_UNKNOWN:
+        return ("端口 %d 没问清是谁在应答（超时或回复不认识）：可能正赶上内核重建 "
+                "listener；一直这样说明这个口上不是本池内核" % port)
+    return ""
+
+
 _IPQ_KW = (
     "hosting", "datacenter", "data center", "vps", "vpn", "cloud",
     "dedicated", "server", "colo", "机房", "数据中心", "托管", "云",
@@ -3027,17 +3103,29 @@ class Pool:
           「实测不通」才是 0——测速超门限 / timeout / 没测过一律不算死（线上 20004
           就是测速说死、实测 3.8s 通）。
         · 其余模式：``alive`` 是成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
+
+        另外三个「这条端口到底存不存在」的字段别混：
+        · ``skip_reason``：这一轮根本没生成（成员没了 / 端口越界）；
+        · ``listener_ok``：内核**收下了**配置（组在 /proxies 里）——端口被别人占着时它
+          也照样是 True，只代表配置层面成功；
+        · ``listener_state``：那个口上**是谁在应答**（见 ``listener_answer``）——
+          ``ok`` 本池内核、``foreign`` 别人的服务占着、``none`` 没人听（listener 没建成）、
+          ``unknown`` 判不了、``None`` 没查（停用条目 / 没生成 / 内核没应答）。
+          ``foreign`` 与 ``none`` 都是证据确凿的故障：面板不该说「运行中」。
         """
         plan, skips, _kinds = self._entry_plan()
         by_port = {item["port"]: item for item in plan}
         proxies = {}
+        core_up = False
         if getattr(self, "runtime_ok", False):
             try:
                 proxies = self.ctrl.proxies()
+                core_up = True
             except ControllerError:
                 proxies = {}
         fresh = self.cache.fresh(self.settings["ttl_s"]) or self.cache.all()
         first, last = self.port_range
+        probe_budget = LISTEN_PROBE_BUDGET_S
         out = []
         for entry in sorted(self.port_entries, key=lambda e: e["port"]):
             item = by_port.get(entry["port"])
@@ -3070,6 +3158,23 @@ class Pool:
                     1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
             # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
             view["listener_ok"] = bool(item and item["group"] in proxies)
+            # 但 listener_ok 只证明「配置被内核收下了」：端口被别人占着时内核照样回 204、
+            # 只在日志里打一行 listen err（见 host_port_busy）。所以要真去那个口上问一句
+            # ——应答的是本池内核、别人的服务，还是根本没人听。后两种都说明这条
+            # listener 没建成（start/重启那一刻口被抢走），面板不许再说「运行中」。
+            view["listener_state"] = None
+            view["bind_note"] = ""
+            if item and core_up and entry.get("enabled") and probe_budget > 0:
+                started = time.time()
+                state = listener_answer(entry["port"])
+                if state in (LISTENER_FOREIGN, LISTENER_NONE):
+                    # reload 是拆了重建的：那一瞬间 listener 确实不在。稍等再问一次，
+                    # 别把重建窗口报成故障（只有「要报警」这条路才多花这 150ms）。
+                    time.sleep(0.15)
+                    state = listener_answer(entry["port"])
+                view["listener_state"] = state
+                view["bind_note"] = _listen_note(entry["port"], state)
+                probe_budget -= time.time() - started
             now = ""
             if item:
                 info = proxies.get(item["group"]) or {}

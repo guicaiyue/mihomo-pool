@@ -534,3 +534,83 @@ class TestZoneRowsWording(unittest.TestCase):
                       "ZONE_ENABLED 要从 /api/v1/portentries 的 zone_enabled 取值")
         self.assertNotIn("zoneRows(ZONES,true)", html, "别把开关写死成 true")
         self.assertNotIn("zoneRows(ZONES,false)", html, "别把开关写死成 false")
+
+
+# ── 第三道门：listener_ok 只是「内核收下了配置」，不是「这个口由本池应答」 ──────
+# item 61 管「开之前查占用」、item 63 管「停用→启用查占用」，但内核 start / 重建
+# listener 的那几秒口是空的：外人占了它，内核 bind 失败只写一行日志、回 204，条目在
+# 面板上是绿的。服务端 listener_state（SOCKS5 握手）给出「谁在应答」，面板必须照它改口。
+ENTRY_STATE_DRIVER = DRIVER_HEAD + """
+function state(e) { return entryState(e).replace(/<[^>]*>/g, ' ').trim(); }
+function base(extra) {
+  return Object.assign({port: 22005, enabled: true, listener_ok: true, skip_reason: '',
+                        state: '', state_label: '', warn_reason: '', listener_state: null,
+                        bind_note: ''}, extra);
+}
+
+// 口上是别人的服务：绝不许说「运行中」，要点明「不是本池的出口」。
+const foreign = base({listener_state: 'foreign',
+                      bind_note: '端口 22005 上是别人的服务在应答……现在连到 22005 的不是本池的出口'});
+const foreignText = state(foreign);
+check(/端口被别的服务占着/.test(foreignText), 'foreign 时状态写「端口被别的服务占着」 → ' + foreignText);
+check(!/运行中/.test(foreignText), 'foreign 绝不许说「运行中」 → ' + foreignText);
+check(/不是本池的出口/.test(entryState(foreign)), 'foreign 的 title 要说明连到的是别人的服务');
+
+// 根本没人听（listener 没建成）：另给一句，别和 foreign 混成一句。
+const none = base({listener_state: 'none', bind_note: '端口 22005 上没有任何进程在监听……看 runtime/mihomo.log 里的 listen err'});
+const noneText = state(none);
+check(/端口没在监听/.test(noneText), 'none 时状态写「端口没在监听」 → ' + noneText);
+check(!/运行中/.test(noneText), 'none 绝不许说「运行中」 → ' + noneText);
+check(/listen err/.test(entryState(none)), 'none 的 title 要指路到日志里的 listen err');
+
+// 本池内核在应答：运行中，title 说清依据（SOCKS5 握手）。
+const ok = base({listener_state: 'ok'});
+check(/运行中/.test(state(ok)), 'ok 仍是「运行中」 → ' + state(ok));
+check(/SOCKS5/.test(entryState(ok)), '「运行中」的 title 要写清依据是 SOCKS5 握手');
+
+// 没查清 / 没查（内核没应答）：不乱报故障，也不说满。
+const unknown = base({listener_state: 'unknown', bind_note: '端口 22005 没问清是谁在应答……'});
+check(/运行中/.test(state(unknown)), 'unknown 不据此报警 → ' + state(unknown));
+check(/没问清/.test(entryState(unknown)), 'unknown 的 title 要说明没问清是谁在应答');
+const noCore = base({listener_ok: false, listener_state: null});
+check(/未生成/.test(state(noCore)), '内核没应答 / 没生成时按原样写「未生成」 → ' + state(noCore));
+
+// 已经停用的条目：先说「已停用」，不许因为 listener_state 是 null 改口。
+const off = base({enabled: false, listener_ok: false, listener_state: null});
+check(/已停用/.test(state(off)), '停用条目照旧写「已停用」 → ' + state(off));
+
+// 顺序：没生成（skip_reason）优先于「端口没在监听」，别给同一件事两个说法。
+const skipped = base({listener_ok: false, skip_reason: '成员都被禁用或不可用'});
+check(/成员都被禁用或不可用/.test(state(skipped)), 'skip_reason 优先 → ' + state(skipped));
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('entry state: all checks passed');
+"""
+
+
+class TestEntryStateWording(unittest.TestCase):
+    """条目状态徽标：真跑 entryState，喂四种 listener_state 断言（第三道门）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_entry_state_follows_who_answers_on_the_port(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过条目状态文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in ("esc", "entryState"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ENTRY_STATE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "条目状态文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
