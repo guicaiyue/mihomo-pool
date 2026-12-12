@@ -32,11 +32,17 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+# 下载器单独拷进来（不跟 `COPY . /app` 走）：改一行代码不该重下内核与 geo。
+# 它负责「代理前缀 → 直连、多轮退避」——GitHub releases 偶尔整段 504，而 `curl --retry 3`
+# 的默认退避只有 1/2/4 秒，扛不住。见 deploy/fetch-asset.sh 里的实录。
+COPY deploy/fetch-asset.sh /tmp/fetch-asset.sh
+RUN chmod +x /tmp/fetch-asset.sh
+
 # 内核：官方 release 的 linux-amd64-compatible 包（静态、体积小）。
 RUN set -eux; \
     mkdir -p /app/bin; \
-    url="${GITHUB_PROXY}${MIHOMO_BASE}/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"; \
-    curl -fsSL --retry 3 -o /tmp/mihomo.gz "$url"; \
+    GITHUB_PROXY="${GITHUB_PROXY}" /tmp/fetch-asset.sh /tmp/mihomo.gz \
+        "${MIHOMO_BASE}/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"; \
     gunzip -c /tmp/mihomo.gz > /app/bin/mihomo; \
     chmod 755 /app/bin/mihomo; \
     rm -f /tmp/mihomo.gz; \
@@ -46,7 +52,7 @@ RUN set -eux; \
 RUN set -eux; \
     mkdir -p /app/geo /app/runtime; \
     for f in geoip.metadb geosite.dat; do \
-      curl -fsSL --retry 3 -o "/app/geo/$f" "${GITHUB_PROXY}${GEO_BASE}/$f"; \
+      GITHUB_PROXY="${GITHUB_PROXY}" /tmp/fetch-asset.sh "/app/geo/$f" "${GEO_BASE}/$f"; \
       test -s "/app/geo/$f"; \
     done
 

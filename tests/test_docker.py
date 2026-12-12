@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -83,6 +84,110 @@ class TestDockerfile(unittest.TestCase):
         self.assertIn("meta-rules-dat/releases/download", src)
         for name in GEO_FILES:
             self.assertIn(name, src)
+
+
+FETCH = os.path.join(ROOT, "deploy", "fetch-asset.sh")
+
+# 假 curl：把 URL 记进日志，命中 @FAILS@ 里的片段就按 curl -f 的语义退 22，其余落盘。
+# 用占位符替换而不是 %-格式化：里面全是 shell 的 % 与引号，格式化只会把自己绕进去。
+FAKE_CURL = r'''#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
+case "$url" in
+@FAILS@
+  *) printf '%s' "$FAKE_CURL_PAYLOAD" > "$out"; exit 0 ;;
+esac
+exit 22
+'''
+
+
+class TestBuildDownloadsSurviveAnUpstreamBlip(unittest.TestCase):
+    """构建期的下载要熬得过 GitHub 的短暂 5xx。
+
+    2026-12-13 实录：PR 的 build job 从 GitHub releases 取内核连续 4 次拿到 504
+    （11s/12s/14s/18s —— `curl --retry 3` 的默认退避只有 1/2/4 秒），镜像构建失败；
+    重跑同一条 job 39s 就绿，代码没问题、是上游瞬断。可打 tag 上线时同一次抖动换来的
+    是「上线失败 + NAS 自动回滚」，所以这一步要能自己熬过几十秒。
+
+    判据是**真跑那个脚本**：造一个假 curl 放进 PATH，按 URL 决定成功还是 504，
+    然后看它先试代理再试直连、退避了几轮、半截文件有没有留下。
+    """
+
+    def _fake_curl(self, d, fail_suffixes=()):
+        path = os.path.join(d, "curl")
+        fails = "\n".join('  *%s*) exit 22 ;;' % x for x in fail_suffixes)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_CURL.replace("@FAILS@", fails))
+        os.chmod(path, 0o755)
+        return path
+
+    def _run(self, d, fail_suffixes=(), proxy="", tries="2", backoff="0"):
+        log = os.path.join(d, "curl.log")
+        env = dict(os.environ)
+        env["PATH"] = d + os.pathsep + env["PATH"]
+        env["FAKE_CURL_LOG"] = log
+        env["FAKE_CURL_PAYLOAD"] = "asset"
+        env["GITHUB_PROXY"] = proxy
+        env["FETCH_TRIES"] = tries
+        env["FETCH_BACKOFF"] = backoff
+        out = os.path.join(d, "asset.gz")
+        proc = subprocess.run([FETCH, out, "https://github.com/x/y/v1/y.gz"],
+                              capture_output=True, text=True, env=env)
+        calls = []
+        if os.path.exists(log):
+            with open(log, encoding="utf-8") as fh:
+                calls = [x.strip() for x in fh if x.strip()]
+        return proc, out, calls
+
+    def test_script_is_executable_and_documented(self):
+        self.assertTrue(os.access(FETCH, os.X_OK), "fetch-asset.sh 要可执行（Dockerfile 只 chmod 一次）")
+        self.assertTrue(read(FETCH).startswith("#!/bin/sh"))
+        self.assertIn("504", read(FETCH), "把那次 504 的实录留在文件里，别让人再踩一遍")
+
+    def test_dockerfile_uses_the_fetcher_for_kernel_and_geo(self):
+        src = read(DOCKERFILE)
+        self.assertIn("COPY deploy/fetch-asset.sh /tmp/fetch-asset.sh", src)
+        self.assertIn("/tmp/fetch-asset.sh /tmp/mihomo.gz", src)
+        self.assertIn('/tmp/fetch-asset.sh "/app/geo/$f"', src)
+        # 不许再直接 curl 下载资产：那正是退避太短、一抖就整轮失败的那段
+        self.assertNotIn("curl -fsSL --retry 3", src)
+
+    def test_proxy_prefix_is_tried_first_then_the_official_url(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._fake_curl(d, fail_suffixes=("gh-proxy.acme/",))
+            proc, out, calls = self._run(d, proxy="https://gh-proxy.acme/")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, ["https://gh-proxy.acme/https://github.com/x/y/v1/y.gz",
+                                     "https://github.com/x/y/v1/y.gz"],
+                             "代理前缀失败要接着试官方地址")
+            with open(out, "rb") as fh:
+                self.assertEqual(fh.read(), b"asset")
+
+    def test_every_source_is_retried_before_giving_up(self):
+        # 全都不通：两个来源 × 两轮，非 0 退出，且不留 .part（半截文件骗得过 test -s）
+        with tempfile.TemporaryDirectory() as d:
+            self._fake_curl(d, fail_suffixes=("y.gz",))
+            proc, out, calls = self._run(d, proxy="https://gh-proxy.acme/", tries="2")
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(calls), 4, "代理 + 直连，各试 2 轮 → %r" % (calls,))
+            self.assertIn("下载失败", proc.stderr)
+            self.assertFalse(os.path.exists(out))
+            self.assertFalse(os.path.exists(out + ".part"), "半截文件要清掉")
+
+    def test_without_a_proxy_only_the_official_url_is_tried(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._fake_curl(d)
+            proc, out, calls = self._run(d, proxy="", tries="3")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, ["https://github.com/x/y/v1/y.gz"], "没给代理就别拼空前缀")
 
 
 class TestDockerignore(unittest.TestCase):

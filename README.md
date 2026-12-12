@@ -351,6 +351,12 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 - **换内核版本**：`--build-arg MIHOMO_VERSION=v1.19.34`（compose 里改 `args`）。
 - **被墙环境构建**：内核与 geo 库在构建期从 GitHub 取，直连会被 reset，用前缀跳过：
   `docker build --build-arg GITHUB_PROXY=https://gh-proxy.com/ .`。
+- **下载熬得过上游抖动**：这部分走 `deploy/fetch-asset.sh`——先试 `GITHUB_PROXY` 前缀、再直连，
+  每个来源轮流试 3 轮、按 5s/10s/15s 退避，成功才把 `.part` 改名成正式文件。
+  为什么要有它：2026-12-13 一次 PR 的 build job 从 GitHub releases 取内核**连续 4 次拿到 504**
+  （`curl --retry 3` 的默认退避只有 1/2/4 秒），镜像构建失败；重跑同一条 job 39 秒就绿。
+  打 tag 上线时同一次抖动换来的就是「上线失败 + NAS 自动回滚」，所以这一步宁可多等几十秒。
+  `FETCH_TRIES` / `FETCH_BACKOFF` 只在调试时用（门禁里靠它们把退避压成 0 秒）。
 - geo 库放在镜像的 `/app/geo`、由入口脚本在启动时补进 `runtime/`：`runtime` 一挂卷就会盖掉镜像里的文件，
   那时若订阅带 `GEOSITE` 规则，整份配置会 400（见下面「注意」第一条）。卷里已有同名文件时不覆盖。
 
