@@ -80,5 +80,25 @@ class TestEntryStatusBadge(unittest.TestCase):
                       "限宽徽标要带 title，否则全文看不到了")
 
 
+class TestPickContractInPanelSnippet(unittest.TestCase):
+    """面板「API 用法」卡片里的 curl 是照抄就能跑的，不能比后端多承诺。
+
+    `pick` 在「这个口上不是本池内核」时会 409、不给地址（别人的服务占着时以前会
+    回 200 加一个能用的地址，等于让调用方把流量交给对方）。面板那段示例是
+    **教用户怎么用**的地方：只写「-> 200 + proxy_url」就是在承诺后端做不到的事。
+    """
+
+    def test_snippet_tells_the_user_pick_can_refuse(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("/api/v1/pick", html)
+        self.assertIn("这条会 409", html,
+                      "面板的 curl 示例没提 pick 会拒绝：用户会以为任何条目都能拿到地址")
+        with open(README, encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("不给 `proxy_url`", readme,
+                      "README 没写 pick 会拒绝时的行为（不给地址）")
+
+
 if __name__ == "__main__":
     unittest.main()

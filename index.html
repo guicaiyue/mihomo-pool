@@ -1392,6 +1392,8 @@ curl "${b}/api/v1/portentries" -H "X-Token: ${t}"
 # 取一个随机出口（不给 port 时用第一个可用条目；成员由条目决定，v2 起不接受 keywords/max_ms，传了会 400）
 curl "${b}/api/v1/pick" -H "X-Token: ${t}"
 # -> {"ok":true,"port":${port},"node":"HK-01","user":"","proxy_url":"http://${location.hostname}:${port}"}
+# 口上应答的不是本池内核（别人的服务占着 / listener 没建成）时这条会 409 并说清原因，
+# 不会给你一个连不通的地址——地址递出去就是让程序把流量交给对方
 
 # 指定端口 + 账号（sticky 条目：同一账号恒定同一节点；返回带凭据的 proxy_url）
 curl "${b}/api/v1/pick?port=${port}&key=account-42" -H "X-Token: ${t}"

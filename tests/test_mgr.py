@@ -1642,6 +1642,160 @@ class TestPortModel(unittest.TestCase):
         self.assertIn("test is successful", proc.stdout + proc.stderr)
 
 
+class _FakePeer:
+    """在 127.0.0.1:<port> 上冒充这个口上的应答者（真 socket，不是 mock 掉的握手）。
+
+    ``reply=None`` = 连得上但一句话不说，那是 ``listener_answer`` 的 ``unknown``
+    （超时 / 判不了），不是故障。
+    """
+
+    def __init__(self, port, reply):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(8)
+        self.reply = reply
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(1.0)
+                conn.recv(64)
+                if self.reply is not None:
+                    conn.sendall(self.reply)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class TestPickAsksWhoAnswers(unittest.TestCase):
+    """``pick`` 递出去的是程序会真的拿去用的地址，所以它也得先问「这个口上是谁」。
+
+    「面板说谎」那一族前五处修的都是**面板上看得到**的地方（条目表 / 分区表 /
+    「连接」对话框 / 重载 toast / 概览卡）。这处不一样：``GET /api/v1/pick`` 的
+    ``proxy_url`` 是**程序拿走的**——口被别人的服务占着时（内核 bind 失败只往
+    runtime/mihomo.log 打一行 listen err，PR #40 的 21063 就是这种），以前的 pick
+    照样回 200，程序把流量、sticky/specify 连代理凭据一起交给对方，而调用方只会
+    觉得「代理能用」。
+
+    取舍与本族的「测通」一致：只在 ``foreign`` / ``none`` 上下手，``unknown``
+    （超时）照旧放行——内核重建 listener 那几秒天天超时，拿它拦取路等于把客户端打死。
+    """
+
+    def _pool(self, entries, runtime_ok=True):
+        p = TestPortModel._pool(self, entries=entries)
+        p.runtime_ok = runtime_ok
+        return p
+
+    def test_refuses_a_port_where_someone_elses_service_answers(self):
+        p = self._pool([TestPortModel._entry(20021, "random", ["a"])])
+        peer = _FakePeer(20021, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        try:
+            self.assertEqual(m.listener_answer(20021), m.LISTENER_FOREIGN)
+            with self.assertRaises(m.PoolError) as ctx:
+                p.pick(port=20021)
+        finally:
+            peer.close()
+        msg = str(ctx.exception)
+        self.assertIn("20021", msg)
+        self.assertIn("别人的服务", msg)
+
+    def test_refuses_a_port_where_nothing_listens(self):
+        p = self._pool([TestPortModel._entry(20022, "random", ["a"])])
+        with self.assertRaises(m.PoolError) as ctx:
+            p.pick(port=20022)
+        self.assertIn("没有任何进程在监听", str(ctx.exception))
+
+    def test_hands_the_url_out_when_the_answer_is_unreadable(self):
+        p = self._pool([TestPortModel._entry(20023, "random", ["a"])])
+        peer = _FakePeer(20023, None)
+        try:
+            self.assertEqual(m.listener_answer(20023), m.LISTENER_UNKNOWN)
+            res = p.pick(port=20023)
+        finally:
+            peer.close()
+        self.assertEqual(res["port"], 20023)
+
+    def test_goes_through_when_our_own_listener_answers(self):
+        # 本池的 mixed listener 对 sticky/specify 回 05 02（要账号），一样算「是我们的」。
+        with tempfile.TemporaryDirectory() as d:
+            p = TestPortModel._pool(self, d=d, entries=[
+                TestPortModel._entry(20024, "sticky", ["a", "b"])])
+            p.runtime_ok = True
+            peer = _FakePeer(20024, b"\x05\x02")
+            try:
+                self.assertEqual(m.listener_answer(20024), m.LISTENER_OK)
+                res = p.pick(port=20024, key="acct-1")
+            finally:
+                peer.close()
+            self.assertEqual(res["user"], "acct-1")
+
+    def test_asks_before_it_provisions_anything(self):
+        # pick 有副作用：sticky 的新账号会写进条目并重生成 listener。先问口、后动手
+        # ——口是别人的时候不该留下一个「已登记但永远用不上」的账号。
+        with tempfile.TemporaryDirectory() as d:
+            p = TestPortModel._pool(self, d=d, entries=[
+                TestPortModel._entry(20025, "sticky", ["a", "b"])])
+            p.runtime_ok = True
+            peer = _FakePeer(20025, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            try:
+                with self.assertRaises(m.PoolError):
+                    p.pick(port=20025, key="acct-7")
+            finally:
+                peer.close()
+            self.assertEqual(p.port_entries[0]["users"], {})
+            self.assertFalse(os.path.exists(p._entries_path), "被拦下的 pick 不该落盘")
+
+    def test_does_not_hold_the_lock_while_asking(self):
+        # 握手最坏 0.5s、判到故障还要隔 150ms 复问：拿着 _lock 做这件事会把
+        # reload / 测速 / 建条目一起堵住。这一问必须在锁外。
+        p = self._pool([TestPortModel._entry(20026, "random", ["a"])])
+        seen = []
+
+        def ask(port):
+            def grab():
+                got = p._lock.acquire(timeout=0.3)
+                seen.append(got)
+                if got:
+                    p._lock.release()
+            t = threading.Thread(target=grab)
+            t.start()
+            t.join()
+            return m.LISTENER_OK
+
+        p._ensure_our_listener = ask
+        res = p.pick(port=20026)
+        self.assertEqual(res["port"], 20026)
+        self.assertEqual(seen, [True], "问「谁在应答」的时候不该拿着 _lock")
+
+    def test_does_not_ask_before_the_core_has_the_config(self):
+        # 还没加载过配置时根本没有 listener 可言，那是「没查」而不是端口故障：
+        # 别让刚导入完的第一次 pick 报「这个口没人听」。
+        p = self._pool([TestPortModel._entry(20027, "random", ["a"])], runtime_ok=False)
+
+        def boom(port):
+            raise AssertionError("配置还没被内核收下，不该去问端口")
+
+        p._ensure_our_listener = boom
+        res = p.pick(port=20027)
+        self.assertEqual(res["port"], 20027)
+
+
 class TestExportConfig(unittest.TestCase):
     """导出给「别的 pool」用的独立配置：只带勾选的节点，不带本 pool 的入站。"""
 
