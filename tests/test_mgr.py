@@ -1083,20 +1083,22 @@ class TestPortModel(unittest.TestCase):
     # 线上反证（2026-12-12 22:3x，只读）：条目 20004 的落点 US-Los Angeles-81993519-xeks
     # 与手写 via TH-Bangkok-h-471533-xxmu 在节点表里都是 delay_ms: null /
     # availability: timeout，但 POST /portentries/probe 连打 2 次都 ok
-    # （3801ms / 3699ms，出口 138.199.35.198 正是落点自己的 quality.ip）。
-    # 所以「测速 timeout 就把 via 从 dialer-proxy 里剔掉」会把一条**能用**的手写链
-    # 静默换成别的出口路径——那是回归，不是修复。
+    # （3801ms / 3699ms，出口 138.199.35.198 正是落点自己的 quality.ip）——这趟流量
+    # 确实走了那条手写 via 并成功出去。线上 max_ms: 500、301 个节点只有 58 个 ok，
+    # 门限这么紧的时候「测速 timeout」几乎等于「这一轮没抢到测速名额」，不是不可用。
+    # 所以 last_delays 只当参考值：摘 via 会让同端口静默换出口路径，那是最不该发生的事。
     #
-    # 判据因此分两层：
-    #   · 硬杀（确凿死）：via 不在本次节点名单里 → 整条条目跳过，原因「via 节点不可用」；
-    #   · 只提示（慢但可用）：测速超门限 / timeout / 没测过 → 照旧拼进 dialer-proxy，
-    #     出口路径一个字节都不改，原因写「via 偏慢：<节点>（测速 timeout，门限 500ms）」；
-    #   · 三态里的「实测不通」只认「测通」明确失败（PROBE_STATE_TTL_S 内），不新增探活。
+    # 判据分两层：
+    #   · hard_dead（才允许摘）：via / 落点不在本次节点名单里 → 整条条目跳过；
+    #   · slow（不摘）：测速超门限 / timeout / 没测过 → 照旧拼进 dialer-proxy，
+    #     只写 warn_reason「via 偏慢：<节点>（测速 timeout，门限 500ms，仍在使用）」。
+    # 三态：ok 可用 / degraded 慢但可用（alive 仍 1）/ dead 实测不通（只认「测通」
+    # 明确失败且 ≤ PROBE_STATE_TTL_S，alive 0）。不新增探活。
 
     CHAIN_NAMES = ("a", "b", "c")
 
     def _chain_generate(self, p, names=None):
-        """生成一遍配置，返回 (doc, stats, 该端口的 -CHAIN 代理)。"""
+        """生成一遍配置，返回 (doc, stats, 该端口的 -CHAIN 代理或 None)。"""
         names = list(names or self.CHAIN_NAMES)
         doc = self._doc(tuple(names))
         p._phase1_doc(doc)
@@ -1131,8 +1133,8 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(stats["skipped_entries"], [])
         self.assertEqual(p.entry_skips, {})
 
-    def test_chain_keeps_a_timed_out_via_and_marks_it_slow(self):
-        # 线上 20004 的形态：via 测速 timeout，但实测这条路是通的 → 不许改出口。
+    def test_chain_keeps_a_slow_via_and_warns(self):
+        # 线上 20004 的形态：via 测速 timeout，但实测这条路是通的 → 不许摘，只出黄条。
         p = self._chain_pool({"a": 200, "c": "x"})
         _doc, stats, chain = self._chain_generate(p)
         self.assertEqual(chain["dialer-proxy"], "c", "测速 timeout 不算确凿死，出口路径不变")
@@ -1140,24 +1142,32 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(stats["port_entries"], 1)
         self.assertEqual(stats["skipped_entries"], [])
         self.assertEqual(stats["entry_reasons"],
-                         [{"port": 20004,
+                         [{"port": 20004, "kind": "via_slow",
                            "reason": "via 偏慢：c（测速 timeout，门限 500ms）"}])
+
+        view = self._chain_view(p)
+        self.assertEqual(view["state"], "degraded")
+        self.assertEqual(view["state_label"], "慢但可用")
+        self.assertEqual(view["alive"], 1, "链还在，slow 不算死")
+        self.assertEqual(view["warn_reason"], "via 偏慢：c（测速 timeout，门限 500ms）")
+        self.assertEqual(view["skip_reason"], "", "条目是生成的，不是 skip")
 
     def test_chain_keeps_a_via_over_the_threshold_and_says_how_slow(self):
         p = self._chain_pool({"a": 200, "c": 900})  # 测通了，但 900ms > 门限 500ms
         _doc, stats, chain = self._chain_generate(p)
-        self.assertEqual(chain["dialer-proxy"], "c")
+        self.assertEqual(chain["dialer-proxy"], "c", "超门限只算偏慢，不许摘")
         self.assertEqual(stats["entry_reasons"],
-                         [{"port": 20004, "reason": "via 偏慢：c（900ms > 门限 500ms）"}])
+                         [{"port": 20004, "kind": "via_slow",
+                           "reason": "via 偏慢：c（900ms > 门限 500ms）"}])
 
     def test_chain_keeps_an_untested_via_and_says_so(self):
         p = self._chain_pool({"a": 200})  # c 没测过
         _doc, stats, chain = self._chain_generate(p)
         self.assertEqual(chain["dialer-proxy"], "c")
         self.assertEqual(stats["entry_reasons"],
-                         [{"port": 20004, "reason": "via 未测速：c"}])
+                         [{"port": 20004, "kind": "via_slow", "reason": "via 未测速：c"}])
 
-    def test_chain_with_a_via_missing_from_the_node_list_is_skipped(self):
+    def test_chain_skips_a_via_missing_from_the_node_list_and_says_why(self):
         # 唯一能判「确凿死」的名单口径：via 已经不在本次加载的节点里。
         p = self._chain_pool({"a": 200}, names=("a", "b"))  # c 不在名单
         doc, stats, chain = self._chain_generate(p, ("a", "b"))
@@ -1166,18 +1176,45 @@ class TestPortModel(unittest.TestCase):
         self.assertEqual(stats["port_entries"], 0)
         self.assertEqual(stats["skipped_entries"],
                          [{"port": 20004, "reason": "via 节点不可用: c"}])
-        self.assertEqual(self._chain_view(p)["skip_reason"], "via 节点不可用: c")
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "kind": "via_dead",
+                           "reason": "via 节点不可用: c"}])
+        view = self._chain_view(p)
+        self.assertEqual(view["skip_reason"], "via 节点不可用: c")
+        self.assertEqual(view["alive"], 0)
+        self.assertEqual(view["state"], "", "没生成的条目没有三态，只有 skip_reason")
+
+    def test_chain_marks_the_landing_dead_separately(self):
+        # 落点不可用是另一件事：原因文案与 via 的情形必须分开读得出来。
+        p = self._chain_pool({"c": 120}, names=("b", "c"))  # 落点 a 不在名单
+        _doc, stats, chain = self._chain_generate(p, ("b", "c"))
+        self.assertIsNone(chain)
+        self.assertEqual(stats["skipped_entries"],
+                         [{"port": 20004, "reason": "落点节点不可用: a"}])
+        self.assertEqual(stats["entry_reasons"],
+                         [{"port": 20004, "kind": "landing_dead",
+                           "reason": "落点节点不可用: a"}])
+        self.assertNotEqual(stats["skipped_entries"][0]["reason"], "via 节点不可用: c")
+        view = self._chain_view(p)
+        self.assertEqual(view["skip_reason"], "落点节点不可用: a")
+        self.assertEqual(view["alive"], 0)
 
     def test_chain_reason_separates_landing_from_via(self):
-        # 落点与 via 各自不达标要分别读得出来（两条提示，不合并成一句）。
+        # 落点与 via 各自不达标要分别读得出来（两条提示、两个 kind，不合并成一句）。
         p = self._chain_pool({"a": "x", "c": "x"})
         _doc, stats, chain = self._chain_generate(p)
         self.assertEqual(chain["dialer-proxy"], "c")
         self.assertEqual(
             stats["entry_reasons"],
-            [{"port": 20004,
-              "reason": "落点偏慢：a（测速 timeout，门限 500ms）；"
-                        "via 偏慢：c（测速 timeout，门限 500ms）"}])
+            [{"port": 20004, "kind": "landing_slow",
+              "reason": "落点偏慢：a（测速 timeout，门限 500ms）"},
+             {"port": 20004, "kind": "via_slow",
+              "reason": "via 偏慢：c（测速 timeout，门限 500ms）"}])
+        view = self._chain_view(p)
+        self.assertEqual(view["warn_reason"],
+                         "落点偏慢：a（测速 timeout，门限 500ms）；"
+                         "via 偏慢：c（测速 timeout，门限 500ms）")
+        self.assertEqual(view["alive"], 1)
 
     def test_chain_state_is_slow_not_dead_when_the_speed_test_fails(self):
         # 三态：可用 / 慢但可用 / 实测不通。测速不达标只能落「慢但可用」，不能算死。
@@ -1187,15 +1224,15 @@ class TestPortModel(unittest.TestCase):
         healthy = self._chain_view(p)
         self.assertEqual((healthy["state"], healthy["state_label"], healthy["alive"]),
                          ("ok", "可用", 1))
-        self.assertEqual(healthy["state_reason"], "")
+        self.assertEqual(healthy["warn_reason"], "")
 
         # 20004 线上实况：落点与 via 测速都 timeout —— 状态是「慢但可用」，不是死。
         p.last_delays = {"a": "x", "c": "x"}
         slow = self._chain_view(p)
         self.assertEqual((slow["state"], slow["state_label"]), ("degraded", "慢但可用"))
         self.assertEqual(slow["alive"], 1, "慢但可用不许算死")
-        self.assertIn("via 偏慢：c（测速 timeout，门限 500ms）", slow["state_reason"])
-        self.assertIn("落点偏慢：a（测速 timeout，门限 500ms）", slow["state_reason"])
+        self.assertIn("via 偏慢：c（测速 timeout，门限 500ms）", slow["warn_reason"])
+        self.assertIn("落点偏慢：a（测速 timeout，门限 500ms）", slow["warn_reason"])
         self.assertTrue(slow["listener_ok"])
         self.assertEqual(slow["skip_reason"], "", "条目是生成的，不是 skip")
 
@@ -1207,7 +1244,7 @@ class TestPortModel(unittest.TestCase):
         view = self._chain_view(p)
         self.assertEqual((view["state"], view["state_label"], view["alive"]),
                          ("ok", "可用", 1))
-        self.assertEqual(view["state_reason"], "")
+        self.assertEqual(view["warn_reason"], "")
         self.assertEqual(view["probe"]["ms"], 3801)
         self.assertEqual(view["probe"]["ip"], "138.199.35.198")
         # 生成结果也不该再喊「偏慢」：测通已经证明它能用，两处口径别打架；出口依旧不变。
@@ -1222,8 +1259,9 @@ class TestPortModel(unittest.TestCase):
         dead = self._chain_view(p)
         self.assertEqual((dead["state"], dead["state_label"], dead["alive"]),
                          ("dead", "实测不通", 0))
-        self.assertIn("实测不通", dead["state_reason"])
-        self.assertIn("URLError: timed out", dead["state_reason"])
+        self.assertIn("实测不通", dead["warn_reason"])
+        self.assertIn("URLError: timed out", dead["warn_reason"])
+        self.assertEqual(dead["skip_reason"], "", "条目还在，只是实测不通")
 
         # 旧结果不能一直判死：过了 PROBE_STATE_TTL_S 就退回测速口径。
         p._last_probes = {20004: {"ok": False, "ms": 5000, "ip": "",

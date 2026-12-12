@@ -825,7 +825,7 @@ class Pool:
         if mode == "specify":
             port = int(entry["port"])
             members = [n for n in (entry.get("members") or []) if "," not in str(n)]
-            plan, _ = self._entry_plan()
+            plan, _skips, _kinds = self._entry_plan()
             for item in plan:
                 if item["port"] == port:
                     members = item["members"]
@@ -2514,15 +2514,17 @@ class Pool:
             return False, "偏慢：%s（%dms > 门限 %dms）" % (name, delay, max_ms)
         return False, "偏慢：%s（测速 timeout，门限 %dms）" % (name, max_ms)
 
-    @staticmethod
-    def _chain_hint(landing_hint, via_hint):
-        """chain 条目的可读提示：落点和 via 各自写一句，别合并成一句。"""
-        parts = []
-        if landing_hint:
-            parts.append("落点" + landing_hint)
-        if via_hint:
-            parts.append("via " + via_hint)
-        return "；".join(parts)
+    def _entry_reasons(self, made, skips, skip_kinds):
+        """条目「不是纯绿」的原因清单，带 kind，面板与自动化不用猜文案。"""
+        out = []
+        for item in made:
+            if self._probe_says_ok(item["port"]):
+                continue
+            for kind, text in item.get("hints") or ():
+                out.append({"port": item["port"], "kind": kind, "reason": text})
+        for port in sorted(skip_kinds):
+            out.append({"port": port, "kind": skip_kinds[port], "reason": skips.get(port, "")})
+        return out
 
     @staticmethod
     def _reasons_log(stats):
@@ -2593,10 +2595,13 @@ class Pool:
         return "ok", "", 1
 
     def _entry_plan(self, names=None):
-        """把 port_entries 解析成可生成的条目；不可用的逐条记原因。
+        """把 port_entries 解析成可生成的条目：``(plan, skips, skip_kinds)``。
+
+        ``skip_kinds`` 给「没生成」的原因一个机器可读的类别（``via_dead`` /
+        ``landing_dead``，其余不记），面板与自动化不用猜文案。
 
         chain 条目的生死判据只有一条：via 还在不在本次加载的节点名单里（不在就整条
-        跳过，原因「via 节点不可用」）。测速不达标只记 ``reason`` 提示（「via 偏慢：
+        跳过，原因「via 节点不可用」）。测速不达标只记提示（``hints``：「via 偏慢：
         <节点>（测速 timeout，门限 500ms）」），**不改出口路径**——测速 timeout 不等于
         死，线上 20004 就是测速说死、实测 3.8s 通的。
         """
@@ -2604,6 +2609,7 @@ class Pool:
         first, last = self.port_range
         plan = []
         skips = {}
+        skip_kinds = {}
         for entry in sorted(self.port_entries, key=lambda e: e["port"]):
             port = entry["port"]
             if not entry.get("enabled", True):
@@ -2625,10 +2631,15 @@ class Pool:
                     continue
                 members.append(name)
             if not members:
-                skips[port] = "成员都被禁用或不可用"
+                # chain 的落点没了要单独说清：和「via 挂了」是两件事。
+                if mode == "chain" and entry["members"]:
+                    skips[port] = "落点节点不可用: %s" % entry["members"][0]
+                    skip_kinds[port] = "landing_dead"
+                else:
+                    skips[port] = "成员都被禁用或不可用"
                 continue
             via = entry.get("via") or ""
-            landing_hint = via_hint = ""
+            hints = []
             if mode == "chain":
                 if not via and len(members) > 1:
                     via = members[1]
@@ -2637,6 +2648,7 @@ class Pool:
                     continue
                 if names and via not in names:
                     skips[port] = "via 节点不可用: %s" % via
+                    skip_kinds[port] = "via_dead"
                     continue
                 if via == members[0]:
                     skips[port] = "via 与落点节点相同"
@@ -2644,6 +2656,10 @@ class Pool:
                 # 只要提示文本：测速口径**不用来**决定 via 的去留（见 _delay_state）。
                 _, landing_hint = self._delay_state(members[0])
                 _, via_hint = self._delay_state(via)
+                if landing_hint:
+                    hints.append(("landing_slow", "落点" + landing_hint))
+                if via_hint:
+                    hints.append(("via_slow", "via " + via_hint))
             plan.append({
                 "entry": entry,
                 "port": port,
@@ -2653,10 +2669,11 @@ class Pool:
                 "users": dict(entry.get("users") or {}),
                 "via": via,
                 "dropped": dropped,
-                # 测速口径只写成提示文本（不改出口路径）：空串 = 测速达标。
-                "reason": self._chain_hint(landing_hint, via_hint) if mode == "chain" else "",
+                # 测速口径只写成提示文本（不改出口路径）：空 = 测速达标。
+                "hints": hints,
+                "reason": "；".join(text for _kind, text in hints),
             })
-        return plan, skips
+        return plan, skips, skip_kinds
 
     def _phase2_doc(self, doc, names):
         """按端口条目生成组、listener、规则与链式代理。
@@ -2667,7 +2684,7 @@ class Pool:
           · IN-USER 是全局规则，用户名要全局唯一（用端口做前缀）；
           · 同一个端口必须兜底到自己的池组，用 IN-PORT（全局只有一个 MATCH）。
         """
-        plan, skips = self._entry_plan(names)
+        plan, skips, skip_kinds = self._entry_plan(names)
         groups = doc.get("proxy-groups")
         if not isinstance(groups, list):
             groups = []
@@ -2778,12 +2795,11 @@ class Pool:
         return {
             "port_entries": len(made),
             "skipped_entries": [{"port": p, "reason": r} for p, r in sorted(skips.items())],
-            # 生成成功但测速口径不达标的条目（目前只有 chain）：不是 skip，listener
-            # 照样在、出口路径也不变，只是把「偏慢 / 未测速」的依据写出来。
+            # 「这条为什么不是纯绿」的机器可读清单（kind 区分是谁的问题）：
+            #   via_slow / landing_slow —— 生成成功、出口不变，只是测速不达标；
+            #   via_dead / landing_dead —— 确凿死，条目没生成（原因同时进 skipped_entries）。
             # 「测通」已经证明能用的条目不再喊「偏慢」：两处口径别打架。
-            "entry_reasons": [{"port": item["port"], "reason": item["reason"]}
-                              for item in made
-                              if item.get("reason") and not self._probe_says_ok(item["port"])],
+            "entry_reasons": self._entry_reasons(made, skips, skip_kinds),
         }
 
     def apply_port_entries(self):
@@ -2823,12 +2839,13 @@ class Pool:
 
         ``alive`` 的口径分两种，别混着看：
 
-        · chain：``state`` 给三态（可用 / 慢但可用 / 实测不通，依据见 ``_chain_state``），
-          ``alive`` 只有「实测不通」才是 0——测速超门限 / timeout / 没测过一律不算死
-          （线上 20004 就是测速说死、实测 3.8s 通）。
+        · chain：``state`` / ``state_label`` 给三态（可用 / 慢但可用 / 实测不通，依据见
+          ``_chain_state``），``warn_reason`` 写「为什么不是纯绿」，``alive`` 只有
+          「实测不通」才是 0——测速超门限 / timeout / 没测过一律不算死（线上 20004
+          就是测速说死、实测 3.8s 通）。
         · 其余模式：``alive`` 是成员里当前有延迟结果的个数（成员池的活跃度，不是可用性）。
         """
-        plan, skips = self._entry_plan()
+        plan, skips, _kinds = self._entry_plan()
         by_port = {item["port"]: item for item in plan}
         proxies = {}
         if getattr(self, "runtime_ok", False):
@@ -2845,7 +2862,7 @@ class Pool:
             view["group"] = item["group"] if item else ""
             view["members_active"] = list(item["members"]) if item else []
             view["dropped_members"] = list(item["dropped"]) if item else []
-            # 条目没生成才叫 skip；生成成功但测速不达标走 state/state_reason，
+            # 条目没生成才叫 skip；生成成功但测速不达标走 state/warn_reason，
             # 两个概念别混——前者是「这条端口不存在」，后者是「存在但偏慢」。
             view["skip_reason"] = skips.get(entry["port"], "")
             probe = self._probe_of(entry["port"])
@@ -2855,15 +2872,17 @@ class Pool:
             else:
                 view["probe"] = {}
             if item and item["mode"] == "chain":
-                state, state_reason, alive = self._chain_state(item, probe)
+                state, warn_reason, alive = self._chain_state(item, probe)
                 view["state"] = state
                 view["state_label"] = CHAIN_STATE_LABELS[state]
-                view["state_reason"] = state_reason
+                # warn_reason = 「为什么这条不是纯绿」：慢但可用是黄条提示，
+                # 实测不通是红的失败依据（颜色看 state）。
+                view["warn_reason"] = warn_reason
                 view["alive"] = alive
             else:
                 view["state"] = ""
                 view["state_label"] = ""
-                view["state_reason"] = ""
+                view["warn_reason"] = ""
                 view["alive"] = sum(
                     1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
             # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
@@ -3239,7 +3258,7 @@ class Pool:
         self._auto_stop.set()
 
     def _resolve_pick_entry(self, port):
-        plan, skips = self._entry_plan()
+        plan, skips, _kinds = self._entry_plan()
         if not plan:
             raise PoolError("没有可用的端口条目（先在「端口」页建一条）")
         if port in (None, ""):

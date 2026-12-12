@@ -776,7 +776,7 @@ function entryState(e){
   if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
   if(!e.listener_ok)return '<span class="badge plain">未生成</span>';
   if(e.state==='dead'||e.state==='degraded'){
-    const txt=(e.state_label?e.state_label+' · ':'')+(e.state_reason||e.state_label||'');
+    const txt=(e.state_label?e.state_label+' · ':'')+(e.warn_reason||e.state_label||'');
     return '<span class="badge '+(e.state==='dead'?'off':'warn')+' clip" title="'+esc(txt)+'">'+esc(txt)+'</span>';
   }
   return '<span class="badge on">运行中</span>';

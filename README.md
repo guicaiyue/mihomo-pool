@@ -22,16 +22,28 @@
 | `random` | 一个 listener 绑一个轮询组，请求依次落到成员节点；不需要账号 |
 | `sticky` | 同一个端口上按账号做一致性哈希，同一账号恒定同一节点；账号→节点映射写成 IN-USER 规则（组做未映射账号的兜底），账号密码由服务端派生（面板「连接信息」可复制） |
 | `specify` | 每个成员一个用户名，用不同用户名打同一个端口即可指定节点；不认识的用户名走该端口的池组兜底 |
-| `chain` | 落点节点（第一个成员）经 `via` 中转，出口是落点节点的 IP；手写的 `via` 一律照拼，只有「`via` 不在本次节点名单」才整条跳过，测速不达标只写提示、不改出口路径 |
+| `chain` | 落点节点（第一个成员）经 `via` 中转，出口是落点节点的 IP；手写的 `via` 一律照拼（慢不摘），只有「`via` / 落点不在本次节点名单」才整条跳过，测速不达标只写 `warn_reason` 提示、不改出口路径 |
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
-`chain` 条目的判据分两层——**测速不达标不等于死**（线上 20004 反证：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok，3.7–3.8s，出口 `138.199.35.198` 正是落点自己的 IP）：
+`chain` 条目的判据分两层——**测速不达标不等于死**。线上 20004 反证：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok（3.7–3.8s，出口 `138.199.35.198` 正是落点自己的 IP）；线上 `max_ms: 500` 时 301 个节点只有 58 个 ok，门限这么紧，「测速 timeout」多半只是这一轮没抢到测速名额。
 
-- **硬杀（确凿死）只给名单**：`via` 不在本次加载的节点名单里 → 整条条目跳过，原因 `via 节点不可用: <节点>`，`skip_reason` 直接显示。
-- **测速不达标只提示**：`via` 测速超门限 / timeout / 没测过 → **照旧拼进 `dialer-proxy`**，出口路径一个字节都不改，提示写进生成结果的 `entry_reasons` 与条目的 `state_reason`：`via 偏慢：TH-Bangkok-h-471533-xxmu（测速 timeout，门限 500ms）`、`via 偏慢：<节点>（1127ms > 门限 500ms）`、`via 未测速：<节点>`。落点自己测速不达标是**另一条**提示（`落点偏慢：…`），两条可以同时出现，用 `；` 分开。
-- **三态**（`state` / `state_label` / `state_reason`，面板状态列直接显示）：`ok` 可用 / `degraded` 慢但可用（测速不达标但照拼，`alive` 仍是 1）/ `dead` 实测不通（`alive` 0）。`dead` 只认「测通」明确失败、且结果在 `PROBE_STATE_TTL_S`（600s）内——不额外探活，也不拿一次旧失败把条目永远钉死；过期就退回测速口径。重启后 `probe` 记录清空，要重新点一次「测通」。
-- 「测通」成功是比测速更硬的证据：只要有新鲜的 `ok` 结果，条目就是 `可用`，不管测速怎么说（线上 20004 就是这一态）。
+- **`hard_dead`（才允许摘）**：`via` 或落点不在本次加载的节点名单里 → 整条条目跳过，原因 `via 节点不可用: <节点>` / `落点节点不可用: <节点>`。这是唯一的硬判据；没有加真实探活（生成配置是热路径，全量探活会拖慢），代码注释里写了为什么不用 `last_delays` 判死。
+- **`slow`（不摘）**：`via` 测速超门限 / timeout / 没测过 → **照旧拼进 `dialer-proxy`**，出口路径一个字节都不改，只写提示：`via 偏慢：TH-Bangkok-h-471533-xxmu（测速 timeout，门限 500ms）`、`via 偏慢：<节点>（1127ms > 门限 500ms）`、`via 未测速：<节点>`；落点自己另一句 `落点偏慢：…`，两条用 `；` 分开。
+- **不做 `auto_via`**：手写 `via` 不会被重选；但也**不该因为慢就被丢掉**。
+
+`chain` 条目的三个字段，含义别混：
+
+| 字段 | 含义 |
+|---|---|
+| `alive` | `1` = 链还在（`slow` 也算 1，因为拨号链没被改）；`0` = 实测不通或整条没生成 |
+| `skip_reason` | **红**：这条没生成（`via` / 落点不在节点名单、越界、停用、缺 via…） |
+| `warn_reason` | **为什么不是纯绿**：`degraded` 时是黄条提示（`via 偏慢：…`），`dead` 时是红的失败依据（`实测不通：…`）；颜色看 `state` |
+| `state` / `state_label` | `ok` 可用 / `degraded` 慢但可用 / `dead` 实测不通 |
+
+- `dead`（实测不通）只认「测通」明确失败、且结果在 `PROBE_STATE_TTL_S`（600s）内——不额外探活，也不拿一次旧失败把条目永远钉死；过期就退回测速口径。重启后 `probe` 记录清空，要重新点一次「测通」。
+- 「测通」成功是比测速更硬的证据：只要有新鲜的 `ok` 结果，条目就是 `可用`，不管测速怎么说（线上 20004 就是这一态），生成结果也不再喊「偏慢」。
+- 生成结果的 `entry_reasons` 带 `kind`：`landing_slow` / `via_slow`（生成成功、出口不变）与 `via_dead` / `landing_dead`（确凿死、条目没生成，原因同时进 `skipped_entries`）。
 - 其余模式 `alive` 仍是「成员里当前有延迟结果的个数」，`state` 为空——那是成员池的活跃度，不是可用性。
 
 ### 国家分区（自动条目）
@@ -115,7 +127,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 
 > `pick` 的 `keywords` / `max_ms` 参数在 v2 里**不再生效**：成员范围由端口条目自己决定，接口仍接受这两个参数只为不打断老调用方。
 - `GET /api/v1/pick?port=<端口>&key=<账号>`：在指定端口条目内选一个出口；`port` 不给时用第一个 enabled 条目。有 `key` 时用 `stable_index(key, len(members))` 稳定选节点；sticky 条目会记住账号→节点，新账号自动补进 listener。返回 `{"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据（`http://user:pass@host:port`），可直接喂给程序代理设置。
-- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`state`/`state_label`/`state_reason`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` 不在节点名单）。其余模式 `alive` 是成员里有延迟结果的个数、`state` 为空。
+- `GET /api/v1/portentries`：条目列表 + 每个条目当前实际状态（组是否存在、`alive`、`skip_reason`、`warn_reason`、`state`/`state_label`、`probe`、sticky/specify 的账号密码）。`chain` 用三态表达可用性：`可用` / `慢但可用`（测速不达标但照旧拼 via，`alive` 仍是 1，原因在 `warn_reason`）/ `实测不通`（「测通」明确失败且还新鲜，`alive` 0）；`skip_reason` 只表示「这条没生成」（如 `via` / 落点不在节点名单）。其余模式 `alive` 是成员里有延迟结果的个数、`state` 为空。
 - `POST /api/v1/portentries/save`：新增/修改一条（端口就是身份）；端口越界、模式非法、成员不存在都返回 409。
 - `POST /api/v1/portentries/remove` / `toggle`：删除 / 停用启用一条（停用只是不生成 listener，配置保留）。国家分区自动条目（`auto_country` 非空）这三个写接口一律 409，改分区去设置页或 `zones/sync`。
 - `GET /api/v1/zones`：国家分区当前状态——每个国家的阈值内成员数 / 节点总数 / 阈值 / 占用的端口，外加 `enabled` 与 `bindings`。`GET /api/v1/portentries` 里也带同一份 `zones` 块（面板一张请求画两张表）。
