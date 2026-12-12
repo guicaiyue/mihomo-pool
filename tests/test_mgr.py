@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import threading
@@ -2487,6 +2488,136 @@ class TestCountryZones(unittest.TestCase):
             # 关掉之后即使再同步也不会自己长回来
             p.sync_country_zones()
             self.assertEqual([e["port"] for e in p.port_entries], [20005])
+
+    # ---- 预览（item 56）：只读预算，零写入 ----
+    #
+    # 面板「端口」页关闭状态下让用户点「立即同步」看预算，可 sync 在关闭时 wanted 恒空、
+    # 只清自动条目并回「0 个国家」——那句文案是假话。预算改由 preview_country_zones 给，
+    # 它的价值全在「只读」：写坏了等于每次试阈值都改线上分区。
+
+    @staticmethod
+    def _bomb(name):
+        def boom(*a, **kw):
+            raise AssertionError("preview 不许调 %s" % name)
+        return boom
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def _state(self, p):
+        """条目 / 设置 / 绑定 / 两个落盘文件的可比快照（含绑定 dict 的对象身份）。"""
+        return {
+            "entries": json.dumps(p.port_entries, sort_keys=True, ensure_ascii=False),
+            "settings": json.dumps(p.settings, sort_keys=True, ensure_ascii=False),
+            "bindings_is_same_object": id(p.settings.get("country_bindings")),
+            "default_bindings": json.dumps(m.DEFAULT_SETTINGS["country_bindings"], sort_keys=True),
+            "entries_file": self._read(p._entries_path),
+            "settings_file": self._read(p.settings_path),
+        }
+
+    def test_preview_is_read_only_when_zones_are_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b", "HK-a"],
+                           {"JP-a": 300, "JP-b": 1500, "HK-a": 200})
+            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            p.settings["country_zones"] = 0
+            p.save_settings()  # 两个落盘文件都先存在，「前后逐字节一致」才不是空断言
+            before = self._state(p)
+            self.assertIsNotNone(before["entries_file"])
+            self.assertIsNotNone(before["settings_file"])
+            for name in ("apply_port_entries", "_save_port_entries", "save_settings"):
+                setattr(p, name, self._bomb(name))
+
+            res = p.preview_country_zones(800)
+            self.assertEqual(res["threshold_ms"], 800)
+            self.assertFalse(res["enabled"])
+            self.assertEqual([(z["code"], z["members"], z["total"]) for z in res["zones"]],
+                             [("HK", 1, 1), ("JP", 1, 2)], "阈值 800ms：JP 只有 300ms 那只进得来")
+            self.assertEqual(res["entries"], 2)
+            # 手写条目占了 20005，预览的端口分配从 20000 起，且与 sync 真会用的那批一致
+            self.assertEqual(res["ports"], {"HK": 20000, "JP": 20001})
+
+            self.assertEqual(before, self._state(p),
+                             "关闭状态 preview 写状态了：条目/设置/绑定/落盘文件必须逐字节不变")
+            self.assertEqual(p.settings["country_bindings"], {})
+
+    def test_preview_is_read_only_when_zones_are_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b", "HK-a"],
+                           {"JP-a": 300, "JP-b": 1500, "HK-a": 200})
+            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            p.sync_country_zones()
+            self.assertEqual(p.settings["country_threshold_ms"], 1000)
+            before = self._state(p)
+            for name in ("apply_port_entries", "_save_port_entries", "save_settings"):
+                setattr(p, name, self._bomb(name))
+
+            # 试一个更严的阈值：预算里 JP 掉到 1 个成员，但已建的条目与绑定一个都不许动
+            res = p.preview_country_zones(300)
+            self.assertEqual(res["threshold_ms"], 300)
+            self.assertTrue(res["enabled"])
+            self.assertEqual({z["code"]: z["members"] for z in res["zones"]},
+                             {"HK": 1, "JP": 1})
+            self.assertEqual(before, self._state(p),
+                             "开启状态 preview 写状态了：试阈值不许改线上分区")
+            # 设置里的阈值也没被预览改掉（那是 update_settings 的事）
+            self.assertEqual(p.settings["country_threshold_ms"], 1000)
+
+    def test_preview_ports_are_the_ports_sync_would_use(self):
+        # 「预览说 20001、同步却建在 20002」是这类功能最坏的 bug：两边共用 _zone_plan。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a", "JP-b", "HK-a", "HK-b"],
+                           {"JP-a": 300, "JP-b": 1500, "HK-a": 200, "HK-b": 250})
+            p.update_settings({"country_bindings": {"JP": 20050}})
+            for threshold in (400, 800, 1600):
+                p.settings["country_threshold_ms"] = threshold
+                preview = p.preview_country_zones()
+                res = p.sync_country_zones()
+                self.assertEqual(res["ok"], True)
+                self.assertEqual(preview["ports"], res["ports"],
+                                 "阈值 %dms：预览端口与同步端口不一致" % threshold)
+                self.assertEqual({z["code"]: z["members"] for z in preview["zones"]},
+                                 {c: len(mb) for c, mb in
+                                  p._country_groups(threshold).items()})
+                self.assertEqual(preview["entries"], res["zones"])
+
+    def test_preview_threshold_default_and_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 300})
+            p.settings["country_threshold_ms"] = 800
+            self.assertEqual(p.preview_country_zones()["threshold_ms"], 800,
+                             "不传阈值要用设置里的值")
+            self.assertEqual(p.preview_country_zones(None)["threshold_ms"], 800)
+            self.assertEqual(p.preview_country_zones("")["threshold_ms"], 800)
+            for bad in (0, 49, 10001, "abc", True):
+                with self.assertRaises(m.PoolError):
+                    p.preview_country_zones(bad)
+            with self.assertRaises(m.PoolError) as ctx:
+                p.preview_country_zones(49)
+            self.assertIn("50-10000", str(ctx.exception))
+
+    def test_sync_still_clears_auto_entries_after_a_preview(self):
+        # 关闭即清空是既有语义（面板文案改真话，不许顺手把它改软）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["JP-a"], {"JP-a": 100})
+            p.sync_country_zones()
+            self.assertEqual(self._auto_ports(p), {"JP": 20000})
+            p.update_settings({"country_zones": 0})
+            self.assertEqual(self._auto_ports(p), {})
+            # 预览照样给预算，但不许把条目/绑定写回来
+            res = p.preview_country_zones(1000)
+            self.assertEqual([z["code"] for z in res["zones"]], ["JP"])
+            self.assertEqual(self._auto_ports(p), {}, "预览把自动条目写回来了")
+            self.assertEqual(p.settings["country_bindings"], {}, "预览把绑定写回来了")
+            again = p.sync_country_zones()
+            self.assertEqual((again["zones"], again["ok"]), (0, True))
+            self.assertEqual(self._auto_ports(p), {})
+            self.assertEqual(p.settings["country_bindings"], {})
 
     # ---- 绑定与端口分配 ----
 

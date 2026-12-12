@@ -1203,6 +1203,76 @@ class Pool:
             "zones": rows,
         }
 
+    def _zone_plan(self, wanted):
+        """只读分配：算出 wanted（国家→成员）里每个国家该占哪个端口，返回 (ports, bindings)。
+
+        sync 与 preview 共用这一份，预览报的端口就是同步真会用的那批（两处各写一份
+        迟早会出现「预览说 20001、同步却建在 20002」）。全程只读：不改 port_entries、
+        不改 settings、不调 _save_port_entries / save_settings / apply_port_entries。
+        """
+        manual = [e for e in self.port_entries if not e.get("auto_country")]
+        old_auto = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
+        # 绑定表永远整体替换成新 dict：模块默认值是可变对象，原地改会污染默认值。
+        bindings = {code: int(port) for code, port in
+                    (self.settings.get("country_bindings") or {}).items() if code in wanted}
+        used = {e["port"] for e in manual}
+        ports = {}
+        for code in sorted(wanted):
+            prev = old_auto.get(code)
+            if prev is not None:
+                port = int(prev["port"])
+                if port in used:  # 手写条目或别的国家已经占了（手改过文件才会发生）
+                    port = self._allocate_zone_port(used, {}, code)
+            else:
+                port = self._allocate_zone_port(used, bindings, code)
+            used.add(port)
+            bindings[code] = port
+            ports[code] = port
+        return ports, bindings
+
+    def preview_country_zones(self, threshold_ms=None):
+        """只读预算：给定阈值下会分几个国家、每条自动条目各几个成员、预计占哪个端口。
+
+        面板「关闭状态下点『立即同步』看会分几个国家」的那句假文案靠它改成真话。
+        刻意零写入：不动 port_entries / settings / country_bindings，也不调
+        apply_port_entries / _save_port_entries / save_settings——预览填错阈值不该
+        把线上分区改掉（关闭状态下 sync 会清空自动条目，那个语义是对的，不改）。
+        """
+        threshold = (self._zone_threshold() if threshold_ms in (None, "")
+                     else self._parse_zone_threshold(threshold_ms))
+        members = self._country_groups(threshold)
+        totals = self._country_totals()
+        ports, _bindings = self._zone_plan(members)
+        rows = []
+        for code in sorted(members):
+            rows.append({
+                "code": code,
+                "label": country_label(code),
+                "members": len(members[code]),
+                "total": totals.get(code, 0),
+                "port": ports.get(code, 0),
+            })
+        return {
+            "enabled": bool(int(self.settings.get("country_zones") or 0)),
+            "threshold_ms": threshold,
+            # 阈值内没有节点的国家不会建条目，所以 rows 只列「会建」的那些；
+            # entries 与 len(rows) 相等，留着是为了把「一条条目的预算」说清楚。
+            "zones": rows,
+            "entries": len(ports),
+            "ports": ports,
+        }
+
+    @staticmethod
+    def _parse_zone_threshold(value):
+        """预览传入的阈值：与设置页同一套 50-10000 校验，报错文案也同一族。"""
+        try:
+            val = int(value)
+        except (TypeError, ValueError):
+            raise PoolError("threshold_ms 需为整数（毫秒）") from None
+        if not 50 <= val <= 10000:
+            raise PoolError("threshold_ms 需在 50-10000 之间")
+        return val
+
     def sync_country_zones(self):
         """按国家重算自动端口条目；自动测速之后跑（阈值只对刚测出来的延迟有意义）。
 
@@ -1219,27 +1289,15 @@ class Pool:
             old_auto = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
             before_entries = [dict(e) for e in self.port_entries]
             before_bindings = dict(self.settings.get("country_bindings") or {})
-            # 绑定表永远整体替换成新 dict：模块默认值是可变对象，原地改会污染默认值。
-            # 只留「这一轮还有条目」的国家：国家归零就删条目、连绑定一起放掉，
-            # 端口才算真的归还；留一条指向已被别人占用的端口的死绑定只会让面板同号两行。
-            bindings = {code: int(port) for code, port in before_bindings.items()
-                        if code in wanted}
-            used = {e["port"] for e in manual}
             entries = list(manual)
-            ports = {}
             try:
+                # 端口分配与「预览」共用一份（_zone_plan）：绑定表永远整体替换成新 dict
+                # （模块默认值是可变对象，原地改会污染默认值）；只留「这一轮还有条目」
+                # 的国家——国家归零就删条目、连绑定一起放掉，端口才算真的归还。
+                ports, bindings = self._zone_plan(wanted)
                 for code in sorted(wanted):
                     members = wanted[code]
-                    prev = old_auto.get(code)
-                    if prev is not None:
-                        port = int(prev["port"])
-                        if port in used:  # 手写条目或别的国家已经占了（手改过文件才会发生）
-                            port = self._allocate_zone_port(used, {}, code)
-                    else:
-                        port = self._allocate_zone_port(used, bindings, code)
-                    used.add(port)
-                    bindings[code] = port
-                    ports[code] = port
+                    port = ports[code]
                     entries.append({
                         "port": port,
                         "name": ZONE_NAME_PREFIX + country_label(code),

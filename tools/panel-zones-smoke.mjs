@@ -107,6 +107,38 @@ const hint = el('#zones-hint').textContent;
 assert(hint.includes('1000ms'), '提示里没写阈值：' + hint);
 assert(hint.includes('当前 1 个国家'), '提示里的「有几个国家有端口」不对：' + hint);
 
+// item 56：关闭状态下那句提示以前让人点「立即同步」看预算——那条路径只会清条目、回 0 个国家。
+context.__routes['/api/v1/portentries'] = { ...portentries, zone_enabled: false };
+await vm.runInContext('loadPortEntries()', context);
+const offHint = el('#zones-hint').textContent;
+assert(offHint.includes('下表已按这个阈值算好'), '关闭状态提示要写「表已按当前阈值算好」：' + offHint);
+assert(offHint.includes('打开「设置」页的 country_zones 才会真的建条目'),
+  '关闭状态提示要写「打开开关才会真的建条目」：' + offHint);
+assert(!/立即同步[^。；]*先看会分/.test(offHint), '关闭状态提示不许再让人点「立即同步」看预算：' + offHint);
+context.__routes['/api/v1/portentries'] = portentries;
+
+// 预览：走只读路由，toast 是验收口径原话，明细落在页面上
+context.__routes['/api/v1/zones/preview'] = {
+  ok: true, enabled: false, threshold_ms: 800, entries: 2,
+  ports: { HK: 20000, JP: 20001 },
+  zones: [
+    { code: 'HK', label: '香港', members: 1, total: 2, port: 20000 },
+    { code: 'JP', label: '日本', members: 2, total: 3, port: 20001 },
+  ],
+};
+el('#zone-preview-ms').value = '800';
+context.__calls = [];
+await vm.runInContext('previewZones()', context);
+const previewCall = context.__calls.find(c => c.path === '/api/v1/zones/preview');
+assert(previewCall, '预览没打 /api/v1/zones/preview');
+assert.deepStrictEqual(JSON.parse(previewCall.body), { threshold_ms: 800 },
+  '预览要把阈值原样发出去：' + previewCall.body);
+assert.strictEqual(el('#toast').textContent, '按阈值 800ms 会分 2 个国家（预览，未写入）',
+  '预览 toast 文案不对：' + el('#toast').textContent);
+const detail = el('#zone-preview-hint').textContent;
+assert(detail.includes('日本（JP） 2/3 个节点 → 端口 20001'), '预览明细缺日本：' + detail);
+assert(detail.includes('香港（HK） 1/2 个节点 → 端口 20000'), '预览明细缺香港：' + detail);
+
 // 设置页：绑定回显 / 解析 / 保存时三个键都发出去
 assert.strictEqual(vm.runInContext('bindingsText({HK:20011,JP:20010})', context), 'HK=20011\nJP=20010');
 assert.deepStrictEqual(
