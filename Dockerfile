@@ -50,6 +50,12 @@ RUN set -eux; \
       test -s "/app/geo/$f"; \
     done
 
+# 同一个 sha 再写成运行时环境变量：LABEL 只有 `docker inspect` 看得到，而运维、
+# 部署回执与 `GET /api/v1/status` 的 `panel_version` 只能问**容器里跑着的那个进程**
+# 「你是哪一版」。容器里没有 .git，没有这一行时线上只能报 index.html 的 mtime。
+# 放在 COPY 之前、下载类 RUN 之后：改 sha 只重建尾部两层，内核与 geo 照旧命中缓存。
+ENV MPOOL_BUILD_COMMIT=${GIT_SHA}
+
 COPY . /app
 RUN chmod +x /app/deploy/docker-entrypoint.sh /app/start.sh /app/stop.sh /app/deploy.sh
 
