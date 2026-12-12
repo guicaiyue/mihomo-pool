@@ -2723,3 +2723,25 @@ class TestAutoTestMetric(unittest.TestCase):
         self.assertIn("measured 2/3", line)
         self.assertIn("usable 1/3", line)
         self.assertNotIn("ok", line, "日志别再把 measured 叫 ok：那正是被读成可用数的口径")
+
+    def test_status_separates_cache_usable_from_measured(self):
+        # 概览页「缓存」卡：cache_fresh 数的是有延迟记录的节点数（含 "x"），
+        # 把它当可用数就是那张卡以前和「2/301 可用」互相打脸的原因。
+        p = self._pool({"fast": 200, "slow": 900, "timeout": "x", "off": 100},
+                       disabled={"off"})
+        st = p.status()
+        self.assertEqual(4, st["cache_fresh"], "cache_fresh 保留原义：有记录的节点数")
+        self.assertEqual(3, st["cache_measured"], "measured 只数拿到数值的（\"x\" 不算）")
+        self.assertEqual(1, st["cache_usable"], "usable 再叠一条：未停用且 ≤ 门限")
+        self.assertNotEqual(st["cache_usable"], st["cache_fresh"])
+
+    def test_status_cache_counts_fall_back_to_last_delays(self):
+        # 重启后到第一次测速之间，缓存是空的，只能读上次落盘的 last_delays。
+        # 那里面超时记的是字符串 "x"，同样不能算成有数值。
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        p.cache = m.DelayCache()
+        p.last_delays = {"a": 200, "b": 900, "c": "x"}
+        st = p.status()
+        self.assertEqual(3, st["cache_fresh"])
+        self.assertEqual(2, st["cache_measured"])
+        self.assertEqual(1, st["cache_usable"])

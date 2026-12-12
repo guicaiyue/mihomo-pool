@@ -155,7 +155,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（mihomo 组测速，超时=max_ms×3）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test: usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test 与 cache_*: usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -193,6 +193,13 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
   `usable`（**可用**：未停用且 `delay_ms <= max_ms`）、`measured`（本轮**测出数值**的节点数，测速超时记 `"x"`、不计入）、`total`（节点总数）。
   面板写的是 `上次 HH:MM:SS · <usable>/<total> 可用（<measured> 个测出数值）`。`ok` 是 `measured` 的老名字，只留兼容，**不能当可用数读**：
   2026-12-12 的线上快照是 `total=301、measured=64、usable=2`，把两者当同一个数会把可用数放大 32 倍。
+- **概览「门限内可用（缓存）」那张卡读哪个数**：`GET /api/v1/status` 另有三个缓存口径的字段，同样别混——
+  `cache_usable`（缓存里**未停用且 `delay_ms <= max_ms`** 的节点数）、`cache_measured`（缓存里**拿到延迟数值**的节点数，超时记 `"x"`、不计入）、
+  `cache_fresh`（缓存里**有测速记录**的节点数，含超时那批；保留原义只为兼容，**不能当可用数读**）。
+  面板写的是 `2/301 可用（缓存）` + 副行 `64 个有测速记录`（分母 = 节点总数 `node_count`，与「上次测速」卡一致），
+  `title` 写明「来自缓存的测速结果，可能已过期；点『立即测速』刷新」。
+  同一份线上快照是 `cache_fresh=301、cache_measured=64、cache_usable=2`——拿 `cache_fresh` 当可用数会放大 150 倍，
+  两张卡就会自己打脸（一张写 `2/301 可用`，另一张写 `301`）。
 - **面板 Token**：只用于打开面板/API 鉴权，输入一次自动存浏览器 localStorage（输入框掩码显示），刷新/重开不用再输。
 
 ## IP 纯度评分

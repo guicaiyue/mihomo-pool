@@ -3614,6 +3614,13 @@ class Pool:
             core_alive = False
         if not core_alive:
             self._core_lost()
+        # 「有测速记录」不等于「可用」：cache_fresh 数的是缓存里有延迟记录的节点数
+        # （测速超时记的 "x" / None 也算一条），线上 301 条记录里真正 ≤ 门限的只有 2。
+        # 两个口径分开给，面板的「缓存」卡读 cache_usable；cache_fresh 保留原义只做兼容。
+        cached = self._visible_delays()
+        cache_measured, cache_usable = auto_test_counts(
+            cached, int(self.settings.get("max_ms") or 500),
+            disabled=getattr(self, "disabled_nodes", None))
         st = {
             "runtime_ok": bool(self.runtime_ok and core_alive),
             "core_alive": core_alive,
@@ -3626,7 +3633,9 @@ class Pool:
             "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
             "settings": dict(self.settings),
             "source": self.source_meta,
-            "cache_fresh": len(self._visible_delays()),
+            "cache_fresh": len(cached),
+            "cache_measured": cache_measured,
+            "cache_usable": cache_usable,
             "mihomo_version": version,
         }
         return st

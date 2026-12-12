@@ -548,10 +548,33 @@ function autoCardText(at){
   if(usable===null)return {html:esc(when+' · '+measured+'/'+at.total+' 测出数值'),sub:''};
   return {html:esc(when+' · '+usable+'/'+at.total+' 可用'),sub:measured+' 个测出数值'};
 }
+// 卡片正文 = 主行 + 副行；两张概览卡共用，别各拼各的（拼法不一致时副行样式会走样）。
+function cardLine(t){return t.html+(t.sub?('<span class="sub">'+t.sub+'</span>'):'')}
+// 缓存卡：正文只认 cache_usable（未停用且 ≤ 门限），分母是节点总数（与「上次测速」卡一致）。
+// cache_fresh 是老的「有测速记录数」——线上 301 条记录里真正可用的只有 2，
+// 把它当可用数写就是这张卡以前和「2/301 可用」互相打脸的原因。
+// cache_measured 是其中真拿到延迟数值的（超时记 "x" 不算），放在副行。
+// 「缓存」这个限定词必须落在副行：390 窄屏下主行（30px）"2/301 可用" 已经正好占满
+// 256px，再塞「（缓存）」会横向溢出 6px（实测），副行本来就是放次级口径的地方。
+function cacheCardText(st){
+  const measured=typeof st.cache_measured==='number'?st.cache_measured:(st.cache_fresh||0);
+  const total=(typeof st.node_count==='number'&&st.node_count>0)?st.node_count:measured;
+  const usable=typeof st.cache_usable==='number'?st.cache_usable:null;
+  const title='来自缓存的测速结果，可能已过期；点『立即测速』刷新。可用 = 未停用且延迟 ≤ 门限；'
+    +'有测速记录 = 缓存里拿到延迟数值的节点数（超时不计）';
+  if(usable===null)return {html:esc('—'),sub:'缓存 · '+measured+' 个有测速记录',title};
+  return {html:esc(usable+'/'+total+' 可用'),sub:'缓存 · '+measured+' 个有测速记录',title};
+}
+function renderCacheCard(st){
+  const el=$('#c-fresh');
+  const t=cacheCardText(st||{});
+  el.title=t.title;
+  el.innerHTML=cardLine(t);
+}
 function renderAutoCard(at){
   const el=$('#c-auto');
   el.title='可用 = 未停用且延迟 ≤ 门限；测出数值 = 本轮拿到延迟数字的节点数（超时不计）。自动测速在服务器后台运行，与本网页是否打开无关';
-  if(at&&!at.error){const t=autoCardText(at);el.innerHTML=t.html+(t.sub?('<span class="sub">'+t.sub+'</span>'):'');return;}
+  if(at&&!at.error){const t=autoCardText(at);el.innerHTML=cardLine(t);return;}
   el.textContent=at?('上次出错: '+at.error):((STATUS.settings&&STATUS.settings.auto_test_s===0)?'已关闭（设置里可开）':'等待首轮…');
 }
 async function refresh(){
@@ -567,7 +590,7 @@ async function refresh(){
     $('#c-run').title=s.last_error||'';
     $('#c-nodes').textContent=s.node_count;
     $('#c-entries').textContent=s.port_entries??0;
-    $('#c-fresh').textContent=s.cache_fresh;
+    renderCacheCard(s);
     const at=s.last_auto_test;
     renderAutoCard(at);
     if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
