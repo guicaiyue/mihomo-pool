@@ -6,6 +6,7 @@
 容器起来后 token 是空的，面板对所有人 401，看起来像「容器坏了」。
 """
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -61,3 +62,55 @@ class TestEnvOverridesDotEnv(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestControllerPortDefault(unittest.TestCase):
+    """控制口默认值只能有一个答案：`127.0.0.1:9095`。
+
+    2026-12-13 的实际状态是两套：NAS 部署件（`deploy/nas/docker-compose.yml`、`deploy/nas/README.md`）
+    与线上跑的都是 9095，而仓库根的 `server.py` 兜底、`mihomo_mgr.py` 的 fallback、`.env.example`、
+    `deploy.sh` 生成的 `.env`、README 端口表全都还是 9090。照 README 装一台新机器，控制口就和线上
+    不是一个口（9090 在开发机上还常被另一个 mihomo 占着，撞上就是「内核起了但面板连不上」）。
+    这类「文件看着对、跑起来对不上」的问题靠人记不住，得由门禁把它们绑在一起。
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    PORT = "127.0.0.1:9095"
+
+    def read(self, *parts):
+        with open(os.path.join(self.ROOT, *parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_server_fallback_is_9095(self):
+        src = self.read("server.py")
+        hit = re.search(r'ENV\.get\("MPOOL_CONTROLLER"\)\s+or\s+"([^"]+)"', src)
+        self.assertIsNotNone(hit, "server.py 里找不到控制口兜底值")
+        self.assertEqual(hit.group(1), self.PORT)
+
+    def test_kernel_launch_fallback_is_9095(self):
+        # 端口那一截读不出来时用它去探控制口；和 server.py 对不上就会出现
+        # 「面板按 9095 探、内核按 9090 起」这种各自为政。
+        src = self.read("mihomo_mgr.py")
+        self.assertIn("port = 9095", src)
+
+    def test_env_example_and_deploy_sh_agree(self):
+        self.assertIn("MPOOL_CONTROLLER=%s" % self.PORT, self.read(".env.example"))
+        self.assertIn("MPOOL_CONTROLLER=%s" % self.PORT, self.read("deploy.sh"))
+
+    def test_readme_documents_the_same_port(self):
+        readme = self.read("README.md")
+        self.assertIn("| 9095 | mihomo external-controller", readme)
+        self.assertIn("| `MPOOL_CONTROLLER` | %s | mihomo 控制器 |" % self.PORT, readme)
+
+    def test_nas_deploy_uses_the_same_port(self):
+        self.assertIn('MPOOL_CONTROLLER: "%s"' % self.PORT,
+                      self.read("deploy", "nas", "docker-compose.yml"))
+        self.assertIn("MPOOL_CONTROLLER=%s" % self.PORT, self.read("deploy", "nas", "README.md"))
+
+    def test_no_stray_9090_left(self):
+        # 逐个文件点名而不是全仓扫：测试自己会提到 9090，历史记录也不该被这条门禁管。
+        for parts in (("server.py",), ("mihomo_mgr.py",), (".env.example",), ("deploy.sh",),
+                      ("README.md",), ("docker-compose.yml",),
+                      ("deploy", "nas", "docker-compose.yml"), ("deploy", "nas", "README.md")):
+            body = self.read(*parts)
+            self.assertNotIn("9090", body, "%s 里还有 9090：控制口默认值必须全仓对齐到 9095" % "/".join(parts))

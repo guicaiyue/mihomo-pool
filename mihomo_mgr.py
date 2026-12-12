@@ -3145,7 +3145,7 @@ class Pool:
         if self.controller_addr.split(":")[-1].isdigit():
             port = int(self.controller_addr.rsplit(":", 1)[-1])
         else:
-            port = 9090
+            port = 9095
         log_fh = open(os.path.join(self.runtime_dir, "mihomo.log"), "ab")
         try:
             self.proc = subprocess.Popen(

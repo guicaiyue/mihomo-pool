@@ -45,7 +45,7 @@ load_env()
 HOST = "0.0.0.0"
 PORT = int(ENV.get("MPOOL_PORT") or "8006")
 TOKEN = ENV.get("MPOOL_TOKEN") or ""
-CONTROLLER = ENV.get("MPOOL_CONTROLLER") or "127.0.0.1:9090"
+CONTROLLER = ENV.get("MPOOL_CONTROLLER") or "127.0.0.1:9095"
 PORT_RANGE = (ENV.get("MPOOL_PORT_RANGE") or "").strip()
 BIN = os.path.join(ROOT, ENV.get("MPOOL_BIN") or "bin/mihomo")
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
