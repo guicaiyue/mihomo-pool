@@ -1095,19 +1095,26 @@ class TestApi(unittest.TestCase):
     def test_static_rejects_symlink_escape(self):
         """abspath 挡不住符号链接：static/ 里放一个指向 /etc/passwd 的 pwn.png
         就能把文件读出去。用 realpath 之后必须 404。"""
+        # 文件名带 pid：同一台机器上两套门禁并发跑时，共用的 static/ 里不能撞同一个
+        # 符号链接——后到的 os.symlink 会 FileExistsError 被 skip 掉，而 SKIP 不算通过。
+        name = "pwn-test-%d.png" % os.getpid()
         link = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "static", "pwn-test.png")
+                            "static", name)
         try:
             os.symlink("/etc/passwd", link)
         except (OSError, NotImplementedError):
             self.skipTest("当前环境不能创建符号链接")
         try:
-            req = urllib.request.Request("http://127.0.0.1:%d/static/pwn-test.png" % self.port)
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/static/%s" % (self.port, name))
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 404)
         finally:
-            os.unlink(link)
+            try:
+                os.unlink(link)
+            except FileNotFoundError:
+                pass
 
 
 class TestPanelVersionSource(unittest.TestCase):
