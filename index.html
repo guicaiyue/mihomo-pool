@@ -663,6 +663,13 @@ function processStart(st){
   if(typeof ts!=='number'||!isFinite(ts))return {known:false,why:'unknown'};
   return {known:true,ts:ts};
 }
+// 「面板到底有没有取到过状态回执」：STATUS 的初值是 {}（不是 null），一次都没取到
+//  /status 时传进来的就是空对象。null / undefined / 空对象都算没有回执——这是面板
+//  自己的缺失，不是服务端没给字段；空对象若不归一，判 st==null 的分支永远走不到。
+function statusReceipt(st){
+  if(st==null||typeof st!=='object')return null;
+  return Object.keys(st).length?st:null;
+}
 function processStartPhrase(st,now){
   const p=processStart(st);
   if(!p.known)return p.why==='unknown'
@@ -773,7 +780,7 @@ function paintFreshness(){
 // 起点那几处（运行状态卡 title / 内核日志那行 / 两条状态横幅）由 STATUS 现算重画。
 // 只在有 STATUS 时动手；没有新数据时也绝不编时间。
 function paintProcessOrigins(){
-  const s=STATUS;
+  const s=statusReceipt(STATUS);
   if(!s)return;
   const el=$('#c-run');
   const logs=logCardText(s.logs,s);
@@ -1408,7 +1415,7 @@ function ipqHealthText(h,st){
   // 面板的 STATUS 初值是 {}（不是 null）：还没取到过 /status 时 loadNodes() 传进来的
   // 就是空回执。空对象与 null 同义——那是面板自己的缺失，不是服务端没给字段；判据
   // 必须落在这份回执「有没有取到过」，不能只判 st == null（真界面永远走不到）。
-  const receipt=(st==null||(typeof st==='object'&&Object.keys(st).length===0))?null:st;
+  const receipt=statusReceipt(st);
   const srcs=(h.sources&&typeof h.sources==='object')?h.sources:{};
   const total=Object.keys(srcs).length||4;
   const runAge=(typeof h.last_run_age_s==='number')?h.last_run_age_s:null;
