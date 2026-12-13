@@ -27,6 +27,7 @@ DOCKER_CI = os.path.join(ROOT, ".github", "workflows", "docker.yml")
 README = os.path.join(ROOT, "README.md")
 SMOKE = os.path.join(ROOT, "deploy", "docker-smoke.sh")
 SMOKE_SUB = os.path.join(ROOT, "tests", "fixtures", "smoke-sub.yaml")
+WATCH = os.path.join(ROOT, "tools", "listeners-watch.py")
 NAS_DIR = os.path.join(ROOT, "deploy", "nas")
 NAS_COMPOSE = os.path.join(NAS_DIR, "docker-compose.yml")
 NAS_README = os.path.join(NAS_DIR, "README.md")
@@ -393,6 +394,220 @@ class TestDockerSmoke(unittest.TestCase):
         paths = on["pull_request"]["paths"]
         for needle in ["server.py", "mihomo_mgr.py", "deploy/**"]:
             self.assertIn(needle, paths, "docker workflow 的 paths 少了 %s" % needle)
+
+
+class TestSmokeUsesTheDeployRuler(unittest.TestCase):
+    """镜像冒烟最后那句结论，必须和上线核对是**同一把尺**。
+
+    「能 connect」只能证明那个口开着了。这个项目为这一句修了十几处：端口被别人的服务
+    占着时内核照样把配置收下、回 204，bind 失败只在 ``runtime/mihomo.log`` 里打一行
+    ``listen err``——2026-12-13 起，面板每一处、``pick``、``/api/v1/listeners`` 与
+    ``tools/listeners-watch.py`` 都改成「去那个口上问一句谁在应答」，只有镜像冒烟还在
+    用最弱的那条判据收工。于是：镜像里这条路断掉（路由没接上、探测写错、容器网络里
+    握手失败）也照样全绿，而它正是要上线的那一份。
+
+    现在冒烟跑的就是核对脚本本身，退出码是判据。顺带这也是那份脚本唯一一次真跑在
+    容器上——它以前只有单元测试，和线上那一次只读核对。
+    """
+
+    def test_script_runs_the_same_tool_as_the_deploy_check(self):
+        src = read(SMOKE)
+        self.assertIn("tools/listeners-watch.py", src,
+                      "冒烟得跑上线核对那个脚本，别自己另写一套判据")
+        self.assertTrue(os.path.exists(WATCH), "核对脚本不在仓库里，冒烟跑什么？")
+        # 退出码要真的判：只看它打印了什么，等于又回到「日志里有字就算过」
+        self.assertIn("wt=$?", src)
+        self.assertIn('[ "$wt" = "0" ]', src)
+
+    def test_script_checks_the_build_identity_the_same_way(self):
+        """tag 是提交号时连版本一起核——与上线后那条命令一字不差。"""
+        src = read(SMOKE)
+        self.assertIn('--expect-commit "$tag"', src,
+                      "冒烟里那条核对要按 tag 核版本（本地构建没有身份时才跳过）")
+        # 先判 tag 是不是 40 位提交号，再决定核不核版本：本地 build 的 tag 核不了
+        self.assertLess(src.index("[0-9a-f]{40}"), src.index('--expect-commit "$tag"'))
+
+    def test_script_puts_a_disabled_entry_in_front_of_the_ruler(self):
+        """停用的条目该被认成「已停用」，不是故障——这条也得在真容器里验一次。
+
+        停用的口本来就不该在。把「条目还在、只是这一轮没生成」读成「坏了 / 没了」，
+        会让人去查一个没问题的端口（这一类措辞这个项目修过：``skipped`` 里的条目
+        被监控脚本说成「条目没了」）。
+        """
+        src = read(SMOKE)
+        compact = src.replace(" ", "")
+        self.assertIn('"port":20001', compact)
+        self.assertIn('"enabled":false', compact)
+        self.assertIn("另有 1 条条目已停用", src,
+                      "核对脚本的输出里要能看见那条停用的条目（看不见 = 它被静默丢掉了）")
+
+
+# 假 docker：容器里发生的事不在这些用例的范围（真容器由 docker workflow 跑），
+# 这里只需要它回答冒烟脚本会问的那几句，让「怎么下结论」这一段可以脱离 Docker 真跑。
+FAKE_DOCKER = """#!/bin/sh
+case "$1" in
+    inspect) echo healthy ;;
+    *) : ;;
+esac
+exit 0
+"""
+
+# 冒烟里那条核对要按 tag 核版本，所以用一个 40 位的假提交号当镜像 tag
+SMOKE_SHA40 = "0123456789abcdef0123456789abcdef01234567"
+SMOKE_IMAGE = "xirizhi/mihomo-pool:" + SMOKE_SHA40
+
+
+def _listeners_payload(listeners, skipped=(), problems=None, unchecked=(), core_up=True):
+    return {
+        "ok": True, "checked_at": 1, "budget_s": 10.0, "core_up": core_up,
+        "range": {"first": 20000, "last": 20999, "source": "default"},
+        "count": len(listeners), "listeners": list(listeners),
+        "problems": list(problems or []), "unchecked": list(unchecked),
+        "skipped": list(skipped),
+    }
+
+
+OK_ENTRY = {"port": 20000, "state": "ok", "note": ""}
+DISABLED_SKIP = {"port": 20001, "kind": "disabled", "reason": "已停用"}
+
+
+class _StubPanel:
+    """一个只回答冒烟会问的那几条路由的面板（真 HTTP，不是 mock 对象）。
+
+    核对脚本自己用 urllib 发请求，所以这里必须是能连的真端口：拿假 curl 糊不过去，
+    那正是「拿别人的口径替代自己的判据」。
+    """
+
+    def __init__(self, listeners=None, skipped=None, listeners_status=200,
+                 commit=SMOKE_SHA40[:12], source="image"):
+        self.listeners = listeners if listeners is not None else [OK_ENTRY]
+        # 冒烟会先放一条已停用的条目：默认场景里它就该在 skipped 里
+        self.skipped = [DISABLED_SKIP] if skipped is None else list(skipped)
+        self.listeners_status = listeners_status
+        self.commit = commit
+        self.source = source
+        self._srv = None
+        self._thread = None
+
+    # — HTTP ————————————————————————————————————————————————
+    def _handler(self):
+        import http.server
+
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):  # 静音：门禁输出里不需要访问日志
+                pass
+
+            def _send(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                import urllib.parse
+                path = urllib.parse.urlsplit(self.path).path
+                if path == "/health":
+                    return self._send(200, {"ok": True, "runtime_ok": True, "nodes": 2, "ts": 1})
+                if path == "/api/v1/status":
+                    return self._send(200, {"ok": True, "status": {
+                        "runtime_ok": True, "core_alive": True,
+                        "panel_version": {"commit": stub.commit, "source": stub.source,
+                                          "dirty": False}}})
+                if path == "/api/v1/listeners":
+                    if stub.listeners_status != 200:
+                        return self._send(stub.listeners_status, {"ok": False, "error": "not found"})
+                    return self._send(200, _listeners_payload(stub.listeners, stub.skipped))
+                return self._send(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self):
+                import urllib.parse
+                path = urllib.parse.urlsplit(self.path).path
+                if path in ("/api/v1/config/import_path", "/api/v1/portentries/save"):
+                    return self._send(200, {"ok": True, "nodes": 2})
+                return self._send(404, {"ok": False, "error": "not found"})
+
+        return Handler
+
+    def __enter__(self):
+        import http.server
+        import threading
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self.port = self._srv.server_address[1]
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class TestSmokeDecidesLikeTheDeployCheck(unittest.TestCase):
+    """`deploy/docker-smoke.sh` 的**决策**能真跑、能红能绿（不依赖 Docker）。
+
+    `TestDockerSmoke` 那几条只认脚本里写了什么，证明不了它在新判据上会不会真的红。
+    这里把 docker 换成假的、面板换成一个真 HTTP 的桩，然后整跑那个脚本：绿的时候退出
+    0，几个该红的场景各自退出 1 并说清是哪一环。真容器由 docker workflow 在 CI 里跑
+    （它还会跑 tools/listeners-watch.py）。
+    """
+
+    def _run(self, scenario):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "docker")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(FAKE_DOCKER)
+            os.chmod(fake, 0o755)
+            with _StubPanel(**scenario) as stub:
+                env = dict(os.environ)
+                env["PATH"] = d + os.pathsep + env["PATH"]
+                env["SMOKE_PORT"] = str(stub.port)
+                env["SMOKE_NAME"] = "smoke-gate-%d" % os.getpid()
+                env["SMOKE_TOKEN"] = "smoke-token"
+                env["SMOKE_SUB"] = SMOKE_SUB
+                # 核对脚本走 urllib：本机若配了代理，别让它把 127.0.0.1 也甩给代理
+                env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
+                return subprocess.run(["sh", SMOKE, SMOKE_IMAGE], cwd=ROOT, env=env,
+                                      capture_output=True, text=True, timeout=120)
+
+    def test_every_port_ours_and_a_disabled_one_not_counted(self):
+        proc = self._run({})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("每个端口条目都由本池在应答", proc.stdout)
+
+    def test_a_port_answered_by_someone_else_turns_it_red(self):
+        foreign = {"port": 20000, "state": "foreign", "note": "端口 20000 上是别人的服务在应答"}
+        proc = self._run({"listeners": [foreign],
+                          "skipped": [DISABLED_SKIP]})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("全都由本池在应答", proc.stderr)
+        self.assertIn("退出 1", proc.stderr, "失败信息要带上核对脚本自己的退出码：%s" % proc.stderr)
+        self.assertIn("别人的服务在应答", proc.stderr, "别只说「不是全绿」，把原因带出来")
+
+    def test_a_missing_route_is_not_read_as_green(self):
+        """老镜像里没有 /api/v1/listeners：那是「问不到」，不是「都挺好」。"""
+        proc = self._run({"listeners_status": 404, "skipped": [DISABLED_SKIP]})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("退出 3", proc.stderr)
+
+    def test_a_disabled_entry_that_disappears_from_the_report_is_caught(self):
+        """停用的条目被静默丢掉（不说「已停用」）也要红：读的人会以为它没生成过。"""
+        proc = self._run({"skipped": []})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("已停用", proc.stderr)
+
+    def test_an_image_that_cannot_say_which_build_it_is_fails(self):
+        proc = self._run({"source": "git", "skipped": [DISABLED_SKIP]})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("而不是 image", proc.stderr)
+        # 认版本的这一步要自己说清原因（--build-arg GIT_SHA / MPOOL_BUILD_COMMIT），
+        # 不能只是转发核对脚本那句泛泛的「问不出版本」
+        self.assertIn("GIT_SHA", proc.stderr)
+        # 而且要在起内核之前就问：镜像连自己是谁都答不出，后面那些都不用演了
+        self.assertNotIn("端口条目 20000 的 listener 在听", proc.stdout)
 
 
 class TestImageRevisionLabel(unittest.TestCase):
