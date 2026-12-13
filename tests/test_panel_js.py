@@ -2144,3 +2144,115 @@ class TestStateErrorBanner(unittest.TestCase):
                          "没有错误时必须把它藏起来，不能留一块空白红底")
         self.assertRegex(render, r"display\s*=\s*['\"]block['\"]",
                          "有错误时必须真的显示出来（只藏不显示 = 白写）")
+
+
+CORE_CARD_DRIVER = """
+// ── 「运行状态」卡：内核已退出、自动重启连败三次 ──
+const failing = {
+  runtime_ok: false, core_alive: false,
+  last_error: '内核未运行（127.0.0.1:9095 连不上）',
+  core_health: {
+    failures: 3, last_fail: 'mihomo 启动即退出(code=1)', last_fail_age_s: 45,
+    retry_in_s: 30, restarts: 0, checked: false, listener_problems: null
+  }
+};
+const failText = runCardText(failing);
+check(/已连续失败 3 次/.test(failText.text), '说清已经失败了几次 → ' + failText.text);
+check(/启动即退出/.test(failText.text), '卡上要写原因，不能只说「自动重启中」 → ' + failText.text);
+check(/30 秒后重试/.test(failText.text), '要说还要等多久 → ' + failText.text);
+check(/45 秒前/.test(failText.title), 'title 里给失败的时点 → ' + failText.title);
+check(!/undefined|null|NaN/.test(failText.text + failText.title), '不许把 undefined 印到脸上');
+check(!/都由本池应答/.test(failText.title), '内核都没起来，不许说端口没问题');
+
+// ── 老服务端（没有 core_health 字段）：退回那句老话，但别编数 ──
+const old = runCardText({ runtime_ok: false, core_alive: false });
+check(old.text === '内核已退出·自动重启中', '没有 core_health 时说老话 → ' + old.text);
+check(!/undefined|null|NaN/.test(old.text + old.title), '缺字段不许印 undefined');
+
+// ── 还没导入过配置 ──
+const idle = runCardText({ runtime_ok: false, core_alive: true });
+check(idle.text === '未就绪', '「还没导配置」和「内核退出」要分开说 → ' + idle.text);
+
+// ── 跑得好好的 ──
+const ok = runCardText({ runtime_ok: true, core_alive: true, core_health: {} });
+check(ok.text === '运行中', '正常时就是运行中 → ' + ok.text);
+
+// ── title：自动拉起过几次 + 拉起之后逐口核对的结果（历史证据，不冒充此刻） ──
+const lost = runCardTitle({ core_health: {
+  restarts: 2, last_restart_age_s: 120, checked: true, check_kind: 'core-restart',
+  listeners_count: 3, listeners_age_s: 120,
+  listener_problems: [{port: 22002, state: 'foreign'}], listener_unchecked: []
+}});
+check(/自动拉起过内核 2 次/.test(lost), '要说拉起过几次 → ' + lost);
+check(/2 分钟前/.test(lost), '要说最近一次是多久以前（ageText 与 Python 一致） → ' + lost);
+check(/22002/.test(lost) && /不是本池在应答/.test(lost), '要点名是哪个口、是什么问题 → ' + lost);
+check(/此刻的状态看/.test(lost), '这是那次核对的结论，不许冒充此刻 → ' + lost);
+
+const clean = runCardTitle({ core_health: {
+  restarts: 1, last_restart_age_s: 30, checked: true, check_kind: 'startup',
+  listeners_count: 3, listeners_age_s: 30, listener_problems: [], listener_unchecked: []
+}});
+check(/都还是本池在应答/.test(clean), '核对过且全绿才可以说全绿 → ' + clean);
+check(/开机那次重载/.test(clean), '开机那次要说成开机（不是「自动拉起」） → ' + clean);
+
+const unchecked = runCardTitle({ core_health: {
+  checked: false, check_error: 'socket 自己出错了', listener_problems: null
+}});
+check(/没能核对端口/.test(unchecked), '没核对成就说没核对成 → ' + unchecked);
+check(!/都由本池应答|都还是本池在应答/.test(unchecked), '没核对不许暗示全绿 → ' + unchecked);
+
+// 时点给不出时：不许写 0 秒前 / 刚刚（那是「刚重启过」的另一种谎）
+const noTime = runCardTitle({ core_health: {
+  restarts: 1, last_restart_age_s: null, checked: true,
+  listeners_count: 2, listeners_age_s: null, listener_problems: [], listener_unchecked: []
+}});
+check(/不知道是多久以前/.test(noTime), '时点给不出就说不知道 → ' + noTime);
+check(!/0 秒前|刚刚/.test(noTime), '不许把「不知道」写成「刚刚」 → ' + noTime);
+
+// 什么都没发生：title 留空，别给一句编出来的「一切正常」
+check(runCardTitle({}) === '', '没有可说的就不要写 title → ' + JSON.stringify(runCardTitle({})));
+"""
+
+
+class TestCoreStateCard(unittest.TestCase):
+    """「运行状态」卡：内核自动重启这条路以前只会说「自动重启中」（item 92）。
+
+    面板是内核的父进程，内核退出后会自己拉起它。可是「试了几次 / 为什么起不来 /
+    多久再试 / 拉起来之后那些口还在不在」这四件事以前全在 runtime/service.log 里：
+    用户在卡上看到的「正在好转」和「一直在失败」一模一样。
+    """
+
+    def _run(self, driver):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过运行状态卡断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(
+            panel_function(html, name)
+            for name in ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(DRIVER_HEAD + funcs + driver + DRIVER_TAIL)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "运行状态卡断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-2000:]))
+        self.assertNotIn("FAIL ", proc.stdout)
+
+    def test_core_state_card(self):
+        self._run(CORE_CARD_DRIVER)
+
+    def test_card_is_wired_into_the_panel(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="c-run"', html, "概览上要有运行状态卡")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("runCardText(", refresh, "refresh() 必须用 runCardText 画那张卡")
+        self.assertIn("runCardTitle(", refresh, "title 里的重启证据也必须来自 runCardTitle")
+        # 那句老话只许留在 runCardText 里：refresh() 里再写一份，两处就又开始各说各的。
+        self.assertNotIn("内核已退出·自动重启中", refresh,
+                         "卡片文案只许有一个来源（runCardText），不许在 refresh() 里再写一遍")

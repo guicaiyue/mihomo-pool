@@ -2684,6 +2684,191 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertEqual(m.backoff_delay(9, 30, 300), 300)
         self.assertEqual(m.backoff_delay(0, 30, 300), 30)
 
+    # ── 自动重启这条路上「没人按按钮」的三件事（item 92） ──────────────────────
+    # 前一条线修的是「用户按了按钮，回执说了假话」；这一段是看护自己动手的那条路：
+    # 内核退出 → 面板拉起它。起不来时失败了几次 / 为什么 / 多久再试，以及拉起来之后
+    # 那些口还在不在——以前四件事全在 runtime/service.log 里，面板只会写一句
+    # 「内核已退出·自动重启中」。用户在面板上看到的「正在好转」和「一直在失败」
+    # 长得一模一样；而内核重启会把全部 listener 拆了重建，口在这几秒里被抢走时
+    # 内核照样回 204（见 host_port_busy），那条 listener 根本没建成。
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _foreign_peer(port):
+        """冒充别人的服务：对 SOCKS5 问候回一句 HTTP（不是 05 xx）。"""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except (socket.timeout, OSError):
+                    continue
+                try:
+                    conn.recv(16)
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield srv
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def _supervised(self, ports=(), nodes=("a",)):
+        """已经加载过一次配置、内核刚好退出的池子：看护会尝试拉起它。"""
+        p = self._pool()
+        p._ever_ok = True
+        p.runtime_ok = True
+        with open(p.runtime_path, "w", encoding="utf-8") as fh:
+            fh.write("mixed-port: 7893\n")
+        with open(p.source_path, "w", encoding="utf-8") as fh:
+            fh.write("proxies: []\n")
+        p.ctrl.version = self._dead
+        p.node_list = list(nodes)
+        p.port_range = (22101, 22199)
+        p.port_entries = [
+            {"port": port, "name": "e%d" % port, "mode": "random", "members": list(nodes),
+             "users": {}, "via": "", "note": "", "enabled": True}
+            for port in ports]
+        return p
+
+    def _dead_then_alive(self, p):
+        """内核先是不应答，被 ensure_running 拉起来之后才开始回版本。
+
+        `_supervise` 只在**探到内核已退出**时动手，所以光把 version 换成活的
+        等于什么都不做——这两条分支正是这一段要分开钉的地方。
+        """
+        state = {"up": False}
+
+        def version(timeout=None):
+            if not state["up"]:
+                raise m.ControllerError("controller GET /version 失败: Connection refused")
+            return {"version": "1.19.33"}
+
+        p.ctrl.version = version
+        p.ensure_running = lambda: state.update(up=True)
+        p.ctrl.load_config = lambda path: None
+        return state
+
+    def test_failed_restart_says_why_and_when_it_retries(self):
+        p = self._supervised()
+
+        def boom():
+            raise m.ControllerError("mihomo 启动即退出(code=1)")
+
+        p.ensure_running = boom
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["failures"], 1)
+        self.assertIn("启动即退出", h["last_fail"], "失败原因要照抄，不能只说一句「自动重启中」")
+        self.assertIsNotNone(h["last_fail_age_s"], "失败也要有时点，否则不知道它是不是刚才")
+        self.assertGreaterEqual(h["retry_in_s"], 0)
+        self.assertFalse(h["checked"])
+        self.assertIsNone(h["listener_problems"],
+                          "没核对时必须是 None：空数组读起来是「查了、全绿」")
+
+    def test_failure_count_persists_until_a_restart_succeeds(self):
+        p = self._supervised()
+
+        def boom():
+            raise m.ControllerError("还是起不来")
+
+        p.ensure_running = boom
+        p._supervise()
+        p._core_retry_at = 0.0
+        p._next_supervise = 0.0
+        p._supervise()
+        self.assertEqual(p.status()["core_health"]["failures"], 2)
+        self._dead_then_alive(p)
+        p._core_retry_at = 0.0
+        p._next_supervise = 0.0
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["restarts"], 1, "拉起成功过一次要记下来")
+        self.assertEqual(h["failures"], 0, "成功之后连续失败数清零（历史留在 last_fail 里）")
+        self.assertIsNotNone(h["last_restart_age_s"])
+
+    def test_restart_checks_who_answers_on_every_port(self):
+        p = self._supervised(ports=(22101, 22102, 22103))
+        with TestPortOccupancy._our_listener(22101):
+            with self._foreign_peer(22102):
+                self._dead_then_alive(p)
+                p._supervise()
+        h = p.status()["core_health"]
+        self.assertTrue(h["checked"], "自动重启之后要真去问每个口，而不是「重载成功」就算了")
+        self.assertEqual(h["listeners_count"], 3)
+        self.assertEqual(h["check_kind"], "core-restart")
+        states = {item["port"]: item["state"] for item in h["listener_problems"]}
+        self.assertEqual(states, {22102: m.LISTENER_FOREIGN, 22103: m.LISTENER_NONE},
+                         "别人的服务占着 / 根本没建成，两个都要点名")
+        self.assertNotIn(22101, states, "本池在应答的口不许报警")
+
+    def test_restart_with_no_entries_does_not_claim_a_green_check(self):
+        p = self._supervised(ports=())
+        self._dead_then_alive(p)
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["restarts"], 1)
+        self.assertFalse(h["checked"], "没有条目就没有核对过任何口，不许说「核对过」")
+
+    def test_failed_probe_is_not_reported_as_a_clean_bill(self):
+        p = self._supervised(ports=(22101,))
+        self._dead_then_alive(p)
+
+        def boom(ports, budget=None):
+            raise RuntimeError("socket 自己出错了")
+
+        p._listeners_report = boom
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["restarts"], 1, "探测失败不许把内核重启判成失败")
+        self.assertFalse(h["checked"])
+        self.assertIn("socket", h["check_error"])
+        self.assertIsNone(h["listener_problems"])
+
+    def test_startup_keeps_the_reload_receipt(self):
+        p = self._supervised()
+        p._controller_alive = lambda: False
+        p.reload = lambda: {
+            "nodes": 1, "port_entries": 1,
+            "listeners": [{"port": 22101, "state": m.LISTENER_FOREIGN,
+                           "note": m._listen_note(22101, m.LISTENER_FOREIGN)}],
+            "listener_problems": [{"port": 22101, "state": m.LISTENER_FOREIGN}],
+        }
+        p.startup()
+        h = p.status()["core_health"]
+        self.assertTrue(h["checked"], "开机那次 reload 的回执以前拿到就扔了")
+        self.assertEqual(h["check_kind"], "startup")
+        self.assertEqual([item["port"] for item in h["listener_problems"]], [22101])
+
+    def test_startup_receipt_without_listeners_is_unchecked(self):
+        p = self._supervised()
+        p._controller_alive = lambda: False
+        p.reload = lambda: {"nodes": 1, "port_entries": 1}   # 老形状：没有 listeners
+        p.startup()
+        h = p.status()["core_health"]
+        self.assertFalse(h["checked"])
+        self.assertIsNone(h["listener_problems"])
+
+    def test_fresh_pool_has_no_restart_history(self):
+        h = self._pool().status()["core_health"]
+        self.assertEqual(h["restarts"], 0)
+        self.assertIsNone(h["last_restart_age_s"],
+                          "没重启过就不许给 0 秒——那读起来是「刚刚重启过」")
+        self.assertFalse(h["checked"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
