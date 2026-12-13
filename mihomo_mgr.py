@@ -2372,6 +2372,18 @@ class Pool:
         os.replace(tmp, self.settings_path)
 
     def update_settings(self, patch):
+        """存设置，回存下来的那份（老契约，调用方只关心值）。"""
+        return self.update_settings_with_report(patch)["settings"]
+
+    def update_settings_with_report(self, patch):
+        """存设置，并把「这一步顺带做了什么」一起回。
+
+        三个分区设置任一变，这里会当场重算自动端口条目（开关关掉 = 清掉自动条目、
+        改阈值 = 当场改成员、改绑定 = 换端口）。这一步会建/删 listener，失败也只写
+        ``last_error``——所以它的结果必须随回执一起出去，否则面板只能说一句「已保存」，
+        而实际上「打开了 country_zones 却一个分区也没建起来」也长得一模一样。
+        没动分区设置时 ``zone_sync`` 是 None（不是「同步了 0 个国家」）。
+        """
         with self._lock:
             clean = {}
             if "max_ms" in patch:
@@ -2420,12 +2432,14 @@ class Pool:
             self.save_settings()
             # 三个分区设置任一变，就按新口径重算一次：开关关掉等于清掉自动条目，
             # 改阈值等于当场改成员。同步自己吞异常写 last_error，不连累设置保存。
+            zone_sync = None
             if any(k in clean for k in zone_keys):
                 try:
-                    self.sync_country_zones()
+                    zone_sync = self.sync_country_zones()
                 except Exception as exc:  # noqa: BLE001 - 设置已经存下，别让它回滚
                     self.log("country zones sync error: %s" % exc)
-            return dict(self.settings)
+                    zone_sync = {"ok": False, "error": str(exc)}
+            return {"settings": dict(self.settings), "zone_sync": zone_sync}
 
     def _scan_source_meta(self):
         if not os.path.exists(self.source_path):
@@ -4006,6 +4020,28 @@ class Pool:
                     tb = traceback.format_exc().strip().splitlines()
                     self.log("ipq error: %s | %s" % (exc, " § ".join(tb[-4:])))
             return {n: res[n] for n in self.node_list if n in res}
+
+    def last_test_counts(self):
+        """刚测完那一轮的两个口径：``measured``（拿到延迟数值）与 ``usable``（未停用且达标）。
+
+        `/api/v1/nodes/test` 的回执一直是 ``count = len(delays)``——那是**有键**的节点数，
+        测速超时也一样在里面（只是值记成字符串 "x"）。面板把它写成「测速完成，成功 301 个」，
+        而 2026-12-12 的线上快照是 total=301 / measured=64 / usable=2：同一批数字在概览卡上
+        已经拆开说清楚了（item 50/51），测速按钮这句却还在把「测过」说成「成功」。
+        口径与概览卡共用 :func:`auto_test_counts`，面板照抄，不再自己数一遍。
+        """
+        with self._lock:
+            delays = dict(self.last_delays or {})
+            names = list(self.node_list)
+            max_ms = int(self.settings.get("max_ms") or 500)
+            measured, usable = auto_test_counts(delays, max_ms, names=names,
+                                               disabled=self.disabled_nodes)
+            ts = getattr(self, "last_delays_ts", None)
+        return {"total": len(names), "measured": measured, "usable": usable,
+                "max_ms": max_ms,
+                # 这批数字是哪一刻测的：给不出就是 None，绝不写 0（=「刚刚」）。
+                "delays_ts": ts if isinstance(ts, (int, float)) else None,
+                "delays_age_s": self._age_since(ts)}
 
     def _ensure_autotest(self):
         if self._auto_thread and self._auto_thread.is_alive():

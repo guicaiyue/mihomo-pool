@@ -2919,6 +2919,37 @@ class TestCountryZones(unittest.TestCase):
     def _zone_rows(p):
         return {row["code"]: row for row in p.zones_view()["zones"]}
 
+    def test_settings_report_carries_the_zone_sync_it_triggered(self):
+        """改分区设置会当场重算自动条目（建/删 listener），它以前被直接丢掉。
+
+        面板那句「已保存」于是同时代表「什么都没动」和「打开了分区却一个都没建起来」。
+        回执要把这一步的结果一起带出去；没动分区设置时是 None，不是「同步了 0 个国家」。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["HK-1", "US-1"], {"HK-1": 100, "US-1": 200})
+            rep = p.update_settings_with_report({"country_threshold_ms": 500})
+            self.assertEqual(500, rep["settings"]["country_threshold_ms"])
+            self.assertIsNotNone(rep["zone_sync"], "改了阈值就该有同步回执")
+            self.assertTrue(rep["zone_sync"]["ok"])
+            self.assertEqual(2, rep["zone_sync"]["zones"])
+            self.assertIn("applied", rep["zone_sync"])
+            # 老契约不变：直接调 update_settings 还是只回设置本身
+            self.assertEqual(800, p.update_settings({"max_ms": 800})["max_ms"])
+            # 没动分区设置：None（不是 0 个国家）
+            self.assertIsNone(p.update_settings_with_report({"keywords": "香港"})["zone_sync"])
+
+    def test_settings_report_says_when_the_zone_sync_raised(self):
+        # 同步抛异常时设置照样要存下（不能回滚），但回执必须说它失败了。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["HK-1"], {"HK-1": 100})
+            def boom():
+                raise m.PoolError("端口段已用满")
+            p.sync_country_zones = boom
+            rep = p.update_settings_with_report({"country_zones": 0})
+            self.assertEqual(0, rep["settings"]["country_zones"])
+            self.assertFalse(rep["zone_sync"]["ok"])
+            self.assertIn("端口段已用满", rep["zone_sync"]["error"])
+
     def test_zone_views_say_which_measurement_the_members_come_from(self):
         # 「阈值内有几个节点」是按某一次测速算的：分区表与预览都要能说出是哪一次，
         # 否则「5/8」会被读成此刻的事实（重启/换订阅之后可能是几小时前的）。
@@ -4226,6 +4257,32 @@ class TestAutoTestMetric(unittest.TestCase):
         measured, usable = m.auto_test_counts({"a": "x", "b": "x", "c": "x"}, self.MAX_MS)
         self.assertEqual((0, 0), (measured, usable))
         self.assertEqual((0, 0), m.auto_test_counts({}, self.MAX_MS), "空结果不该炸")
+
+    def test_receipt_counts_are_the_same_rule_as_the_overview_card(self):
+        """「测速完成，成功 N 个」读的是 count = len(delays)：超时也算「成功」。
+
+        线上 301 个节点、只有 64 个测出数值时，那句话说的是「成功 301 个」。回执要
+        和概览卡用同一把尺（auto_test_counts），而且这批数字是什么时候的也要能说。
+        """
+        p = self._pool({"a": 200, "b": 900, "c": "x"}, names=("a", "b", "c"))
+        p.last_delays_ts = time.time() - 120
+        got = p.last_test_counts()
+        self.assertEqual(3, got["total"])
+        self.assertEqual(2, got["measured"], "拿到数字的 2 个（x 不算）")
+        self.assertEqual(1, got["usable"], "≤ 门限的 1 个")
+        self.assertEqual(self.MAX_MS, got["max_ms"])
+        # 和概览卡同一个函数算的：两处各抄一份实现迟早打脸
+        self.assertEqual((got["measured"], got["usable"]),
+                         m.auto_test_counts(p.last_delays, self.MAX_MS,
+                                            names=p.node_list, disabled=p.disabled_nodes))
+        self.assertAlmostEqual(120, got["delays_age_s"], delta=5)
+        # 换订阅留下的旧名字（缓存里有、名单里没有）既不进 total 也不进 measured
+        p.last_delays["gone"] = 50
+        self.assertEqual(2, p.last_test_counts()["measured"])
+        # 不知道这批数字是什么时候测的：给 None，绝不写 0（=「刚测的」）
+        p.last_delays_ts = None
+        self.assertIsNone(p.last_test_counts()["delays_age_s"])
+        self.assertIsNone(p.last_test_counts()["delays_ts"])
 
     def test_disabled_node_is_measured_but_not_usable(self):
         measured, usable = m.auto_test_counts(

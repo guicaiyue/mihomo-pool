@@ -975,8 +975,9 @@ async function toggleNode(btn){
   if(disable && !confirm('禁用'+what+'？\n禁用后它们不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。'))return;
   btn.disabled=true;
   try{
-    await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:disable})});
-    toast((disable?'已禁用 ':'已启用 ')+names.length+' 个节点');
+    const d=await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:disable})});
+    toast(changeToastText((disable?'已禁用 ':'已启用 ')+names.length+' 个节点',d.reload),
+          changeToastBad(d.reload)?1:0);
     loadNodes();refresh();
   }catch(e){toast(e.message,1);btn.disabled=false}
 }
@@ -1046,7 +1047,10 @@ async function applyChainPlans(only){
     const d=await api('/api/v1/chains/apply',{method:'POST',body:JSON.stringify({plans:plan,name_prefix:'链式',try_each:true})});
     const ok=(d.results||[]).filter(r=>r.ok);
     const bad=(d.results||[]).filter(r=>!r.ok);
-    toast(`建成 ${ok.length} 条，救不回 ${bad.length} 条`);
+    // 救不回的那几条本来就带着原因（端口被占 / 链路真不通 / 成员不在名单里），
+    // 只说个数会让人以为是估算模型不准，于是再点一次「找中转」。
+    const why=bad.length?('（'+bad[0].target+'：'+(bad[0].error||'没给原因')+(bad.length>1?' 等':'')+'）'):'';
+    toast(`建成 ${ok.length} 条，救不回 ${bad.length} 条${why}`,bad.length?1:0);
     loadPortEntries();loadChainSuggest();
   }catch(e){toast(e.message,1)}
 }
@@ -1199,11 +1203,19 @@ function previewZoneSettingHint(){
 async function syncZones(){
   try{
     const d=await api('/api/v1/zones/sync',{method:'POST',body:'{}'});
+    // 同步失败（端口段用满、绑定冲突、下发失败）服务端回 ok:false + error，而 HTTP 是 200。
+    // 以前这里只看 zones/removed，于是失败被渲染成「国家分区已同步：0 个国家」——
+    // 一句听起来最正常的话，后面是「一个分区也没建起来」。
+    if(d.ok===false){
+      toast('国家分区同步失败：'+(d.error||'服务端没给原因'),1);
+      await refresh();return;
+    }
     const removed=(d.removed||[]).length?('，停用 '+(d.removed||[]).join('、')):'';
     // 关闭状态同步只清条目：说「已同步 0 个国家」会被读成分区坏了，按实际语义写。
-    toast(d.enabled===false
+    const label=d.enabled===false
       ?('国家分区没开：同步只清掉自动条目（没建任何分区）'+removed+'；要看会分几个国家用「预览」')
-      :('国家分区已同步：'+d.zones+' 个国家'+removed));
+      :('国家分区已同步：'+d.zones+' 个国家'+removed);
+    toast(changeToastText(label,d.applied),changeToastBad(d.applied)?1:0);
     await refresh();
   }catch(e){toast(e.message,1)}
 }
@@ -1308,19 +1320,26 @@ async function savePortEntry(){
   if(mode==='chain')body.via=$('#pe-via').value;
   $('#pe-msg').textContent='保存中…';
   try{
-    await api('/api/v1/portentries/save',{method:'POST',body:JSON.stringify(body)});
-    toast('已保存端口 '+port);$('#pe-msg').textContent='';
+    const d=await api('/api/v1/portentries/save',{method:'POST',body:JSON.stringify(body)});
+    // applied 是 apply_port_entries() 的回执：{applied:false, reason:…} 表示条目存下了、
+    // 但这一轮没往内核下发——那时候这个口上没有 listener，不能说「已保存」就完事。
+    toast(changeToastText('已保存端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
+    $('#pe-msg').textContent='';
     resetPortForm();await loadPortEntries();refresh();
   }catch(e){$('#pe-msg').textContent='';toast(e.message,1)}
 }
 async function toggleEntry(port,enable){
-  try{await api('/api/v1/portentries/toggle',{method:'POST',body:JSON.stringify({port,enabled:!!enable})});
-    toast((enable?'已启用端口 ':'已停用端口 ')+port);loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+  try{const d=await api('/api/v1/portentries/toggle',{method:'POST',body:JSON.stringify({port,enabled:!!enable})});
+    toast(changeToastText((enable?'已启用端口 ':'已停用端口 ')+port,d.applied),
+          changeToastBad(d.applied)?1:0);
+    loadPortEntries();refresh()}catch(e){toast(e.message,1)}
 }
 async function removeEntry(port,name){
   if(!confirm('删除端口 '+port+' 的条目「'+name+'」？\n删除后这条 listener 立即消失，正在连它的客户端会断。'))return;
-  try{await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
-    toast('已删除端口 '+port);if(EDIT_PORT===port)resetPortForm();loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+  try{const d=await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
+    // 删掉一条会重建其余全部 listener：别的条目可能因为这轮重建没生成，得一起说出来。
+    toast(changeToastText('已删除端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
+    if(EDIT_PORT===port)resetPortForm();loadPortEntries();refresh()}catch(e){toast(e.message,1)}
 }
 // 「连接」对话框给出去的是「怎么连」，所以它也必须回答「这个口现在是谁在应答」——
 // 这是同一条线上第四个「用户的动作」：条目表挂了红徽标、测通也会先问一句，但用户真正
@@ -1367,48 +1386,88 @@ function showCreds(port){
   $('#ports-creds').style.display='block';
   $('#ports-creds').scrollIntoView({block:'start',behavior:'smooth'});
 }
+// 「测速完成，成功 N 个」曾经数的是 `len(delays)`＝**有键的节点数**，测速超时一样在里面
+// （超时记字符串 "x"），于是 301 个节点里只有 64 个测出数值时它也写「成功 301 个」。
+// 两个口径由服务端给（与概览卡同一个 auto_test_counts），面板照抄，不自己再数一遍。
 async function testAll(){
-  try{const d=await api('/api/v1/nodes/test',{method:'POST',body:'{}'});toast('测速完成，成功 '+d.count+' 个');loadNodes();refresh()}catch(e){toast(e.message,1)}
+  try{const d=await api('/api/v1/nodes/test',{method:'POST',body:'{}'});
+    const total=(typeof d.total==='number')?d.total:(typeof d.count==='number'?d.count:0);
+    const measured=(typeof d.measured==='number')?d.measured:null;
+    const usable=(typeof d.usable==='number')?d.usable:null;
+    const limit=(typeof d.max_ms==='number')?d.max_ms:null;
+    const text=(measured===null)
+      ?('测速完成：'+total+' 个节点参与了这一轮（回执没给「测出数值」的个数）')
+      :('测速完成：'+measured+'/'+total+' 个测出数值，其中 '+usable+' 个在门限内'
+        +(limit!==null?('（≤'+limit+'ms）'):''));
+    toast(text, (usable===0 && measured>0)?1:0);
+    loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
-// 重载回来的是「配置层面」的结果：手写条目可能一条都没生成（成员被禁用、端口越界、
-// via 不可用、落点不在 proxies 里），而 toast 只说「重载成功：N 个端口条目」就把这类事
-// 藏起来了——用户会以为三条条目都在听。跳过「已停用」：停用是用户的选择，不是失败。
-function reloadSkipped(d){
-  const rows=(d&&Array.isArray(d.skipped_entries))?d.skipped_entries:[];
+// 下面这一族说的是同一件事：**每一次「改一下」都会把全部 listener 拆了重建**（导入订阅、
+// 恢复历史、启停来源、启停节点、存/启停/删条目、分区同步、保存设置、重载），而重建的结果
+// 只有「重载」那个按钮之前会报出来。服务端每条回执里本来就有这份证据：
+//   reload()            → skipped_entries（这一轮没生成几条、为什么）+ listeners（每个口上是谁在应答）
+//   apply_port_entries() → skipped_entries + applied/reason（这一轮到底下发没下发）
+// 别的动作的 toast 只说「已启用 / 已保存」，等于把「有个口现在没有 listener」藏起来。
+// 线上会怎么踩：停掉一个来源 → 某条条目的成员全没了 → 这条 listener 根本不生成 →
+// 客户端连那个口直接连不上，而面板只留下「已停用来源」四个字。所以渲染器只做一件事：
+// 把「动作做了什么」和「这一轮重建的结果」拼成一句，别的地方不再各写一份。
+// 三条边界：停用条目是用户的选择，不算失败；foreign/none 才算故障，unknown 与没查
+// （state 为 null，预算用完）一律不报警——别把重载窗口里的正常现象报成故障。
+function changeSkipped(rec){
+  const rows=(rec&&Array.isArray(rec.skipped_entries))?rec.skipped_entries:[];
   return rows.filter(x=>x&&x.reason&&x.reason!=='已停用');
 }
-// 生成成功也只是「配置被内核收下了」：那个口上到底是不是本池在应答，得重载之后去问
-// （服务端的 listeners 证据，与条目表 / 分区表同一套判据）。foreign 与 none 是证据确凿的
-// 故障，unknown 与没查（state 为 null，预算用完了）一律不报警——别把重载窗口里的正常
-// 现象报成故障，也别把没查到说成查过了。
-function reloadListenerProblems(d){
-  const rows=(d&&Array.isArray(d.listeners))?d.listeners:[];
+function changeListenerProblems(rec){
+  const rows=(rec&&Array.isArray(rec.listeners))?rec.listeners:[];
   return rows.filter(x=>x&&(x.state==='foreign'||x.state==='none'));
 }
+// apply_port_entries 会回 {applied:false, reason:…}：条目已经存下了，但这一轮压根没往内核
+// 下发（运行时未就绪 / 配置没生成）。这时候说「已启用端口」是把「这个口上没有 listener」
+// 说成了成功——用户下一步就是复制地址去连。
+function changeNotApplied(rec){
+  if(!rec||rec.applied!==false)return '';
+  return rec.reason||'服务端没给原因';
+}
+// 一次「改一下」的结果：动作自己那句话 + 这一轮重建 listener 的结果。
+function changeToastText(label,rec){
+  const skipped=changeSkipped(rec),bad=changeListenerProblems(rec),na=changeNotApplied(rec);
+  let out=label;
+  if(na)out+=`，但这一轮没有下发（${na}）：这个口上现在可能没有 listener`;
+  if(skipped.length)out+=`，另有 ${skipped.length} 条没生成（${skipped[0].port}：${skipped[0].reason}${skipped.length>1?' 等':''}）`;
+  if(bad.length){
+    const why=bad[0].state==='foreign'?'别人的服务占着':'没人在听';
+    out+=`，但 ${bad.length} 条端口上不是本池在应答（${bad[0].port}：${why}${bad.length>1?' 等':''}）`;
+  }
+  return out;
+}
+function changeToastBad(rec){
+  return (changeSkipped(rec).length+changeListenerProblems(rec).length)>0||!!changeNotApplied(rec);
+}
+// 重载那一句保留自己的口径（节点数 / 条目数），只是不再自己拼证据。
 function reloadToastText(d){
   const nodes=(d&&typeof d.nodes==='number')?d.nodes:0;
   const entries=(d&&typeof d.port_entries==='number')?d.port_entries:0;
-  const skipped=reloadSkipped(d);
-  const bad=reloadListenerProblems(d);
-  // 两件事都算「这轮不干净」：既然有话要说，就别开头再写一句「重载成功」。
-  const head=(skipped.length||bad.length)?'重载完成':'重载成功';
-  const tail=skipped.length
-    ?`，另有 ${skipped.length} 条没生成（${skipped[0].port}：${skipped[0].reason}${skipped.length>1?' 等':''}）`
-    :'';
-  if(!bad.length)return `${head}：${nodes} 节点 / ${entries} 个端口条目${tail}`;
-  const why=bad[0].state==='foreign'?'别人的服务占着':'没人在听';
-  return `${head}：${nodes} 节点 / ${entries} 个端口条目${tail}`
-    +`，但 ${bad.length} 条端口上不是本池在应答（${bad[0].port}：${why}${bad.length>1?' 等':''}）`;
+  // 有话要说就别开头再写一句「重载成功」。
+  const head=changeToastBad(d)?'重载完成':'重载成功';
+  return changeToastText(`${head}：${nodes} 节点 / ${entries} 个端口条目`,d);
 }
-function reloadToastBad(d){
-  return (reloadSkipped(d).length+reloadListenerProblems(d).length)>0;
-}
+function reloadToastBad(d){return changeToastBad(d)}
 async function doReload(){
   try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});
     toast(reloadToastText(d),reloadToastBad(d)?1:0);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
-async function impUrl(){try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
-async function impPath(){try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});toast((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点');loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}}
+async function impUrl(){
+  try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});
+    toast(changeToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d.reload),
+          changeToastBad(d.reload)?1:0);
+    loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}
+}
+async function impPath(){
+  try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});
+    toast(changeToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d.reload),
+          changeToastBad(d.reload)?1:0);
+    loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}
+}
 // 设置页「门限」提示：只写实现事实（门限影响什么、不影响什么）。
 // 2026-12-12 之前这行把「pick 认门限」「端口条目存活统计认门限」两句都写了上去，两件事都不成立：
 // pick() 从 v2 起按端口条目成员选、压根不看门限；端口条目成员也不按延迟筛（item 43/47 的既定设计）。
@@ -1481,19 +1540,34 @@ async function loadSources(){
   }
 }
 async function toggleSource(id,enable){
-  try{await api('/api/v1/sources/toggle',{method:'POST',body:JSON.stringify({id,enabled:!!enable})});
-    toast(enable?'已启用来源':'已停用来源');loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
+  try{const d=await api('/api/v1/sources/toggle',{method:'POST',body:JSON.stringify({id,enabled:!!enable})});
+    // 停用来源最容易被当成「只是不测速了」，而它的节点同时会从端口条目成员里消失——
+    // 成员全没了的条目这一轮根本不生成 listener，那个口直接连不上。所以结果照实说。
+    toast(changeToastText((enable?'已启用来源：':'已停用来源：')+d.reload.nodes+' 节点',d.reload),
+          changeToastBad(d.reload)?1:0);
+    loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
 async function removeSource(id,name){
   if(!confirm('删除来源「'+name+'」？\n该来源的节点会从合并配置里移除。历史版本里仍留有备份。'))return;
-  try{await api('/api/v1/sources/remove',{method:'POST',body:JSON.stringify({id})});
-    toast('已删除来源');loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
+  try{const d=await api('/api/v1/sources/remove',{method:'POST',body:JSON.stringify({id})});
+    toast(changeToastText('已删除来源：'+d.reload.nodes+' 节点',d.reload),changeToastBad(d.reload)?1:0);
+    loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
 async function refreshSources(){
   toast('正在刷新订阅…');
   try{const d=await api('/api/v1/sources/refresh',{method:'POST',body:JSON.stringify({})});
     const rs=d.results||[];const bad=rs.filter(r=>!r.ok);
-    toast(bad.length?('刷新完成，'+bad.length+' 个失败'):('刷新完成，'+rs.length+' 个来源'));
+    // 订阅拉下来了、重载却失败：服务端回 ok:false + error，而运行中的配置与 listener
+    // 还是上一版。这句不能并进「刷新完成」里——那等于把「什么都没换上去」说成完成。
+    if(d.ok===false){
+      toast('来源拉取完成，但重载失败：'+(d.error||'服务端没给原因')+'（运行中的配置没变）',1);
+      loadSources();loadNodes();refresh();return;
+    }
+    const label=(bad.length
+      ?('刷新完成：'+(rs.length-bad.length)+' 个来源，'+bad.length+' 个失败（'+bad[0].id+'：'
+        +(bad[0].error||'没给原因')+(bad.length>1?' 等':'')+'）')
+      :('刷新完成：'+rs.length+' 个来源'));
+    toast(changeToastText(label,d.reload),(bad.length||changeToastBad(d.reload))?1:0);
     loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
 // 批量启用/停用：作用范围是节点页的勾选集合，一次请求一次重载。
@@ -1502,7 +1576,9 @@ async function bulkToggle(disable){
   if(!names.length){toast('先勾选节点',1);return}
   if(disable && !confirm('批量禁用 '+names.length+' 个节点？'))return;
   try{const d=await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:!!disable})});
-    toast((disable?'已禁用 ':'已启用 ')+d.changed+' 个节点');
+    // 确认框里已经说过「禁用后不再属于任何端口条目」：那句话的后果就在这份回执里。
+    toast(changeToastText((disable?'已禁用 ':'已启用 ')+d.changed+' 个节点',d.reload),
+          changeToastBad(d.reload)?1:0);
     clearSelection();loadNodes();refresh()}catch(e){toast(e.message,1)}
 }
 async function loadHistory(){
@@ -1510,7 +1586,11 @@ async function loadHistory(){
     $('#hist-body').innerHTML=d.history.length?d.history.map(h=>`<tr><td>${esc(h.file)}</td><td>${h.size}B</td><td class="act"><button class="btn mini gray" data-act="hist-restore" data-file="${esc(h.file)}">恢复</button></td></tr>`).join(''):'<tr><td colspan="3" class="muted">还没有历史</td></tr>';
   }catch(e){}
 }
-async function restore(f){try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});toast('已恢复：'+d.reload.nodes+' 节点');refresh()}catch(e){toast(e.message,1)}}
+async function restore(f){
+  try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});
+    toast(changeToastText('已恢复：'+d.reload.nodes+' 节点',d.reload),changeToastBad(d.reload)?1:0);
+    refresh()}catch(e){toast(e.message,1)}
+}
 // 绑定表按行写 JP=20010：解析坏行不静默丢，交给后端报错（少一条绑定比报错更难查）。
 function bindingsText(b){
   return Object.keys(b||{}).sort().map(k=>k+'='+b[k]).join('\n');
@@ -1527,7 +1607,22 @@ function parseBindings(text){
   return out;
 }
 async function saveSettings(){
-  try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
+  try{
+    const d=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});
+    // 三个分区设置一动，服务端就当场重算自动条目（开/关开关、改阈值、改绑定）——
+    // 这一步会建/删 listener，失败也只写服务端 last_error。以前 toast 只有「已保存」，
+    // 于是「打开 country_zones 却一个分区都没建起来」在面板上看起来是保存成功。
+    const z=d.zone_sync;
+    let label='已保存';
+    let red=false;
+    if(z){
+      const removed=(z.removed||[]).length?('，停用 '+(z.removed||[]).join('、')):'';
+      if(z.ok===false){label='设置已保存，但国家分区同步失败：'+(z.error||'服务端没给原因');red=true}
+      else label='设置已保存，国家分区同步：'+(z.zones??0)+' 个国家'+removed+(removed?'':'（阈值内没有节点）');
+    }
+    const rec=(z&&z.applied&&typeof z.applied==='object')?z.applied:null;
+    toast(changeToastText(label,rec),red||(rec&&changeToastBad(rec))?1:0);
+    refresh()}catch(e){toast(e.message,1)}
 }
 // 「本地节点」页是把地址递给别人的地方：可复制的 vmess 链接、下载的订阅、合并订阅——
 // 一离开面板就再没人解释它。所以每个节点先回答「这个口上现在有没有人在听」：有就给
