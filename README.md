@@ -431,6 +431,12 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 确知是环境限制（源码包、临时容器）时用 `MPOOL_ALLOW_SKIP=1` 显式豁免，它会在输出里
 写明「这一轮这些用例没有验」。
 
+用例**不再写死端口**：需要真占口的脚手架（`_FakePeer` / `_occupied` / `_socks_listener` /
+`_our_listener` / `_answering` 与内联 holder）都改由 `tests/portpool.py` 在 20200-20998 里
+按 pid 选一个**真空闲**的口，撞了（`EADDRINUSE`）就换下一个候选，失败会报出试过的口。
+于是同一台机器上可以同时跑两套 `tests/run_all.py`（两个进程各自认自己的口），不必再串行
+等窗口。上面那条「SKIP 算失败 / `MPOOL_ALLOW_SKIP=1` 才豁免」的老规矩不变。
+
 约定与禁令（改样式前先看）：
 
 - 圆角只用 8（控件）/ 10（导航项、提示条）/ 14（卡片）/ 999（chip）；字号只用 11/12/13/14/16/20/22/26/30；
