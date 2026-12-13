@@ -1474,6 +1474,32 @@ check(t.includes('4/4 个源都答上来了'), '全绿：说清四个源都答�
 check(!t.includes('失败'), '全绿：不许出现「失败」 → ' + t);
 check(!t.includes('只有手动测速'), '全绿：没在失败就不谈重试 → ' + t);
 
+// ①-b 全绿（没有任何源失败）但有一个源「问到了、没拿到情报」：check_ip_quality 里
+// ok 只表示这一轮没有源失败；_ipq_query_ipapi 对 bogon 回 (None, None)、
+// _ipq_query_proxycheck 在响应缺行时也回 (None, None)，那时是 asked=1 / answered=0 /
+// failed=0，last_status 照样是 ok。面板不许把它读成「都答上来了」。
+const NO_INTEL_SRC = Object.assign({}, FULL_SRC, {
+  'ipapi.is': {ok: true, asked: 1, answered: 0, failed: 0, reason: ''},
+});
+const OK_NO_INTEL = Object.assign({}, BASE, {sources: NO_INTEL_SRC});
+t = ipqHealthText(OK_NO_INTEL);
+check(!t.includes('4/4 个源都答上来了'), 'ok·一源零回答：不许再写「4/4 个源都答上来了」 → ' + t);
+check(t.includes('3/4 个源答上来'), 'ok·一源零回答：按各源 answered>0 数出 3/4 → ' + t);
+check(t.includes('ipapi.is'), 'ok·一源零回答：点名那个源 → ' + t);
+check(t.includes('没有可用情报'), 'ok·一源零回答：说清是「问到了但没有可用情报」 → ' + t);
+check(!t.includes('没问过'), 'ok·一源零回答：这是问过没情报，不是没问过 → ' + t);
+check(!t.includes('失败'), 'ok·一源零回答：没有源失败，就不许说「失败」 → ' + t);
+
+// 零回答的源如果自己带了 reason（proxycheck 缺行等），照抄它，不自己编。
+const NO_INTEL_REASON_SRC = Object.assign({}, FULL_SRC, {
+  'proxycheck': {ok: true, asked: 2, answered: 0, failed: 0,
+                 reason: '响应里没有这个 IP 那一行'},
+});
+t = ipqHealthText(Object.assign({}, BASE, {sources: NO_INTEL_REASON_SRC}));
+check(t.includes('proxycheck') && t.includes('响应里没有这个 IP 那一行'),
+      'ok·一源零回答：带上那个源自己的 reason → ' + t);
+check(!t.includes('4/4 个源都答上来了'), 'ok·一源零回答（带 reason）：不许写「4/4」 → ' + t);
+
 // ② 部分源：1/4 源答上来，分数照算但不是全量判据。
 const PART_SRC = Object.assign({}, FULL_SRC, {
   'ipapi.is': {ok: false, asked: 2, answered: 0, failed: 2, reason: '超时'},
@@ -1493,6 +1519,36 @@ check(t.includes('不等于全量判据'), '部分源：说明 1/4 源的 100 �
 check(t.includes('此后已连续失败 2 次'), '部分源：说清此后连续失败了几次 → ' + t);
 check(t.includes('约每 30 分钟一轮自动测速'), '部分源：说清下一轮自动测速会重试 → ' + t);
 check(!t.includes('只有手动测速'), '自动测速开着时不许说「只有手动测速」 → ' + t);
+
+// ②-b 部分源里「问过没情报」与「这一轮没问过」是两件事，必须是两句不同的话：
+// ipapi.is 问过 1 次、答上来 0 次、没失败（bogon 出口 IP）；stopforumspam 一次都没问
+// （批量源挂了就不再打逐 IP 源）；proxycheck 是真失败。
+const MIX_SRC = {
+  'ip-api': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'ipapi.is': {ok: true, asked: 1, answered: 0, failed: 0, reason: ''},
+  'proxycheck': {ok: false, asked: 2, answered: 0, failed: 2, reason: 'HTTP 503'},
+  'stopforumspam': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+};
+const MIXED = Object.assign({}, BASE, {
+  last_status: 'partial', failures: 1, sources: MIX_SRC,
+  last_ok_ts: null, last_ok_age_s: null,
+  last_fail: {ts: 1, age_s: 60, reason: 'proxycheck HTTP 503', source: 'proxycheck'},
+});
+t = ipqHealthText(MIXED);
+check(t.includes('1/4 个源答上来'), '混合·部分源：只有 answered>0 的源算答上来（1/4） → ' + t);
+check(t.includes('proxycheck') && t.includes('HTTP 503'), '混合·部分源：失败的源带原因 → ' + t);
+const segNoIntel = t.split('；').filter(s => s.includes('没有可用情报'));
+check(segNoIntel.length === 1, '混合·部分源：只有一句「问到但没有可用情报」 → ' + t);
+check(!!segNoIntel[0] && segNoIntel[0].includes('ipapi.is'),
+      '混合·部分源：点名「问过没情报」的源 → ' + t);
+check(!!segNoIntel[0] && !segNoIntel[0].includes('stopforumspam'),
+      '混合·部分源：「没问过」的源不许混进「没情报」那句 → ' + t);
+const segNever = t.split('；').filter(s => s.includes('没问过'));
+check(segNever.length === 1, '混合·部分源：只有一句「这一轮没问过」 → ' + t);
+check(!!segNever[0] && segNever[0].includes('stopforumspam'),
+      '混合·部分源：「没问过」那句要点名是哪个源 → ' + t);
+check(!!segNever[0] && !segNever[0].includes('没有可用情报'),
+      '混合·部分源：没问过与没情报是两句不同的话 → ' + t);
 
 // ③ 失败：一次都没成功过、出口 IP 更新了但纯度没更新、自动测速关着。
 const FAILED = Object.assign({}, BASE, {
@@ -1543,6 +1599,15 @@ const CUT = Object.assign({}, BASE, {skipped_budget: 3, skipped_cap: 2});
 t = ipqHealthText(CUT);
 check(t.includes('预算截掉 3 个节点') && t.includes('上限截掉 2 个 IP'),
       '说清被预算与上限截掉多少 → ' + t);
+
+// 源清单拿不到（老服务端 / 字段缺失）：退回 4 个但不点名任何源，也不许编「都答上来了」。
+t = ipqHealthText(Object.assign({}, BASE, {sources: null}));
+check(!t.includes('4/4 个源都答上来了'), '源清单拿不到：不许编「4/4 个源都答上来了」 → ' + t);
+check(t.includes('源清单没拿到'), '源清单拿不到：照实说没拿到 → ' + t);
+check(!/ipapi\.is|proxycheck|stopforumspam/.test(t), '源清单拿不到：文案里不点名 → ' + t);
+t = ipqHealthText(Object.assign({}, BASE, {sources: null, last_status: 'partial'}));
+check(!/ipapi\.is|proxycheck|stopforumspam/.test(t), '源清单拿不到（部分源）：文案里也不点名 → ' + t);
+check(!/\b0\/4\b/.test(t), '源清单拿不到（部分源）：不许编「0/4 个源答上来」 → ' + t);
 
 // 老服务端没有 ipq_health：说没拿到，不许编一段「一切正常」。
 check(ipqHealthText(null).includes('没拿到'), '没有 ipq_health 时说没拿到');
