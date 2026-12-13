@@ -450,16 +450,27 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 
 会**真占口**、或会**真查宿主占用**（`save_port_entry` 新建 / 停用→启用那条路）的端口，
 用例里都不再写死：`_FakePeer` / `_occupied` / `_socks_listener` / `_our_listener` /
-`_answering` 与内联 holder 都改由 `tests/portpool.py` 在 20200-20998 里按 pid 选口，
+`_answering` 与内联 holder 都改由 `tests/portpool.py` 在 20200-20998 里选口：认领段由
+`runtime/.portpool-claims/` 的段锁协调，段内从本 checkout 路径哈希派生的偏移起扫；
 每个候选都真 bind+listen 一次，撞了（`EADDRINUSE`）就换下一个，失败会报出试过的口；
 分区用例注入的那个窗口也先整段验空（`free_block`）。纯生成 / pick 图层的字面量口
 （`_entry(20001)`、`TestPortOccupancy` / `TestCoreSupervision` 里的 `20006`-`20010`
-之类）只是数据：不 bind、也不查宿主占用，不算依赖。于是同一台机器上可以同时跑两套
-`tests/run_all.py`（两个进程各自认自己的口），不必再串行等窗口。**中间文件也不许共享固定名**：
-判据是「唯一性的范围 = 共享同一个 /tmp 的进程集合」，不是「同一个进程/同一个用例」——端口
-（`tests/portpool.py`）、容器名（`SMOKE_NAME=smoke-gate-<pid>`）、用例临时文件名都按这条走，
-`deploy/docker-smoke.sh` 那四个响应体也一样（写进这次运行自己的 `mktemp -d` 目录，跑完连目录
-一起删；`SMOKE_TMP` 可指定父目录）。固定名回潮的代价是并发的那套门禁互相截断，红在错的一步。
+之类）只是数据：不 bind、也不查宿主占用，不算依赖。
+
+**同一棵 checkout** 上可以同时跑两套 `tests/run_all.py`：段锁就在这棵 checkout 的
+`runtime/.portpool-claims/` 里，两个进程各认领一段，这是确定的（不看 pid、不看运气）。
+**两棵不同 checkout**（两个 worker 各自的 worktree、核 PR 时另拉的 clone）之间没有共享
+可写状态，锁放不进去，那一半只能靠「起始段 + 段内起点都从 checkout 绝对路径哈希派生」
+把两个进程错开——是**错开不是锁**：约 1/900 会派到同一段同一偏移，宿主上不属于门禁的
+进程、以及 `free_port()` 探空到真用之间的窗口仍是概率性的残余风险。所以别把上句读成
+「任何两套门禁并发都安全」；确定 / 概率这条边界与逐条残余风险见
+[docs/plan/portpool-cross-checkout.md](docs/plan/portpool-cross-checkout.md)。
+
+**中间文件也不许共享固定名**：判据是「唯一性的范围 = 共享同一个 /tmp 的进程集合」，
+不是「同一个进程/同一个用例」——端口（`tests/portpool.py`）、容器名
+（`SMOKE_NAME=smoke-gate-<pid>`）、用例临时文件名都按这条走，`deploy/docker-smoke.sh`
+那四个响应体也一样（写进这次运行自己的 `mktemp -d` 目录，跑完连目录一起删；
+`SMOKE_TMP` 可指定父目录）。固定名回潮的代价是并发的那套门禁互相截断，红在错的一步。
 还剩哪些只能靠重跑
 （`free_port()` 返回到断言之间口被抢走、分区窗口内被占等）逐条列在
 [docs/plan/test-port-isolation.md 的「item 103」一节](docs/plan/test-port-isolation.md#item-103数据口不再依赖-20000-20099-此刻空闲)。

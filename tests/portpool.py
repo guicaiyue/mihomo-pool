@@ -7,23 +7,38 @@
 进程拿到 ``OSError: [Errno 98] Address already in use``。红的是环境，但读起来像
 「这次改动把测试弄坏了」——本地复跑门禁因此失去可信度，只能拿 CI 当唯一证据。
 
-为什么不能只按 pid 派生
-----------------------
-「唯一」的适用范围是**共享同一份网络命名空间的进程集合**，不是「同一个 pid 命名
-空间」。两个门禁可以各有自己的 pid 命名空间（bubblewrap ``--unshare-pid`` 下
-``os.getpid()`` 都是 2）、却共享同一个网络命名空间和同一棵 checkout——按 pid 派生
-的起点这时必然相同（都是 20274），两套门禁从同一个口起、按同一条序列扫，
-``free_port()`` 探空之后各自把同一批口发给窗口型用例，谁先真用就撞谁。纯随机
-起点只是把「必然」降成「有时」，门禁要的是「不会」。
+两种并发、两种保证
+------------------
+「同一台机器上并发」其实有两种，能给的保证不一样：
+
+1. **同一棵 checkout 上并发**（另一套门禁从同一个目录起）：这一半是**确定**的。
+   认领目录是 ``<checkout>/runtime/.portpool-claims/``，同一棵 checkout 的进程都看
+   得见；非阻塞 ``flock`` 一段就钉住到进程结束，拿不到就试下一段。同一时刻不会有
+   两个进程拿着同一段——不靠 pid、不靠时间、不靠运气。
+2. **两棵不同 checkout 上并发**（两个 worker 各自的 worktree、或核 PR 时另拉的
+   clean clone）：这一半**没有共享可写状态**（本轮实测 ``/tmp``、``/dev/shm``、
+   ``$HOME/.cache``、``/run/user/*`` 与别的 checkout 都不可写），锁一个都放不进去。
+   能做的是把「试哪一段、从段内哪个口起」都从**这一棵 checkout 的绝对路径**哈希
+   派生：``sha1(ROOT)`` 前 8 字节取模得起始段号，接着 8 字节取模得段内偏移；路径
+   不同，起点与段序就不同，两个进程几乎必然从不同的段、不同的口起扫。这不是协调，
+   是错开——残余风险见「不保证」第 3 条。
+
+为什么不用 pid / 随机数
+-----------------------
+pid 不行：两个 bwrap ``--unshare-pid`` 门禁的 ``os.getpid()`` 都是 2，按 pid 派生
+的起点这时必然相同。纯随机起点只是把「必然」降成「有时」，门禁要的是「可复现、
+可断言」。checkout 绝对路径在两棵 checkout 之间必然不同、在同一棵内必然相同——
+正好对上，而且不用随机数、可断言。
 
 保证
 ----
 - 进程第一次要口时，在 checkout 的 ``runtime/.portpool-claims/`` 里**非阻塞
-  flock 一段的锁文件**，拿不到就试下一段。段锁 fd 活到进程结束，flock 随进程退出
-  自动释放——崩掉的进程不会永久占段。同一 checkout 上并发跑的门禁因此各拿各段。
+  flock 一段的锁文件**，拿不到就试下一段。试的顺序不再是「固定从第 0 段开始」，
+  而是从路径哈希派生的那一段开始、环形绕一圈（见 ``_segment_plan()``）。段锁 fd
+  活到进程结束，flock 随进程退出自动释放——崩掉的进程不会永久占段。同一 checkout
+  上并发跑的门禁因此各拿各段，这一层是确定的。
 - 候选口只在**自己认领的那一段**里（20200-20998 按 100 个一段切开，最后一段
-  20900-20998），段内从段首向上扫；不会越到别人的段里去。单进程（CI）拿第一段
-  20200-20299。
+  20900-20998）。段内从哈希派生的偏移处起扫、环形走完本段，不越到别人的段里去。
 - 每个候选口都真 ``bind + listen`` 一次；撞了（``EADDRINUSE``）就换下一个。段里
   扫完都没有能 bind 的口就抛 ``PortPoolError``，说清是本段被宿主占用——**不**偷偷
   扫到别的段里去，那等于把协调取消掉。
@@ -39,9 +54,14 @@
 2. 只用端口号、不自己占口的用例（例如「这个口上没人听」）仍然依赖 `free_port()`
    返回的那一刻口是空的；那几微秒里被别的进程抢走只能靠重跑。已经 bind 住的用例
    不受影响。
+3. **两棵 checkout 之间没有锁，只有错开**：段序与段内偏移由路径哈希派生，两个
+   checkout 仍有约 1/900 的概率派生出**同一段同一偏移**，那时两边候选序列相同；
+   概率层面的事不只这一件——宿主上的无关进程也会拿走探空之后的口。同一个 checkout
+   内的「不会撞」是锁给的确定性质，不随这条降级。
 """
 import contextlib
 import errno
+import hashlib
 import os
 import socket
 import sys
@@ -58,7 +78,7 @@ CLAIMS_DIR = os.path.join(ROOT, "runtime", ".portpool-claims")
 
 try:
     import fcntl
-except ImportError:     # 非 POSIX 环境没有 flock：退化成「拿第一段、不协调」（CI 是 Linux）。
+except ImportError:     # 非 POSIX 环境没有 flock：退化成「拿哈希起段、不协调」（CI 是 Linux）。
     fcntl = None
 
 
@@ -80,6 +100,44 @@ def _segments():
         segments.append((len(segments), first, last))
         first = last + 1
     return segments
+
+
+def _rotate(items, pivot):
+    """把 ``items`` 从 ``pivot`` 那格起环形重排；空序列原样返回。"""
+    count = len(items)
+    if not count:
+        return list(items)
+    pivot = pivot % count
+    return list(items[pivot:]) + list(items[:pivot])
+
+
+def _derived(root=None):
+    """本 checkout 的 ``(段序起点, 段内偏移)``，都由绝对路径哈希派生。
+
+    同一棵 checkout 内必然相同（那一半靠段锁保证不撞）；两棵 checkout 的路径必然
+    不同，于是起点与段序几乎必然不同（这一半只能靠错开）。不用随机数、不用 pid：
+    pid 在 ``--unshare-pid`` 下两边都是 2，随机数只能「有时」错开。``root`` 只给
+    用例断言用；运行期就是 ``ROOT``。
+    """
+    digest = hashlib.sha1((root or ROOT).encode("utf-8")).digest()
+    return (int.from_bytes(digest[:8], "big"),
+            int.from_bytes(digest[8:16], "big"))
+
+
+def _segment_plan(root=None):
+    """按派生的起点把段排成环形顺序：先试这一段，拿不到再往后绕一圈。
+
+    段锁语义没变（非阻塞 flock、拿不到试下一段）；变的只是**先试哪一段**。
+    ``root`` 只给用例断言用；运行期就是 ``ROOT``。
+    """
+    segments = _segments()
+    pivot, _offset_bytes = _derived(root)
+    return _rotate(segments, pivot)
+
+
+def _offset(root=None):
+    """段内从第几个口起扫（``_derived`` 的第二个值，取模留到知道段宽后做）。"""
+    return _derived(root)[1]
 
 
 def _lock_path(index):
@@ -113,9 +171,10 @@ def _try_lock(index):
 def claim():
     """认领本进程的端口段，返回 ``(index, first, last)``；只认领一次。
 
-    第一次要口时按段序非阻塞 flock：拿不到就试下一段，拿到就钉住到进程结束。
-    所有段都被别的进程占着时抛 ``PortPoolError``——并发门禁太多是环境问题，别
-    退回「大家挤同一段」，那正是这一轮要消灭的撞车。
+    第一次要口时按 ``_segment_plan()``（从路径哈希派生的那一段起、环形一圈）非阻塞
+    flock：拿不到就试下一段，拿到就钉住到进程结束。所有段都被别的进程占着时抛
+    ``PortPoolError``——并发门禁太多是环境问题，别退回「大家挤同一段」，那正是这一
+    轮要消灭的撞车。
     """
     global _claim
     if _claim is not None:
@@ -123,37 +182,41 @@ def claim():
     with _claim_lock:
         if _claim is not None:
             return _claim[:3]
-        segments = _segments()
+        plan = _segment_plan()
         if fcntl is None:   # 没有 flock 的平台没法跨进程协调，退化成单进程行为。
-            _claim = segments[0] + (None,)
-            _debug("claim segment=%d range=%d-%d (fcntl 不可用，未加锁)"
-                   % (segments[0][0], segments[0][1], segments[0][2]))
+            index, first, last = plan[0]
+            _claim = (index, first, last, None)
+            _debug("claim segment=%d range=%d-%d offset=%d (fcntl 不可用，未加锁)"
+                   % (index, first, last, _offset() % (last - first + 1)))
             return _claim[:3]
         os.makedirs(CLAIMS_DIR, exist_ok=True)
-        for index, first, last in segments:
+        for index, first, last in plan:
             fd = _try_lock(index)
             if fd is None:
                 continue
             _claim = (index, first, last, fd)
-            _debug("claim segment=%d range=%d-%d lock=%s"
-                   % (index, first, last, _lock_path(index)))
+            _debug("claim segment=%d range=%d-%d offset=%d lock=%s"
+                   % (index, first, last, _offset() % (last - first + 1),
+                      _lock_path(index)))
             return _claim[:3]
         raise PortPoolError(
             "端口池 %d-%d 切成的 %d 段全被别的进程认领了（%s）：同一 checkout 上"
             "并发跑的门禁太多，或旧进程还占着段锁"
-            % (SCAN_FIRST, SCAN_LAST, len(segments), CLAIMS_DIR))
+            % (SCAN_FIRST, SCAN_LAST, len(plan), CLAIMS_DIR))
 
 
 def _scan_start():
-    """本进程认领段的第一个口；候选序列从这里向上扫。"""
-    return claim()[1]
+    """本进程认领段的第一个候选口；候选序列从这里起、环形扫完本段。"""
+    return next(iter(_candidates()))
 
 
 def _candidates():
-    """本进程认领段内的全部候选口，从段首向上；yield 完本段就结束，不越段。"""
+    """本进程认领段内的全部候选口，从派生偏移处起、环形走一圈；不越段。"""
     _index, first, last = claim()
-    for port in range(first, last + 1):
-        yield port
+    width = last - first + 1
+    pivot = _offset() % width
+    for step in range(width):
+        yield first + (pivot + step) % width
 
 
 def process_range(width=20):
@@ -202,8 +265,8 @@ def bind(host="0.0.0.0", port=None, listen=8):
     """返回 ``(已 bind+listen 的 socket, 实际端口)``；调用方负责 close。
 
     ``port`` 给了就只试这一个（给「生产代码刚分配出来的口」用）；没给就扫本进程
-    认领的段，从段首向上，撞口换下一个。失败抛 ``PortPoolError``，信息里带段和
-    试过的口。
+    认领的段，从派生偏移处起、环形一圈，撞口换下一个。失败抛 ``PortPoolError``，
+    信息里带段和试过的口。
     """
     if port is not None:
         port = int(port)
@@ -249,8 +312,10 @@ def hold_pair(host="0.0.0.0", listen=8):
     ``sock2.close()``。用于「port1 被占、port2 应该被选中」的用例。
     """
     _index, first, last = claim()
+    # 起口的候选是本段 [first, last-1]：last 后面那个口已经越段，不能当「相邻」的起点。
+    starts = _rotate(list(range(first, last)), _offset())
     tried = []
-    for candidate in range(first, last):    # 段内相邻两个口，第二个不许越段
+    for candidate in starts:
         tried.append(candidate)
         first_sock = None
         try:
@@ -276,9 +341,11 @@ def hold_pair(host="0.0.0.0", listen=8):
 def free_port(host="127.0.0.1"):
     """返回一个此刻能 bind 的端口号（探完立刻放掉）。
 
-    **只保证探的那一刻空着**：这一轮消灭的是自家门禁之间的互抢（两个进程各认领
-    一段，候选口不相交）；宿主上不属于门禁的进程仍可能在这里返回到真去连之间把口
-    抢走，那时只能重跑（失败信息见 ``test_mgr._port_was_stolen_note``）。
+    **只保证探的那一刻空着**：同一 checkout 的两个进程各认领一段，候选口不相交
+    （锁给的确定性质）；两棵 checkout 靠路径哈希从不同的段/偏移起扫，但那一半是
+    错开不是锁——宿主上不属于门禁的进程、或另一棵 checkout 偶然落到同一段同一
+    偏移时，仍可能在这里返回到真去连之间把口抢走，那时只能重跑（失败信息见
+    ``test_mgr._port_was_stolen_note``）。
     """
     with hold(host) as (_sock, port):
         return port
@@ -303,9 +370,9 @@ def free_ports(count, host="127.0.0.1"):
 def free_block(count, host="127.0.0.1"):
     """返回 ``count`` 个**连续**、此刻都能 bind 的端口段 ``(first, last)``。
 
-    别新写一套扫描：仍然从本进程认领段的段首向上找，只是要求整段连号都空。扫描时
-    把整段一起 bind 住（扫完才一起放掉），这样「连续」不是逐个探完再拼出来的结论。
-    找不到时抛 ``PortPoolError``，只报本段，不越段。
+    别新写一套扫描：仍然在本进程认领的段里找，从派生偏移处起、环形一圈，只是要求
+    整段连号都空。扫描时把整段一起 bind 住（扫完才一起放掉），这样「连续」不是逐个
+    探完再拼出来的结论。找不到时抛 ``PortPoolError``，只报本段，不越段。
 
     给「让生产代码自己按 port_range 从低往高分配」的用例用（见 ``process_range``）：
     段里任何一个口被别的进程占着，分配结果就会跳格，断言红得与改动无关。
@@ -316,8 +383,9 @@ def free_block(count, host="127.0.0.1"):
     _index, first, last = claim()
     if count > last - first + 1:
         raise ValueError("free_block 的 count 超过本段端口数 %d" % (last - first + 1))
+    starts = _rotate(list(range(first, last - count + 2)), _offset())
     tried = []
-    for candidate in range(first, last - count + 2):
+    for candidate in starts:
         held = []
         try:
             for port in range(candidate, candidate + count):

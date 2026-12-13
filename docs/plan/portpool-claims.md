@@ -166,8 +166,9 @@ $ node tools/contrast-check.mjs
 ## 边界与没做的事
 
 - **只协调同一棵 checkout**：认领目录是 `<checkout>/runtime/.portpool-claims`。
-  同一台机器上的两棵不同 checkout 各有各的目录，仍可能抢端口；这一条 item 的
-  现场是同一 checkout 的两套门禁。
+  这一条 item 的现场是同一 checkout 的两套门禁。跨 checkout 的并发由
+  [item 119](portpool-cross-checkout.md) 接：没有共享锁，改为把起始段与段内起点
+  都从 checkout 绝对路径哈希派生来错开——那一半是概率，同一 checkout 这一半仍是锁给的确定性质。
 - **不是整个宿主的互斥**：宿主上本来占着段内口的服务会被跳过；整段都被占时明确
   失败，不会越段。`free_port()` 探空之后仍可能被宿主进程抢走（残余窗口见上）。
 - **并发门禁超过 8 套**会明确报「8 段都被认领了」，而不是退回挤同一段。加段宽/段数
