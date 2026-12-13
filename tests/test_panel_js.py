@@ -533,14 +533,16 @@ check(!/前测的/.test(zoneSettingHint({enabled: false, zones: []})), '没给 d
 // 面板以前这里按四舍五入写「2 分钟前」——同一批测速在同一屏上两种年龄（条目徽标写
 // 1 分钟前、这句写 2 分钟前）。这个数字以前正是按旧口径写的，等于把漂移钉成了预期。
 const chainAged = chainHintText({alive: 64, transits_used: 20, needing: 3, shown: 3,
-                                 skipped_no_geo: 0, candidates_per_target: 3, delays_age_s: 90});
+                                 skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                                 candidates_min: 3, candidates_max: 3, delays_age_s: 90});
 check(chainAged.includes('有测速数值的节点 64 个'), '链式提示说清有数值的节点数（不是中转数） → ' + chainAged);
 check(chainAged.includes('取最快的 20 个当中转'), '链式提示说清只有最快 20 个当中转 → ' + chainAged);
 check(/1 分钟前的延迟选/.test(chainAged), '链式提示带测速时间（别叠出两个「的」） → ' + chainAged);
 check(!/2 分钟前/.test(chainAged), '链式提示的年龄与服务端同口径（90 秒 = 1 分钟前，不是 2 分钟） → ' + chainAged);
 check(!/活着的/.test(chainAged), '链式提示不许把 alive 说成「活着的」 → ' + chainAged);
 check(!/前选/.test(chainHintText({alive: 64, transits_used: 20, needing: 0, shown: 0,
-                                  skipped_no_geo: 0, candidates_per_target: 3})),
+                                  skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                                  candidates_min: null, candidates_max: null})),
       '链式提示没有时间就不编');
 
 if (problems.length) {
@@ -1492,36 +1494,46 @@ class TestPortsHintText(unittest.TestCase):
 CHAIN_HINT_DRIVER = DRIVER_HEAD + """
 // \u2500\u2500 1 \u751f\u4ea7\u5f62\u72b6\uff1a64 \u4e2a\u6709\u6570\u503c\u3001\u771f\u5f53\u4e2d\u8f6c\u53ea\u6709 20 \u4e2a\uff1b\u5f85\u6551 30\u3001\u5217\u51fa 12\u3001\u53e6\u6709 3 \u4e2a\u6ca1\u4f4d\u7f6e \u2500\u2500
 const prod = chainHintText({alive: 64, transits_used: 20, needing: 30, shown: 12,
-                            skipped_no_geo: 3, candidates_per_target: 3, delays_age_s: 720});
+                            skipped_no_geo: 3, no_candidates: 4, not_improved: 6,
+                            candidates_min: 2, candidates_max: 3, delays_age_s: 720});
 check(prod.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 64 \u4e2a'), 'N>K\uff1a\u8981\u8bf4\u6e05\u6709\u6570\u503c\u7684\u8282\u70b9\u6570 \u2192 ' + prod);
 check(prod.includes('\u53d6\u6700\u5feb\u7684 20 \u4e2a\u5f53\u4e2d\u8f6c'), 'N>K\uff1a\u8981\u8bf4\u6e05\u53ea\u6709\u6700\u5feb\u7684 20 \u4e2a\u5f53\u4e2d\u8f6c \u2192 ' + prod);
 check(!prod.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u4e2d\u8f6c'), '\u4e0d\u8bb8\u518d\u628a alive \u5199\u6210\u300c\u4e2d\u8f6c\u300d \u2192 ' + prod);
 check(prod.includes('\u9700\u8981\u6551\u7684 30 \u4e2a'), 'M>L\uff1a\u8981\u8bf4\u622a\u65ad\u524d\u7684\u5f85\u6551\u6570 \u2192 ' + prod);
 check(prod.includes('\u8fd9\u6b21\u5217\u51fa\u524d 12 \u4e2a'), 'M>L\uff1a\u8981\u8bf4\u8fd9\u6b21\u5217\u51fa\u51e0\u6761 \u2192 ' + prod);
-check(prod.includes('\u53e6\u6709 18 \u4e2a\u6ca1\u5217\u51fa'), 'M>L\uff1a\u8981\u8865\u4e0a\u6ca1\u5217\u51fa\u7684 M-L \u4e2a \u2192 ' + prod);
-check(prod.includes('\u6bcf\u6761\u7ed9 3 \u4e2a\u5019\u9009'), '\u8981\u8bf4\u6bcf\u6761\u53ea\u7ed9\u51e0\u4e2a\u5019\u9009 \u2192 ' + prod);
+check(prod.includes('另有 5 个受 limit 截断，没列出'), '受 limit 截断要按相减算出来 → ' + prod);
+check(prod.includes('另有 4 个排不出候选，没法救'), '排不出候选要单独说 → ' + prod);
+check(prod.includes('另有 6 个链式只会更慢，没法救'), '链式更慢要单独说 → ' + prod);
+check(!prod.includes('另有 18 个没列出'), '不许再把四种原因合成 needing-shown 一个差 → ' + prod);
+check(prod.includes('每条给 2–3 个候选'), '候选数要报这次各行的实际 min–max → ' + prod);
+check(!prod.includes('每条给 3 个候选'), '池里不足 3 个时不许再写「每条给 3 个」 → ' + prod);
 check(prod.includes('\u53e6\u6709 3 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e\uff0c\u6ca1\u6cd5\u6551'), 'skipped_no_geo>0 \u8981\u5355\u72ec\u8bf4\u4e00\u53e5 \u2192 ' + prod);
 check((prod.match(/12 \u5206\u949f\u524d/g) || []).length === 1, '\u65f6\u523b\u6587\u6848\u53ea\u8bf4\u4e00\u6b21 \u2192 ' + prod);
 
 // \u2500\u2500 2 N==K\uff1a\u53ea\u5199\u4e00\u4e2a\u6570\uff1bM==L\uff1a\u4e0d\u5199\u300c\u53e6\u6709 0 \u4e2a\u6ca1\u5217\u51fa\u300d \u2500\u2500
 const even = chainHintText({alive: 20, transits_used: 20, needing: 12, shown: 12,
-                            skipped_no_geo: 0, candidates_per_target: 3, delays_age_s: 60});
+                            skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                            candidates_min: 3, candidates_max: 3, delays_age_s: 60});
 check(even.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 20 \u4e2a\uff0c\u90fd\u5f53\u4e2d\u8f6c'), 'N==K \u53ea\u5199\u4e00\u4e2a\u6570 \u2192 ' + even);
 check(!even.includes('\u53d6\u6700\u5feb\u7684'), 'N==K \u4e0d\u8bb8\u518d\u5199\u4e00\u904d K \u2192 ' + even);
 check(!/另有 0 \u4e2a\u6ca1\u5217\u51fa/.test(even), 'M==L \u4e0d\u8bb8\u5199\u300c\u53e6\u6709 0 \u4e2a\u6ca1\u5217\u51fa\u300d \u2192 ' + even);
 check(!even.includes('\u6ca1\u5217\u51fa'), 'M==L \u4e0d\u8bb8\u8bf4\u6709\u4eba\u6ca1\u5217\u51fa \u2192 ' + even);
 check(even.includes('\u8fd9\u6b21\u5217\u51fa\u524d 12 \u4e2a'), 'M==L \u7167\u6837\u8bf4\u5217\u51fa\u4e86\u591a\u5c11 \u2192 ' + even);
+check(even.includes('\u6bcf\u6761\u7ed9 3 \u4e2a\u5019\u9009'), 'M==L \u65f6\u5019\u9009\u6570\u7167\u5b9e\u62a5 3 \u2192 ' + even);
 
 // \u2500\u2500 3 \u771f\u7684\u6ca1\u4e8b\uff1aM==0 \u624d\u80fd\u51fa\u73b0\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
 const none = {alive: 64, transits_used: 20, needing: 0, shown: 0, skipped_no_geo: 0,
-              candidates_per_target: 3, delays_age_s: 30};
+              no_candidates: 0, not_improved: 0, candidates_min: null,
+              candidates_max: null, delays_age_s: 30};
 check(chainEmptyText(none).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u771f\u6ca1\u4e8b\u7684\u7a7a\u6001\u8981\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText(none));
 check(chainHintText(none).includes('\u9700\u8981\u6551\u7684 0 \u4e2a'), '\u63d0\u793a\u91cc\u7684\u5f85\u6551\u6570\u7167\u5199 0 \u2192 ' + chainHintText(none));
 check(!chainHintText(none).includes('\u6ca1\u5217\u51fa'), 'M==0 \u4e0d\u8bb8\u8bf4\u6709\u4eba\u6ca1\u5217\u51fa \u2192 ' + chainHintText(none));
+check(!chainHintText(none).includes('\u4e2a\u5019\u9009'), 'M==0 \u65f6\u6ca1\u6709\u884c\uff0c\u4e0d\u8bb8\u7f16\u5019\u9009\u6570 \u2192 ' + chainHintText(none));
 
 // \u2500\u2500 4 \u5168\u662f\u731c\u4e0d\u51fa\u4f4d\u7f6e\u7684\uff1a\u7a7a\u6001\u8981\u6309 skipped_no_geo \u8bf4\u6e05\uff0c\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
 const skipped = chainHintText({alive: 64, transits_used: 20, needing: 12, shown: 0,
-                               skipped_no_geo: 12, candidates_per_target: 3, delays_age_s: 120});
+                               skipped_no_geo: 12, no_candidates: 0, not_improved: 0,
+                               candidates_min: null, candidates_max: null, delays_age_s: 120});
 check(skipped.includes('\u9700\u8981\u6551\u7684 12 \u4e2a\uff0c\u8fd9\u6b21\u4e00\u6761\u4e5f\u6ca1\u5217\u51fa'), '\u4e00\u6761\u4e5f\u6ca1\u5217\u51fa\u8981\u7167\u5b9e\u8bf4 \u2192 ' + skipped);
 check(skipped.includes('\u53e6\u6709 12 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e\uff0c\u6ca1\u6cd5\u6551'), '\u73af\u5883\u539f\u56e0\u8981\u5199 skipped_no_geo \u2192 ' + skipped);
 const skippedEmpty = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 12, alive: 64});
@@ -1529,14 +1541,19 @@ check(skippedEmpty.includes('12 \u4e2a\u8d85\u95e8\u9650\u8282\u70b9\u90fd\u731c
 check(!skippedEmpty.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6709\u5f85\u6551\u8282\u70b9\u65f6\u7a7a\u6001\u4e0d\u8bb8\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + skippedEmpty);
 
 // \u2500\u2500 5 \u90e8\u5206\u88ab\u8df3\u8fc7\uff1a\u4e0d\u8bb8\u5199\u300c\u90fd\u731c\u4e0d\u51fa\u4f4d\u7f6e\u300d \u2500\u2500
-const partial = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 3, alive: 64});
+const partial = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 3, alive: 64,
+                                no_candidates: 5, not_improved: 4});
 check(partial.includes('\u5176\u4e2d 3 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e'), '\u90e8\u5206\u88ab\u8df3\u8fc7\u8981\u8bf4\u5177\u4f53\u51e0\u4e2a \u2192 ' + partial);
 check(!partial.includes('\u90fd\u731c\u4e0d\u51fa\u4f4d\u7f6e'), '\u90e8\u5206\u88ab\u8df3\u8fc7\u4e0d\u8bb8\u5199\u300c\u90fd\u300d \u2192 ' + partial);
 check(!partial.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6709\u5f85\u6551\u8282\u70b9\u65f6\u7a7a\u6001\u4e0d\u8bb8\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + partial);
+check(partial.includes('5 个排不出候选'), '空态要按 no_candidates 说清 → ' + partial);
+check(partial.includes('4 个链式只会更慢'), '空态要按 not_improved 说清 → ' + partial);
+check(!partial.includes('其余没算出可用的中转'), '空态不许再把不同原因并成一句 → ' + partial);
 
 // \u2500\u2500 6 \u4e00\u4e2a\u6d4b\u901f\u6570\u503c\u90fd\u6ca1\u6709\uff1a\u8bf4\u51fa\u300c\u51d1\u4e0d\u51fa\u4e2d\u8f6c\u300d\uff0c\u4e5f\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
 const noAlive = {alive: 0, transits_used: 0, needing: 5, shown: 0, skipped_no_geo: 0,
-                 candidates_per_target: 3, delays_age_s: null};
+                 no_candidates: 5, not_improved: 0,
+                 candidates_min: null, candidates_max: null, delays_age_s: null};
 check(chainEmptyText(noAlive).includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 0 \u4e2a\uff0c\u51d1\u4e0d\u51fa\u4e2d\u8f6c'), '\u4e00\u4e2a\u6570\u503c\u90fd\u6ca1\u6709\u8981\u8bf4\u6e05\u695a \u2192 ' + chainEmptyText(noAlive));
 check(!chainEmptyText(noAlive).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6b64\u65f6\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText(noAlive));
 check(chainHintText(noAlive).includes('\u6ca1\u6709\u53ef\u7528\u7684\u4e2d\u8f6c'), '\u63d0\u793a\u91cc\u4e0d\u8bb8\u628a 0 \u5199\u6210\u300c\u90fd\u5f53\u4e2d\u8f6c\u300d \u2192 ' + chainHintText(noAlive));
@@ -1563,6 +1580,49 @@ const partEmpty = chainEmptyText({alive: 64});
 check(!partEmpty.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u7f3a needing \u7684\u7a7a\u6001\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + partEmpty);
 check(partEmpty.includes('\u6ca1\u7ed9\u5f85\u6551\u6570'), '\u7f3a needing \u7684\u7a7a\u6001\u8981\u8bf4\u6e05\u6ca1\u62ff\u5230\u8fd9\u4e2a\u6570 \u2192 ' + partEmpty);
 check(chainEmptyText({needing: 0}).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u771f\u7ed9\u4e86 needing=0 \u624d\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText({needing: 0}));
+
+// ── 9 候选数：报这次各行的实际 min/max，不拿常量 3 冒充 ──
+const two = chainHintText({alive: 2, transits_used: 2, needing: 1, shown: 1,
+                           skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                           candidates_min: 2, candidates_max: 2, delays_age_s: null});
+check(two.includes('每条给 2 个候选'), '池里只有 2 个可用中转时要报 2 个 → ' + two);
+check(!two.includes('3 个候选'), '池里只有 2 个时不许报上限 3 → ' + two);
+const mixed = chainHintText({alive: 64, transits_used: 20, needing: 12, shown: 12,
+                             skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                             candidates_min: 2, candidates_max: 3, delays_age_s: null});
+check(mixed.includes('每条给 2–3 个候选'), '各行候选数不同时报 min–max → ' + mixed);
+const noCandCount = chainHintText({alive: 64, transits_used: 20, needing: 12, shown: 12,
+                                   skipped_no_geo: 0, no_candidates: 0, not_improved: 0,
+                                   delays_age_s: null});
+check(!noCandCount.includes('个候选'), '回执没给候选数时宁可少说一句 → ' + noCandCount);
+
+// ── 10 没列出的原因拆开：缺字段时不许把 needing-shown 合成一个数 ──
+const cut = chainHintText({alive: 64, transits_used: 20, needing: 30, shown: 12,
+                           skipped_no_geo: 5, no_candidates: 4, not_improved: 6,
+                           candidates_min: 3, candidates_max: 3, delays_age_s: null});
+check(cut.includes('另有 3 个受 limit 截断，没列出'),
+      '受 limit 截断 = needing - no_candidates - not_improved - skipped_no_geo - shown → ' + cut);
+check(!cut.includes('另有 18 个没列出'), '不许再把四种原因合成一个差 → ' + cut);
+const missingReasons = chainHintText({alive: 64, transits_used: 20, needing: 30, shown: 12,
+                                      skipped_no_geo: 3, delays_age_s: null});
+check(!missingReasons.includes('没列出'), '缺 no_candidates/not_improved 时不许编原因，也不报合计数 → ' + missingReasons);
+check(!missingReasons.includes('排不出候选') && !missingReasons.includes('链式只会更慢'),
+      '缺字段时不许拿 0 顶替原因 → ' + missingReasons);
+const emptyReasons = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 0,
+                                     no_candidates: 5, not_improved: 7, alive: 64});
+check(emptyReasons.includes('5 个排不出候选'), '空态按 no_candidates 说清 → ' + emptyReasons);
+check(emptyReasons.includes('7 个链式只会更慢'), '空态按 not_improved 说清 → ' + emptyReasons);
+check(!emptyReasons.includes('全部在门限内'), '有待救节点时空态不许说全部在门限内 → ' + emptyReasons);
+// 缺 skipped_no_geo 时受 limit 截断算不出：不许拿 0 顶替，把差额全推给 limit。
+const missingSkipped = chainEmptyText({needing: 12, shown: 0,
+                                       no_candidates: 5, not_improved: 4, alive: 64});
+check(!missingSkipped.includes('受 limit 截断'), '缺 skipped_no_geo 不许编受 limit 截断 → ' + missingSkipped);
+check(missingSkipped.includes('5 个排不出候选'), '缺 skipped_no_geo 时已知原因照说 → ' + missingSkipped);
+check(missingSkipped.includes('4 个链式只会更慢'), '缺 skipped_no_geo 时已知原因照说 → ' + missingSkipped);
+const fullReasons = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 3,
+                                    no_candidates: 5, not_improved: 4, alive: 64});
+check(fullReasons === '需要救的 12 个，其中 3 个猜不出位置，5 个排不出候选，4 个链式只会更慢，没列出',
+      'skipped_no_geo 齐全时输出不许变 → ' + fullReasons);
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
@@ -1606,6 +1666,10 @@ class TestChainSuggestText(unittest.TestCase):
         self.assertIn("chainEmptyText(d)", html, "空态要走 chainEmptyText(d)")
         self.assertIn("$('#chain-apply-all').textContent=chainApplyLabel(d);", html,
                       "按钮文案要跟着这次列出的条数变")
+        self.assertNotIn("candidates_per_target", html,
+                         "候选数只留 candidates_min/candidates_max 一条真相，旧上限字段要删掉")
+        self.assertIn("d.candidates_min", html, "提示要读这次实际的候选数下限")
+        self.assertIn("d.candidates_max", html, "提示要读这次实际的候选数上限")
         # 按钮的默认文案也不许再叫「全部」：还没加载时它是页面上唯一的那句话。
         button = re.search(r'<button class="btn" id="chain-apply-all"[^>]*>(.*?)</button>', html)
         self.assertIsNotNone(button, "找不到「自动试建」按钮（id=chain-apply-all）")

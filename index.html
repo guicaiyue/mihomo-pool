@@ -1435,7 +1435,16 @@ function chainHintText(d){
   const isNum=v=>typeof v==='number';
   const num=v=>isNum(v)?v:0;
   const alive=num(d.alive), used=num(d.transits_used), needing=num(d.needing),
-        shown=num(d.shown), skipped=num(d.skipped_no_geo), per=num(d.candidates_per_target);
+        shown=num(d.shown), skipped=num(d.skipped_no_geo);
+  const noCand=num(d.no_candidates), notImp=num(d.not_improved);
+  // 受 limit 截断 = 需要救的 - 三种没进 targets 的原因 - 这次列出几条。
+  // 五项缺一就算不出：宁可不写，也不拿 0 顶替、更不把原因混回一个差。
+  let cut=null;
+  if(isNum(d.needing)&&isNum(d.shown)&&isNum(d.skipped_no_geo)
+     &&isNum(d.no_candidates)&&isNum(d.not_improved)){
+    const rest=needing-noCand-notImp-skipped-shown;
+    if(rest>=0)cut=rest;
+  }
   const parts=[];
   // 每个数只在回执真的给了它的时候说：缺字段就少说一句，别拿 0 顶替——
   // 「需要救的 0 个（全部在门限内）」是这轮要修的那句假话，缺数时更编不得。
@@ -1456,13 +1465,21 @@ function chainHintText(d){
     }else if(!isNum(d.shown)){
       parts.push('需要救的 '+needing+' 个');
     }else if(shown>0){
-      parts.push('需要救的 '+needing+' 个，这次列出前 '+shown+' 个'
-        +(needing>shown?'，另有 '+(needing-shown)+' 个没列出':''));
+      parts.push('需要救的 '+needing+' 个，这次列出前 '+shown+' 个');
     }else{
       parts.push('需要救的 '+needing+' 个，这次一条也没列出');
     }
+    // 没列出的按原因分开说；受 limit 截断只报相减算得出的那个数。
+    if(isNum(d.no_candidates)&&noCand>0)parts.push('另有 '+noCand+' 个排不出候选，没法救');
+    if(isNum(d.not_improved)&&notImp>0)parts.push('另有 '+notImp+' 个链式只会更慢，没法救');
+    if(cut!==null&&cut>0)parts.push('另有 '+cut+' 个受 limit 截断，没列出');
   }
-  if(isNum(d.candidates_per_target)&&per>0)parts.push('每条给 '+per+' 个候选');
+  // 候选数报这次每行的实际值（min/max）；不再拿常量 3 当「每条都给 3 个」。
+  if(isNum(d.candidates_min)&&isNum(d.candidates_max)&&d.candidates_max>0){
+    parts.push(d.candidates_min===d.candidates_max
+      ?'每条给 '+d.candidates_min+' 个候选'
+      :'每条给 '+d.candidates_min+'–'+d.candidates_max+' 个候选');
+  }
   if(isNum(d.skipped_no_geo)&&skipped>0)parts.push('另有 '+skipped+' 个猜不出位置，没法救');
   const stamp=delaysStampText(d);
   parts.push(stamp?('中转按 '+stamp+'的延迟选，估算值只做排序，建成前会实测')
@@ -1470,7 +1487,8 @@ function chainHintText(d){
   return parts.join('；')+'。';
 }
 // 空表时的那句话：真没有待救才说「全部在门限内」；有节点待救但全被跳过时，
-// 必须说清是哪一种没法救（猜不出位置 / 凑不出中转），不许再写「全部在门限内」。
+// 必须说清是哪一种没法救（猜不出位置 / 排不出候选 / 链式更慢 / 受 limit 截断），
+// 不许再写「全部在门限内」。
 function chainEmptyText(d){
   d=d||{};
   const isNum=v=>typeof v==='number';
@@ -1482,9 +1500,24 @@ function chainEmptyText(d){
   const needing=num(d.needing), skipped=num(d.skipped_no_geo);
   if(needing<=0)return '没有需要救的节点（全部在门限内）';
   if(skipped>=needing)return needing+' 个超门限节点都猜不出位置，没法救';
-  if(skipped>0)return '需要救的 '+needing+' 个，其中 '+skipped+' 个猜不出位置没法救，其余没算出可用的中转';
-  if(isNum(d.alive)&&d.alive<=0)return '需要救的 '+needing+' 个，但有测速数值的节点 0 个，凑不出中转';
-  return '需要救的 '+needing+' 个，这次没算出可用的中转';
+  if(isNum(d.alive)&&d.alive<=0)
+    return '需要救的 '+needing+' 个，但有测速数值的节点 0 个，凑不出中转';
+  // 表空但有待救：把「为什么一条都没列出」按原因分开说，别再说成
+  // 「其余没算出可用的中转」——链式更慢和被 limit 截断都不是没算出候选。
+  const reasons=[];
+  if(skipped>0)reasons.push(skipped+' 个猜不出位置');
+  if(isNum(d.no_candidates)&&num(d.no_candidates)>0)
+    reasons.push(num(d.no_candidates)+' 个排不出候选');
+  if(isNum(d.not_improved)&&num(d.not_improved)>0)
+    reasons.push(num(d.not_improved)+' 个链式只会更慢');
+  // 五项缺一就算不出：skipped_no_geo 缺失时不能拿 0 顶替，再把差额推给 limit。
+  if(isNum(d.shown)&&isNum(d.skipped_no_geo)&&isNum(d.no_candidates)
+     &&isNum(d.not_improved)){
+    const cut=needing-num(d.no_candidates)-num(d.not_improved)-skipped-num(d.shown);
+    if(cut>0)reasons.push(cut+' 个受 limit 截断');
+  }
+  if(reasons.length)return '需要救的 '+needing+' 个，其中 '+reasons.join('，')+'，没列出';
+  return '需要救的 '+needing+' 个，这次没列出';
 }
 // 按钮只说这次真会建几条：以前叫「全部自动试并建条目」，而「全部」只是表里那一段。
 function chainApplyLabel(d){

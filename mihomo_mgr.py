@@ -178,7 +178,7 @@ CHAIN_OVERHEAD_MS = 60.0
 # 链式推荐的两个「只取一段」：有延迟的节点里只拿最快的 TRANSIT_POOL 个当中转
 # （第 21 快的哪怕地理上更近也不会进候选），每条目标只给 CANDIDATES_PER_TARGET 个
 # 候选（真实值要 probe，多给只是多花时间）。这两个值本来就是取舍，本轮只提成常量
-# 并如实报出来（回执的 transits_used / candidates_per_target），不改判据。
+# 并如实报出来（回执的 transits_used 与每条实际候选数），不改判据。
 TRANSIT_POOL = 20
 CANDIDATES_PER_TARGET = 3
 # 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
@@ -1456,15 +1456,21 @@ class Pool:
         - 中转只能是**当前有延迟**的节点（实测活着），而且只拿延迟最低的 TRANSIT_POOL 个；
         - 目标节点的位置优先用实测出口 IP 的经纬度，没有就按名字里的地区码取国家质心；
         - 估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 固定握手开销；
-        - 同一个目标只给 CANDIDATES_PER_TARGET 个中转，估算值只是排序依据，真实值必须 probe。
+        - 同一个目标**最多**给 CANDIDATES_PER_TARGET 个中转（池里可用中转不够时更少），
+          估算值只是排序依据，真实值必须 probe。
 
         回执里的数都是「到底取了多大一段」的实数，不许拿截断后的条数冒充全部：
         - alive：有测速数值的节点数（**不是**中转数，超门限的也在里面）；
         - transits_used：真正被当中转算过的池大小（min(TRANSIT_POOL, alive)）；
-        - needing：截断前需要救的节点数（超时 + 超门限），**含**猜不出位置被跳过的；
+        - needing：截断前需要救的节点数（超时 + 超门限），**含**后面三种没进 targets 的；
         - shown：这次 targets 实际几条（受 limit 截断）；
-        - candidates_per_target：每条给几个候选；
-        - skipped_no_geo：猜不出位置、没法救的节点数（这些也算在 needing 里）。
+        - candidates_min / candidates_max：这次列出的各行实际给了几个候选
+          （没有行时都报 None，不拿上限顶替）；
+        - no_candidates：猜得出位置、但中转池里一个候选都排不出来的条数（算在 needing 里）；
+        - not_improved：慢节点链式只会更慢、被筛掉的条数（算在 needing 里）；
+        - skipped_no_geo：猜不出位置、没法救的节点数（算在 needing 里）。
+        因此 needing = skipped_no_geo + no_candidates + not_improved + len(out)，
+        shown = min(len(out), limit)；受 limit 截断的量由调用方按这几个数相减，不再混成一个差。
         """
         max_ms = int(target_ms or self.settings.get("max_ms") or 500)
         alive = []
@@ -1476,6 +1482,8 @@ class Pool:
         pool = alive[:TRANSIT_POOL]          # 真正被当中转算过的那一段
         needing = 0
         skipped_no_geo = 0
+        no_candidates = 0
+        not_improved = 0
         out = []
         for name in self.node_list:
             delay = self.last_delays.get(name)
@@ -1501,11 +1509,13 @@ class Pool:
                               "distance_km": round(km), "est_ms": round(est)})
             cands.sort(key=lambda c: c["est_ms"])
             if not cands:
+                no_candidates += 1
                 continue
             best = cands[0]
             kind = "timeout" if delay is None else "slow"
             if kind == "slow" and best["est_ms"] >= delay:
                 # 本来就能通、链式只会更慢：不推荐（省得把「能用的」换成「更慢的」）
+                not_improved += 1
                 continue
             out.append({
                 "target": name,
@@ -1521,12 +1531,16 @@ class Pool:
                                 -(t["gain_ms"] if isinstance(t.get("gain_ms"), int) else 0),
                                 t["target"]))
         shown = out[:limit]
+        candidate_counts = [len(t["candidates"]) for t in shown]
         ts, age = self._delays_stamp()
         return {"targets": shown, "alive": len(alive), "max_ms": max_ms,
                 "transits_used": len(pool),
                 "needing": needing,
                 "shown": len(shown),
-                "candidates_per_target": CANDIDATES_PER_TARGET,
+                "candidates_min": min(candidate_counts) if candidate_counts else None,
+                "candidates_max": max(candidate_counts) if candidate_counts else None,
+                "no_candidates": no_candidates,
+                "not_improved": not_improved,
                 "skipped_no_geo": skipped_no_geo,
                 # 中转是「当前有延迟的节点」里挑的、排序也按那批延迟：带上时间。
                 "delays_ts": ts, "delays_age_s": age}
