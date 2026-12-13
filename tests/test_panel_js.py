@@ -161,6 +161,50 @@ check(oldText.startsWith('上次 1/2 03:41'), '上次测速卡 跨天时写作�
 const today = autoCardText({ts: Math.floor(Date.now() / 1000), total: 301, measured: 64, usable: 2});
 check(/上次 \\d\\d:\\d\\d ·/.test(visible(today)), '上次测速卡 同一天仍只写时分 → ' + visible(today));
 
+// ── 上次测速卡：失败时「上一次成功的数」与「此后一直在失败」必须分开说 ──
+// 以前失败一次，服务端就把 last_auto_test 换成 {ts,error}，面板整块写成「上次出错: …」：
+// 上一批数是什么时候测的、测出多少，以及这是第几次失败、多久再试，一起没了。
+const nowS = Math.floor(Date.now() / 1000);
+const bad = autoCardText({ts: nowS - 1800, total: 301, measured: 64, usable: 2},
+                         {failures: 12, last_fail: 'control: connection refused',
+                          last_fail_age_s: 180, retry_in_s: 30});
+const badText = visible(bad);
+check(badText.includes('2/301 可用'), '失败时主行仍写上一次成功的那批数 → ' + badText);
+check(badText.includes('64 个测出数值'), '失败时副行仍给「测出数值」口径 → ' + badText);
+check(badText.includes('连续失败 12 次'), '失败时副行说清连续失败了几次 → ' + badText);
+check(badText.includes('3 分钟前'), '失败时副行说清最近一次失败在多久以前 → ' + badText);
+check(badText.includes('30 秒后重试'), '失败时副行说清多久再试 → ' + badText);
+check(bad.subBad === true, '「此后一直在失败」那句话要标红，不能只是换个词');
+check(!badText.includes('0 秒前'), '时点是 180 秒前，不许写成 0 秒前');
+check(!!bad.title && bad.title.includes('上一次成功') && bad.title.includes('connection refused'),
+      'title 里带完整原因与「上面那批数是上一次成功的」 → ' + (bad.title || ''));
+check(!String(bad.title).includes('**'), 'title 是非 Markdown 去处，不许出现 ** → ' + bad.title);
+
+// 成功过、但时点与退避都不知道：宁可不说，也不许编「0 秒前」「马上重试」
+const vague = autoCardText({ts: nowS - 1800, total: 301, measured: 64, usable: 2},
+                           {failures: 3, last_fail: '', last_fail_age_s: null, retry_in_s: null});
+const vagueText = visible(vague);
+check(!/\\d+ 秒前/.test(vagueText), '时点不知道时不许出现「N 秒前」 → ' + vagueText);
+check(!/重试/.test(vagueText), '退避不知道时不许提「重试」 → ' + vagueText);
+check(vagueText.includes('连续失败 3 次'), '时点不知道也要说清失败次数 → ' + vagueText);
+
+// 没在失败：副行照旧，不许平白标红
+const fine = autoCardText({ts: 0, total: 301, measured: 64, usable: 2}, {failures: 0});
+check(!fine.subBad, '没失败时副行不许标红 → ' + fine.subBad);
+check(visible(fine).includes('64 个测出数值'), '没失败时副行口径不变 → ' + visible(fine));
+
+// 一次都没成功过：写「等待首轮…」是假话——它已经试过很多次了
+const never = autoCardEmptyText({failures: 4, last_fail: 'runtime 未就绪',
+                                 last_fail_age_s: 60, retry_in_s: 300});
+check(never.text.includes('一直没成功过'), '从没成功过要照实说 → ' + never.text);
+check(!never.text.includes('等待首轮'), '从没成功过时不许写「等待首轮…」 → ' + never.text);
+check(never.text.includes('4 次'), '从没成功过也要说清失败了几次 → ' + never.text);
+check(never.text.includes('300 秒后重试'), '从没成功过也要说清多久再试 → ' + never.text);
+check(!never.text.includes(')'), '整句里不许混进半角括号（「（…）」） → ' + never.text);
+const neverVague = autoCardEmptyText({failures: 2});
+check(!/\\d+ 秒前/.test(neverVague.text) && !/重试/.test(neverVague.text),
+      '从没成功过、时点也不知道时不许编时间 → ' + neverVague.text);
+
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
@@ -179,8 +223,8 @@ class TestPanelCardText(unittest.TestCase):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
-                          for name in ("esc", "cardLine", "ageText", "clockText",
-                                       "autoCardText", "cacheCardText"))
+                          for name in ("esc", "runClip", "cardLine", "ageText", "clockText",
+                                       "autoCardText", "autoCardEmptyText", "cacheCardText"))
         script = funcs + DRIVER_HEAD + DRIVER_BODY
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(script)
@@ -200,6 +244,31 @@ class TestPanelCardText(unittest.TestCase):
         self.assertTrue("renderCacheCard(s)" in html, "概览刷新要调 renderCacheCard")
         self.assertFalse("$('#c-fresh').textContent=s.cache_fresh" in html,
                          "缓存卡不许再直接写 cache_fresh（那是有记录数，不是可用数）")
+
+
+class TestAutoTestCardWiring(unittest.TestCase):
+    """自动测速卡的三根线（item 96）：回执 → 渲染函数 → 真的被调用。
+
+    文案本身在 `TestPanelCardText` 里真跑函数验；服务端「失败不覆盖上一次成功」
+    在 `tests/test_mgr.py::TestAutoTestMetric` 里真跑 `_auto_loop` 验。这里只钉接线，
+    防「函数写对了但没人调用」和「加了类名却没有对应 CSS」这两种最容易漏的形态。
+    """
+
+    def test_refresh_hands_auto_health_to_the_card(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("renderAutoCard(at,s.auto_health)", html,
+                      "「此后一直在失败」读的就是同一份 status.auto_health")
+        self.assertIn("(t.subBad?' err':'')", html,
+                      "副行标红由 cardLine 按 subBad 决定，别处不许再拼一份副行")
+        self.assertNotIn("'上次出错: '", html,
+                         "失败时不许再整块换成一句话：那会把上一次成功的那轮也一起删掉")
+
+    def test_the_red_sub_line_has_a_css_rule(self):
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertIn(".card .v .sub.err{color:var(--danger-text)}", css,
+                      "`.card .v .sub` 的选择器比 `.err` 更重：光加类名那句话还是灰的，必须有自己的规则")
 
 
 # ── item 52：来源页两列与设置页门限提示 ────────────────────────────────────────

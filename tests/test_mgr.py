@@ -4539,6 +4539,105 @@ class TestAutoTestMetric(unittest.TestCase):
         self.assertEqual(2, st["cache_measured"])
         self.assertEqual(1, st["cache_usable"])
 
+    # ── 自动测速这条路的证据（item 96）──
+    #
+    # 以前失败一次就把 `last_auto_test` 整份换成 {"ts","error"}：上一批成功的数、
+    # 以及「上次成功是什么时候」一起被删掉，而页面上每一处「按 N 分钟前那次测速」
+    # 用的正是那批数；连续失败几次、多久再试也只有 runtime/service.log 知道。
+    # 现在失败进 `auto_health`，`last_auto_test` 永远是上一次**成功**的那轮。
+
+    def test_auto_health_says_when_the_last_success_was(self):
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        self._run_one_auto_round(p)
+        h = p.status()["auto_health"]
+        self.assertEqual(0, h["failures"])
+        self.assertIsNone(h["retry_in_s"],
+                          "没在失败时不许报「N 秒后重试」——那是定时测速冒充重试（0 更是「马上重试」）")
+        self.assertEqual(p.last_auto_test["ts"], h["last_ok_ts"],
+                         "上一次成功的时点就是那批数的时点，不在两处各算一遍")
+        self.assertAlmostEqual(0, h["last_ok_age_s"], delta=5)
+        self.assertTrue(h["enabled"])
+
+    def test_a_failure_does_not_erase_the_last_good_test(self):
+        p = self._pool({"a": 200, "b": 900, "c": "x"})
+        self._run_one_auto_round(p)
+        good = dict(p.last_auto_test)
+
+        def boom(timeout_ms=None):
+            raise m.ControllerError("control: connection refused")
+
+        p.refresh_delays = boom
+        p._next_auto = 0.0
+        self._run_one_auto_round(p)
+        at = p.last_auto_test
+        self.assertEqual(good["ts"], at["ts"], "失败不许把上一次成功的那轮盖掉")
+        self.assertNotIn("error", at, "失败写进 auto_health，不写进 last_auto_test")
+        self.assertEqual((2, 1), (at["measured"], at["usable"]), "卡上那批数还是上一次成功的")
+        h = p.status()["auto_health"]
+        self.assertEqual(1, h["failures"])
+        self.assertIn("connection refused", h["last_fail"])
+        self.assertIsNotNone(h["last_fail_ts"])
+        self.assertAlmostEqual(0, h["last_fail_age_s"], delta=5)
+        self.assertGreaterEqual(h["retry_in_s"], 0)
+        self.assertLessEqual(h["retry_in_s"], m.AUTO_RETRY_MIN_S, "第一次失败按最短退避再试")
+        self.assertAlmostEqual(0, h["last_ok_age_s"], delta=5)
+
+    def test_consecutive_failures_count_and_back_off(self):
+        p = self._pool({"a": 200})
+
+        def boom(timeout_ms=None):
+            raise m.ControllerError("control: connection refused")
+
+        p.refresh_delays = boom
+        self._run_one_auto_round(p)
+        first = p.status()["auto_health"]
+        p._next_auto = 0.0
+        self._run_one_auto_round(p)
+        second = p.status()["auto_health"]
+        self.assertEqual(1, first["failures"])
+        self.assertEqual(2, second["failures"], "连续失败要累计，不能每次都从 1 开始")
+        self.assertGreaterEqual(second["retry_in_s"], first["retry_in_s"], "越失败退避越久")
+        # 一次都没成功过：「上一次成功」是不知道，不是 0（0 读起来是「刚刚」）。
+        self.assertIsNone(second["last_ok_ts"])
+        self.assertIsNone(second["last_ok_age_s"])
+        self.assertIsNone(p.last_auto_test, "一次都没成功过时，那批数就还是没有")
+
+    def test_one_success_clears_the_failure_count(self):
+        p = self._pool({"a": 200})
+
+        def boom(timeout_ms=None):
+            raise m.ControllerError("control: connection refused")
+
+        p.refresh_delays = boom
+        self._run_one_auto_round(p)
+        self.assertEqual(1, p.status()["auto_health"]["failures"])
+        p.refresh_delays = lambda timeout_ms=None: {"a": 200}
+        p._next_auto = 0.0
+        self._run_one_auto_round(p)
+        h = p.status()["auto_health"]
+        self.assertEqual(0, h["failures"], "成功一次就清零")
+        self.assertIsNone(h["retry_in_s"], "不失败就不再是「重试」：留个 0 会被读成「马上重试」")
+        self.assertIn("connection refused", h["last_fail"], "上一次失败的原因留作历史（与 core_health 一个做法）")
+
+    def test_disabled_auto_test_is_reported_as_disabled(self):
+        p = self._pool({"a": 200})
+        p.settings["auto_test_s"] = 0
+        self._run_one_auto_round(p)
+        h = p.status()["auto_health"]
+        self.assertFalse(h["enabled"])
+        self.assertIsNone(p.last_auto_test, "关掉时不许凭空造一轮测速记录")
+        self.assertEqual(0, h["failures"])
+
+    def test_auto_health_on_a_pool_without_the_dict(self):
+        """`Pool.__new__` 摆的池子没有 auto_health：不许 AttributeError，按「没记录」答。"""
+        p = self._pool({"a": 200})
+        self.assertFalse(hasattr(p, "auto_health"), "这行的前提：假池子确实没有那份字典")
+        h = p.status()["auto_health"]
+        self.assertEqual(0, h["failures"])
+        self.assertEqual("", h["last_fail"])
+        self.assertIsNone(h["last_fail_age_s"])
+        self.assertIsNone(h["last_ok_age_s"])
+
 
 class TestCacheFreshness(unittest.TestCase):
     """概览「缓存」卡的三个数都要说真话：数哪些节点、什么时候测的、哪些已经不在名单里。
