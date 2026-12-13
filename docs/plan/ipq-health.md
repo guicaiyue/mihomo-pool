@@ -144,7 +144,7 @@ CASE 2（三个细化源全挂）
   失败原因是「超时 / HTTP 403 / 回执不是 JSON」三句不同的话；批量源挂了用 48h 内旧情报
   （超过 48h 的不用）；内部错误兜底也只记一次失败、留一行；旧 `ipq.json` 按字段补来源标注；
   `refresh_delays()` 回执 `.ipq` 有值而映射形状不变；`status.ipq_health` 字段级（时点 `null`，不是 0）。
-- `tests/test_mgr.py` 既有 12 条纯 ipq 用例全绿（`ipq_score` 的算法断言一条没改）。
+- `tests/test_mgr.py` 既有的一批纯 ipq 用例全绿（条数以当轮 `unittest` 输出为准；`ipq_score` 的算法断言一条没改）。
 - `tests/test_api.py`：`/api/v1/nodes` 带 `ipq_health` 的字段级断言。
 - `tests/test_panel_js.py::TestIpqHealthText`：node 真跑 `ipqHealthText` / `qcell`，
   四种话术、`auto_test_s=0`、未知年龄、预算/上限、裸分数不许回来；驱动脚本结尾是
