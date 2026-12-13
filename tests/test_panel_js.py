@@ -2770,3 +2770,153 @@ class TestLogCardWiring(unittest.TestCase):
         self.assertIn(".card .v .sub.err{color:var(--danger-text)}", css,
                       "`.card .v .sub` 的选择器比 `.err` 重：光加类名那句话还是灰的，"
                       "轮转失败标不出来")
+
+
+# ── item 98：configs/history 占多少、上限多少、恢复会新增一份 ─────────────────────
+# 以前那句「最多展示 50 条」说的是列表，磁盘上一条都不少；目录读不出来时表格
+# 也只写「还没有历史」——「查过、确实是空」和「没查成」成了同一句话。
+HISTORY_DRIVER = """
+// ── 有数据：四件事都说清（占多少 / 上限 / 超了删最老的 / 恢复也新增）──
+const usage = {
+  count: 6, bytes: 708000, bytes_text: '691.4 KB',
+  oldest_ts: 1700000000, oldest_age_s: 172800, oldest_age_text: '2 天前',
+  oldest_file: '20240101-000000-a.yaml',
+  max_files: 50, max_bytes: 0, max_bytes_text: '', list_limit: 50, error: '',
+  last_prune: {ts: 1700000100, age_s: 10800, age_text: '3 小时前',
+               pruned: 2, pruned_bytes: 1100000, pruned_bytes_text: '1.0 MB',
+               failed: 0, reason: ''}
+};
+const normal = histHintText(usage);
+check(normal.includes('现在 6 份'), '现在占几份 → ' + normal);
+check(normal.includes('691.4 KB'), '现在占多少字节（服务端给的文案） → ' + normal);
+check(normal.includes('最老一份 2 天前'), '最老一份多久以前（服务端给的文案） → ' + normal);
+check(normal.includes('上限 50 份'), '上限多少 → ' + normal);
+check(normal.includes('先删最老的'), '超过上限会删最老的 → ' + normal);
+check(normal.includes('恢复') && normal.includes('新增一份留档'),
+      '恢复一次也会新增一份留档（这句以前没人说） → ' + normal);
+check(normal.includes('最近一次清理 3 小时前'), '最近一次清理是什么时候 → ' + normal);
+check(normal.includes('删了 2 份'), '最近一次清理删了几份 → ' + normal);
+check(!/\\d+ 秒前/.test(normal), '年龄文案只许照抄服务端，不许面板自己格式化 → ' + normal);
+
+// ── 可选总字节上限 ──
+const capped = histHintText(Object.assign({}, usage,
+  {max_bytes: 268435456, max_bytes_text: '256.0 MB'}));
+check(capped.includes('上限 50 份 / 256.0 MB'), '总字节上限也要说 → ' + capped);
+
+// ── 查过、确实是空 ──
+const empty = histHintText({count: 0, bytes: 0, bytes_text: '0 B',
+  oldest_ts: null, oldest_age_s: null, oldest_age_text: '',
+  max_files: 50, max_bytes: 0, max_bytes_text: '', list_limit: 50,
+  last_prune: null, error: ''});
+check(empty.includes('还没有留档'), '空目录说「还没有留档」 → ' + empty);
+check(!empty.includes('读不出来'), '空目录不是「读不出来」 → ' + empty);
+check(empty.includes('上限 50 份'), '空目录也要说上限 → ' + empty);
+check(empty.includes('恢复') && empty.includes('新增一份留档'), '空目录也要说恢复会新增 → ' + empty);
+
+// ── 读不出来：不许说「0 份 / 还没有留档」──
+const brokenUsage = {count: null, bytes: null, bytes_text: '',
+  oldest_ts: null, oldest_age_s: null, oldest_age_text: '',
+  max_files: 50, max_bytes: 0, max_bytes_text: '', list_limit: 50,
+  last_prune: null, error: 'Permission denied'};
+const broken = histHintText(brokenUsage);
+check(broken.includes('读不出来') && broken.includes('Permission denied'),
+      '读不出来要带原因 → ' + broken);
+check(!broken.includes('还没有留档'), '读不出来不许说成「还没有」 → ' + broken);
+check(!/\\b0 份|0 B/.test(broken), '读不出来不许报 0 条 / 0 B → ' + broken);
+check(!broken.includes('configs/history 读不出来：configs/history'),
+      '原因里已经带了目录时不许再拼一遍前缀 → ' + broken);
+check(broken.includes('上限 50 份'), '读不出来时上限仍是已知的服务端配置 → ' + broken);
+check(broken.includes('恢复') && broken.includes('新增一份留档'),
+      '读不出来时恢复的语义照样要说 → ' + broken);
+
+// ── 旧服务端（没有 history_usage）：说不知道，不许显示 0 ──
+const unknown = histHintText(undefined);
+check(unknown.includes('不知道'), '旧服务端没给用量就说不知道 → ' + unknown);
+check(!unknown.includes('0 份') && !unknown.includes('还没有留档'),
+      '不知道时不许编成 0 份 / 还没有 → ' + unknown);
+check(unknown.includes('恢复') && unknown.includes('新增一份留档'),
+      '不知道用量也要说恢复会新增 → ' + unknown);
+
+// ── 新服务端但这次没查出条数：另一句话 ──
+const notChecked = histHintText({count: null, bytes: null, max_files: 50,
+  max_bytes: 0, list_limit: 50, last_prune: null, error: ''});
+check(notChecked.includes('没查成'), '没有条数也没有错误时说「没查成」 → ' + notChecked);
+check(!notChecked.includes('还没有留档'), '没查成不许说成空 → ' + notChecked);
+
+// ── 时点给不出时不许编「最老一份 0 秒前」──
+const noAge = histHintText({count: 2, bytes: 3, bytes_text: '3 B',
+  oldest_age_s: null, oldest_age_text: '', max_files: 50, max_bytes: 0,
+  list_limit: 50, last_prune: null, error: ''});
+check(!noAge.includes('最老一份'), '最老一份的年龄给不出时就不说 → ' + noAge);
+check(!/\\d+ 秒前/.test(noAge), '给不出时点不许写 0 秒前 → ' + noAge);
+
+// ── 没有最近一次清理记录：不提；表里只列最近 N 份时说明 ──
+const many = histHintText({count: 120, bytes: 1000, bytes_text: '1000 B',
+  oldest_age_text: '9 天前', max_files: 200, max_bytes: 0, list_limit: 50,
+  last_prune: null, error: ''});
+check(!many.includes('最近一次清理'), '没有清理记录就不提 → ' + many);
+const pruneBad = histHintText({count: 1, bytes: 1, bytes_text: '1 B',
+  oldest_age_text: '1 天前', max_files: 50, max_bytes: 0, list_limit: 50,
+  last_prune: null, last_prune_error: '最近一次清理的记录读不出来：bad', error: ''});
+check(pruneBad.includes('最近一次清理的记录读不出来'),
+      '清理记录坏了要说出来，不能当没有 → ' + pruneBad);
+check(many.includes('表里只列最近 50 份'), '总数多于列表条数时说明表里列了多少 → ' + many);
+
+// ── 表格行：读不出来 ≠ 还没有历史 ──
+const badRows = histRowsHtml({history: [], history_usage: brokenUsage});
+check(badRows.includes('读不出来') && badRows.includes('Permission denied'),
+      '目录读不出来时表格也要说读不出来 → ' + badRows);
+check(!badRows.includes('还没有历史'), '读不出来时表格不许说「还没有历史」 → ' + badRows);
+const emptyRows = histRowsHtml({history: [], history_usage: empty});
+check(emptyRows.includes('还没有历史'), '查过确实是空才说「还没有历史」 → ' + emptyRows);
+const listRows = histRowsHtml({history: [{file: '20240101-000000-sub.yaml', size: 12}],
+  history_usage: usage});
+check(listRows.includes('20240101-000000-sub.yaml') && listRows.includes('12B'),
+      '有文件时照旧列文件与字节数 → ' + listRows);
+check(listRows.includes('恢复'), '每行仍要有恢复按钮 → ' + listRows);
+const oldRows = histRowsHtml({history: [{file: 'a.yaml', size: 3}]});
+check(oldRows.includes('a.yaml'), '旧服务端没有 history_usage 也要列表 → ' + oldRows);
+
+for (const p of problems) console.error('FAIL ' + p);
+if (problems.length) process.exit(1);
+console.log('history hint: all checks passed');
+"""
+
+
+class TestHistoryPanel(unittest.TestCase):
+    """配置页「历史版本」表上方的用量提示与空态/读不出来两种空表。"""
+
+    def _run(self, names):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过历史版本文案断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in names)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + HISTORY_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "历史版本提示断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_hint_and_rows_render_from_server_fields(self):
+        self._run(("esc", "histHintText", "histRowsHtml"))
+
+    def test_hint_is_above_the_table_and_wired(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertLess(html.index('id="hist-hint"'), html.index('id="hist-body"'),
+                        "用量提示要在历史版本表上方（卡片要求「表上方说清」）")
+        self.assertIn("$('#hist-hint').textContent=histHintText(d.history_usage)", html,
+                      "loadHistory 要把服务端的用量交给提示函数")
+        self.assertIn("$('#hist-body').innerHTML=histRowsHtml(d)", html,
+                      "历史表格要由 histRowsHtml 渲染（读得出来/读不出来两句话只写一处）")
+        self.assertNotIn("最多展示 50 条", html,
+                         "旧那句「最多展示 50 条」说的是列表、读起来像上限，不许留")
+        self.assertIn("这次没取到（不是「没有历史」）", html,
+                      "整条请求失败时要与「确实没有历史」分开说")

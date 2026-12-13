@@ -162,6 +162,9 @@ POOL = mgr_mod.Pool(
     cfws_port=int(ENV.get("MPOOL_CFWS_PORT") or "8443"),
     ipq_port=int(ENV.get("MPOOL_IPQ_PORT") or "7894"),
     port_range=PORT_RANGE or None,
+    # configs/history 的上限（item 98）：默认 50 份 / 不限字节，见 .env.example。
+    history_max_files=ENV.get("MPOOL_HISTORY_MAX_FILES"),
+    history_max_bytes=ENV.get("MPOOL_HISTORY_MAX_BYTES"),
 )
 
 
@@ -573,12 +576,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/local":
             return self._json(200, {"ok": True, "local": local_view(self.headers)})
         if path == "/api/v1/config":
-            history = []
-            hist_dir = os.path.join(ROOT, "configs", "history")
-            for name in sorted(os.listdir(hist_dir), reverse=True)[:50]:
-                fp = os.path.join(hist_dir, name)
-                history.append({"file": name, "size": os.path.getsize(fp)})
-            return self._json(200, {"ok": True, "source": POOL.source_meta, "runtime_ok": POOL.runtime_ok, "last_error": POOL.last_error, "history": history})
+            # 列表与用量出自同一次扫描（Pool 是唯一实现）：路由这层不再 listdir 各算一遍。
+            payload = POOL.history_payload()
+            return self._json(200, {"ok": True, "source": POOL.source_meta,
+                                    "runtime_ok": POOL.runtime_ok,
+                                    "last_error": POOL.last_error,
+                                    "history": payload["files"],
+                                    "history_usage": payload["usage"]})
         if path == "/api/v1/sources":
             # 来源页两个数都是某一轮测速的结果：时刻与数据必须出自同一个视图
             # （delays_ts/delays_age_s 由 sources_view 连同数字一起给），

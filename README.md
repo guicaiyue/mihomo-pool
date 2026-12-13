@@ -107,7 +107,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 ./stop.sh           # 连同 mihomo 子进程一起停
 ```
 
-配置导入后自动做两件事：剔除用户配置里的入站声明（`port/mixed-port/socks-port/listeners`，源文件保留不动），注入本地监听口（7893 / 17990 / 探测口 7894）和端口条目的 listener，然后热重载（`PUT /configs?force=true`）。每次导入留档到 `configs/history/`，可一键恢复。
+配置导入后自动做两件事：剔除用户配置里的入站声明（`port/mixed-port/socks-port/listeners`，源文件保留不动），注入本地监听口（7893 / 17990 / 探测口 7894）和端口条目的 listener，然后热重载（`PUT /configs?force=true`）。每次导入留档到 `configs/history/`，可一键恢复；留档有条数上限（默认 50，超出先删最老的），恢复一次也会新增一份留档（见下面「历史留档与上限」）。
 
 ### 只有两种导入方式，其他格式交给 subconverter
 
@@ -140,6 +140,33 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 ```
 
 老部署升级后，启动时会把原有 `configs/source.yaml` 自动收编成一个来源，不用重新导入。
+
+## 历史留档与上限（configs/history）
+
+每次导入 / 刷新订阅 / 「恢复」都往 `configs/history/` 写一份**完整副本**（文件名
+`YYYYmmdd-HHMMSS-<来源名>`）。这个目录在持久卷上，只增不减会把盘写满——而盘满之后
+第一件坏掉的事是所有状态写盘（端口条目、设置都存不进），不是留档本身。所以：
+
+- **条数上限默认 50**（`MPOOL_HISTORY_MAX_FILES` 可改）；**总字节上限默认关**
+  （`MPOOL_HISTORY_MAX_BYTES`，单位字节，0 = 不限）。两者在 `.env` 或容器环境变量里配。
+- **写完新留档之后清理**：按文件时间最老的先删，直到回到上限内；**刚写的那一份绝不删**。
+  删不动（权限 / 只读盘）不会被吞掉：`add_source()` 的回执带 `history` 段
+  （`written` / `file` / `write_error` / `kept` / `pruned` / `pruned_bytes` /
+  `pruned_files` / `failed` / `reason` / `max_files` / `max_bytes`），日志一行
+  `history: kept=… pruned=… pruned_bytes=… failed=… reason=…`。
+- **留档写失败不把导入判成失败**：来源本体照常写盘，回执里 `written:false` + 原因；
+  `failed` 非 0 表示这次留档或清理有问题（包括「新留档自己就超过字节上限，只能保留」）。
+- **「恢复」本身也会新增一份留档**：恢复 = 把留档读出来再导入，导入就再留一份。
+  这是一份真实发生过的导入记录（语义没有改），但面板与这里都把它说清楚。
+- `GET /api/v1/status` 与 `GET /api/v1/config` 的 `history_usage` 给出：`count`、`bytes`、
+  `oldest_ts` / `oldest_age_s` / `oldest_age_text`、`max_files` / `max_bytes`、
+  `last_prune`（`ts` / `pruned` / `pruned_bytes`）。目录读不出来时 `count` / `bytes` /
+  `oldest_*` 是 `null` + `error`，**不是 0 条**；每次请求都从盘上重算，不靠内存计数。
+- 留档目录里的 `.prune-state.json` 是「最近一次清理」的记录（点文件），不算留档、也不进
+  列表；删掉它只会让「最近一次清理」变成不知道，不影响留档本身。
+
+面板「导入」页「历史版本」表上方直接写当前份数 / 字节、上限、超了先删最老的，以及
+「恢复」会新增一份留档；表里只列最近 50 份。
 
 ## 分配 API
 
@@ -182,9 +209,9 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
-GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
+GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
 GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / 节点数（面板进门用）
@@ -193,7 +220,7 @@ GET  /api/v1/sources                         来源列表（节点数/测出延�
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
 POST /api/v1/reload                          重新注入并热重载
-POST /api/v1/history/restore {"file":"..."}  恢复历史版本
+POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复也会新增一份留档）
 ```
 
 ## 内核看护（面板是内核的父进程）

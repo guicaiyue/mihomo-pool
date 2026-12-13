@@ -14,6 +14,7 @@ import random
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -44,6 +45,17 @@ GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
 BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible"}
 DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
+
+# configs/history：每次导入 / 刷新 / 恢复都往这里写一份完整副本，而盘点满之后
+# 先坏的是所有状态写盘（条目、设置都存不进），不是留档本身（item 98）。
+# 条数默认 50；总字节上限默认关（0），需要时用 MPOOL_HISTORY_MAX_BYTES 打开。
+HISTORY_MAX_FILES = 50
+HISTORY_MAX_BYTES = 0
+# 面板那张表只列最近这么多份；目录里实际有几份由 history_usage 单独报。
+HISTORY_LIST_LIMIT = 50
+# 「最近一次清理」的记录：点文件，不算留档条数，也不进列表。
+HISTORY_STATE_NAME = ".prune-state.json"
+
 
 def looks_like_ip(value):
     """是不是一个 IP（v4 或 v6 都算）。
@@ -772,7 +784,7 @@ class DelayCache:
 
 
 class Pool:
-    def __init__(self, root, bin_path, controller_addr, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, ipq_port=7894, port_range=None):
+    def __init__(self, root, bin_path, controller_addr, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, ipq_port=7894, port_range=None, history_max_files=None, history_max_bytes=None):
         self.root = os.path.abspath(root)
         self.bin_path = os.path.abspath(bin_path)
         self.singbox_bin = os.path.abspath(singbox_bin) if singbox_bin else os.path.join(os.path.dirname(os.path.abspath(bin_path)), "sing-box")
@@ -781,6 +793,10 @@ class Pool:
         self.log = log or (lambda msg: None)
         self.cfg_dir = os.path.join(self.root, "configs")
         self.hist_dir = os.path.join(self.cfg_dir, "history")
+        # configs/history 的上限（item 98）。None = 没配，调用时再看环境变量 / 默认值；
+        # server.py 会把 .env 里的 MPOOL_HISTORY_* 显式传进来（.env 不进 os.environ）。
+        self.history_max_files = history_max_files
+        self.history_max_bytes = history_max_bytes
         self.runtime_dir = os.path.join(self.root, "runtime")
         self.source_path = os.path.join(self.cfg_dir, "source.yaml")
         # 多来源：每个配置文件/订阅单独存一份，合并后才写 source_path。
@@ -2722,10 +2738,8 @@ class Pool:
             if not isinstance(item, dict) or not item.get("name") or not item.get("type"):
                 raise ConfigError("proxies 里存在缺少 name/type 的条目")
         meta = self._source_meta(data, name)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "upload.yaml"
-        with open(os.path.join(self.hist_dir, "%s-%s" % (stamp, safe)), "wb") as fh:
-            fh.write(data)
+        # 老的单来源写入路径也必经同一个上限（否则目录还能从这里长起来）。
+        self._write_history(data, name)
         with open(self.source_path, "wb") as fh:
             fh.write(data)
         self.source_meta = meta
@@ -2808,6 +2822,258 @@ class Pool:
         except PoolError:
             return
 
+    # ---------- configs/history：上限、清理与用量（item 98） ----------
+    # 这个目录每导入一次就多一份完整副本。上限只在写入路径触发（写完新留档之后），
+    # GET /status 只读、绝不在这里删文件。
+    # 事实只有一份实现：条数 / 字节 / 最老一份 / 上次清理都从盘上重算，
+    # 不维护内存计数（重启后内存是 0，而盘上不是）。
+
+    def _history_state_path(self):
+        """最近一次清理的记录：放在留档目录里，与留档同生共死（点文件不计入用量）。"""
+        return os.path.join(self.hist_dir, HISTORY_STATE_NAME)
+
+    @staticmethod
+    def _history_limit(value, env_name, default):
+        # 构造参数（server.py 从 .env / 环境变量读来）优先，其次 os.environ，最后默认值。
+        raw = value
+        if raw is None or raw == "":
+            raw = os.environ.get(env_name)
+        if raw is None or raw == "":
+            return int(default)
+        try:
+            n = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return int(default)
+        return n if n >= 0 else int(default)
+
+    def history_limits(self):
+        """(条数上限, 总字节上限)；字节上限 0 = 不限。"""
+        return (self._history_limit(getattr(self, "history_max_files", None),
+                                    "MPOOL_HISTORY_MAX_FILES", HISTORY_MAX_FILES),
+                self._history_limit(getattr(self, "history_max_bytes", None),
+                                    "MPOOL_HISTORY_MAX_BYTES", HISTORY_MAX_BYTES))
+
+    def _history_scan(self):
+        """盘上真正的留档：``[{file, size, ts}]``（老 → 新）+ 读不出来的原因。
+
+        点文件是清理记录，不是留档。目录读不出来时返回 error，调用方必须把它说成
+        「读不出来」，不许报 0 条——「查过、确实是空」与「没查成」是两句话。
+        """
+        hist_dir = getattr(self, "hist_dir", "")
+        # 真实 Pool 在 __init__ 第一段就建好了；缺了说明这个对象不是真实的池子
+        # （用例里的假池子）。status() 不能因此 500，但也绝不报 0 条。
+        if not hist_dir:
+            return [], "这个池子没有留档目录"
+        try:
+            names = os.listdir(hist_dir)
+        except OSError as exc:
+            return [], "%s" % exc
+        entries, bad = [], []
+        for name in names:
+            if name.startswith("."):
+                continue
+            full = os.path.join(hist_dir, name)
+            try:
+                st = os.stat(full)
+            except OSError as exc:
+                bad.append("%s（%s）" % (name, exc))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            entries.append({"file": name, "size": int(st.st_size),
+                            "ts": float(st.st_mtime)})
+        entries.sort(key=lambda e: (e["ts"], e["file"]))
+        if bad:
+            return entries, "%d 个留档读不出来：%s" % (len(bad), "；".join(bad[:3]))
+        return entries, ""
+
+    def _last_prune(self):
+        """盘上那份「最近一次清理」的记录；没有记录不是错误。"""
+        path = self._history_state_path()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return None, ""
+        except (OSError, ValueError) as exc:
+            return None, "最近一次清理的记录读不出来：%s" % exc
+        if not isinstance(data, dict) or not isinstance(data.get("ts"), (int, float)):
+            return None, "最近一次清理的记录格式不对（没有 ts）"
+        ts = float(data["ts"])
+        age = self._age_since(ts)
+        pruned = data.get("pruned")
+        pruned_bytes = data.get("pruned_bytes")
+        return {
+            "ts": ts,
+            "age_s": age,
+            "age_text": self._age_text(age) if age is not None else "",
+            "pruned": int(pruned) if isinstance(pruned, int) else None,
+            "pruned_bytes": int(pruned_bytes) if isinstance(pruned_bytes, int) else None,
+            "pruned_bytes_text": size_text(pruned_bytes) if isinstance(pruned_bytes, int) else "",
+            "failed": int(data.get("failed") or 0),
+            "reason": str(data.get("reason") or ""),
+        }, ""
+
+    def _history_usage(self, entries, error):
+        """用量视图：数字与它的时刻出自同一次扫描。"""
+        max_files, max_bytes = self.history_limits()
+        if error:
+            # 读不出来 ≠ 0 条：count/bytes/oldest 全部 null，原因单独给。
+            count, total, oldest = None, None, None
+        else:
+            count = len(entries)
+            total = sum(e["size"] for e in entries)
+            oldest = entries[0] if entries else None
+        oldest_ts = oldest["ts"] if oldest else None
+        age = self._age_since(oldest_ts)
+        last, last_error = (None, "") if not getattr(self, "hist_dir", "") else self._last_prune()
+        return {
+            "path": "configs/history",
+            "count": count,
+            "bytes": total,
+            "bytes_text": size_text(total) if total is not None else "",
+            "oldest_ts": oldest_ts,
+            "oldest_age_s": age,
+            "oldest_age_text": self._age_text(age) if age is not None else "",
+            "oldest_file": oldest["file"] if oldest else None,
+            "max_files": max_files,
+            "max_bytes": max_bytes,
+            "max_bytes_text": size_text(max_bytes) if max_bytes else "",
+            "list_limit": HISTORY_LIST_LIMIT,
+            "last_prune": last,
+            "last_prune_error": last_error,
+            "error": error,
+        }
+
+    def history_usage(self):
+        """``configs/history`` 现在占多少、上限多少、最近一次清理删了什么。"""
+        entries, error = self._history_scan()
+        return self._history_usage(entries, error)
+
+    def history_payload(self, limit=HISTORY_LIST_LIMIT):
+        """给 ``GET /api/v1/config``：表格用的最近 ``limit`` 份 + 整个目录的用量。
+
+        一次扫描同时得出两件事：列表和用量不会各扫一遍、各说各的。
+        """
+        entries, error = self._history_scan()
+        usage = self._history_usage(entries, error)
+        try:
+            shown = max(0, int(limit))
+        except (TypeError, ValueError):
+            shown = HISTORY_LIST_LIMIT
+        usage["list_limit"] = shown
+        recent = entries[-shown:] if shown else []
+        files = [{"file": e["file"], "size": e["size"]} for e in reversed(recent)]
+        return {"files": files, "usage": usage}
+
+    def _prune_history(self, keep_path=None):
+        """把留档目录收进上限：最老的先删，**绝不删刚写的那一份**。
+
+        返回回执段。删不动不抛：``failed`` 计数 + ``reason`` 带系统原文；目录读不出来
+        时 ``kept`` 是 ``None``（不是 0）。上限没达到（刚写的那一份自己就超字节上限 /
+        条数上限被设成 0）也算一次失败并说清，不假装清理成功。
+        """
+        max_files, max_bytes = self.history_limits()
+        out = {"kept": None, "pruned": 0, "pruned_bytes": 0, "pruned_files": [],
+               "failed": 0, "reason": "", "max_files": max_files, "max_bytes": max_bytes}
+        entries, error = self._history_scan()
+        if error:
+            out["failed"] = 1
+            out["reason"] = "configs/history 读不出来：%s" % error
+            return out
+        keep = os.path.basename(keep_path) if keep_path else ""
+        total = sum(e["size"] for e in entries)
+        kept = len(entries)
+        problems = []
+        for e in entries:
+            if kept <= max_files and not (max_bytes and total > max_bytes):
+                break
+            if e["file"] == keep:
+                continue
+            try:
+                os.unlink(os.path.join(self.hist_dir, e["file"]))
+            except OSError as exc:
+                problems.append("%s 删不掉：%s" % (e["file"], exc))
+                continue
+            kept -= 1
+            total -= e["size"]
+            out["pruned"] += 1
+            out["pruned_bytes"] += e["size"]
+            out["pruned_files"].append(e["file"])
+        out["kept"] = kept
+        keep_size = next((e["size"] for e in entries if e["file"] == keep), None)
+        if kept > max_files and keep and kept == 1:
+            # 只剩刚写的那一份仍超条数上限：不能删它，但必须说清楚。
+            problems.append("条数上限是 %d 份，实际留下 1 份（刚写的那一份不能删）"
+                            % max_files)
+        if max_bytes and total > max_bytes:
+            if keep_size is not None and not problems:
+                problems.append("总字节超过总字节上限（现在 %s，上限 %s）；"
+                                "刚写的那一份就有 %s，不能删"
+                                % (size_text(total), size_text(max_bytes),
+                                   size_text(keep_size)))
+            else:
+                problems.append("总字节超过总字节上限（现在 %s，上限 %s）"
+                                % (size_text(total), size_text(max_bytes)))
+        out["failed"] = len(problems)
+        out["reason"] = "；".join(problems)
+        # 有删除或失败才更新「最近一次清理」：什么都没发生时不刷这个时刻。
+        if out["pruned"] or out["failed"]:
+            record = {"ts": time.time(), "pruned": out["pruned"],
+                      "pruned_bytes": out["pruned_bytes"],
+                      "failed": out["failed"], "reason": out["reason"]}
+            try:
+                self._write_state_text(self._history_state_path(),
+                                       json.dumps(record, ensure_ascii=False))
+            except OSError as exc:
+                out["failed"] += 1
+                out["reason"] = (out["reason"] + "；" if out["reason"] else "") + \
+                    "清理记录没写成：%s" % exc
+        return out
+
+    def _write_history(self, data, name):
+        """写一份留档，然后按上限清理。
+
+        留档写失败**不把导入判成失败**（来源本体照常写盘），但回执里 ``written:false``
+        + ``write_error`` + ``reason`` 必须说出来；日志里 kept/pruned/pruned_bytes/
+        failed/reason 五个字段一条不落。
+        """
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "upload.yaml"
+        fname = "%s-%s" % (stamp, safe)
+        path = os.path.join(self.hist_dir, fname)
+        written, write_error = False, ""
+        try:
+            with open(path, "wb") as fh:
+                fh.write(data)
+            written = True
+        except OSError as exc:
+            write_error = str(exc)
+        prune = self._prune_history(path if written else None)
+        problems = []
+        if write_error:
+            problems.append("留档没写成（%s）：%s" % (fname, write_error))
+        if prune["reason"]:
+            problems.append(prune["reason"])
+        receipt = {
+            "written": written,
+            "file": fname if written else "",
+            "write_error": write_error,
+            "kept": prune["kept"],
+            "pruned": prune["pruned"],
+            "pruned_bytes": prune["pruned_bytes"],
+            "pruned_files": prune["pruned_files"],
+            "failed": (1 if write_error else 0) + prune["failed"],
+            "reason": "；".join(problems),
+            "max_files": prune["max_files"],
+            "max_bytes": prune["max_bytes"],
+        }
+        self.log("history: kept=%s pruned=%d pruned_bytes=%d failed=%d reason=%s"
+                 % (receipt["kept"] if receipt["kept"] is not None else "unknown",
+                    receipt["pruned"], receipt["pruned_bytes"], receipt["failed"],
+                    receipt["reason"]))
+        return receipt
+
     @staticmethod
     def node_fingerprint(node):
         """节点去重指纹：除 name 外的全部字段。
@@ -2877,16 +3143,14 @@ class Pool:
         })
         with open(self._source_file(target["id"]), "wb") as fh:
             fh.write(data)
-        # 留档：来源文件每次导入都进 history，可回溯
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "upload.yaml"
-        with open(os.path.join(self.hist_dir, "%s-%s" % (stamp, safe)), "wb") as fh:
-            fh.write(data)
+        # 留档：来源文件每次导入都进 history，可回溯。写完按上限清理（item 98）；
+        # 留档写失败不把这次导入判失败，但回执里要说出来。
+        history = self._write_history(data, name)
         self._save_sources()
         self.log("source %s: %s (%d bytes, %d nodes)" % (action, target["id"], len(data), len(proxies or [])))
         if merge:
             self.rebuild_source()
-        return {"source": dict(target), "action": action}
+        return {"source": dict(target), "action": action, "history": history}
 
     def remove_source(self, source_id):
         target = self._find_source(source_id)
@@ -5197,6 +5461,9 @@ class Pool:
         errors, history = self.state_reports()
         st["state_errors"] = errors
         st["state_history"] = history
+        # configs/history 占了多少、上限多少、上次清理删了什么：每次从盘上重算，
+        # 不靠内存计数（重启后内存是 0，盘上不是）。GET 只读，绝不在这里删文件。
+        st["history_usage"] = self.history_usage()
         # 内核看护这条路的证据：自动拉起过几次、起不来时失败了几次 / 为什么 / 多久再试，
         # 以及上一次自动重建 listener 之后逐口核对的结果（见 core_health_view）。
         # 以前这三件事只有 runtime/service.log 知道，面板上只有一句「自动重启中」。
