@@ -553,15 +553,22 @@ let STATUS={};
 // 「可用」只认服务端的 usable（未停用且延迟 ≤ 门限）。ok 是老字段，语义其实是
 // measured（本轮测出数值的节点数，超时记 "x" 不算）——线上两者差 32 倍，
 // 把 measured 当可用数读就是那张卡以前说错话的原因。
-// 「多久以前」用中文写清楚：秒 / 分钟 / 小时 / 天。四舍五入到最近的单位，
-// 不显示小数——这里要回答的是「这是刚才的还是昨天的」，不是精确到毫秒。
+// 「多久以前」用中文写清楚：秒 / 分钟 / 小时 / 天，不显示小数——这里要回答的是
+// 「这是刚才的还是昨天的」，不是精确到毫秒。
+// **口径不是这里定的**：服务端 `Pool._age_text` 才是权威，它已经把同一个年龄写进了
+// 条目徽标、重载回执和日志。同一个年龄在两处算，两处必须逐值相等——以前这里是
+// `Math.round` + 60 秒切分钟，服务端是 `int()` 向下取整 + 90 秒切分钟，于是同一屏上
+// 同一批测速被说成两种年龄（90 秒：徽标「1 分钟前」、分区提示「2 分钟前」；
+// 5400 秒：徽标「1 小时前」、提示「2 小时」）。用例 `TestAgeTextMatchesServer`
+// 逐个值比这两份实现，任何一边单独改都会红。
 function ageText(sec){
-  const s=Math.max(0,Math.round(Number(sec)));
-  if(!isFinite(s))return '';
-  if(s<60)return s+' 秒';
-  if(s<3600)return Math.round(s/60)+' 分钟';
-  if(s<86400)return Math.round(s/3600)+' 小时';
-  return Math.round(s/86400)+' 天';
+  const n=Number(sec);
+  if(!isFinite(n))return '';
+  const s=Math.max(0,Math.trunc(n));   // 与 Python 的 int() 一致：截断，不四舍五入
+  if(s<90)return s+' 秒';
+  if(s<3600)return Math.floor(s/60)+' 分钟';
+  if(s<86400)return Math.floor(s/3600)+' 小时';
+  return Math.floor(s/86400)+' 天';
 }
 // 「这些数是按哪次测速算的」：分区预算、链式推荐都读同一批延迟，它们不是此刻的事实。
 // 服务端给不出年龄就返回空串——不知道时间就别编一句「刚测的」。
@@ -765,7 +772,11 @@ function geoCellHtml(n,ttl){
   if(!txt)return '<span class="muted">—</span>';
   return `<span title="${esc(txt+' · '+infoAgeNote(n.quality_age_s,ttl))}">${esc(txt)}</span>`;
 }
-// 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限。
+// 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限（`node_availability`）。
+// 这里以前还有一句兜底：拿 available / disabled / tested 三个字段自己拼出 availability,
+// 也就是把同一条判据又抄了一份到面板里。正常回执里它永远走不到，等哪天真走到（老版本、
+// 新端点、缓存回执少了字段）就会用一个不完全相同的规则替服务端下结论。没有判据就说
+// 「未判」，别猜——「判不了」和「可用」是两件事。
 function pathCell(n){
   const p=n.path||[];
   if(p.length<=1)return '<span class="muted">直连</span>';
@@ -773,14 +784,15 @@ function pathCell(n){
   return `<span class="badge" title="${esc(p.join(' → '))}">经 ${hops}</span>`;
 }
 function availCell(n,max){
-  const a=n.availability||(n.available?'ok':(n.disabled?'disabled':(n.tested?'timeout':'untested')));
+  const a=n.availability;
   if(a==='ok')return '<span class="badge on">可用</span>';
   if(a==='disabled')return '<span class="badge plain">已停用</span>';
   if(a==='timeout'){
     const tip=typeof n.delay_ms==='number'?('延迟 '+n.delay_ms+'ms，超过门限 '+max+'ms'):'测速超时，没有延迟数据';
     return `<span class="badge off" title="${tip}">超时</span>`;
   }
-  return '<span class="badge plain">未测</span>';
+  if(a==='untested')return '<span class="badge plain">未测</span>';
+  return '<span class="badge plain" title="服务端没给可用性判据（这不等于可用）">未判</span>';
 }
 function setSort(k){
   if(NSORT.k===k)NSORT.dir=-NSORT.dir;else{NSORT.k=k;NSORT.dir=1}
@@ -820,8 +832,10 @@ async function loadNodes(){
   let rows=d.nodes.filter(n=>!kws.length||nodeNames(n).some(nm=>kws.some(k=>nm.toLowerCase().includes(k))));
   const srcSel=$('#src-filter');
   if(srcSel&&srcSel.value)rows=rows.filter(n=>(n.sources&&n.sources.length?n.sources:[n.source||'']).includes(srcSel.value));
-  if($('#only-ok')&&$('#only-ok').checked)rows=rows.filter(n=>typeof n.available==='boolean'
-    ?n.available:(typeof n.delay_ms==='number'&&n.delay_ms<=max&&!n.disabled));
+  // 「只看可用」也只用服务端的 `available`（`node_availability` 的唯一结论）。
+  // 以前这里有一句按 `delay_ms<=max && !disabled` 重算的兜底——同一条判据的第三份
+  // 实现，回执少了字段时它会替服务端把节点判成可用。判不了就不算可用。
+  if($('#only-ok')&&$('#only-ok').checked)rows=rows.filter(n=>n.available===true);
   const info=$('#src-filter-info');
   if(info)info.textContent=(srcSel&&srcSel.value)?('该来源 '+rows.length+' 行'):'';
   if(NSORT.k){
