@@ -134,23 +134,28 @@ CASE 2（三个细化源全挂）
 
 ## 判据与门禁
 
-- `tests/test_mgr.py::TestIpqHealth`（12 条，真 `urlopen` 桩按 URL 分流，跑线上同一份
-  `check_ip_quality()`）：
+- `tests/test_mgr.py::TestIpqHealth`（真 `urlopen` 桩按 URL 分流，跑线上同一份
+  `check_ip_quality()`；条数以当轮的 `unittest` 输出为准）：
   ① 批量源挂 → 不抛、出口 IP 落盘（盘上的 `ipq.json` 里真有）、`ipq_health` 记一次失败带源名、
   日志一行无 traceback；② 三个细化源全挂 → `score_parts=1` / `sources=['ip-api']`，
   行里也带出去；③ 预算截断 → `skipped_budget=2` 进回执与健康；④ `IPQ_MAX_IPS` 截断 →
   `skipped_cap=2`、只查上限内 IP；⑤ `ipq_enabled=0` → `enabled:false`、时点 `null`；
-  ⑥ 全成功 → `score_parts=4`、`last_ok_ts` 前进、此后失败不抹掉它。另有三条：
+  ⑥ 全成功 → `score_parts=4`、`last_ok_ts` 前进、此后失败不抹掉它。同一族的其余用例覆盖：
   失败原因是「超时 / HTTP 403 / 回执不是 JSON」三句不同的话；批量源挂了用 48h 内旧情报
-  （超过 48h 的不用）；`refresh_delays()` 回执 `.ipq` 有值而映射形状不变。
+  （超过 48h 的不用）；内部错误兜底也只记一次失败、留一行；旧 `ipq.json` 按字段补来源标注；
+  `refresh_delays()` 回执 `.ipq` 有值而映射形状不变；`status.ipq_health` 字段级（时点 `null`，不是 0）。
 - `tests/test_mgr.py` 既有 12 条纯 ipq 用例全绿（`ipq_score` 的算法断言一条没改）。
 - `tests/test_api.py`：`/api/v1/nodes` 带 `ipq_health` 的字段级断言。
 - `tests/test_panel_js.py::TestIpqHealthText`：node 真跑 `ipqHealthText` / `qcell`，
   四种话术、`auto_test_s=0`、未知年龄、预算/上限、裸分数不许回来；驱动脚本结尾是
   `if (problems.length) process.exit(1)`。
 - 门禁（`env -u http_proxy -u https_proxy -u all_proxy .venv/bin/python tests/run_all.py`）：
-  **687/687 passed，0 skipped**。`node tools/ui-audit.mjs`：52 pass / 0 warn / 0 fail。
-  `node tools/contrast-check.mjs`：42/42 过 4.5:1。
+  **以当轮输出为准（要求 0 skipped），这里不认死一个数。** 本条 PR 期间实测：本树
+  （base `f42b6ed` + 本 PR）710/710；与 master `74f23c8` 合并后 715/715（第一次跑缺
+  `bin/mihomo` 出现 2 skipped，补齐后 0 skipped）。本树首跑 3 条红是同机并发门禁的
+  环境红——同一棵树立刻重跑全绿，不是这批改动。`node tools/ui-audit.mjs` /
+  `node tools/contrast-check.mjs` 同样以当轮输出为准（本条 PR 期间：52 pass / 0 warn / 0 fail；
+  42/42 过 4.5:1）。
 
 ## 变异记录（四处各自红）
 
