@@ -109,6 +109,10 @@
           <div class="card"><div class="k">门限内可用（缓存）</div><div class="v" id="c-fresh">—</div></div>
           <div class="card"><div class="k">后台自动测速</div><div class="v small" id="c-auto">—</div></div>
         </div>
+        <div class="box">
+          <h3>出口 IP / 纯度</h3>
+          <div class="hint" id="home-ipq-hint">加载中…</div>
+        </div>
         <div class="row">
           <button class="btn" onclick="testAll()">测速全部</button>
           <button class="btn gray" onclick="doReload()">重载配置</button>
@@ -160,6 +164,7 @@
         </div>
         <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px"></div>
         <div id="nodes-age" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
+        <div id="nodes-ipq" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
         <div class="tbl scroll" style="max-height:60vh">
           <table>
             <thead><tr id="nodes-head">
@@ -360,7 +365,7 @@
             自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）。<br>
             门限 max_ms 只管「可用」这一个判据：节点页「可用」列 / 「只看可用」、自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟；<b>端口条目的成员由你在条目里选的节点决定，不看门限</b>；来源页「测出延迟」≠「门限内可用」。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
-            纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。出口 IP 6 小时内复用、IP 情报 48 小时内复用（否则每轮要打 300 次外部接口），所以节点页每一行都记着这两个数各自是什么时候量的——页头写「最旧」，单元格悬停看那一行；不知道时间就写不知道，不会替你当成刚测的。<br>
+            纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。出口 IP 6 小时内复用、IP 情报 48 小时内复用（否则每轮要打 300 次外部接口），所以节点页每一行都记着这两个数各自是什么时候量的——页头写「最旧」，单元格悬停看那一行；不知道时间就写不知道，不会替你当成刚测的。四个源分开记谁挂了：批量源（ip-api）挂了这一轮不会整轮都没，会接着用 48 小时内的旧情报算分，并把这次失败写进概览的「出口 IP / 纯度」与节点页那行——每轮的纯度还带「几个源算出来的」，1/4 源的 100 不是全量判据。<br>
             国家分区：开启后每轮自动测速完按国家重算——延迟 ≤ country_threshold_ms 的节点收进该国分区，超阈值 / 超时 / 禁用移出；国家零节点就删条目、把端口还回去；国家→端口绑定过就复用，没绑定就取范围内最小的空闲端口。自动条目的成员和启停只能由同步改（手写保存/停用/删除会 409），关掉开关会整体清掉。<br>
             后台独立性：自动测速在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>）。
           </div>
@@ -1174,6 +1179,10 @@ async function refresh(opts){
   // 同一份 status 里就有这条路的证据（连续失败几次 / 为什么 / 多久再试），
   // 与 last_auto_test 一起递进去：卡上两句话各说各的事，不在一处拼。
   renderAutoCard(at,s.auto_health);
+  // 出口 IP / 纯度这条后台路：失败 / 部分源 / 关掉 / 全绿四种话术都来自
+  // status.ipq_health（服务端判据），面板不自己数次数、不自己减时间。
+  const ipqHint=$('#home-ipq-hint');
+  if(ipqHint)ipqHint.textContent=ipqHealthText(s.ipq_health);
   if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=sourceMetaText(s.source);}
   $('#src-err').textContent=s.last_error||'';
   // 设置是另一份回执：它取不到不该把已经拿到的状态一起判成失败。
@@ -1211,6 +1220,9 @@ let NODE_ROWS=[];
 // 两套缓存的复用窗口（服务端给；给不出就 null，文案里就不提窗口，绝不自己编一个数）。
 let IP_TTL=null;
 let IPQ_TTL=null;
+// 纯度分一共有几个数据源：服务端 ipq_health.sources 给的清单才是唯一来源
+// （loadNodes 里换算）；没拿到清单时退回 4——这是这条路的固定源数，不随节点变化。
+let IPQ_SRC_TOTAL=4;
 // 节点页页头那句话：这一页的数各自是什么时候的。
 // 延迟 = 某一轮测速（delays_age_s）；出口 IP / 纯度 = 各自的探测时点（逐行给），
 // 两套缓存都复用，所以「最旧的那一行」才是这一页真正的年龄。
@@ -1230,6 +1242,91 @@ function nodesAgeText(d){
   if(qAges.length)bits.push('纯度最旧 '+ageText(oldest(qAges))+'前查的');
   return bits.join(' · ');
 }
+// ── 出口 IP / 纯度这条后台路：这一栏是哪一刻刷的、后来失败了几次、为什么 ──
+// 以前这条路失败时面板一个字都没有：status 里没有 ipq 字段，check_ip_quality() 的
+// 回执被 refresh_delays() 丢掉，唯一痕迹是 service.log 里一行 traceback。判据全部
+// 来自 status.ipq_health（服务端 ipq_health_view），这里不自己数次数、不自己减时间：
+//   · 时点/年龄给不出 → 说「不知道是哪次刷的」，绝不写 0（0 读起来是「刚刚」）；
+//   · enabled=false → 「关掉了」，不是「没有数据」；
+//   · auto_test_s=0 → 只有手动测速才会重试，不假装有个定时器。
+function ipqHealthText(h){
+  if(!h||typeof h.enabled!=='boolean'){
+    return '出口 IP / 纯度这条后台路的健康信息没拿到（服务端与面板版本不一致）：不知道这一栏是哪一刻刷的';
+  }
+  const srcs=(h.sources&&typeof h.sources==='object')?h.sources:{};
+  const total=Object.keys(srcs).length||4;
+  const runAge=(typeof h.last_run_age_s==='number')?h.last_run_age_s:null;
+  const okAge=(typeof h.last_ok_age_s==='number')?h.last_ok_age_s:null;
+  const fails=(typeof h.failures==='number')?h.failures:0;
+  const autoS=(typeof h.auto_test_s==='number')?h.auto_test_s:0;
+  const retry=autoS>0
+    ?('约每 '+ageText(autoS)+'一轮自动测速，届时会重试')
+    :'自动测速是关的：只有手动测速才会重试';
+  const failReason=(h.last_fail&&h.last_fail.reason)?String(h.last_fail.reason):'';
+  // 四个源里答上来几个：问过且没失败才算（没问过 = 不知道，不是成功）。
+  const asked=Object.keys(srcs).filter(k=>Number((srcs[k]&&srcs[k].asked)||0)>0);
+  const failedNames=asked.filter(k=>Number((srcs[k]&&srcs[k].failed)||0)>0);
+  const usedNames=asked.filter(k=>!(Number((srcs[k]&&srcs[k].failed)||0)>0));
+  const failedWhy=failedNames.map(k=>k+((srcs[k]&&srcs[k].reason)?('（'+srcs[k].reason+'）'):'')).join('、');
+  const parts=[];
+  if(!h.enabled){
+    parts.push('IP 质量检测已关闭（设置页可开）：纯度这一栏不会更新——这是关掉了，不是没有数据');
+    if(h.has_data){
+      parts.push(okAge!==null
+        ?('现存的分数是关掉之前刷的，最后一次全绿在 '+ageText(okAge)+'前')
+        :'现存的分数是关掉之前刷的，不知道是哪次刷的');
+    }else{
+      parts.push('也还没有任何纯度记录');
+    }
+    return parts.join('；');
+  }
+  if(runAge!==null){
+    const st=String(h.last_status||'');
+    if(st==='ok'){
+      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新（'+total+'/'+total+' 个源都答上来了）');
+    }else if(st==='fail'){
+      parts.push('上一次刷新（'+ageText(runAge)+'前）失败'+(failReason?('：'+failReason):'，原因没记下来'));
+      parts.push(h.has_data
+        ?(okAge!==null?('纯度还是更早那次（'+ageText(okAge)+'前）的数')
+                       :'纯度还是更早那次的数，不知道是哪次刷的')
+        :'还没有成功刷新过，所以纯度这一栏是空的');
+      if(fails>0)parts.push('已连续失败 '+fails+' 次');
+      parts.push(retry);
+    }else{
+      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新，这一轮只有 '
+        +usedNames.length+'/'+total+' 个源答上来'+(failedWhy?('（'+failedWhy+'）'):'')
+        +'：分数是这几个源的平均，'+usedNames.length+'/'+total+' 个源的 100 不等于全量判据');
+      if(fails>0)parts.push('此后已连续失败 '+fails+' 次（没全绿）');
+      parts.push(retry);
+    }
+    if(h.last_run&&h.last_run.probed>0&&h.last_run.quality_updated===false){
+      parts.push('这一轮探到的出口 IP 已经写盘，但纯度没有更新');
+    }
+    const budget=(typeof h.skipped_budget==='number')?h.skipped_budget:0;
+    const cap=(typeof h.skipped_cap==='number')?h.skipped_cap:0;
+    if(budget>0||cap>0){
+      const bits=[];
+      if(budget>0)bits.push('预算截掉 '+budget+' 个节点');
+      if(cap>0)bits.push('上限截掉 '+cap+' 个 IP');
+      const window=(typeof h.budget_s==='number'&&typeof h.max_ips==='number')
+        ?('（预算 '+h.budget_s+' 秒 / 上限 '+h.max_ips+' 个）'):'';
+      parts.push('上一轮'+bits.join('、')+window+'，这些节点这一轮没轮到');
+    }
+    return parts.join('；');
+  }
+  // 这个进程还没跑过一轮。
+  if(h.has_data){
+    parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）');
+  }else{
+    parts.push('还没有刷新过');
+  }
+  if(h.last_skip&&h.last_skip.reason){
+    parts.push('最近一次没跑：'+h.last_skip.reason);
+  }else if(!h.has_data){
+    parts.push('下一轮测速会顺带探测出口 IP');
+  }
+  return parts.join('；');
+}
 const TAG_TEXT={residential:'家宽',hosting:'机房',mobile:'移动',proxy:'代理',tor:'Tor'};
 function nodeNames(n){return (n&&n.names&&n.names.length)?n.names:[(n&&n.name)||'']}
 function tagText(t){return TAG_TEXT[t]||t}
@@ -1240,13 +1337,27 @@ function infoAgeNote(age,ttl){
   if(typeof age!=='number')return '这条 IP 的情报不知道是什么时候查的';
   return '这条 IP 的情报是 '+ageText(age)+'前查的'+win;
 }
+// 这个纯度分用了几个源：1 个源算出的 100 与 4 个源的 100 以前在格子里长得一模一样，
+// 可前者不是全量判据（item 115）。分数算法没动，只是把覆盖度一起摆出来。
+function qualityCoverageNote(q){
+  const parts=(q&&typeof q.score_parts==='number')?q.score_parts:null;
+  if(parts===null)return '不知道这个分用了几个源';
+  const total=(typeof IPQ_SRC_TOTAL==='number'&&IPQ_SRC_TOTAL>0)?IPQ_SRC_TOTAL:4;
+  const srcs=(q&&Array.isArray(q.sources)&&q.sources.length)?q.sources.join('、'):'';
+  return '用了 '+parts+'/'+total+' 个源'+(srcs?('（'+srcs+'）'):'')
+    +(parts<total?'：不是全量判据':'');
+}
 function qcell(q,age,ttl){
   if(!q)return '<span class="muted">—</span>';
   const cls=q.score>=80?'d-ok':(q.score>=50?'warn':'d-bad');
   const pct=Math.max(0,Math.min(100,Math.round(q.score)));
+  const parts=(typeof q.score_parts==='number')?q.score_parts:null;
+  const total=(typeof IPQ_SRC_TOTAL==='number'&&IPQ_SRC_TOTAL>0)?IPQ_SRC_TOTAL:4;
+  const cov=(parts===null)?'':('（'+parts+'/'+total+' 源）');
   const tip=esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):'')
-    +' · '+infoAgeNote(age,ttl));
-  return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`;
+    +' · '+infoAgeNote(age,ttl)+' · '+qualityCoverageNote(q));
+  return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`
+    +(cov?` <span class="muted" title="${tip}" style="font-size:11px">${esc(cov)}</span>`:'');
 }
 // 出口 IP 单元格：地址本身不带时间，而它是 6 小时内复用来的——对「这条链出口到底落在哪」
 // 就是证据。可见文字只放地址（390 窄屏放不下更多），测量时点进 title。
@@ -1332,6 +1443,10 @@ async function loadNodes(){
   const d=await api(url);
   IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;
   IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;
+  // 源数是服务端 ipq_health.sources 的清单：别在面板里另写一个「4」当第二份判据。
+  const hSources=(d.ipq_health&&d.ipq_health.sources&&typeof d.ipq_health.sources==='object')
+    ?Object.keys(d.ipq_health.sources).length:0;
+  if(hSources>0)IPQ_SRC_TOTAL=hSources;
   const max=STATUS.settings?STATUS.settings.max_ms:500;
   // 没设关键词时 keywords_match 对谁都返回真；面板这时显示「—」，
   // 否则整列都是「命中」，等于给了一个看不出信息的绿灯。
@@ -1366,6 +1481,10 @@ async function loadNodes(){
   $('#nodes-count').textContent=rows.length===d.nodes.length?head:('过滤后 '+rows.length+' / '+d.nodes.length+' 行 · '+realTotal+' 个节点');
   const ageEl=$('#nodes-age');
   if(ageEl){const t=nodesAgeText(d);ageEl.textContent=t;ageEl.style.display=t?'':'none';}
+  // 「纯度这一栏是哪一刻刷的、后来失败了几次」：与其它两套时间分开写一行，
+  // 因为它说的是这条路自己的健康（失败原因 / 预算截断），不是单元格里的年龄。
+  const ipqEl=$('#nodes-ipq');
+  if(ipqEl){const t=ipqHealthText(d.ipq_health);ipqEl.textContent=t;ipqEl.style.display=t?'':'none';}
   $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
     const names=nodeNames(n);
     const allSel=names.length>0&&names.every(x=>SELECTED.has(x));

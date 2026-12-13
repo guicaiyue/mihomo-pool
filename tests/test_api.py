@@ -66,6 +66,25 @@ class FakePool:
         FakePool.nodes_kwargs = {"keywords": keywords, "dedupe": dedupe}
         return [{"name": n, "type": "ss", "delay_ms": 100, "match": True} for n in self.node_list]
 
+    # 出口 IP / 纯度这条路的健康证据（item 115）：假池子照真实现的字段给，
+    # 路由把它转没转出去才验得出来（面板节点页那句话与行里的覆盖度就靠它）。
+    def ipq_health_view(self):
+        return {
+            "enabled": True,
+            "last_run_ts": 1700000000.0, "last_run_age_s": 30,
+            "last_ok_ts": None, "last_ok_age_s": None,
+            "failures": 1,
+            "last_fail": {"ts": 1700000000.0, "age_s": 30,
+                          "reason": "ip-api 批量失败：超时", "source": "ip-api"},
+            "last_status": "fail", "last_run": {"probed": 2, "quality_updated": False},
+            "last_skip": None, "skipped_budget": 1, "skipped_cap": 0,
+            "sources": {name: {"ok": None, "asked": 0, "answered": 0,
+                               "failed": 0, "reason": ""}
+                        for name in m.IPQ_SOURCES},
+            "has_data": False, "quality_records": 0, "auto_test_s": 300,
+            "budget_s": m.IPQ_BUDGET_S, "max_ips": m.IPQ_MAX_IPS, "ttl_s": m.IPQ_TTL,
+        }
+
     # 节点表这批延迟是什么时候的：新接口字段，假池子也要如实给（用不到就给不知道）。
     delays_ts = None
     delays_age_s = None
@@ -413,6 +432,15 @@ class TestApi(unittest.TestCase):
         self.assertGreaterEqual(data["ip_ttl_s"], 1, "复用窗口要是个真窗口")
         self.assertGreaterEqual(data["ipq_ttl_s"], data["ip_ttl_s"],
                                 "IP 情报的复用窗口比出口 IP 更长（48h vs 6h），别写反")
+        # 纯度这一栏的健康证据跟着这张表一起走（item 115）：节点页那句话与行里的
+        # 「几个源算的」必须出自同一份回执，不许面板另外去猜。
+        health = data["ipq_health"]
+        self.assertEqual(["ip-api", "ipapi.is", "proxycheck", "stopforumspam"],
+                         list(health["sources"]))
+        self.assertEqual(1, health["failures"])
+        self.assertEqual("ip-api", health["last_fail"]["source"])
+        self.assertEqual(1, health["skipped_budget"])
+        self.assertIsNone(health["last_ok_ts"], "没全绿过就是 null，不是 0")
 
         code, _ = self.req("/api/v1/nodes?keywords=hk&dedupe=1")
         self.assertEqual(code, 200)
