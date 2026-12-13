@@ -66,6 +66,16 @@ SUPERVISE_RETRY_MAX_S = 300
 AUTO_RETRY_MIN_S = 30
 AUTO_RETRY_MAX_S = 300
 
+# 内核日志（runtime/mihomo.log）的容量约定：它是内核 stdout/stderr，`ensure_running()`
+# 只管 `open(..., "ab")` 追写，全仓库没有轮转/截断/上限，而 `runtime/` 是持久卷。
+# 写满之后**第一件坏的事是所有状态写盘**（端口条目、设置、订阅索引都存不进去），
+# 不是日志本身没了——所以上限这件事必须在面板这一侧管起来。
+CORE_LOG_MAX_BYTES = 8 * 1024 * 1024    # 超过这个数就轮转一次
+CORE_LOG_KEEP_BYTES = 1 * 1024 * 1024   # 轮转只把最后这么多字节另存为 mihomo.log.1
+CORE_LOG_TAIL_BYTES = 16 * 1024         # 尾读上限：异常信息只取最后 800 字节，最多读这么多
+CORE_LOG_TAIL_SHOW_BYTES = 800          # 尾读返回给异常信息的字节数（保持既有语义）
+CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条定期检查的限频
+
 
 # 国家/地区质心（粗，够用来估 RTT）。节点名字里通常带地区前缀（AE-slow、JP-fiber…），
 # 拿不到实测地理时用它兜底；键是两位码，值是该国大致中心点。
@@ -251,6 +261,25 @@ def backoff_delay(attempt, base_s, cap_s):
     """第 attempt 次（从 1 开始）连续失败后等多久再试。"""
     attempt = max(1, int(attempt))
     return min(int(cap_s), int(base_s) * (2 ** (attempt - 1)))
+
+
+def size_text(n):
+    """把字节数写成人话（3.2 MB / 512.0 KB）。
+
+    只有给得出来的数才调用它：日志大小读不出来时 ``logs_view`` 给 ``None``，
+    面板照实说「读不出来」，这里不替它编一个 0 B。
+    """
+    n = int(n)
+    if n < 1024:
+        return "%d B" % n
+    value = n / 1024.0
+    for unit in ("KB", "MB", "GB"):
+        rounded = round(value, 1)
+        # 差一个字节时 %.1f 会印成「1024.0 KB」：单位要跟着进位，别显示一个比下一秒还大的数。
+        if rounded < 1024 or unit == "GB":
+            return "%.1f %s" % (rounded, unit)
+        value /= 1024.0
+    return "%.1f GB" % value
 
 
 DEFAULT_SETTINGS = {
@@ -837,6 +866,21 @@ class Pool:
             "last_fail": "",       # 最近一次失败的原因（人话）
             "last_fail_ts": None,
         }
+        # 内核日志这条路的证据（``status.logs``）：本进程轮转过几次、一共截掉多少字节、
+        # 最近一次轮转/失败是哪一刻。以前 ``runtime/mihomo.log`` 只增不减，盘写满之后
+        # 所有状态写盘都失败，而日志里一个字都不会说「为什么」。
+        # 轮转 = copytruncate（.1 先落稳，再截断原文件），所以「丢了字节」要照实写出来。
+        self.log_health = {
+            "rotations": 0,          # 本进程成功轮转的次数
+            "dropped_bytes": 0,      # 本进程累计从 mihomo.log 截掉的字节
+            "last_rotate_ts": None,  # 本进程最近一次成功轮转的时刻
+            "failures": 0,           # 本进程轮转失败次数（连成功一起看才知道是不是一直坏）
+            "last_error": "",        # 最近一次检查/轮转失败的原因（人话）
+            "last_error_ts": None,
+        }
+        # _supervise() 里那条定期检查自己的时间戳：与 _next_supervise 分开，
+        # 否则 5 秒的探活限频会把「60 秒才看一眼日志」整个吃掉。
+        self._next_log_check = 0.0
 
     def _delays_stamp(self):
         """`self.last_delays` 这批延迟是什么时候测的：(ts, age_s)。
@@ -960,6 +1004,28 @@ class Pool:
         os.replace(tmp, path)
         try:
             # 目录项也落一下盘：否则断电时「rename 过但没落盘」，盘上还是旧的。
+            dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _write_state_bytes(path, data):
+        """``_write_state_text`` 的二进制版（内核日志 .1 用）。
+
+        同一套规矩：同目录 .tmp + fsync + ``os.replace``。轮转不能写一半就 rename——
+        那是「证据写了一半」，比没有证据更糟。
+        """
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
             dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
@@ -4043,7 +4109,10 @@ class Pool:
             port = int(self.controller_addr.rsplit(":", 1)[-1])
         else:
             port = 9095
-        log_fh = open(os.path.join(self.runtime_dir, "mihomo.log"), "ab")
+        # 真正开始写之前先看一眼日志：这一刻旧内核已经退出、新内核还没起来，
+        # 没有写者——是这份文件唯一「没人正在往里写」的时点，copytruncate 在这里最安全。
+        self.rotate_core_log()
+        log_fh = open(self._core_log_path(), "ab")
         try:
             self.proc = subprocess.Popen(
                 [self.bin_path, "-d", self.runtime_dir, "-f", self.runtime_path],
@@ -4109,6 +4178,18 @@ class Pool:
         if now < self._next_supervise:
             return
         self._next_supervise = now + SUPERVISE_INTERVAL_S
+        # 内核日志的定期检查（限频 60 秒，平时只 os.stat，超上限才动文件）。
+        # **必须放在下面所有 early return 之前**：内核好好跑着、日志一直涨，正是最需要
+        # 限流的那条路，而这时 core_alive() 为真会直接 return——放到后面就等于永远不查。
+        # 时间戳用自己的一份：5 秒的探活限频会把「60 秒看一眼日志」整个吃掉。
+        # 整段包 try/except：看护线程死掉比日志涨更难发现。
+        next_log = getattr(self, "_next_log_check", 0.0)
+        if now >= next_log:
+            self._next_log_check = now + CORE_LOG_CHECK_S
+            try:
+                self.rotate_core_log()
+            except Exception as exc:  # noqa: BLE001 - 看护线程不许因为日志检查而死
+                self.log("core log check error: %r" % (exc,))
         if self.core_alive():
             if self._supervise_fail:
                 self.log("core back: 内核恢复应答（此前连续失败 %d 次）" % self._supervise_fail)
@@ -4261,13 +4342,252 @@ class Pool:
             "enabled": bool(int(self.settings.get("auto_test_s") or 0) > 0),
         }
 
+    # ---------- 内核日志：有上限、只增不减的那份 stdout/stderr ----------
+    # 现状（item 97 之前）：``ensure_running()`` 只 ``open(..., "ab")``，全仓库没有轮转/
+    # 截断/上限，而 ``runtime/`` 是持久卷。没人会按按钮删它，盘写满之后**第一件坏的事
+    # 是所有状态写盘**——端口条目、设置、订阅索引都存不进去，而面板只会说一句「保存失败」。
+    def _core_log_path(self):
+        return os.path.join(self.runtime_dir, "mihomo.log")
+
+    def _core_log_prev_path(self):
+        return self._core_log_path() + ".1"
+
+    def _log_health_state(self):
+        """内核日志那份证据的字典本体（缺了就补一个：``Pool.__new__`` 摆的用例池没有）。"""
+        h = getattr(self, "log_health", None)
+        if not isinstance(h, dict):
+            h = {"rotations": 0, "dropped_bytes": 0, "last_rotate_ts": None,
+                 "failures": 0, "last_error": "", "last_error_ts": None}
+            self.log_health = h
+        return h
+
+    def _core_log_keep_tail(self, limit=CORE_LOG_KEEP_BYTES):
+        """轮转要保留的那一段：只读尾部，并且只留**完整行**。
+
+        截断点通常落在一行中间：那半行前面没有行首，复制进 ``.1`` 就是开头一行乱码
+        （而且它和后面的内容错位）。所以从截断点往后找到第一个换行，从那里开始留。
+        截断点**正好落在行首**时不丢那一行：先读它前面一个字节，是换行就说明整段
+        都是完整的行。整份读是不行的——这个文件没有上限，出事时它正好是最大的时候，
+        而这条路径本来就是异常路径，把内存吃光只会让真正的原因永远说不出来。
+        """
+        path = self._core_log_path()
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - int(limit))
+            at_line_start = True
+            if start > 0:
+                fh.seek(start - 1)
+                at_line_start = (fh.read(1) == b"\n")
+            fh.seek(start)
+            # 写上限：写者可能在「取 size」和「read」之间继续写，不封顶就会把窗口读大。
+            data = fh.read(int(limit))
+        if at_line_start:
+            return data
+        cut = data.find(b"\n")
+        if cut < 0:
+            # 一整个尾部窗口里连个换行都没有：没有一行是完整的，宁可不留。
+            return b""
+        return data[cut + 1:]
+
+    def _record_log_error(self, reason):
+        h = self._log_health_state()
+        h["failures"] = int(h.get("failures") or 0) + 1
+        h["last_error"] = str(reason)
+        h["last_error_ts"] = time.time()
+        self.log("core log: %s" % reason)
+        return {"rotated": False, "size": None, "kept": None, "error": str(reason)}
+
+    def rotate_core_log(self):
+        """内核日志超上限就 copytruncate 一次；返回这次做了什么，**永不抛异常**。
+
+        copytruncate 的诚实：先读尾部写到 ``mihomo.log.1``（``.tmp`` + fsync +
+        ``os.replace``，与状态文件同一套规矩），**replace 成功之后**才把
+        ``mihomo.log`` 截成 0。内核的写者一直握着 ``open(..., "ab")`` 的 fd，不重开
+        也能继续写；代价是「读尾部」到「截断」之间新写进来的字节会被一起截掉——那部分
+        是真的丢了，所以 ``dropped_bytes`` 记的是**截断那一刻的文件大小**，不是「超过
+        上限的字节数」，更不假装字节守恒。
+
+        失败时（权限 / 盘满 / 目录只读）**不动原文件**：原因记进 ``log_health``，
+        ``status.logs`` 与面板照实说。调用方（``_supervise``）还会再包一层 try/except：
+        看护线程死掉比日志涨更难发现。
+        """
+        try:
+            return self._rotate_core_log()
+        except Exception as exc:  # noqa: BLE001 - 看护线程不能因为一次日志操作而死
+            return self._record_log_error("内核日志轮转异常：%r" % (exc,))
+
+    def _rotate_core_log(self):
+        path = self._core_log_path()
+        prev = self._core_log_prev_path()
+        try:
+            size = os.path.getsize(path)
+        except FileNotFoundError:
+            # 内核还没起过：没有日志可轮转，这不是错误。
+            return {"rotated": False, "size": None, "kept": None, "error": ""}
+        except OSError as exc:
+            return self._record_log_error("读不出内核日志大小（%s）：%s" % (path, exc))
+        if size <= CORE_LOG_MAX_BYTES:
+            # 没超上限就一个字节都不动（连 .1 都不碰）。
+            return {"rotated": False, "size": size, "kept": None, "error": ""}
+        # 先把 .1 落稳：这一步失败就什么都不动，原文件保持完整（宁可还超着，也不丢证据）。
+        try:
+            tail = self._core_log_keep_tail(CORE_LOG_KEEP_BYTES)
+            self._write_state_bytes(prev, tail)
+        except OSError as exc:
+            self._drop_tmp(prev)
+            return self._record_log_error(
+                "内核日志轮转失败（%s 写不进去：%s）：原文件没动，%s 仍是 %s"
+                % (os.path.basename(prev), exc, os.path.basename(path), size_text(size)))
+        # os.replace 成功之后才截断：.1 已经是完整的证据。
+        try:
+            with open(path, "r+b") as fh:
+                fh.seek(0, os.SEEK_END)
+                dropped = fh.tell()   # 截断那一刻的真实大小（含读尾部之后新写进来的字节）
+                fh.truncate(0)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            # .1 已经留下来了，但原文件还超着：照实说，下一轮 60 秒检查再试。
+            return self._record_log_error(
+                "内核日志已另存为 %s，但截断 %s 失败：%s；原文件还在（%s）"
+                % (os.path.basename(prev), os.path.basename(path), exc, size_text(dropped)))
+        h = self._log_health_state()
+        h["rotations"] = int(h.get("rotations") or 0) + 1
+        h["dropped_bytes"] = int(h.get("dropped_bytes") or 0) + int(dropped)
+        h["last_rotate_ts"] = time.time()
+        self.log("core log rotated: %s %s -> %s（保留 %s，截掉 %s）"
+                 % (os.path.basename(path), size_text(size), os.path.basename(prev),
+                    size_text(len(tail)), size_text(dropped)))
+        return {"rotated": True, "size": int(dropped), "kept": len(tail), "error": ""}
+
+    @staticmethod
+    def _drop_tmp(path):
+        """清掉写了一半的 ``<path>.tmp``；清不掉也不是错（它不会被当成证据读）。"""
+        try:
+            os.unlink(path + ".tmp")
+        except OSError:
+            pass
+
+    def logs_view(self):
+        """``status.logs``：内核日志多大、上限多少、轮转过没有——**只读**。
+
+        ``status()`` 是 GET：这里绝对不许轮转、不许截断、不许改任何文件（只 stat）。
+        真动手的只有两个地方：``ensure_running()`` 真 open 之前（那时没有写者，最安全），
+        和 ``_supervise()`` 里 60 秒一次的定期检查（内核好好跑着、日志一直涨，才是常态）。
+
+        三条「不因重启而说谎」的约定：
+        · ``rotations`` / ``dropped_bytes`` 是**本进程**的数，重启归零是事实；
+        · 本进程没轮转过、但盘上有 ``mihomo.log.1`` 时，``last_rotate_source`` 报
+          ``file``、时点取 .1 的 mtime——那正是上一次进程（= 上一次上线）轮转过，
+          这时面板不许说「还没轮转过」；
+        · 给不出的时点一律 ``None``，绝不写 0（0 读起来是「刚刚」）。
+        """
+        h = self._log_health_state()
+        # `Pool.__new__` 摆的用例池子没有 runtime 目录：没有日志可看，也不许去 stat
+        # 当前目录里的同名文件——照「还没有」答，绝不假装知道。
+        root = getattr(self, "runtime_dir", "")
+        path = os.path.join(root, "mihomo.log") if root else ""
+        prev = (path + ".1") if path else ""
+        exists = None
+        size = None
+        error = ""
+        if not path:
+            exists, size = False, 0
+        else:
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                exists, size = False, 0
+            except OSError as exc:
+                # 读不出来 ≠ 是空的：大小给 null，原因照实说。
+                error = "内核日志大小读不出来：%s" % exc
+            else:
+                exists, size = True, int(st.st_size)
+        rotated = None
+        prev_mtime = None
+        if prev:
+            try:
+                pst = os.stat(prev)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if not error:
+                    error = "内核日志轮转档读不出来：%s" % exc
+            else:
+                prev_mtime = pst.st_mtime
+                rotated = {"name": os.path.basename(prev), "bytes": int(pst.st_size),
+                           "bytes_text": size_text(pst.st_size),
+                           "age_s": self._age_since(pst.st_mtime)}
+        proc_ts = h.get("last_rotate_ts")
+        proc_ts = proc_ts if isinstance(proc_ts, (int, float)) else None
+        err_ts = h.get("last_error_ts")
+        err_ts = err_ts if isinstance(err_ts, (int, float)) else None
+        # 只有「最近一次尝试是失败的」才算此刻的问题：失败之后又成功轮转过，
+        # 那就是历史（rotate_failures 还留着，面板不必再标红）。
+        if (not error and h.get("last_error") and err_ts is not None
+                and (proc_ts is None or err_ts > proc_ts)):
+            error = str(h["last_error"])
+        source, stamp = "", None
+        if proc_ts is not None:
+            source, stamp = "process", proc_ts
+        elif prev_mtime is not None:
+            source, stamp = "file", prev_mtime
+        return {
+            "mihomo": {
+                "path": path,
+                # exists=False 是「还没有这份文件」（内核没起过），与「0 字节」分得开。
+                "exists": exists,
+                "size_bytes": size,
+                "size_text": size_text(size) if size is not None else "",
+                "cap_bytes": CORE_LOG_MAX_BYTES,
+                "cap_text": size_text(CORE_LOG_MAX_BYTES),
+                "keep_bytes": CORE_LOG_KEEP_BYTES,
+                "keep_text": size_text(CORE_LOG_KEEP_BYTES),
+                # 本进程的数：重启归零是事实，.1 与它的 mtime 是上一轮留下的证据。
+                "rotations": int(h.get("rotations") or 0),
+                "dropped_bytes": int(h.get("dropped_bytes") or 0),
+                "dropped_text": size_text(h.get("dropped_bytes") or 0),
+                "rotate_failures": int(h.get("failures") or 0),
+                "last_rotate_ts": stamp,
+                "last_rotate_age_s": self._age_since(stamp),
+                "last_rotate_source": source,
+                "rotated_file": rotated,
+                "error": error,
+            }
+        }
+
     def _mihomo_log_tail(self):
-        path = os.path.join(self.runtime_dir, "mihomo.log")
+        """内核日志最后 800 字节（给「启动即退出」那类异常信息用）。
+
+        只从文件尾 seek 读 ``CORE_LOG_TAIL_BYTES``，不再把整份日志读进内存——这份文件
+        以前没有上限，出事时它正好是最大的时候（几个 G 也读得进内存里，然后这条异常
+        路径自己先挂掉，真正的原因反而永远说不出来）。
+
+        三句话必须分开（以前都是同一个空串，读起来都像「日志是空的」）：
+          · 文件不存在：内核这次根本没起来 / 还没起过，没有日志；
+          · 读不出来（权限、目录）：为什么读不出来；
+          · 文件是空的：起来了但一个字都没写。
+        本函数**不抛异常**：它的调用方在拼异常信息，这里再抛会把真正的原因盖掉。
+        """
+        path = self._core_log_path()
         try:
             with open(path, "rb") as fh:
-                return fh.read()[-800:].decode("utf-8", "replace").replace("\n", " | ")
-        except OSError:
-            return ""
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size <= 0:
+                    return "（内核日志是空的）"
+                fh.seek(max(0, size - CORE_LOG_TAIL_BYTES))
+                data = fh.read(CORE_LOG_TAIL_BYTES)   # 写者还在写时也不许读超上限
+        except FileNotFoundError:
+            return "（内核日志不存在：%s）" % path
+        except OSError as exc:
+            return "（内核日志读不出来：%s）" % exc
+        except Exception as exc:  # noqa: BLE001 - 拼异常信息的路径不许再抛
+            return "（内核日志读不出来：%r）" % (exc,)
+        if not data:
+            return "（内核日志是空的）"
+        return data[-CORE_LOG_TAIL_SHOW_BYTES:].decode("utf-8", "replace").replace("\n", " | ")
 
     def stop_mihomo(self):
         proc = self.proc
@@ -4845,5 +5165,8 @@ class Pool:
         # last_auto_test 永远是上一次**成功**的那轮（失败不再覆盖它），这张卡的两句话
         # 于是各说各的事：上面那批数是什么时候测的、此后有没有一直在失败。
         st["auto_health"] = self.auto_health_view()
+        # 内核日志这条路：多大、上限多少、轮转过没有、轮转失败的原因。**只读**——
+        # status 是 GET，这里绝不轮转（真动手的是 ensure_running 之前与 _supervise 的
+        # 60 秒检查）；唯一事实源是 logs_view，面板不自己再算一遍。
+        st["logs"] = self.logs_view()
         return st
-
