@@ -12,6 +12,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from http.server import ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import quote
@@ -1095,9 +1096,10 @@ class TestApi(unittest.TestCase):
     def test_static_rejects_symlink_escape(self):
         """abspath 挡不住符号链接：static/ 里放一个指向 /etc/passwd 的 pwn.png
         就能把文件读出去。用 realpath 之后必须 404。"""
-        # 文件名带 pid：同一台机器上两套门禁并发跑时，共用的 static/ 里不能撞同一个
-        # 符号链接——后到的 os.symlink 会 FileExistsError 被 skip 掉，而 SKIP 不算通过。
-        name = "pwn-test-%d.png" % os.getpid()
+        # 文件名带 pid + 随机后缀：pid 只在同一个 pid 命名空间内唯一，两套门禁各自跑在
+        # 独立 pid 命名空间（bwrap --unshare-pid）里会算出同一个 pid；共用同一个 checkout
+        # 的 static/ 时后到的 os.symlink 会 FileExistsError 被 skip 掉，而 SKIP 不算通过。
+        name = "pwn-test-%d-%s.png" % (os.getpid(), uuid.uuid4().hex[:8])
         link = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "static", name)
         try:
