@@ -13,7 +13,7 @@
   const land = (window.landDots || []).map(([x,y]) => xyz([y,x]));
   let origin, nodes = [], entries = [], byName = new Map(), paths = [];
   let yaw = 108*rad, pitch = 24*rad, radius, cx, cy, hits = [], route = [];
-  let frame, hovered, started, drag, generation = 0, active = -1;
+  let frame, hovered, started, drag, generation = 0;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const focus = ([x,y,z]) => {yaw = atan2(x,z); pitch = atan2(y,hypot(x,z))};
   const unit = v => v.map(x => x / hypot(...v));
@@ -81,6 +81,17 @@
       if(p[2]<0) continue;
       circle(p,6,accent);circle(p,3,sea);
     }
+    if(origin){
+      const [x,y,z]=project(xyz(origin));
+      if(z>=0){
+        ctx.fillStyle=accent;
+        ctx.fillRect(x-5,y-5,10,10);
+        ctx.font='bold 12px sans-serif';
+        ctx.lineWidth=3; ctx.strokeStyle=sea;
+        ctx.strokeText('机器',x-12,y+22);
+        ctx.fillText('机器',x-12,y+22);
+      }
+    }
     if(progress!=null && last>0){
       const i=Math.min(last-1,Math.floor(progress));
       const p=project(arc(route[i],route[i+1],progress-i));
@@ -130,8 +141,7 @@
     draw();
   }
   function select(auto=true){
-    active=node.selectedIndex;
-    const n=nodes[active];
+    const n=nodes[node.selectedIndex];
     paths=[];
     if(n){
       const base=n.path?.length ? n.path.slice() : [n.name];
@@ -159,9 +169,16 @@
     e.preventDefault();
     const pair=input.value.split(/[,，]/).map(s=>s.trim()?Number(s):NaN);
     if(!valid(pair)){el('note').textContent='请输入纬度 −90 至 90，经度 −180 至 180';return}
+    el('place').setAttribute('aria-pressed','false');
     setOrigin(pair);
     try{localStorage.setItem('mpool_origin',JSON.stringify(pair))}catch{el('note').textContent='本次有效，浏览器未保存'}
     preview();
+  };
+  el('place').onclick=()=>{
+    stop();
+    const placing=el('place').getAttribute('aria-pressed')!=='true';
+    el('place').setAttribute('aria-pressed',String(placing));
+    el('note').textContent=placing?'请在球面点选机器所在位置，可先拖动旋转。':'也可以直接填写机器坐标。';
   };
   node.onchange=()=>{if(nodes[node.selectedIndex]?.v)focus(nodes[node.selectedIndex].v);select()};
   port.onchange=play.onclick=()=>preview();
@@ -189,13 +206,32 @@
     drag={x:e.clientX,y:e.clientY,yaw,pitch};
   };
   canvas.onpointermove=e=>{
-    if(!drag){if(e.pointerType==='mouse')pick(e,false);return}
+    if(!drag){
+      if(el('place').getAttribute('aria-pressed')==='true'){canvas.style.cursor='crosshair';return}
+      if(e.pointerType==='mouse')pick(e,false);
+      return;
+    }
     const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
     if(hypot(dx,dy)<4 && !drag.moved)return;
     drag.moved=true; stop();
     yaw=drag.yaw-dx/radius; pitch=Math.max(-1.55,Math.min(1.55,drag.pitch+dy/radius));draw();
   };
-  canvas.onpointerup=e=>{if(drag&&!drag.moved)pick(e,true);drag=null};
+  canvas.onpointerup=e=>{
+    if(drag && !drag.moved){
+      if(el('place').getAttribute('aria-pressed')==='true'){
+        const box=canvas.getBoundingClientRect();
+        const x=(e.clientX-box.left-cx)/radius, y=(cy-e.clientY+box.top)/radius;
+        if(hypot(x,y)<=1){
+          const z=sqrt(Math.max(0,1-x*x-y*y));
+          const lat=Math.asin(Math.max(-1,Math.min(1,y*cos(pitch)+z*sin(pitch))))/rad;
+          const lon=(atan2(x,z*cos(pitch)-y*sin(pitch))+yaw)/rad;
+          input.value=lat.toFixed(2)+', '+(((lon%360+540)%360)-180).toFixed(2);
+          el('origin').requestSubmit();
+        }
+      }else pick(e,true);
+    }
+    drag=null;
+  };
   canvas.onpointercancel=()=>{drag=null};
   new ResizeObserver(()=>{
     const scale=Math.min(devicePixelRatio,2);
