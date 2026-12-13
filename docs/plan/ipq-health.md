@@ -121,8 +121,17 @@ CASE 2（三个细化源全挂）
 - 概览「出口 IP / 纯度」块（`#home-ipq-hint`）与节点页 `#nodes-ipq`：同一个 `ipqHealthText(h)`，
   四种话术——
   - **全绿**：`纯度这一栏按 5 分钟前那次刷新（4/4 个源都答上来了）`；
+  - **全绿但有一源没拿到情报**（item 129）：`纯度这一栏按 5 分钟前那次刷新（3/4 个源答上来了）；
+    问到但没有可用情报：ipapi.is`——`last_status=ok` 只说明这一轮没有源失败，
+    `check_ip_quality()` 里 `_ipq_query_ipapi()` 对 bogon / `_ipq_query_proxycheck()` 响应缺行
+    回的是 `(None, None)`，记成 `asked+1 / answered+0 / failed+0`，所以「答上来几个」只按
+    `sources[k].answered>0` 数，`sources[k].ok` 不再被当成「答上来了」；
   - **部分源**：`…这一轮只有 1/4 个源答上来（ipapi.is（超时）…）：分数是这几个源的平均，
-    1/4 个源的 100 不等于全量判据；此后已连续失败 2 次（没全绿）；约每 30 分钟一轮自动测速，届时会重试`；
+    1/4 个源的 100 不等于全量判据；问到但没有可用情报：…；这一轮没问过的源（不是没答上来）：…
+    此后已连续失败 2 次（没全绿）；约每 30 分钟一轮自动测速，届时会重试`；
+    `asked>0 && answered=0 && failed=0`（问过、没情报）与 `asked=0`（这一轮没问过，
+    例如批量源挂了就不再打逐 IP 源）是**两句不同的话**，不许都折成「没答上来」；
+    源清单拿不到时不编数字、不点名词：`…这一轮不是所有源都答上来（源清单没拿到，不知道有几个）`；
   - **失败**：`上一次刷新（…前）失败：…；还没有成功刷新过…；已连续失败 3 次；…`，
     批量源挂时补一句 `这一轮探到的出口 IP 已经写盘，但纯度没有更新`；
   - **关掉**：`IP 质量检测已关闭（设置页可开）：纯度这一栏不会更新——这是关掉了，不是没有数据`。
@@ -147,8 +156,10 @@ CASE 2（三个细化源全挂）
 - `tests/test_mgr.py` 既有的一批纯 ipq 用例全绿（条数以当轮 `unittest` 输出为准；`ipq_score` 的算法断言一条没改）。
 - `tests/test_api.py`：`/api/v1/nodes` 带 `ipq_health` 的字段级断言。
 - `tests/test_panel_js.py::TestIpqHealthText`：node 真跑 `ipqHealthText` / `qcell`，
-  四种话术、`auto_test_s=0`、未知年龄、预算/上限、裸分数不许回来；驱动脚本结尾是
-  `if (problems.length) process.exit(1)`。
+  四种话术、`auto_test_s=0`、未知年龄、预算/上限、裸分数不许回来；item 129 补的四段：
+  `ok` + 一源 `answered=0`（点名 + 「问到但没有可用情报」+ 带 reason 时照抄）、
+  部分源里「问过没情报」与「没问过」各一句、源清单拿不到时不编数字不点名词；
+  驱动脚本结尾是 `if (problems.length) process.exit(1)`。
 - 门禁（`env -u http_proxy -u https_proxy -u all_proxy .venv/bin/python tests/run_all.py`）：
   **以当轮输出为准（要求 0 skipped），这里不认死一个数。** 本条 PR 期间实测：本树
   （base `f42b6ed` + 本 PR）710/710；与 master `74f23c8` 合并后 715/715（第一次跑缺

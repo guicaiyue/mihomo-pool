@@ -1263,11 +1263,28 @@ function ipqHealthText(h){
     ?('约每 '+ageText(autoS)+'一轮自动测速，届时会重试')
     :'自动测速是关的：只有手动测速才会重试';
   const failReason=(h.last_fail&&h.last_fail.reason)?String(h.last_fail.reason):'';
-  // 四个源里答上来几个：问过且没失败才算（没问过 = 不知道，不是成功）。
-  const asked=Object.keys(srcs).filter(k=>Number((srcs[k]&&srcs[k].asked)||0)>0);
-  const failedNames=asked.filter(k=>Number((srcs[k]&&srcs[k].failed)||0)>0);
-  const usedNames=asked.filter(k=>!(Number((srcs[k]&&srcs[k].failed)||0)>0));
-  const failedWhy=failedNames.map(k=>k+((srcs[k]&&srcs[k].reason)?('（'+srcs[k].reason+'）'):'')).join('、');
+  // 四个源里答上来几个：只有 answered>0 才算答上来（item 129）。
+  //   · 问过、但没拿到情报 = asked>0 且 answered=0 且 failed=0 —— 源没坏，只是这个 IP
+  //     没情报（ip-api 的 bogon、proxycheck 响应缺行），check_ip_quality 回的是
+  //     asked+1/answered+0/failed+0，ok 与 last_status 照样是 ok。这不是「答上来了」。
+  //   · asked=0 = 这一轮压根没问过（例如批量源挂了就不再打三个逐 IP 源）：不知道，
+  //     也不是「没答上来」。
+  const srcNames=Object.keys(srcs);
+  const known=srcNames.length>0;
+  const askedOf=k=>Number((srcs[k]&&srcs[k].asked)||0);
+  const ansOf=k=>Number((srcs[k]&&srcs[k].answered)||0);
+  const failedOf=k=>Number((srcs[k]&&srcs[k].failed)||0);
+  const asked=srcNames.filter(k=>askedOf(k)>0);
+  const answeredNames=srcNames.filter(k=>ansOf(k)>0);
+  const failedNames=asked.filter(k=>failedOf(k)>0);
+  // 问过、但这个 IP 没拿到情报（源本身没失败）
+  const dryNames=asked.filter(k=>ansOf(k)===0&&failedOf(k)===0);
+  // 这一轮没问过（清单都拿不到时这里自然是空的，文案里也点不到名）
+  const neverNames=srcNames.filter(k=>askedOf(k)===0);
+  const whyOf=k=>((srcs[k]&&srcs[k].reason)?('（'+srcs[k].reason+'）'):'');
+  const failedWhy=failedNames.map(k=>k+whyOf(k)).join('、');
+  const dryWhy=dryNames.map(k=>k+whyOf(k)).join('、');
+  const cover=known?(answeredNames.length+'/'+total):'';
   const parts=[];
   if(!h.enabled){
     parts.push('IP 质量检测已关闭（设置页可开）：纯度这一栏不会更新——这是关掉了，不是没有数据');
@@ -1283,7 +1300,13 @@ function ipqHealthText(h){
   if(runAge!==null){
     const st=String(h.last_status||'');
     if(st==='ok'){
-      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新（'+total+'/'+total+' 个源都答上来了）');
+      // ok 只说明「这一轮没有源失败」，不等于每个源都答上来了：按各源 answered 数。
+      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新（'
+        +(known?(cover+' 个源'+(answeredNames.length===total?'都':'')+'答上来了')
+               :'源清单没拿到，不知道有几个源答上来')
+        +'）');
+      if(dryNames.length)parts.push('问到但没有可用情报：'+dryWhy);
+      if(neverNames.length)parts.push('这一轮没问过的源：'+neverNames.join('、'));
     }else if(st==='fail'){
       parts.push('上一次刷新（'+ageText(runAge)+'前）失败'+(failReason?('：'+failReason):'，原因没记下来'));
       parts.push(h.has_data
@@ -1293,9 +1316,16 @@ function ipqHealthText(h){
       if(fails>0)parts.push('已连续失败 '+fails+' 次');
       parts.push(retry);
     }else{
-      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新，这一轮只有 '
-        +usedNames.length+'/'+total+' 个源答上来'+(failedWhy?('（'+failedWhy+'）'):'')
-        +'：分数是这几个源的平均，'+usedNames.length+'/'+total+' 个源的 100 不等于全量判据');
+      parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新，这一轮'
+        +(known?('只有 '+cover+' 个源答上来'):'不是所有源都答上来')
+        +(failedWhy?('（'+failedWhy+'）'):'')
+        +(known?(answeredNames.length
+            ?('：分数是这几个源的平均，'+cover+' 个源的 100 不等于全量判据')
+            :'：一个源都没答上来，分数只能沿用上一次的情报，不是全量判据')
+          :'（源清单没拿到，不知道有几个）：这样的分数不等于全量判据'));
+      // 「问过没情报」与「没问过」是两件事，不许折成同一句「没答上来」。
+      if(dryNames.length)parts.push('问到但没有可用情报：'+dryWhy);
+      if(neverNames.length)parts.push('这一轮没问过的源（不是没答上来）：'+neverNames.join('、'));
       if(fails>0)parts.push('此后已连续失败 '+fails+' 次（没全绿）');
       parts.push(retry);
     }
