@@ -2961,6 +2961,101 @@ class TestChainSuggest(unittest.TestCase):
         self.assertFalse(any(t["target"] == "US-far" for t in res2["targets"]),
                          "链式只会更慢时不推荐")
 
+    def _chain_fixture(self, timeouts=30, no_geo=0):
+        """生产形状：64 个有测速数值的节点（全在门限内）+ N 个超时节点。
+
+        超时节点都带位置（按名字估不出位置的那几个由 no_geo 追加），这样「截断前有多少个
+        需要救」与「这次列了几条」是两个不同的数，用例才有意义。
+        """
+        p = self._pool()
+        p.node_list = []
+        p.last_delays = {}
+        p.node_quality = {}
+        for i in range(64):
+            name = "T%02d-fast" % i
+            p.node_list.append(name)
+            p.last_delays[name] = 100 + i * 6            # 100..478ms，都 ≤ 门限 500
+            p.node_quality[name] = {"lat": 10.0 + i, "lon": 20.0 + i}
+        for i in range(timeouts):
+            name = "G%02d-timeout" % i
+            p.node_list.append(name)
+            p.last_delays[name] = "x"                    # 测速超时
+            p.node_quality[name] = {"lat": -10.0 - i, "lon": -20.0 - i}
+        for i in range(no_geo):
+            name = "N%02d-nogeo" % i                     # 名字不带地区码、也没有实测坐标
+            p.node_list.append(name)
+            p.last_delays[name] = "x"
+        return p
+
+    def test_separates_counts_before_and_after_truncation(self):
+        """截断前的「需要救」与这次列出的「shown」不许混成一个数（item 100）。"""
+        p = self._chain_fixture()
+        res = p.suggest_chains(limit=12)
+        self.assertEqual(res["alive"], 64, "alive 仍是有测速数值的节点数")
+        self.assertEqual(res["transits_used"], 20, "真正被当中转算过的只有最快 20 个")
+        self.assertEqual(res["transits_used"], m.TRANSIT_POOL)
+        self.assertEqual(res["needing"], 30, "needing 是截断前的条数")
+        self.assertEqual(res["shown"], 12, "shown 是这次目标列表实际几条")
+        self.assertEqual(len(res["targets"]), 12)
+        self.assertEqual(res["candidates_per_target"], 3)
+        self.assertEqual(res["candidates_per_target"], m.CANDIDATES_PER_TARGET)
+        self.assertEqual(res["skipped_no_geo"], 0)
+        for t in res["targets"]:
+            self.assertEqual(len(t["candidates"]), 3, "这个池子里每条都该给满 3 个候选")
+
+    def test_no_geo_targets_are_counted_but_not_listed(self):
+        """猜不出位置的超时节点没法救，但仍算「需要救」——不许从 needing 里消失。"""
+        p = self._chain_fixture(no_geo=3)
+        res = p.suggest_chains(limit=12)
+        self.assertEqual(res["skipped_no_geo"], 3)
+        self.assertEqual(res["needing"], 33, "被跳过的 3 个仍算进 needing")
+        self.assertEqual(res["shown"], 12)
+        self.assertEqual(len(res["targets"]), 12)
+        listed = {t["target"] for t in res["targets"]}
+        self.assertFalse(any(name.startswith("N") for name in listed),
+                         "猜不出位置的不许出现在目标列表里")
+
+    def test_shown_equals_needing_when_limit_is_big_enough(self):
+        p = self._chain_fixture()
+        res = p.suggest_chains(limit=100)
+        self.assertEqual(res["needing"], 30)
+        self.assertEqual(res["shown"], 30, "limit 大于 needing 时全列出来")
+        self.assertEqual(res["shown"], res["needing"])
+
+    def test_only_the_fastest_transits_are_used_as_candidates(self):
+        """报出来的 transits_used 必须就是真用过的那批：第 21 快的中转不许出现。"""
+        p = self._chain_fixture()
+        res = p.suggest_chains(limit=100)
+        fastest = set()
+        for name in p.node_list:
+            delay = p.last_delays.get(name)
+            if isinstance(delay, int):
+                fastest.add(name)
+        order = sorted(fastest, key=lambda n: p.last_delays[n])
+        used = set(order[:m.TRANSIT_POOL])
+        self.assertEqual(res["transits_used"], len(used))
+        seen = set()
+        for t in res["targets"]:
+            for c in t["candidates"]:
+                seen.add(c["transit"])
+        self.assertTrue(seen, "这个池子应该能挑出候选")
+        self.assertLessEqual(seen, used, "候选只能是 transits_used 那个池里的节点")
+        self.assertNotIn(order[m.TRANSIT_POOL], seen, "第 %d 快的中转不该出现在任何候选里"
+                         % (m.TRANSIT_POOL + 1))
+
+    def test_no_measurements_at_all_still_counts_the_needing(self):
+        """一个测速数值都没有时，needing 也要照数——别退回「全部在门限内」那句话。"""
+        p = self._pool()
+        p.node_list = ["Node-A", "Node-B", "Node-C"]
+        p.last_delays = {"Node-A": "x", "Node-B": "x", "Node-C": "x"}
+        res = p.suggest_chains(limit=10)
+        self.assertEqual(res["alive"], 0)
+        self.assertEqual(res["transits_used"], 0)
+        self.assertEqual(res["needing"], 3)
+        self.assertEqual(res["shown"], 0)
+        self.assertEqual(res["targets"], [])
+        self.assertEqual(res["skipped_no_geo"], 3, "这三个都猜不出位置")
+
     def test_create_chain_entries_uses_free_ports_in_range(self):
         p = self._pool()
         p.port_entries = [{"port": 20000}]
