@@ -219,6 +219,10 @@ class FakePool:
             raise m.ConfigError("YAML 解析失败")
         return self.source_meta
 
+    # /api/v1/config 与 status.source 读同一份视图（item 117）：同一个数不在两处各算。
+    def source_meta_view(self):
+        return self.source_meta
+
     sources = []
 
     def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):

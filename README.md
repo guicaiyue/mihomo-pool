@@ -130,6 +130,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **批量启停**：面板节点页勾选后「批量禁用 / 批量启用」，一次请求一次重载；停用整个来源（`sources/toggle`）会连同它的分组和规则一起摘掉。
 - **停用来源后，指向它的规则自动剔除**。mihomo 遇到未知规则目标会拒绝整份配置，剔规则比改写成 DIRECT 更安全：流量落回末尾 MATCH 继续走代理，不会悄悄变成直连。
 - **按来源筛选节点**：节点页「按来源」下拉只显示该来源的节点，配合全选即可整组操作。
+- **合并结果的名字与导入时刻会落盘**（`runtime/source_meta.json`）：面板「来源」那行写的是「合并 N 个来源 · 导入于 …（N 小时前）」，重启（每次上线都会重启）后照原样读回。时间只认两种证据——落盘记录（`ts_source: "record"`）与 `configs/source.yaml` 的 mtime（没有记录时，`ts_source: "file"`）；两者都给不出时刻时 `imported_ts` / `imported_age_s` 是 `null`，面板写「导入时间不明」，**绝不拿启动那一刻冒充**（写 0 会被读成「刚导入的」）。`size` / `sha256` 照旧按当前文件重算，那是内容不是时间。
 
 来源相关接口：
 
@@ -225,7 +226,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / auth：required·weak·reason；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / auth：required·weak·reason；source：name/size/sha256 + imported_ts/imported_at/imported_age_s/ts_source；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）

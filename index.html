@@ -1095,6 +1095,40 @@ function renderAuthBanner(auth){
 function applyAuth(auth){
   renderAuthBanner(auth||null);
 }
+// 「来源」那行的时间：**「文件现在长什么样」与「这份东西什么时候进来的」是两件事**。
+// size/sha 由服务端按当前文件重算，时间只认 status.source 给的证据——
+// imported_ts（epoch）/ imported_at（字符串）与 ts_source 标明的来源：
+//   record = 导入/合并成功时落盘的记录；file = 文件 mtime（没有记录时的退路）。
+// 服务端给不出时刻（imported_ts / imported_age_s 都是 null，比如 mtime 读不出来）
+// 就是**不明**：绝不写「刚刚」，也不给一个看起来精确的时刻。
+function sourceWhenText(m){
+  const at=(typeof m.imported_at==='string'&&m.imported_at.trim())?m.imported_at.trim():'';
+  const ts=(typeof m.imported_ts==='number'&&isFinite(m.imported_ts))?m.imported_ts:null;
+  if(!at&&ts===null){
+    return '导入时间不明'+(m.ts_source==='file'
+      ?'（文件时间也读不出来）'
+      :'（没有导入记录，文件时间也读不出来）');
+  }
+  const bits=[];
+  if(m.ts_source==='file')bits.push('按文件时间');
+  else if(m.ts_source==='record')bits.push('按导入记录');
+  const age=(typeof m.imported_age_s==='number'&&isFinite(m.imported_age_s))
+    ?Math.max(0,Math.trunc(m.imported_age_s)):null;
+  // 「刚刚」只在**有据**时才说（十秒以内，与顶栏那句同一把尺）；不知道时刻时上面
+  // 已经返回「不明」了——那时写「刚刚」正是这轮要修的那句假话。
+  if(age!==null)bits.push(age<10?'刚刚':ageText(age)+'前');
+  return '导入于 '+(at||clockText(ts))+(bits.length?('（'+bits.join('，')+'）'):'');
+}
+// 整行：名字 · size · sha · 导入于 …。名字来自记录（「合并 3 个来源」/上传时的文件名），
+// 不是每次都退回 os.path.basename；旧记录（只有 imported_at 字符串）照样渲染。
+function sourceMetaText(m){
+  if(!m)return '';
+  const bits=[String(m.name||'(未命名来源)')];
+  if(typeof m.size==='number')bits.push(m.size+'B');
+  if(m.sha256)bits.push('sha:'+m.sha256);
+  bits.push(sourceWhenText(m));
+  return bits.join(' · ');
+}
 async function refresh(opts){
   // 先只取 /status：它是整页的锚点，成败都记进那本账（顶栏那行与绿点只读它）。
   // 以前整段在一个 try 里，设置一失败，后面的 buildApi / loadPortEntries 全不跑了，
@@ -1140,7 +1174,7 @@ async function refresh(opts){
   // 同一份 status 里就有这条路的证据（连续失败几次 / 为什么 / 多久再试），
   // 与 last_auto_test 一起递进去：卡上两句话各说各的事，不在一处拼。
   renderAutoCard(at,s.auto_health);
-  if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
+  if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=sourceMetaText(s.source);}
   $('#src-err').textContent=s.last_error||'';
   // 设置是另一份回执：它取不到不该把已经拿到的状态一起判成失败。
   try{

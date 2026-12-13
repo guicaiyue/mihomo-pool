@@ -5433,6 +5433,206 @@ class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):
                         "写盘必须经过 <path>.tmp + os.replace：%r" % (rep.call_args_list,))
 
 
+# ── item 117：来源那行的时间来自落盘记录或文件 mtime，不是重启那一刻 ──────────
+# 「文件现在长什么样」与「这份东西什么时候进来的」是两件事：内容随时能重算
+# （sha/size），时间只能从写它的那一刻拿。以前 `_source_meta()` 用
+# `datetime.datetime.now()` 现编一个，于是每次重启（每次上线都会重启）面板都写
+# 「导入于 <重启那一刻>」、名字从「合并 N 个来源」退回 `source.yaml`——同一页上
+# 多来源表（sources.json 里导入时算好的 imported_at）与合并后那行两个说法。
+class TestSourceMetaTellsWhenItCameIn(unittest.TestCase):
+    """落盘记录 → 原样读回；没有记录 → 文件 mtime；都给不出 → null（绝不写 0）。"""
+
+    def _root(self):
+        d = tempfile.mkdtemp(prefix="mpool-source-meta-")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def _pool(self, root):
+        """真实 Pool：同一 root 再建一个就是「重启」（runtime/ 目录不变）。"""
+        p = m.Pool(root, os.path.join(root, "mihomo"), "127.0.0.1:9090")
+        p.logs = []
+        p.log = p.logs.append
+        return p
+
+    @staticmethod
+    def _cfg(*names, prefix="hk"):
+        return ("proxies:\n" + "".join(
+            "  - {name: %s, type: ss, server: %s.example.com, port: 443,"
+            " cipher: aes-128-gcm, password: p}\n" % (n, prefix + str(i))
+            for i, n in enumerate(names)
+        ) + "rules:\n  - MATCH,DIRECT\n").encode()
+
+    @staticmethod
+    def _alive_ctrl(p):
+        p.ctrl = type("C", (), {
+            "version": lambda self, timeout=None: {"version": "1.19.0"},
+        })()
+
+    def _record_path(self, root):
+        return os.path.join(root, "runtime", "source_meta.json")
+
+    def _write_record(self, root, text):
+        os.makedirs(os.path.dirname(self._record_path(root)), exist_ok=True)
+        with open(self._record_path(root), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    @staticmethod
+    def _age_of_three_hours_ago():
+        return time.time() - 3 * 3600
+
+    @staticmethod
+    def _stamp(ts):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+    def test_restart_reads_name_and_imported_ts_back_from_the_record(self):
+        root = self._root()
+        p = self._pool(root)
+        p.add_source(self._cfg("a-01", prefix="a"), "机场A.yaml")
+        p.add_source(self._cfg("b-01", prefix="b"), "机场B.yaml")
+        imported = dict(p.source_meta)
+        self.assertEqual("合并 2 个来源", imported["name"])
+        self.assertEqual("record", imported["ts_source"], "导入那一刻的时间是记录下来的")
+        self.assertIsInstance(imported["imported_ts"], float)
+        self.assertTrue(os.path.exists(self._record_path(root)), "导入后必须落盘")
+
+        # 重启（同一 runtime 目录）：名字与导入时刻必须原样回来
+        again = self._pool(root)
+        self.assertEqual(imported["name"], again.source_meta["name"],
+                         "重启后名字不许退回 os.path.basename(source.yaml)")
+        self.assertEqual(imported["imported_ts"], again.source_meta["imported_ts"],
+                         "重启后 imported_ts 不许变成重启那一刻")
+        self.assertEqual(imported["imported_at"], again.source_meta["imported_at"])
+        self.assertEqual("record", again.source_meta["ts_source"])
+        self.assertEqual([], again.state_errors, "读得回来就不是坏状态")
+
+    def test_record_decides_the_time_not_the_process_start_time(self):
+        # 把记录改成 3 小时前（一次更早的导入），重启后仍按记录说时间：
+        # 这一条与「imported_ts 相等」一起，排除「两次 now() 恰好同秒」的巧合。
+        root = self._root()
+        p = self._pool(root)
+        with open(p.source_path, "wb") as fh:
+            fh.write(self._cfg("a-01"))
+        old = self._age_of_three_hours_ago()
+        self._write_record(root, json.dumps(
+            {"name": "合并 3 个来源", "imported_ts": old, "imported_at": self._stamp(old),
+             "ts_source": "record"}, ensure_ascii=False))
+
+        again = self._pool(root)
+        self.assertEqual("合并 3 个来源", again.source_meta["name"])
+        self.assertEqual(old, again.source_meta["imported_ts"])
+        self.assertEqual(self._stamp(old), again.source_meta["imported_at"])
+        self.assertEqual("record", again.source_meta["ts_source"])
+        self.assertAlmostEqual(10800, again.source_meta["imported_age_s"], delta=10,
+                               msg="年龄由记录里的时刻算，不是从 0 开始")
+
+    def test_missing_record_falls_back_to_the_file_mtime(self):
+        root = self._root()
+        p = self._pool(root)
+        self.assertFalse(os.path.exists(self._record_path(root)), "这一路还没写过记录")
+        with open(p.source_path, "wb") as fh:
+            fh.write(self._cfg("a-01"))
+        old = self._age_of_three_hours_ago()
+        os.utime(p.source_path, (old, old))  # 这份 source.yaml 是 3 小时前写下的
+
+        again = self._pool(root)
+        meta = again.source_meta
+        self.assertEqual("file", meta["ts_source"], "没有记录时退回文件 mtime，并标明来源")
+        self.assertEqual("source.yaml", meta["name"], "没有记录就照实是文件名")
+        self.assertAlmostEqual(10800, meta["imported_age_s"], delta=10)
+        self.assertEqual(self._stamp(old), meta["imported_at"], "字符串由 mtime 换算")
+        self.assertEqual(int(old), int(meta["imported_ts"]))
+
+    def test_unreadable_mtime_is_null_and_never_zero(self):
+        root = self._root()
+        p = self._pool(root)
+        with open(p.source_path, "wb") as fh:
+            fh.write(self._cfg("a-01"))
+        # 文件在、时间读不出来：只能说不明——0 会被读成「刚导入的」。
+        with unittest.mock.patch.object(m.os.path, "getmtime",
+                                        side_effect=OSError(errno.EACCES, "Permission denied")):
+            again = self._pool(root)
+        meta = again.source_meta
+        self.assertIsNone(meta["imported_ts"], "给不出时刻就是 None")
+        self.assertIsNone(meta["imported_age_s"], "绝不写 0（0 = 刚导入的）")
+        self.assertIsNone(meta["imported_at"], "给不出时刻就不给一个看起来精确的字符串")
+        self.assertIsNone(meta["ts_source"], "连时间来源都谈不上")
+        self.assertEqual(len(meta["sha256"]), 16, "内容照样能算：sha 不受时间影响")
+
+        self._alive_ctrl(again)
+        st = again.status()["source"]
+        self.assertIsNone(st["imported_ts"])
+        self.assertIsNone(st["imported_age_s"], "status 这一层也不许把 null 变成 0")
+        self.assertIsNone(st["ts_source"])
+
+    def test_half_written_record_is_kept_as_evidence_and_falls_back_to_mtime(self):
+        root = self._root()
+        p = self._pool(root)
+        with open(p.source_path, "wb") as fh:
+            fh.write(self._cfg("a-01"))
+        old = self._age_of_three_hours_ago()
+        os.utime(p.source_path, (old, old))
+        # 写到一半被 kill 的形状（item 91 的规矩：整份挪走留证据，绝不就地覆盖）
+        self._write_record(root, '{"name": "合并 2 个来源", "imported_ts": 17971')
+
+        again = self._pool(root)
+        self.assertEqual(["source_meta.json"], [e["file"] for e in again.state_errors],
+                         "读不出来必须说清是哪份文件")
+        err = again.state_errors[0]
+        self.assertIn("导入时间", err["consequence"], "代价要说清：丢的是时间与名字")
+        self.assertTrue(err["kept_moved"])
+        self.assertTrue(err["kept"].startswith("source_meta.json.broken-"))
+        kept = os.path.join(root, "runtime", err["kept"])
+        with open(kept, encoding="utf-8") as fh:
+            self.assertIn("合并 2 个来源", fh.read(), "坏文件要整份留在旁边，还能手工救")
+        self.assertEqual("file", again.source_meta["ts_source"], "记录坏了退回 mtime，不是退回 now")
+        self.assertAlmostEqual(10800, again.source_meta["imported_age_s"], delta=10)
+
+    def test_record_write_failure_is_reported_once_and_never_becomes_now(self):
+        root = self._root()
+        p = self._pool(root)
+        real = m.Pool._write_state_json
+
+        def fake(path, data, **kw):
+            if os.path.basename(path) == "source_meta.json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data, **kw)
+
+        with unittest.mock.patch.object(m.Pool, "_write_state_json", side_effect=fake):
+            p.add_source(self._cfg("a-01"), "a.yaml")
+        self.assertFalse(os.path.exists(self._record_path(root)), "写不进去就别留下半份记录")
+        view = p.state_write_view()
+        self.assertEqual(1, view["failures"])
+        self.assertEqual("source_meta.json", view["last"]["file"])
+        self.assertIn("导入时间", view["last"]["consequence"],
+                      "写侧要说清代价：下次启动只能按文件 mtime 说时间")
+        self.assertTrue(any("state write failed" in line and "source_meta.json" in line
+                            for line in p.logs), "写盘失败必须在 service.log 留一行")
+
+        # 重启：没有记录 → 如实按文件时间说，并标明来源
+        again = self._pool(root)
+        self.assertEqual("file", again.source_meta["ts_source"])
+        self.assertIsNotNone(again.source_meta["imported_ts"])
+        self.assertLessEqual(again.source_meta["imported_age_s"], 60)
+
+    def test_two_status_calls_in_one_boot_report_the_same_imported_ts(self):
+        root = self._root()
+        p = self._pool(root)
+        p.add_source(self._cfg("a-01"), "a.yaml")
+        self._alive_ctrl(p)
+        first = p.status()["source"]
+        # 把时钟往后拨一小时再读一次：imported_ts 是启动时从盘上读到的，不许现算；
+        # 跟着变长的只能是 age。
+        real_time = time.time
+        with unittest.mock.patch.object(m.time, "time", lambda: real_time() + 3600):
+            second = p.status()["source"]
+        self.assertEqual(first["imported_ts"], second["imported_ts"],
+                         "同一次启动内读两次 status，imported_ts 必须是同一个数")
+        self.assertEqual(first["imported_at"], second["imported_at"])
+        self.assertGreaterEqual(second["imported_age_s"], first["imported_age_s"] + 3599,
+                                "年龄由那个固定的时刻算出来，所以会随时间变长")
+        self.assertEqual("record", first["ts_source"])
+
+
 # ── item 97：内核日志只增不减 ───────────────────────────────────────────────
 # runtime/mihomo.log 是内核 stdout/stderr，ensure_running() 只 open(..., "ab")，
 # 全仓库没有轮转/截断/上限，而 runtime/ 是持久卷。写满之后**第一件坏的事是所有

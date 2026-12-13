@@ -330,6 +330,7 @@ STATE_FILE_CONSEQUENCE = {
     "ipq.json": "出口 IP / 纯度缓存丢失，下一轮会全部重探",
     "last_delays.json": "上一批测速结果丢失，重启后要等首轮测速才有数",
     "secret": "控制口密钥重新生成（内核要跟着重建，面板 Token 不受影响）",
+    "source_meta.json": "合并来源的名称与导入时间丢失：重启后按文件 mtime 说时间、名字退回文件名",
 }
 
 
@@ -972,6 +973,9 @@ class Pool:
         "port_entries.json": "只在内存里生效：重启后会退回上一份端口条目，listener 会按旧表重建",
         "sources.json": "只在内存里生效：重启后来源索引会退回上一份",
         "ipq.json": "重启后要重新探测：出口 IP 与纯度缓存没写进盘",
+        # 写不下这一份不会丢内容（sha/size 随时能重算），丢的是「这份东西什么时候
+        # 进来的」：下次启动只能按文件 mtime 说时间、名字退回文件名。
+        "source_meta.json": "重启后要重新猜：合并来源的名称与导入时间没写进盘，下次启动按文件 mtime 说时间、名字退回文件名",
     }
     # 三个「会抛」的保存点（条目 / 设置 / 来源索引）共用这一句：内存改了、盘没改时
     # 不滚回内存，而是在回执里明说只活到重启。三处必须是同一个字符串，不是抄三遍。
@@ -2835,17 +2839,138 @@ class Pool:
             return None
         with open(self.source_path, "rb") as fh:
             data = fh.read()
-        return self._source_meta(data, os.path.basename(self.source_path))
+        # 启动（= 每次上线都会重启）只重算**内容**；时间从落盘记录或文件 mtime 拿。
+        return self._source_meta(data, os.path.basename(self.source_path),
+                                 record=self._source_meta_record())
+
+    # ---------- 来源元信息：「文件现在长什么样」与「这份东西什么时候进来的」 ----------
+    # 内容随时能重算（size / sha256 都是当前文件的事实），时间不能：它只能来自写它的
+    # 那一刻。这里只认两种有据可查的时间来源——
+    #   · runtime/source_meta.json：导入/合并成功时写下的记录（这个仓库已有的规矩：
+    #     落盘的记录优先，见 configs/sources.json）；
+    #   · source.yaml 本身的 mtime：没有记录时最直接的证据（同理 panel_version、
+    #     last_delays.json 的年龄）。
+    # 以前 `_source_meta()` 用 `datetime.datetime.now()` 现编一个，于是每次重启后面板
+    # 都写「导入于 <重启那一刻>」、名字从「合并 N 个来源」退回 `source.yaml`——同一页上
+    # 多来源表（sources.json 里导入时算好的 imported_at 是对的）与合并后那行对同一件事
+    # 给出两个说法。第三种（从此刻编一个）是最坏的那种。
+    SOURCE_META_FILE = "source_meta.json"
+
+    def _source_meta_path(self):
+        return os.path.join(self.runtime_dir, self.SOURCE_META_FILE)
 
     @staticmethod
-    def _source_meta(data, name):
-        import datetime
+    def _stamp_now():
+        """此刻的双份写法：epoch（算年龄、比大小用）+ 老面板/老数据读的字符串。"""
+        ts = time.time()
+        return ts, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+    @staticmethod
+    def _meta_stamp(ts):
+        """epoch → 面板那句「导入于 …」要的字符串；给不出时刻就是 None（不编一个）。"""
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            return None
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+
+    def _source_meta_record(self):
+        """读 ``runtime/source_meta.json`` 里那条记录；没有记录 = None。
+
+        文件不存在 = 第一次跑（或这一路还没写过），退回 mtime，不是坏状态；文件在、
+        内容读不出来 = 坏状态，`_read_state_json` 会按 item 91 把原文件整份挪成
+        ``.broken-<ts>``、记进 state_errors，这里照它的结论返回 None。
+        """
+        data, _err = self._read_state_json(self._source_meta_path())
+        if not isinstance(data, dict):
+            return None
+        name = data.get("name")
+        name = name.strip() if isinstance(name, str) and name.strip() else None
+        ts = data.get("imported_ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            ts = None
+        at = data.get("imported_at")
+        at = at.strip() if isinstance(at, str) and at.strip() else None
+        if ts is None and at:
+            # 老记录只有字符串：从这条记录自身换回 epoch（是记录里的事实，不是现编）。
+            try:
+                ts = time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                ts = None
+        if at is None and ts is not None:
+            at = self._meta_stamp(ts)
+        if ts is None and at is None:
+            return None
+        return {"name": name,
+                "imported_ts": float(ts) if ts is not None else None,
+                "imported_at": at}
+
+    @staticmethod
+    def _content_meta(data, name):
+        """只有「文件现在长什么样」：size / sha256 随时能重算，不冒充时间。"""
         return {
             "name": name,
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest()[:16],
-            "imported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+
+    def _source_meta(self, data, name, record=None):
+        """一份来源的元信息：内容按 ``data`` 现算，时间只从 ``record`` 或文件 mtime 拿。
+
+        ``record`` 是导入/合并那一刻写下的记录（``_source_meta_record()`` 的形状）。
+        没有记录时退回 ``source_path`` 的 mtime；两者都给不出时刻时 ``imported_ts`` /
+        ``imported_age_s`` 是 None，**绝不写 0**（0 会被读成「刚导入的」，正是这轮要
+        修的那种假话），``ts_source`` 也照实说是哪种证据。
+        """
+        meta = self._content_meta(data, name)
+        if isinstance(record, dict) and (record.get("imported_ts") is not None
+                                         or record.get("imported_at")):
+            meta["name"] = record.get("name") or meta["name"]
+            meta["ts_source"] = "record"
+            meta["imported_ts"] = record.get("imported_ts")
+            meta["imported_at"] = record.get("imported_at") or self._meta_stamp(
+                record.get("imported_ts"))
+        else:
+            mtime = None
+            try:
+                mtime = os.path.getmtime(self.source_path)
+            except OSError:
+                mtime = None
+            meta["ts_source"] = "file" if mtime is not None else None
+            meta["imported_ts"] = float(mtime) if mtime is not None else None
+            meta["imported_at"] = self._meta_stamp(mtime)
+        meta["imported_age_s"] = self._age_since(meta["imported_ts"])
+        return meta
+
+    def _save_source_meta(self, meta=None):
+        """把「这份东西什么时候进来的 + 它叫什么」落盘，重启后原样读回。
+
+        落不下按 item 101 的规矩记一笔（status.state_write + service.log），不抛：
+        这份记录丢了不丢内容，只丢时间——下次启动退回文件 mtime 并标明 ``ts_source``。
+        """
+        meta = self.source_meta if meta is None else meta
+        if not isinstance(meta, dict) or not getattr(self, "runtime_dir", ""):
+            # 没有 runtime 目录 = 用例里的最小假池子（真实 Pool 在 __init__ 第一段就
+            # 建好了它），与 state_reports() 里那条同样的判断。
+            return True, None
+        path = self._source_meta_path()
+        payload = {key: meta.get(key)
+                   for key in ("name", "imported_ts", "imported_at", "ts_source")}
+        return self._persist_state(
+            path,
+            lambda: self._write_state_json(path, payload, ensure_ascii=False, indent=2),
+            self.STATE_WRITE_CONSEQUENCE[self.SOURCE_META_FILE])
+
+    def source_meta_view(self):
+        """``status.source``：内容照 ``source_meta``，年龄由 ``imported_ts`` 现算。
+
+        ``imported_ts`` 是启动时从盘上/文件上读到的那一刻，同一次启动内读几次 status
+        都是同一个数（绝不每次调用现编）；``imported_age_s`` 随时间长，所以放在这里算。
+        给不出时刻时 age 是 None（面板据此写「导入时间不明」），不是 0。
+        """
+        if not isinstance(self.source_meta, dict):
+            return None
+        view = dict(self.source_meta)
+        view["imported_age_s"] = self._age_since(view.get("imported_ts"))
+        return view
 
     def import_source(self, data, name="upload.yaml"):
         text = data.decode("utf-8-sig", "replace")
@@ -2863,12 +2988,16 @@ class Pool:
         for item in proxies or []:
             if not isinstance(item, dict) or not item.get("name") or not item.get("type"):
                 raise ConfigError("proxies 里存在缺少 name/type 的条目")
-        meta = self._source_meta(data, name)
         # 老的单来源写入路径也必经同一个上限（否则目录还能从这里长起来）。
         self._write_history(data, name)
         with open(self.source_path, "wb") as fh:
             fh.write(data)
+        # 时间取「这一刻」只因为此刻真的在导入：先写文件、再落记录，记录才不是假话。
+        ts, at = self._stamp_now()
+        meta = self._source_meta(data, name,
+                                 record={"name": name, "imported_ts": ts, "imported_at": at})
         self.source_meta = meta
+        self._save_source_meta(meta)
         self.log("config imported: %s (%d bytes)" % (name, len(data)))
         return meta
 
@@ -3278,7 +3407,11 @@ class Pool:
                 target["url"] = url
             if name and name != "upload.yaml":
                 target["name"] = name
-        meta = self._source_meta(data, name)
+        # 这一条来源的 imported_at 是**导入这一刻**算的（存进 configs/sources.json，
+        # 多来源那部分一直是对的）；与合并后的整体时刻是两件事，各自落各自的记录。
+        ts, at = self._stamp_now()
+        meta = self._source_meta(data, name,
+                                 record={"name": name, "imported_ts": ts, "imported_at": at})
         target.update({
             "sha256": sha,
             "sha256_short": meta["sha256"],
@@ -3501,12 +3634,15 @@ class Pool:
         text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)
         # 合并结果就是内核唯一读的那份源配置：写到一半被 kill，下次启动读到的是半截 yaml。
         self._write_state_text(self.source_path, text)
-        self.source_meta = {
-            "name": "合并 %d 个来源" % len(per_source),
-            "size": len(text.encode("utf-8")),
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
-            "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
+        # 「合并 N 个来源」与这次合并的时刻是导入那一刻的事实，必须落盘：不落盘的话
+        # 重启后只剩 `os.path.basename(source_path)`，时间是启动时现编的。
+        encoded = text.encode("utf-8")
+        ts, at = self._stamp_now()
+        merged_name = "合并 %d 个来源" % len(per_source)
+        self.source_meta = self._source_meta(
+            encoded, merged_name,
+            record={"name": merged_name, "imported_ts": ts, "imported_at": at})
+        self._save_source_meta(self.source_meta)
         self.source_groups = per_source
         self.log("merge sources: %d sources -> %d nodes" % (len(per_source), len(all_names)))
         return {"sources": len(per_source), "nodes": len(all_names), "groups": per_source}
@@ -5605,7 +5741,9 @@ class Pool:
             "node_count": len(self.node_list),
             "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
             "settings": dict(self.settings),
-            "source": self.source_meta,
+            # 来源那行的时刻只来自落盘记录或文件 mtime：同一次启动内读几次 status，
+            # imported_ts 都是同一个数（imported_age_s 随时间长，所以由它现算）。
+            "source": self.source_meta_view(),
             "cache_fresh": cache_fresh,
             "cache_measured": cache_measured,
             "cache_usable": cache_usable,
