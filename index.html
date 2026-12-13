@@ -948,11 +948,13 @@ function runCardTitle(s){
       bits.push(head+okN+' 个口确认是本池在应答'+(after.length?('；'+after.join('；')):''));
     }else if(un.length||(unk&&unk.length)){
       // 一个口都没确认：不许出现「0 个口都…」/「0 个口确认」，那是比证据强的结论。
-      // 没查到几个、判不了几个，分开数着一起说。
+      // 没查到几个、判不了几个，分开数着一起说。冒号后面平铺着接（item 139）：
+      // 以前整句外面再套一层括号，成了「…没核到（2 个口判不了（连上不回话 / 超时））」，
+      // 同一句两层括号读起来拗口；判不了的那层括号保留，外面那层去掉。
       const why=[];
       if(un.length)why.push(un.length+' 个口没查到');
       if(unk&&unk.length)why.push(unk.length+' 个口判不了（连上不回话 / 超时）');
-      bits.push(head+'这一轮一个口都没核到（'+why.join('、')+'）');
+      bits.push(head+'这一轮一个口都没核到：'+why.join('、'));
     }else{
       // 一个端口条目都没有：也就没什么可核对的。
       bits.push(head+'没有端口条目，没什么可核对的');
