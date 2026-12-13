@@ -389,6 +389,63 @@ class TestDockerSmoke(unittest.TestCase):
         # .env 有线上 token，绝不能进镜像
         self.assertIn("/app/.env", src)
 
+    def test_response_bodies_go_into_this_runs_own_tmp_dir(self):
+        """四个响应体不许写宿主机共享 /tmp 的固定名，跑完也不许留在那里。
+
+        判据是**中间文件名的唯一性范围 = 共享同一个 /tmp 的进程集合**，不是「同一个
+        进程 / 同一个用例」。这个仓库已经把这条用在端口（`tests/portpool.py`）与用例
+        文件名（item 104/106）上；冒烟脚本还留着四处固定名 `/tmp/smoke-health.json`、
+        `smoke-import.json`、`smoke-entry.json`、`smoke-off.json`。同一台机器上并发跑
+        两套门禁时，对方的 `curl -o` 会把这边刚要 `cat` 的文件截断：实测 8 轮 2 红，
+        两份都是 `/health 没回 ok：` 后面**空体**——红在错的一步，读起来像改动坏了。
+
+        这里按形态查（`curl -o` / 重定向 / `cat` 的目标），不误伤容器内的路径：
+        `docker cp ... "$NAME:/tmp/sub.yaml"` 与 `-d '{"path":"/tmp/sub.yaml"}'` 都不是
+        这三种形态，它们说的是容器里那份订阅。
+        """
+        code = shell_code(read(SMOKE))
+        host_targets = []
+        for line in code.splitlines():
+            for m in re.finditer(r"""(?:-o\s+|>>?\s*|cat\s+)("([^"]*)"|'([^']*)'|(\S+))""", line):
+                target = m.group(2) or m.group(3) or m.group(4) or ""
+                if target.startswith("/tmp/") or target.startswith("${SMOKE_TMP"):
+                    host_targets.append((target, line.strip()))
+        self.assertEqual(host_targets, [],
+                         "中间文件写到宿主机固定名上，并发的那套门禁会把它截断：%r" % (host_targets,))
+        # 反过来钉正面形态：四个响应体都必须落在这次运行自己的目录里
+        for name in ("health.json", "import.json", "entry.json", "off.json"):
+            self.assertIn('"$WORK/%s"' % name, code,
+                          "%s 没写进这次运行自己的临时目录（不是同一个进程共用一个名字）" % name)
+
+    def test_the_tmp_dir_is_per_run_and_removed_on_exit(self):
+        src = read(SMOKE)
+        self.assertIn('WORK=$(mktemp -d "$TMPROOT/smoke.XXXXXX"', src,
+                      "临时目录要用 mktemp -d 现建，名字里不许有写死的部分")
+        self.assertIn("SMOKE_TMP", src, "临时目录的父目录要能覆盖（不可写的 /tmp 才验得出来）")
+        cleanup = src[src.index("cleanup()"):src.index("trap cleanup EXIT")]
+        # 删目录要和删容器在同一处收尾：只删容器就是「每跑一次在 /tmp 留 4 个文件」
+        self.assertIn('rm -rf "$WORK"', cleanup)
+        # 建不起来要说清是临时目录的问题，不能让它长成「/health 超时」
+        self.assertIn("临时目录建不起来", src)
+
+    def test_wait_limits_are_overridable_and_defaults_stay_put(self):
+        """三处等待上限要能覆盖（红用例才等得起），**默认值一个都不许调小**。
+
+        为了跑得快把默认值压小，换来的就是「面板慢一点就红」——那种红只会被当成
+        环境抖动重跑掉。要调短只在验别的环时用环境变量。
+        """
+        src = read(SMOKE)
+        expected = [("SMOKE_WAIT", 60), ("SMOKE_WAIT_LISTENER", 20), ("SMOKE_WAIT_HEALTHY", 90)]
+        for knob, default in expected:
+            match = re.search(r"%s:-\s*(\d+)" % knob, src)
+            self.assertIsNotNone(match, "%s 要能用环境变量覆盖" % knob)
+            self.assertEqual(int(match.group(1)), default,
+                             "%s 的默认值不许调小（原来是 %d 秒）" % (knob, default))
+        # 循环真的拿变量比，而不是只把变量算出来摆在那儿
+        self.assertIn('-ge "$WAIT"', src)
+        self.assertIn('-ge "$WAIT_LISTENER"', src)
+        self.assertIn('-ge "$WAIT_HEALTHY"', src)
+
     def test_fixture_and_members_agree(self):
         doc = yaml.safe_load(read(SMOKE_SUB))
         names = {p["name"] for p in doc["proxies"]}
@@ -570,7 +627,7 @@ class TestSmokeDecidesLikeTheDeployCheck(unittest.TestCase):
     （它还会跑 tools/listeners-watch.py）。
     """
 
-    def _run(self, scenario):
+    def _run(self, scenario, env_extra=None):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "docker")
             with open(fake, "w", encoding="utf-8") as fh:
@@ -583,8 +640,13 @@ class TestSmokeDecidesLikeTheDeployCheck(unittest.TestCase):
                 env["SMOKE_NAME"] = "smoke-gate-%d" % os.getpid()
                 env["SMOKE_TOKEN"] = "smoke-token"
                 env["SMOKE_SUB"] = SMOKE_SUB
+                # 中间文件写进用例自己的目录：这一条本身就是「不碰共享区」的一半，
+                # 顺带让用例之间不共享任何临时名（并发那套门禁也不共享）。
+                env["SMOKE_TMP"] = d
                 # 核对脚本走 urllib：本机若配了代理，别让它把 127.0.0.1 也甩给代理
                 env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
+                for key, value in (env_extra or {}).items():
+                    env[key] = value
                 return subprocess.run(["sh", SMOKE, SMOKE_IMAGE], cwd=ROOT, env=env,
                                       capture_output=True, text=True, timeout=120)
 
@@ -623,6 +685,60 @@ class TestSmokeDecidesLikeTheDeployCheck(unittest.TestCase):
         self.assertIn("GIT_SHA", proc.stderr)
         # 而且要在起内核之前就问：镜像连自己是谁都答不出，后面那些都不用演了
         self.assertNotIn("端口条目 20000 的 listener 在听", proc.stdout)
+
+    def test_an_unusable_smoke_tmp_is_reported_as_a_tmp_problem(self):
+        """临时目录建不起来是可诊断的失败，不能长成「/health 超时」。
+
+        两套门禁并发时最常见的长相是「/health 没回 ok：」后面空体；临时目录根本建不
+        起来时如果也走到那一步，读的人会去查面板，而真正要改的是 SMOKE_TMP / 权限。
+        """
+        cases = []
+        with tempfile.TemporaryDirectory() as d:
+            blocker = os.path.join(d, "not-a-directory")
+            with open(blocker, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            # 模板的父路径是个普通文件：不管是不是 root，mktemp -d 都建不出来
+            cases.append(blocker)
+            ro = os.path.join(d, "readonly")
+            os.mkdir(ro)
+            os.chmod(ro, 0o500)
+            if os.geteuid() != 0:
+                # root 会绕过权限位，只在普通用户下才有意义（CI 与本地门禁都是普通用户）
+                cases.append(ro)
+            for tmp in cases:
+                proc = self._run({}, env_extra={"SMOKE_TMP": tmp})
+                self.assertEqual(proc.returncode, 1, "SMOKE_TMP=%s：%s" % (tmp, proc.stdout + proc.stderr))
+                self.assertIn("临时目录建不起来", proc.stderr,
+                              "SMOKE_TMP=%s 没被说成临时目录的问题：%s" % (tmp, proc.stderr))
+                self.assertNotIn("/health 没回 ok", proc.stderr,
+                                 "临时目录建不起来不该读成面板不健康：%s" % proc.stderr)
+                self.assertNotIn("容器起来了", proc.stdout,
+                                 "临时目录都建不起来时不该先起容器：%s" % proc.stdout)
+
+    def test_every_run_gets_its_own_tmp_dir_and_leaves_none_behind(self):
+        """两次运行不许共用一个中间文件名，跑完也不许在临时区留东西。
+
+        这就是判据本身：唯一性的范围是「共享同一个 /tmp 的进程集合」。父提交上两次
+        运行都往 `/tmp/smoke-health.json` 写——第二个进程的 `curl -o` 会把第一个刚要
+        `cat` 的文件截断（并发 8 轮 2 红就是这么来的），而且两次跑完各留四个文件。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            spot = os.path.join(d, "tmp")
+            os.mkdir(spot)
+            dirs = []
+            for _ in range(2):
+                proc = self._run({}, env_extra={"SMOKE_TMP": spot})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                match = re.search(r"临时目录：(\S+)", proc.stdout)
+                self.assertIsNotNone(match, "脚本要说出自己这次用的临时目录：%s" % proc.stdout)
+                work = match.group(1)
+                self.assertEqual(os.path.dirname(work), spot,
+                                 "临时目录要建在 SMOKE_TMP 下，别退回共享 /tmp：%s" % work)
+                self.assertFalse(os.path.exists(work), "跑完要把自己的临时目录删掉：%s" % work)
+                dirs.append(work)
+            self.assertNotEqual(dirs[0], dirs[1],
+                                "两次运行共用一个名字 = 并发的那套门禁会互相截断")
+            self.assertEqual(os.listdir(spot), [], "跑完不在临时区留东西：%s" % os.listdir(spot))
 
 
 class TestImageRevisionLabel(unittest.TestCase):

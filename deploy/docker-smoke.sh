@@ -11,6 +11,12 @@
 #   deploy/docker-smoke.sh [镜像]        # 默认 mihomo-pool:smoke
 #   SMOKE_PORT=18076 deploy/docker-smoke.sh xirizhi/mihomo-pool:latest
 #
+# 中间文件（四个响应体）都写进**这次运行自己的**临时目录，不写共享 /tmp 的固定名：
+# 同一台机器上两套门禁并发时，固定名会被对方 `curl -o` 截断，于是红在错的一步
+# （「/health 没回 ok：」后面什么都没有）。跑完连目录一起删，不留东西。
+#   SMOKE_TMP=/some/writable/dir deploy/docker-smoke.sh     # 临时目录的父目录，默认 /tmp
+#   SMOKE_WAIT=60 SMOKE_WAIT_LISTENER=20 SMOKE_WAIT_HEALTHY=90   # 各处等待上限（秒），默认不调小
+#
 # 只用 18076→8006 一个映射，不碰宿主机上的生产面板（8006）。
 set -eu
 
@@ -19,6 +25,11 @@ NAME=${SMOKE_NAME:-mpool-smoke}
 PORT=${SMOKE_PORT:-18076}
 TOKEN=${SMOKE_TOKEN:-smoke-token-abc123}
 SUB=${SMOKE_SUB:-tests/fixtures/smoke-sub.yaml}
+TMPROOT=${SMOKE_TMP:-/tmp}
+# 等多久由环境变量给：默认值与原来一样，红用例要验别的环时才把某一段调短
+WAIT=${SMOKE_WAIT:-60}                  # 面板起来（/health 200）
+WAIT_LISTENER=${SMOKE_WAIT_LISTENER:-20}  # 端口条目的 listener 在听
+WAIT_HEALTHY=${SMOKE_WAIT_HEALTHY:-90}    # 容器自检变 healthy
 BASE="http://127.0.0.1:$PORT"
 AUTH="Authorization: Bearer $TOKEN"
 
@@ -46,8 +57,20 @@ print(d)
 ' "$1"
 }
 
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup() {
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    if [ -n "${WORK:-}" ]; then rm -rf "$WORK"; fi
+}
 trap cleanup EXIT
+
+# 这次运行自己的临时目录。唯一性范围是「共享同一个 /tmp 的进程集合」——不是同一个
+# 进程/同一个用例：同一台机器上并发跑两套门禁时，固定名会被对方截断（跑完还会留下
+# 四个文件）。建不起来要说清是临时目录的问题，别让它长成「/health 超时」。
+if ! WORK=$(mktemp -d "$TMPROOT/smoke.XXXXXX" 2>/dev/null); then
+    echo "::error::docker 冒烟失败：临时目录建不起来（模板 $TMPROOT/smoke.XXXXXX）：$TMPROOT 不存在、不是目录或不可写；用 SMOKE_TMP 指一个可写的目录" >&2
+    exit 1
+fi
+say "临时目录：$WORK"
 
 # 1. 起容器：面板必须自己起来，不靠宿主机任何东西
 docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -57,16 +80,16 @@ say "容器起来了：$IMAGE → 127.0.0.1:$PORT"
 # 2. /health 要自己 200（HEALTHCHECK 判的就是这条，写错了容器永远 unhealthy）
 i=0
 while :; do
-    code=$(curl -s -o /tmp/smoke-health.json -w '%{http_code}' --max-time 3 "$BASE/health" || true)
+    code=$(curl -s -o "$WORK/health.json" -w '%{http_code}' --max-time 3 "$BASE/health" || true)
     [ "$code" = "200" ] && break
     i=$((i + 1))
-    [ "$i" -ge 60 ] && fail "60s 内面板没有 /health 200（最后 code=$code）"
+    [ "$i" -ge "$WAIT" ] && fail "${WAIT}s 内面板没有 /health 200（最后 code=$code）"
     sleep 1
 done
 say "/health 200（等了 ${i}s）"
 
 # 3. 不只是 200：进程活着但内部状态坏掉也是假绿
-health=$(cat /tmp/smoke-health.json)
+health=$(cat "$WORK/health.json")
 echo "$health" | grep -q '"ok": true' || fail "/health 没回 ok：$health"
 
 # 3.5 镜像得能自报版本：容器里没有 .git，能答「我是哪个 commit 变的」只能靠构建期
@@ -103,10 +126,10 @@ docker exec "$NAME" sh -c 'test ! -e /app/.env' || fail "镜像里有 .env"
 
 # 6. 导一份订阅：这一步才会起内核，是「镜像能不能干活」的关键
 docker cp "$SUB" "$NAME:/tmp/sub.yaml" >/dev/null
-code=$(curl -s -o /tmp/smoke-import.json -w '%{http_code}' --max-time 90 \
+code=$(curl -s -o "$WORK/import.json" -w '%{http_code}' --max-time 90 \
     -X POST "$BASE/api/v1/config/import_path" -H "$AUTH" -H 'Content-Type: application/json' \
     -d '{"path":"/tmp/sub.yaml","name":"smoke"}' || true)
-[ "$code" = "200" ] || fail "导入订阅失败：HTTP $code $(cat /tmp/smoke-import.json 2>/dev/null)"
+[ "$code" = "200" ] || fail "导入订阅失败：HTTP $code $(cat "$WORK/import.json" 2>/dev/null)"
 
 i=0
 while :; do
@@ -121,10 +144,10 @@ done
 say "导订阅后内核在跑：runtime_ok=true core_alive=true（等了 ${i}s）"
 
 # 7. 开一条端口条目：listener 真绑上了才算「能干活」
-code=$(curl -s -o /tmp/smoke-entry.json -w '%{http_code}' --max-time 30 \
+code=$(curl -s -o "$WORK/entry.json" -w '%{http_code}' --max-time 30 \
     -X POST "$BASE/api/v1/portentries/save" -H "$AUTH" -H 'Content-Type: application/json' \
     -d '{"port":20000,"name":"smoke","mode":"random","members":["SMOKE-HK","SMOKE-JP"],"enabled":true}' || true)
-[ "$code" = "200" ] || fail "保存端口条目失败：HTTP $code $(cat /tmp/smoke-entry.json 2>/dev/null)"
+[ "$code" = "200" ] || fail "保存端口条目失败：HTTP $code $(cat "$WORK/entry.json" 2>/dev/null)"
 
 # 在容器里自己连自己：口开着是后面那些判断的前提（连都连不上就别谈是谁在应答）
 i=0
@@ -133,7 +156,7 @@ while :; do
         break
     fi
     i=$((i + 1))
-    [ "$i" -ge 20 ] && fail "端口条目 20000 的 listener 20s 内没在听"
+    [ "$i" -ge "$WAIT_LISTENER" ] && fail "端口条目 20000 的 listener ${WAIT_LISTENER}s 内没在听"
     sleep 1
 done
 say "端口条目 20000 的 listener 在听（等了 ${i}s）"
@@ -151,10 +174,10 @@ say "端口条目 20000 的 listener 在听（等了 ${i}s）"
 #     再放一条**已停用**的条目：停用的口本来就不该在，它该落在 skipped 里被认成
 #     「已停用」而不是故障。把「条目还在、只是这一轮没生成」读成「条目没了 / 坏了」，
 #     会让人去查一个没问题的端口。
-code=$(curl -s -o /tmp/smoke-off.json -w '%{http_code}' --max-time 30 \
+code=$(curl -s -o "$WORK/off.json" -w '%{http_code}' --max-time 30 \
     -X POST "$BASE/api/v1/portentries/save" -H "$AUTH" -H 'Content-Type: application/json' \
     -d '{"port":20001,"name":"smoke-off","mode":"random","members":["SMOKE-HK","SMOKE-JP"],"enabled":false}' || true)
-[ "$code" = "200" ] || fail "保存已停用的端口条目失败：HTTP $code $(cat /tmp/smoke-off.json 2>/dev/null)"
+[ "$code" = "200" ] || fail "保存已停用的端口条目失败：HTTP $code $(cat "$WORK/off.json" 2>/dev/null)"
 
 # tag 是提交号时连版本一起核（跟上线后那条命令完全一样）；本地构建没有身份，跳过版本那段
 if printf '%s' "$tag" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -178,7 +201,7 @@ while :; do
     [ "$hs" = "healthy" ] && break
     [ "$hs" = "unhealthy" ] && fail "容器被判为 unhealthy（HEALTHCHECK 自己不通）"
     i=$((i + 1))
-    [ "$i" -ge 90 ] && fail "90s 内容器没变成 healthy，当前：$hs"
+    [ "$i" -ge "$WAIT_HEALTHY" ] && fail "${WAIT_HEALTHY}s 内容器没变成 healthy，当前：$hs"
     sleep 1
 done
 say "容器自检 healthy"
