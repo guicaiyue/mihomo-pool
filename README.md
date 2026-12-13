@@ -454,7 +454,12 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 分区用例注入的那个窗口也先整段验空（`free_block`）。纯生成 / pick 图层的字面量口
 （`_entry(20001)`、`TestPortOccupancy` / `TestCoreSupervision` 里的 `20006`-`20010`
 之类）只是数据：不 bind、也不查宿主占用，不算依赖。于是同一台机器上可以同时跑两套
-`tests/run_all.py`（两个进程各自认自己的口），不必再串行等窗口。还剩哪些只能靠重跑
+`tests/run_all.py`（两个进程各自认自己的口），不必再串行等窗口。**中间文件也不许共享固定名**：
+判据是「唯一性的范围 = 共享同一个 /tmp 的进程集合」，不是「同一个进程/同一个用例」——端口
+（`tests/portpool.py`）、容器名（`SMOKE_NAME=smoke-gate-<pid>`）、用例临时文件名都按这条走，
+`deploy/docker-smoke.sh` 那四个响应体也一样（写进这次运行自己的 `mktemp -d` 目录，跑完连目录
+一起删；`SMOKE_TMP` 可指定父目录）。固定名回潮的代价是并发的那套门禁互相截断，红在错的一步。
+还剩哪些只能靠重跑
 （`free_port()` 返回到断言之间口被抢走、分区窗口内被占等）逐条列在
 [docs/plan/test-port-isolation.md 的「item 103」一节](docs/plan/test-port-isolation.md#item-103数据口不再依赖-20000-20099-此刻空闲)。
 上面那条「SKIP 算失败 / `MPOOL_ALLOW_SKIP=1` 才豁免」的老规矩不变。
