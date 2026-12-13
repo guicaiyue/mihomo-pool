@@ -1549,6 +1549,21 @@ check(!label12.includes('\u5168\u90e8'), '\u6309\u94ae\u4e0d\u8bb8\u518d\u5199\u
 const label0 = chainApplyLabel({shown: 0});
 check(label0.includes('\u5217\u51fa\u7684') && !label0.includes('0'), '\u6ca1\u6709\u884c\u65f6\u4e0d\u8bb8\u5199\u300c0 \u6761\u300d \u2192 ' + label0);
 
+// \u2500\u2500 8 \u7f3a\u5b57\u6bb5\uff08\u8001\u8c03\u7528\u65b9 / \u5c40\u90e8\u5bf9\u8c61\uff09\uff1a\u5b81\u53ef\u5c11\u8bf4\u4e00\u53e5\uff0c\u4e0d\u8bb8\u62ff 0 \u9876\u66ff \u2500\u2500
+// needing / shown \u6ca1\u7ed9\u65f6\uff0c\u300c\u9700\u8981\u6551\u7684 0 \u4e2a\uff08\u5168\u90e8\u5728\u95e8\u9650\u5185\uff09\u300d\u5c31\u662f\u7f16\u7684\u6570\u3002
+const partOld = chainHintText({alive: 64, delays_age_s: 90});
+check(partOld.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 64 \u4e2a'), '\u7f3a needing \u65f6\u5df2\u77e5\u7684\u6570\u4ecd\u8981\u8bf4 \u2192 ' + partOld);
+check(!partOld.includes('\u9700\u8981\u6551\u7684'), '\u7f3a needing \u4e0d\u8bb8\u5199\u300c\u9700\u8981\u6551\u7684 0 \u4e2a\u300d \u2192 ' + partOld);
+check(!partOld.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u7f3a needing \u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + partOld);
+check(/1 \u5206\u949f\u524d\u7684\u5ef6\u8fdf\u9009/.test(partOld), '\u7f3a\u5b57\u6bb5\u65f6\u65f6\u523b\u53e3\u5f84\u4e0d\u53d8 \u2192 ' + partOld);
+const partShownMissing = chainHintText({needing: 12, delays_age_s: null});
+check(partShownMissing.includes('\u9700\u8981\u6551\u7684 12 \u4e2a'), '\u7f3a shown \u65f6\u53ea\u8bf4\u5f85\u6551\u6570 \u2192 ' + partShownMissing);
+check(!partShownMissing.includes('\u5217\u51fa\u524d'), '\u7f3a shown \u4e0d\u8bb8\u7f16\u4e00\u4e2a\u5217\u51fa\u6761\u6570 \u2192 ' + partShownMissing);
+const partEmpty = chainEmptyText({alive: 64});
+check(!partEmpty.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u7f3a needing \u7684\u7a7a\u6001\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + partEmpty);
+check(partEmpty.includes('\u6ca1\u7ed9\u5f85\u6551\u6570'), '\u7f3a needing \u7684\u7a7a\u6001\u8981\u8bf4\u6e05\u6ca1\u62ff\u5230\u8fd9\u4e2a\u6570 \u2192 ' + partEmpty);
+check(chainEmptyText({needing: 0}).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u771f\u7ed9\u4e86 needing=0 \u624d\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText({needing: 0}));
+
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
