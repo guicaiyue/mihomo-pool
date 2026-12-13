@@ -86,6 +86,8 @@
     </header>
 
     <main>
+      <!-- 状态文件读不出来时的横幅：坏文件被按「空状态」启动，和「本来就没有」必须分得开 -->
+      <div id="state-errors" role="status"></div>
       <div class="page act" id="p-home">
         <div class="page-head">
           <h1>概览</h1>
@@ -683,9 +685,51 @@ function renderAutoCard(at){
   if(at&&!at.error){const t=autoCardText(at);el.innerHTML=cardLine(t);return;}
   el.textContent=at?('上次出错: '+at.error):((STATUS.settings&&STATUS.settings.auto_test_s===0)?'已关闭（设置里可开）':'等待首轮…');
 }
+// ── 状态文件读不出来：坏文件被按「空状态」启动，和「本来就没有」必须分得开 ──
+// 服务端把两件事分开给：state_errors 属于**这一次启动**（读不出来 → 已经按空状态起来了），
+// state_history 是**盘上留着的证据**（*.broken-* 文件）。前者说清丢了什么、代价是什么；
+// 后者说这事发生过、原文件还在——重启会清掉前者，清不掉后者。
+function stateErrorLines(st){
+  const out=[];
+  const errors=(st&&Array.isArray(st.state_errors))?st.state_errors:[];
+  const hist=(st&&Array.isArray(st.state_history))?st.state_history:[];
+  errors.forEach(raw=>{
+    const e=raw||{};
+    const file=e.file||'（服务端没说哪份文件）';
+    const why=e.reason?('（'+e.reason+'）'):'';
+    const cost=e.consequence?('：'+e.consequence):'';
+    let kept;
+    if(e.kept)kept='。原文件已另存为 '+e.kept;
+    else if(e.kept_moved===false)kept='。原文件没能挪走，仍在原处——先手工备份它';
+    else kept='。原文件没能另存';
+    out.push(file+' 读不出来'+why+'，这次按空的状态启动'+cost+kept);
+  });
+  hist.forEach(raw=>{
+    const h=raw||{};
+    const file=h.file||'（未知文件）';
+    const when=h.age_text||'时刻不明';
+    out.push('以前有一次启动时 '+file+' 读不出来（'+when+'）——那是当时留下的原文件，处理完可以删掉');
+  });
+  return out;
+}
+function renderStateBanner(st){
+  const box=$('#state-errors');
+  if(!box)return;
+  const lines=stateErrorLines(st);
+  box.textContent='';
+  if(!lines.length){box.style.display='none';return}
+  box.style.display='block';
+  lines.forEach(line=>{
+    const row=document.createElement('div');
+    // 纯文本：这句话里没有 Markdown，塞进来的永远是字面量（文件名/异常串）
+    row.textContent='⚠ '+line;
+    box.appendChild(row);
+  });
+}
 async function refresh(){
   try{
     const d=await api('/api/v1/status');STATUS=d.status;const s=d.status;
+    renderStateBanner(s);
     $('#dot').className='dot'+(s.runtime_ok?' on':'');
     $('#ver').textContent=s.mihomo_version?('mihomo '+s.mihomo_version):'';
     const pv=s.panel_version;

@@ -2044,3 +2044,103 @@ process.exit(problems.length ? 1 : 0);
         self.assertNotIn("L.vmess_urls.cf||'（CF 域名未学习到", html,
                          "不许再把「没有」渲染成一个看起来像地址的东西")
         self.assertNotIn('ip or "<服务器公网IP>"', html, "面板侧不许再有占位符")
+
+
+# ── 状态文件读不出来：面板必须说「这次是按空状态启动的」 ─────────────────────
+# 服务端现在把两件事分开给：state_errors 属于**这一次启动**（文件读不出来 → 已经按
+# 空状态起来了，代价写在 consequence 里），state_history 是**盘上留着的证据**
+# （*.broken-* 文件，重启也不会消失）。面板不许把它们合并成一句话——前者是
+# 「你配的东西现在没了」，后者是「这事发生过、原文件还在」，人要做的动作不一样。
+STATE_ERROR_DRIVER = """
+const none = stateErrorLines({});
+check(none.length === 0, '没坏文件时一个字都不说（横幅隐藏） → ' + JSON.stringify(none));
+check(stateErrorLines(null).length === 0, 'status 还没拿到时也不许说话');
+
+// 这次启动读不出来：哪份文件、为什么、丢了什么代价、证据在哪，四件都要有。
+const one = stateErrorLines({state_errors: [{
+  file: 'port_entries.json',
+  reason: 'JSONDecodeError: Unterminated string starting at',
+  consequence: '所有端口条目都按没有处理，下一次重载会把 listener 全拆掉',
+  kept: 'port_entries.json.broken-1797127592',
+  kept_moved: true,
+}]});
+check(one.length === 1, '一条错误 → 一行字');
+const t = one[0];
+check(t.includes('port_entries.json'), '要点名是哪份文件 → ' + t);
+check(t.includes('Unterminated string'), '要带上服务端给的原因 → ' + t);
+check(t.includes('listener'), '要说清代价（不是「出错了」四个字） → ' + t);
+check(t.includes('port_entries.json.broken-1797127592'), '要给出证据文件的名字 → ' + t);
+check(/这次按空的状态启动/.test(t), '要说清「已经按空状态起来了」，不是「读的时候出了问题」 → ' + t);
+
+// 挪不动的时候不许说「已另存为」（那是替系统撒谎）。
+const stuck = stateErrorLines({state_errors: [{
+  file: 'settings.json', reason: 'PermissionError', consequence: '设置按出厂值启动',
+  kept: '', kept_moved: false,
+}]})[0];
+check(!/已另存为/.test(stuck), '没能挪走时不许说「已另存为」 → ' + stuck);
+check(/原处/.test(stuck) && /备份/.test(stuck), '没能挪走时要让人先手工备份 → ' + stuck);
+
+// 历史证据：不许说成「这次坏了」，也不能假装它还在坏。
+const hist = stateErrorLines({state_history: [
+  {file: 'local.json.broken-1797127600', dir: 'runtime', age_s: 3600, age_text: '1 小时前'},
+]});
+check(hist.length === 1, '历史证据一行一条');
+check(/以前/.test(hist[0]), '历史证据要写「以前」，不能说得像这一刻 → ' + hist[0]);
+check(hist[0].includes('1 小时前'), '要说清是多久以前的 → ' + hist[0]);
+check(!/这次按空的状态启动/.test(hist[0]), '历史证据不许冒充「这次坏了」 → ' + hist[0]);
+check(/可以删掉/.test(hist[0]), '要告诉人怎么让它消失（删掉证据文件） → ' + hist[0]);
+
+// 服务端少给字段（老版本/升级中）不许渲染出 undefined。
+const bare = stateErrorLines({state_errors: [{}], state_history: [{}]});
+check(bare.length === 2 && !/undefined|null|NaN/.test(bare.join(' ')),
+      '字段缺失时不许把 undefined 印到脸上 → ' + JSON.stringify(bare));
+"""
+
+
+DRIVER_TAIL = """
+if (problems.length) { console.log('FAIL ' + problems.join(' | ')); process.exit(1); }
+"""
+
+
+class TestStateErrorBanner(unittest.TestCase):
+    """真跑 index.html 的 stateErrorLines，喂服务端会发的形状（item 91）。"""
+
+    def _run(self, driver):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过状态文件横幅断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in ("stateErrorLines",))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            # 收尾由这里统一加：驱动自己忘了 `if (problems.length) process.exit(1)`
+            # 时，整组断言会「永远全绿」——这个坑本轮和前面几轮都踩过。
+            fh.write(DRIVER_HEAD + funcs + driver + DRIVER_TAIL)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "状态文件横幅断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-2000:]))
+        # 驱动漏了结尾的 process.exit 就是「永远全绿」——本轮与上几轮都栽在这上面。
+        self.assertNotIn("FAIL ", proc.stdout)
+
+    def test_state_error_lines(self):
+        self._run(STATE_ERROR_DRIVER)
+
+    def test_banner_is_wired_into_the_panel(self):
+        # 光有渲染函数不算：元素要在页面上、refresh() 要真的调它，否则等于没写。
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="state-errors"', html, "面板里要有这块横幅元素")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("renderStateBanner(s)", refresh,
+                      "refresh() 拿到 status 之后必须调 renderStateBanner")
+        render = panel_function(html, "renderStateBanner")
+        self.assertIn("stateErrorLines", render, "横幅的内容只能来自 stateErrorLines")
+        self.assertRegex(render, r"display\s*=\s*['\"]none['\"]",
+                         "没有错误时必须把它藏起来，不能留一块空白红底")
+        self.assertRegex(render, r"display\s*=\s*['\"]block['\"]",
+                         "有错误时必须真的显示出来（只藏不显示 = 白写）")

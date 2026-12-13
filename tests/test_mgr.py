@@ -113,6 +113,11 @@ class TestInject(unittest.TestCase):
         p.node_quality = {}
         p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893, "vless_port": 17990, "cfws_port": 8443, "cf_base": "example.live"}
         p.local_path = os.path.join(LOCAL_TMPDIR, "local.json")
+        # status() 要报「这次启动有哪些状态文件读不出来」：真实 Pool 在 __init__ 里就
+        # 有这两个目录和这张表，用例池也得有，否则 status 直接 AttributeError。
+        p.runtime_dir = LOCAL_TMPDIR
+        p.cfg_dir = LOCAL_TMPDIR
+        p.state_errors = []
         p.log = lambda s: None
         return p
 
@@ -4629,3 +4634,217 @@ class TestQualityFreshness(unittest.TestCase):
         p.last_delays_ts = None
         self.assertEqual({"delays_ts": None, "delays_age_s": None}, p.delays_stamp(),
                          "不知道时间就是 None：0 = 「刚测的」")
+
+
+class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):
+    """状态文件读不出来 ≠ 没有状态（2026-12-13，item 91）。
+
+    runtime/ 与 configs/ 下这几个 JSON 是这台机器上唯一的记录：端口条目、设置、订阅
+    索引、本地节点身份、禁用的节点。它们的读法长期是 `except (OSError, ValueError): return []`
+    ——于是「文件半截」和「第一次跑」长得一模一样，而第一次保存就把坏文件整份盖掉。
+
+    实测（本文件就是那三条的形状）：
+      · 半截的 port_entries.json → 面板「0 条端口条目」，下一次重载把 listener 全拆掉；
+      · 半截的 local.json → 悄悄换一套 uuid/path 并**立刻覆盖**，之前粘进客户端的地址失效；
+      · 半截的 settings.json → 出厂值启动（分区开关、门限都回到默认）。
+    """
+
+    def _root(self):
+        d = tempfile.mkdtemp(prefix="mpool-state-")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def _pool(self, root):
+        p = m.Pool(root, os.path.join(root, "mihomo"), "127.0.0.1:9090")
+        p.log = lambda msg: None
+        return p
+
+    def _runtime(self, root):
+        return os.path.join(root, "runtime")
+
+    def _write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _half(self, s):
+        """半截 JSON：写到第 n 个字符时进程被 kill 的形状。"""
+        return s[:max(1, len(s) * 2 // 3)]
+
+    def _evidence(self, root, name):
+        """找出 <name>.broken-<ts> 这份证据：port_entries/local 在 runtime/，sources 在 configs/。"""
+        hits = []
+        for d in (self._runtime(root), os.path.join(root, "configs")):
+            if not os.path.isdir(d):
+                continue
+            hits += [os.path.join(d, f) for f in os.listdir(d) if f.startswith(name + ".broken-")]
+        self.assertEqual(1, len(hits), "%s 的原文件应该整份留在旁边：%s" % (name, hits))
+        with open(hits[0], encoding="utf-8") as fh:
+            return os.path.basename(hits[0]), fh.read()
+
+    # ── 三个「丢了就等于白配一次」的文件 ──
+
+    def test_half_written_port_entries_is_reported_not_treated_as_empty(self):
+        root = self._root()
+        raw = json.dumps({"entries": [
+            {"port": 22001, "mode": "random", "members": ["a"]},
+            {"port": 22002, "mode": "chain", "members": ["b"], "via": "c"},
+        ]}, ensure_ascii=False)
+        path = os.path.join(self._runtime(root), "port_entries.json")
+        self._write(path, self._half(raw))
+
+        p = self._pool(root)
+        self.assertEqual([], p.port_entries, "读不出来时只能按没有条目启动")
+        self.assertEqual(["port_entries.json"], [e["file"] for e in p.state_errors],
+                         "必须说出是哪份文件读不出来")
+        err = p.state_errors[0]
+        self.assertIn("listener", err["consequence"],
+                      "要说清代价：这一次重载会把 listener 全拆掉 → " + err["consequence"])
+        self.assertTrue(err["kept_moved"])
+        kept, text = self._evidence(root, "port_entries.json")
+        # 证据是**原文件**，不是空文件：从这里还能手工救回 22001/22002。
+        self.assertEqual(self._half(raw), text)
+        self.assertIn("22002", text)
+        self.assertFalse(os.path.exists(path), "坏文件挪走之后原位要空出来，后面才写得进新文件")
+
+    def test_half_written_local_json_keeps_the_old_identity_as_evidence(self):
+        root = self._root()
+        old = {"uuid": "11111111-2222-3333-4444-555555555555", "path": "/ws-aaaaaaaa",
+               "cf_base": "monkeycode-ai.live"}
+        path = os.path.join(self._runtime(root), "local.json")
+        self._write(path, self._half(json.dumps(old)))
+
+        p = self._pool(root)
+        self.assertNotEqual(old["uuid"], p.local["uuid"],
+                            "读不出来只能新生成一套——但要留证据、要说出来")
+        self.assertEqual(["local.json"], [e["file"] for e in p.state_errors])
+        self.assertIn("客户端", p.state_errors[0]["consequence"],
+                      "代价要写清楚：客户端里粘好的地址会连不上")
+        _kept, text = self._evidence(root, "local.json")
+        self.assertIn(old["uuid"], text, "旧 uuid 必须还在证据里，否则救不回来")
+        # 新身份要真的落盘：重启不能又换一套（否则每次重启客户端都失效一次）。
+        again = self._pool(root)
+        self.assertEqual(p.local["uuid"], again.local["uuid"])
+        self.assertEqual([], again.state_errors)
+        _errs, hist = again.state_reports()
+        self.assertEqual([_kept], [h["file"] for h in hist],
+                         "重启后本次错误没了，但盘上的证据要一直报着")
+        self.assertTrue(hist[0]["age_text"].endswith("前"),
+                        "历史证据要说清是多久以前的 → %r" % (hist[0]["age_text"],))
+
+    def test_half_written_settings_is_reported_not_treated_as_first_run(self):
+        root = self._root()
+        path = os.path.join(self._runtime(root), "settings.json")
+        self._write(path, self._half(json.dumps(
+            {"max_ms": 1200, "country_zones": 1, "country_threshold_ms": 900})))
+        p = self._pool(root)
+        self.assertEqual(500, p.settings["max_ms"], "读不出来只能按出厂值启动")
+        self.assertEqual(["settings.json"], [e["file"] for e in p.state_errors])
+        self.assertIn("分区", p.state_errors[0]["consequence"])
+        _kept, text = self._evidence(root, "settings.json")
+        self.assertIn("1200", text)
+
+    def test_half_written_sources_index_is_reported(self):
+        root = self._root()
+        path = os.path.join(root, "configs", "sources.json")
+        self._write(path, self._half(json.dumps(
+            [{"id": "main", "name": "主订阅", "kind": "url"}], ensure_ascii=False)))
+        p = self._pool(root)
+        self.assertEqual([], p.sources)
+        self.assertEqual(["sources.json"], [e["file"] for e in p.state_errors])
+        _kept, text = self._evidence(root, "sources.json")
+        self.assertIn("主订阅", text, "订阅的地址/名字还在证据里，能人工找回")
+
+    def test_empty_secret_is_reported_instead_of_looking_like_a_dead_core(self):
+        root = self._root()
+        self._write(os.path.join(self._runtime(root), "secret"), "")
+        p = self._pool(root)
+        self.assertTrue(p.secret, "空密钥等于控制口不设防，必须换一个")
+        self.assertEqual(["secret"], [e["file"] for e in p.state_errors],
+                         "不然「内核连不上控制口」会被当成内核挂了")
+        again = self._pool(root)
+        self.assertEqual(p.secret, again.secret, "新密钥要落盘，重启不能又换一次")
+        self.assertEqual([], again.state_errors)
+
+    # ── 不许有假阳性 ──
+
+    def test_a_fresh_install_says_nothing(self):
+        p = self._pool(self._root())
+        self.assertEqual([], p.state_errors, "文件不存在 = 第一次跑，不是坏状态")
+        _errs, hist = p.state_reports()
+        self.assertEqual([], hist)
+
+    def test_healthy_files_are_read_normally_and_say_nothing(self):
+        root = self._root()
+        rt = self._runtime(root)
+        os.makedirs(rt, exist_ok=True)
+        self._write(os.path.join(rt, "port_entries.json"), json.dumps(
+            {"entries": [{"port": 22001, "mode": "random", "members": ["a"]}]}))
+        self._write(os.path.join(rt, "settings.json"), json.dumps(
+            {"max_ms": 1200, "country_zones": 1}))
+        self._write(os.path.join(root, "configs", "sources.json"), json.dumps(
+            [{"id": "main", "name": "主订阅", "kind": "url"}]))
+        p = self._pool(root)
+        self.assertEqual([], p.state_errors, "好文件不许报故障")
+        self.assertEqual([22001], [e["port"] for e in p.port_entries])
+        self.assertEqual(1200, p.settings["max_ms"])
+        self.assertEqual(["main"], [s["id"] for s in p.sources])
+
+    # ── status 是面板唯一的入口：这里没有的，面板就说不出 ──
+
+    def test_status_carries_what_went_wrong(self):
+        root = self._root()
+        path = os.path.join(self._runtime(root), "port_entries.json")
+        self._write(path, self._half(json.dumps({"entries": [{"port": 22001}]})))
+        p = self._pool(root)
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.side_effect = m.ControllerError("down")
+        st = p.status()
+        self.assertEqual(["port_entries.json"], [e["file"] for e in st["state_errors"]])
+        self.assertEqual([], st["state_history"])
+
+    # ── 写盘：失败的那一次不许伤到上一份 ──
+
+    def _savers(self, p):
+        return [
+            ("port_entries", lambda: p._save_port_entries(),
+             p._entries_path, json.dumps({"entries": [{"port": 22001}]})),
+            ("settings", lambda: p.save_settings(),
+             p.settings_path, json.dumps({"max_ms": 1200})),
+            ("sources", lambda: p._save_sources(),
+             p.sources_index_path, json.dumps([{"id": "main"}])),
+            ("disabled", lambda: p._save_disabled(),
+             p._disabled_path, json.dumps(["a"])),
+            ("ipq", lambda: p._save_ipq(),
+             p._ipq_path, json.dumps({"nodes": {}})),
+            ("last_delays", lambda: p._save_last_delays({"a": 100}),
+             p._last_delays_path(), json.dumps({"a": 100})),
+        ]
+
+    def test_a_failed_save_leaves_the_previous_file_intact(self):
+        # 这正是「半截文件」的来源之一：写的时候进程/系统出错。先写 .tmp 再 rename
+        # 的话，失败只毁掉 .tmp，盘上那份还是完整的。
+        p = self._pool(self._root())
+        for name, save, path, previous in self._savers(p):
+            with self.subTest(saver=name):
+                self._write(path, previous)
+                os.makedirs(path + ".tmp")      # 让 .tmp 写不进去
+                try:
+                    save()
+                except OSError:
+                    pass                        # 有的吞掉、有的抛出来，都不许改原文件
+                finally:
+                    shutil.rmtree(path + ".tmp", True)
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(previous, fh.read(),
+                                     "%s 失败时把上一份内容写坏了" % name)
+
+    def test_writes_land_atomically(self):
+        # 判据不是「代码里出现了 os.replace」，而是**盘上真的先有 .tmp 再有目标文件**：
+        # 把目标文件改名成目录（写不进去），原文件必须原样还在（见上一条）；这一条
+        # 反过来钉住正常路径确实走的是 tmp + replace。
+        p = self._pool(self._root())
+        with unittest.mock.patch.object(m.os, "replace", wraps=os.replace) as rep:
+            p._save_port_entries()
+        self.assertTrue(any(str(c.args[0]).endswith(".tmp") for c in rep.call_args_list),
+                        "写盘必须经过 <path>.tmp + os.replace：%r" % (rep.call_args_list,))

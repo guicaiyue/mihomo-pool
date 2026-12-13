@@ -271,6 +271,25 @@ DEFAULT_SETTINGS = {
 }
 
 
+# 状态文件读不出来时，**丢了什么**、代价是什么。以前这些文件一律 `except ...: pass`，
+# 坏掉的表现是「第一次跑的样子」：没有端口条目、默认设置、没有订阅、一套新身份。
+# 这几句是这个对话框里唯一能让人立刻明白「不是我没配，是盘上那份读不出来」的东西。
+STATE_FILE_CONSEQUENCE = {
+    "port_entries.json": "所有端口条目都按没有处理，下一次重载会把 listener 全拆掉",
+    "settings.json": "设置按出厂值启动（分区开关、门限、测速间隔都回到默认）",
+    "sources.json": "订阅来源列表按空处理；sources/ 下的文件还在，但要人工找回",
+    "local.json": "本地节点身份重新生成，之前复制到客户端里的地址会连不上",
+    "disabled_nodes.json": "禁用的节点按「都没禁用」处理，会重新参与选路",
+    "ipq.json": "出口 IP / 纯度缓存丢失，下一轮会全部重探",
+    "last_delays.json": "上一批测速结果丢失，重启后要等首轮测速才有数",
+    "secret": "控制口密钥重新生成（内核要跟着重建，面板 Token 不受影响）",
+}
+
+
+def state_file_consequence(path):
+    return STATE_FILE_CONSEQUENCE.get(os.path.basename(path), "这份状态按空的处理")
+
+
 def parse_port_range(text, default=DEFAULT_PORT_RANGE):
     """解析 ports.conf，返回 ((first, last), 是否来自文件)。
 
@@ -740,6 +759,9 @@ class Pool:
         self.port_conf_path = os.path.join(self.cfg_dir, "ports.conf")
         for d in (self.cfg_dir, self.hist_dir, self.runtime_dir, self.sources_dir):
             os.makedirs(d, exist_ok=True)
+        # 这次启动时读不出来的状态文件（见 _read_state_json）。必须排在所有 loader
+        # 之前建好：它们往里写，而面板要读。
+        self.state_errors = []
         self.settings = dict(DEFAULT_SETTINGS)
         self._load_settings()
         self.secret = self._load_secret()
@@ -833,6 +855,130 @@ class Pool:
     def _last_delays_path(self):
         return os.path.join(self.runtime_dir, "last_delays.json")
 
+    # ---------- 状态文件：读不出来 ≠ 没有状态 ----------
+    # runtime/ 与 configs/ 下这些 JSON 是这台机器上唯一的记录：端口条目、设置、
+    # 订阅索引、本地节点身份、禁用的节点。它们的读法长期是
+    #
+    #     except (OSError, ValueError):
+    #         return []          # 或者 set()/{}、pass
+    #
+    # 于是「文件半截」和「第一次跑」长得一模一样：面板说「0 条端口条目」、设置回到
+    # 出厂值、本地节点换一套 uuid。更糟的是第一次保存就把坏文件整份盖掉——里面
+    # 90% 的内容本来是能手工救回来的。落盘又都是 `open(path,"w")` 直接写，容器
+    # 被 kill（`docker compose up -d` 是 SIGTERM 后 SIGKILL）正好能造出半截文件。
+    #
+    # 所以两条规矩：
+    #   1) 读不出来 → 把原文件**整份挪到 <name>.broken-<时间戳>**（留证据，绝不就地
+    #      覆盖），记进 self.state_errors，接口把「丢了什么、代价是什么」说出来；
+    #   2) 写盘一律先写 .tmp、fsync、再 os.replace：进程任意时刻被杀，盘上要么是
+    #      旧内容、要么是新内容，不会是半截。
+
+    def _keep_broken_state_file(self, path, exc):
+        """把一份读不出来的状态文件挪到旁边留证据，返回错误记录。"""
+        base = os.path.basename(path)
+        stamp = int(time.time())
+        kept, moved = "", False
+        for i in range(1000):
+            candidate = "%s.broken-%d%s" % (path, stamp, ("-%d" % i) if i else "")
+            if os.path.exists(candidate):
+                continue
+            try:
+                os.replace(path, candidate)
+            except OSError:
+                break
+            kept, moved = os.path.basename(candidate), True
+            break
+        reason = "%s: %s" % (type(exc).__name__, str(exc).strip()[:160])
+        info = {
+            "file": base,
+            "reason": reason,
+            "kept": kept,
+            # 挪不动（只读盘 / 权限）时原文件还在原处：这句决定面板让人「去改它」还是
+            # 「去救它」，不许含糊。
+            "kept_moved": moved,
+            "consequence": state_file_consequence(path),
+        }
+        self.state_errors.append(info)
+        self.log("state file unreadable: %s (%s)%s"
+                 % (base, reason, ("，已另存为 %s" % kept) if moved else "，原文件未移动"))
+        return info
+
+    def _read_state_json(self, path):
+        """读一份 JSON 状态文件，返回 (数据, 错误记录或 None)。
+
+        「文件不存在」= 第一次跑，不是坏状态：给 (None, None)。
+        「文件在、内容读不出来」= 状态坏了：留证据 + 记进 state_errors。
+        空的（0 字节）文件也算坏：它是「写到一半被 kill」的典型形状，不是「没有状态」。
+        """
+        if not os.path.exists(path):
+            return None, None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh), None
+        except (OSError, ValueError) as exc:
+            return None, self._keep_broken_state_file(path, exc)
+
+    @staticmethod
+    def _write_state_text(path, text):
+        """整段写一份状态文件：先写同目录 .tmp + fsync，再 os.replace。"""
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
+            # 目录项也落一下盘：否则断电时「rename 过但没落盘」，盘上还是旧的。
+            dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _write_state_json(path, data, **dump_kw):
+        Pool._write_state_text(path, json.dumps(data, **dump_kw))
+
+    def state_reports(self):
+        """(这次启动时读不出来的文件, 盘上留着的历史证据)。
+
+        前者属于当前进程：重启后如果它不再出现，说明新文件已经能读了。
+        后者是**盘上事实**（runtime/、configs/ 下的 *.broken-*）：证据不会因为
+        重启而消失，面板也就不该因为「这次没坏」就当没发生过。
+        """
+        errors = [dict(e) for e in getattr(self, "state_errors", [])]
+        seen = {e.get("kept") for e in errors if e.get("kept")}
+        history = []
+        now = time.time()
+        # 两个目录在真实 Pool 里 __init__ 第一段就建好了；缺了说明这个对象不是真实的
+        # 池子（用例里的假池子），跳过即可——status() 500 会让整页连别的数都看不到，
+        # 而「目录不存在」在这里不可能是一份「查过、确实没有」的结论。
+        dirs = [d for d in (getattr(self, "runtime_dir", ""), getattr(self, "cfg_dir", "")) if d]
+        for d in dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for name in names:
+                if ".broken-" not in name or name in seen:
+                    continue
+                full = os.path.join(d, name)
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    mtime = None
+                age = int(max(0, now - mtime)) if mtime else None
+                history.append({
+                    "file": name,
+                    "dir": os.path.basename(d),
+                    "age_s": age,
+                    "age_text": self._age_text(age) if age is not None else "",
+                })
+        history.sort(key=lambda h: h.get("age_s") if h.get("age_s") is not None else 1 << 62)
+        return errors, history[:10]
+
     def _load_last_delays(self):
         """返回 (测速结果, 这份结果什么时候写下的)。
 
@@ -841,12 +987,8 @@ class Pool:
         上一次把整轮测速结果写下来的那一刻。拿不到文件/内容不是 dict 时给
         None，别用「现在」冒充：不知道时间就要说不知道。
         """
-        try:
-            with open(self._last_delays_path(), "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            return {}, None
-        if not isinstance(data, dict) or not data:
+        data, err = self._read_state_json(self._last_delays_path())
+        if err is not None or not isinstance(data, dict) or not data:
             return {}, None
         try:
             ts = os.path.getmtime(self._last_delays_path())
@@ -856,8 +998,7 @@ class Pool:
 
     def _save_last_delays(self, mapping):
         try:
-            with open(self._last_delays_path(), "w", encoding="utf-8") as fh:
-                json.dump(mapping, fh)
+            self._write_state_json(self._last_delays_path(), mapping)
         except OSError:
             pass
 
@@ -911,11 +1052,7 @@ class Pool:
         }
 
     def _load_port_entries(self):
-        try:
-            with open(self._entries_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            return []
+        data, _err = self._read_state_json(self._entries_path)
         raw = data.get("entries") if isinstance(data, dict) else data
         out = []
         seen = set()
@@ -928,10 +1065,8 @@ class Pool:
         return sorted(out, key=lambda e: e["port"])
 
     def _save_port_entries(self):
-        tmp = self._entries_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"entries": self.port_entries}, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self._entries_path)
+        self._write_state_json(self._entries_path,
+                               {"entries": self.port_entries}, ensure_ascii=False, indent=2)
 
     def port_in_range(self, port):
         first, last = self.port_range
@@ -1670,17 +1805,13 @@ class Pool:
         filtered out of every port entry. Persisted by name so the choice
         survives reload and restart.
         """
-        try:
-            with open(self._disabled_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return set(str(x) for x in data) if isinstance(data, list) else set()
-        except (OSError, ValueError):
-            return set()
+        data, _err = self._read_state_json(self._disabled_path)
+        return set(str(x) for x in data) if isinstance(data, list) else set()
 
     def _save_disabled(self):
         try:
-            with open(self._disabled_path, "w", encoding="utf-8") as fh:
-                json.dump(sorted(self.disabled_nodes), fh, ensure_ascii=False, indent=1)
+            self._write_state_json(self._disabled_path, sorted(self.disabled_nodes),
+                                   ensure_ascii=False, indent=1)
         except OSError:
             pass
 
@@ -1708,32 +1839,25 @@ class Pool:
         return bool(disabled)
 
     def _load_ipq(self):
-        try:
-            with open(self._ipq_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                self.node_quality = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
-                ips = data.get("ips")
-                if isinstance(ips, dict):
-                    self._ipq_cache["ips"] = ips
-                nip = data.get("node_ip")
-                if isinstance(nip, dict):
-                    self._ipq_cache["node_ip"] = nip
-        except (OSError, ValueError):
+        data, _err = self._read_state_json(self._ipq_path)
+        if not isinstance(data, dict):
             self.node_quality = {}
+            return
+        self.node_quality = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+        ips = data.get("ips")
+        if isinstance(ips, dict):
+            self._ipq_cache["ips"] = ips
+        nip = data.get("node_ip")
+        if isinstance(nip, dict):
+            self._ipq_cache["node_ip"] = nip
 
     def _save_ipq(self):
         try:
-            with open(self._ipq_path, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "nodes": self.node_quality,
-                        "ips": self._ipq_cache.get("ips", {}),
-                        "node_ip": self._ipq_cache.get("node_ip", {}),
-                    },
-                    fh,
-                    ensure_ascii=False,
-                )
+            self._write_state_json(self._ipq_path, {
+                "nodes": self.node_quality,
+                "ips": self._ipq_cache.get("ips", {}),
+                "node_ip": self._ipq_cache.get("node_ip", {}),
+            }, ensure_ascii=False)
         except OSError:
             pass
 
@@ -2005,13 +2129,23 @@ class Pool:
 
     def _load_secret(self):
         if os.path.exists(self.secret_path):
-            with open(self.secret_path, "r", encoding="utf-8") as fh:
-                secret = fh.read().strip()
+            try:
+                with open(self.secret_path, "r", encoding="utf-8") as fh:
+                    secret = fh.read().strip()
+            except OSError as exc:
+                secret = ""
+                self._keep_broken_state_file(self.secret_path, exc)
             if secret:
                 return secret
+            if not any(e.get("file") == os.path.basename(self.secret_path)
+                       for e in self.state_errors):
+                # 文件在、内容空：写到一半被 kill 的典型形状。这里换新密钥是必须的
+                # （空密钥等于控制口不设防），但必须说出来——不然「内核连不上控制口」
+                # 会被当成内核挂了，重启还是同一个谜。
+                self._keep_broken_state_file(
+                    self.secret_path, ValueError("文件在但内容为空"))
         secret = hashlib.md5(os.urandom(32)).hexdigest()
-        with open(self.secret_path, "w", encoding="utf-8") as fh:
-            fh.write(secret)
+        self._write_state_text(self.secret_path, secret)
         return secret
 
     def _load_local(self, mixed_port, vless_port, cfws_port):
@@ -2023,17 +2157,15 @@ class Pool:
             "cfws_port": int(cfws_port),
             "cf_base": "",
         }
-        try:
-            with open(self.local_path, "r", encoding="utf-8") as fh:
-                stored = json.load(fh)
-            if isinstance(stored, dict) and stored.get("uuid") and stored.get("path"):
-                data["uuid"] = stored["uuid"]
-                data["path"] = stored["path"]
-                data["cf_base"] = str(stored.get("cf_base") or "")
-        except (OSError, ValueError):
-            pass
-        with open(self.local_path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        stored, err = self._read_state_json(self.local_path)
+        if err is None and isinstance(stored, dict) and stored.get("uuid") and stored.get("path"):
+            data["uuid"] = stored["uuid"]
+            data["path"] = stored["path"]
+            data["cf_base"] = str(stored.get("cf_base") or "")
+        # 存的身份读不出来时，这里会写下一套新身份。以前这等于**悄悄换掉**别人
+        # 客户端里已经粘好的地址；现在原文件已经被挪到 .broken-<ts>，而丢了什么
+        # 由 state_errors 说出来（面板顶部横幅）。
+        self._write_state_json(self.local_path, data, ensure_ascii=False, indent=2)
         return data
 
     def learn_cf_base(self, host):
@@ -2050,8 +2182,7 @@ class Pool:
             return False
         self.local["cf_base"] = base
         try:
-            with open(self.local_path, "w", encoding="utf-8") as fh:
-                json.dump(self.local, fh, ensure_ascii=False, indent=2)
+            self._write_state_json(self.local_path, self.local, ensure_ascii=False, indent=2)
         except OSError:
             pass
         self.log("learned cf domain base: %s" % base)
@@ -2091,8 +2222,7 @@ class Pool:
             self.log("sing-box not found, cf-ws node disabled")
             return
         cfg_path = os.path.join(self.runtime_dir, "sing-box-config.json")
-        with open(cfg_path, "w", encoding="utf-8") as fh:
-            json.dump(self._singbox_config(), fh, ensure_ascii=False, indent=2)
+        self._write_state_json(cfg_path, self._singbox_config(), ensure_ascii=False, indent=2)
         log_fh = open(os.path.join(self.runtime_dir, "sing-box.log"), "ab")
         try:
             self.singbox_proc = subprocess.Popen(
@@ -2349,27 +2479,20 @@ class Pool:
         return self.local_node_header(plan) + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 
     def _load_settings(self):
-        try:
-            with open(self.settings_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                for key, default in DEFAULT_SETTINGS.items():
-                    if key in data:
-                        self.settings[key] = data[key]
-            # 绑定表读进来先折成新 dict：文件里可能是手改过的坏行，也可能直接是
-            # DEFAULT_SETTINGS 里那个 {} 的引用（dict() 只复制一层）。端口范围此时可能
-            # 还没读（__init__ 里 settings 先于 ports.conf），退回默认范围校验。
-            self.settings["country_bindings"] = clean_country_bindings(
-                self.settings.get("country_bindings"),
-                getattr(self, "port_range", DEFAULT_PORT_RANGE))
-        except (OSError, ValueError):
-            pass
+        data, _err = self._read_state_json(self.settings_path)
+        if isinstance(data, dict):
+            for key, default in DEFAULT_SETTINGS.items():
+                if key in data:
+                    self.settings[key] = data[key]
+        # 绑定表读进来先折成新 dict：文件里可能是手改过的坏行，也可能直接是
+        # DEFAULT_SETTINGS 里那个 {} 的引用（dict() 只复制一层）。端口范围此时可能
+        # 还没读（__init__ 里 settings 先于 ports.conf），退回默认范围校验。
+        self.settings["country_bindings"] = clean_country_bindings(
+            self.settings.get("country_bindings"),
+            getattr(self, "port_range", DEFAULT_PORT_RANGE))
 
     def save_settings(self):
-        tmp = self.settings_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.settings, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.settings_path)
+        self._write_state_json(self.settings_path, self.settings, ensure_ascii=False, indent=2)
 
     def update_settings(self, patch):
         """存设置，回存下来的那份（老契约，调用方只关心值）。"""
@@ -2490,20 +2613,14 @@ class Pool:
     # configs/sources.json。合并结果写回 source_path，reload() 不用改。
 
     def _load_sources(self):
-        try:
-            with open(self.sources_index_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            return []
+        data, _err = self._read_state_json(self.sources_index_path)
         if not isinstance(data, list):
             return []
         return [s for s in data if isinstance(s, dict) and s.get("id")]
 
     def _save_sources(self):
-        tmp = self.sources_index_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.sources, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.sources_index_path)
+        self._write_state_json(self.sources_index_path, self.sources,
+                               ensure_ascii=False, indent=2)
 
     def _source_file(self, source_id):
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(source_id or "")) or "source"
@@ -2835,8 +2952,8 @@ class Pool:
             out_rules.append("MATCH,汇总出口")
         merged["rules"] = out_rules
         text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        with open(self.source_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        # 合并结果就是内核唯一读的那份源配置：写到一半被 kill，下次启动读到的是半截 yaml。
+        self._write_state_text(self.source_path, text)
         self.source_meta = {
             "name": "合并 %d 个来源" % len(per_source),
             "size": len(text.encode("utf-8")),
@@ -3599,8 +3716,10 @@ class Pool:
 
     @staticmethod
     def _dump(doc, path):
-        with open(path, "w", encoding="utf-8") as fh:
-            yaml.safe_dump(doc, fh, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        # 整段先序列化再一次性替换：runtime/config.yaml 是内核在读的那份，
+        # 写到一半的 yaml 比没有更糟（重启后内核直接起不来）。
+        m = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        Pool._write_state_text(path, m)
 
     def _listeners_report(self, ports, budget=None):
         """重载之后逐条问「这个口上是谁在应答」，返回 ``listeners`` 证据列表。
@@ -4526,5 +4645,10 @@ class Pool:
             "cache_stale": cache_stale,
             "mihomo_version": version,
         }
+        # 这次启动有没有「读不出来的状态文件」，以及盘上留着的历次证据。
+        # 面板顶部横幅读它：坏文件被按空状态启动，和「本来就没有」必须分得开。
+        errors, history = self.state_reports()
+        st["state_errors"] = errors
+        st["state_history"] = history
         return st
 
