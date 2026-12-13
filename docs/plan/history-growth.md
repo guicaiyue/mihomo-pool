@@ -140,7 +140,7 @@ history: kept=3 pruned=1 pruned_bytes=10 failed=0 reason=
 - [x] 面板「历史版本」表上方提示 + 读不出来/空态分开
 - [x] README + 本文档
 - [x] 门禁全绿 + 变异验证
-- [ ] 开 PR、盯 CI
+- [x] 开 PR、盯 CI（PR #79，gate / build 绿，deploy 对 PR 跳过）
 
 ## 门禁（实测）
 
