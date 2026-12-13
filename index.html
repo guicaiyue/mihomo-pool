@@ -1398,26 +1398,38 @@ function entryState(e){
 // transits_used 个）；needing 是截断前的条数；shown 才是这次真列出来的条数。
 function chainHintText(d){
   d=d||{};
-  const num=v=>typeof v==='number'?v:0;
+  const isNum=v=>typeof v==='number';
+  const num=v=>isNum(v)?v:0;
   const alive=num(d.alive), used=num(d.transits_used), needing=num(d.needing),
         shown=num(d.shown), skipped=num(d.skipped_no_geo), per=num(d.candidates_per_target);
   const parts=[];
-  if(alive<=0){
-    parts.push('有测速数值的节点 0 个，没有可用的中转');
-  }else if(alive===used){
-    parts.push('有测速数值的节点 '+alive+' 个，都当中转');
-  }else{
-    parts.push('有测速数值的节点 '+alive+' 个，按延迟取最快的 '+used+' 个当中转');
+  // 每个数只在回执真的给了它的时候说：缺字段就少说一句，别拿 0 顶替——
+  // 「需要救的 0 个（全部在门限内）」是这轮要修的那句假话，缺数时更编不得。
+  if(isNum(d.alive)){
+    if(alive<=0){
+      parts.push('有测速数值的节点 0 个，没有可用的中转');
+    }else if(!isNum(d.transits_used)){
+      parts.push('有测速数值的节点 '+alive+' 个');
+    }else if(alive===used){
+      parts.push('有测速数值的节点 '+alive+' 个，都当中转');
+    }else{
+      parts.push('有测速数值的节点 '+alive+' 个，按延迟取最快的 '+used+' 个当中转');
+    }
   }
-  if(needing>0){
-    parts.push(shown>0
-      ?'需要救的 '+needing+' 个，这次列出前 '+shown+' 个'+(needing>shown?'，另有 '+(needing-shown)+' 个没列出':'')
-      :'需要救的 '+needing+' 个，这次一条也没列出');
-  }else{
-    parts.push('需要救的 0 个（全部在门限内）');
+  if(isNum(d.needing)){
+    if(needing<=0){
+      parts.push('需要救的 0 个（全部在门限内）');
+    }else if(!isNum(d.shown)){
+      parts.push('需要救的 '+needing+' 个');
+    }else if(shown>0){
+      parts.push('需要救的 '+needing+' 个，这次列出前 '+shown+' 个'
+        +(needing>shown?'，另有 '+(needing-shown)+' 个没列出':''));
+    }else{
+      parts.push('需要救的 '+needing+' 个，这次一条也没列出');
+    }
   }
-  if(per>0)parts.push('每条给 '+per+' 个候选');
-  if(skipped>0)parts.push('另有 '+skipped+' 个猜不出位置，没法救');
+  if(isNum(d.candidates_per_target)&&per>0)parts.push('每条给 '+per+' 个候选');
+  if(isNum(d.skipped_no_geo)&&skipped>0)parts.push('另有 '+skipped+' 个猜不出位置，没法救');
   const stamp=delaysStampText(d);
   parts.push(stamp?('中转按 '+stamp+'的延迟选，估算值只做排序，建成前会实测')
                   :'估算值只做排序，建成前会实测');
@@ -1427,12 +1439,17 @@ function chainHintText(d){
 // 必须说清是哪一种没法救（猜不出位置 / 凑不出中转），不许再写「全部在门限内」。
 function chainEmptyText(d){
   d=d||{};
-  const num=v=>typeof v==='number'?v:0;
-  const needing=num(d.needing), skipped=num(d.skipped_no_geo), alive=num(d.alive);
+  const isNum=v=>typeof v==='number';
+  const num=v=>isNum(v)?v:0;
+  if(!isNum(d.needing)){
+    // 回执没给待救数时，「表是空的」什么都证明不了：不许说 0，更不许说全部在门限内。
+    return '回执没给待救数，看不出哪些节点需要救（重试一次「找中转」）';
+  }
+  const needing=num(d.needing), skipped=num(d.skipped_no_geo);
   if(needing<=0)return '没有需要救的节点（全部在门限内）';
   if(skipped>=needing)return needing+' 个超门限节点都猜不出位置，没法救';
   if(skipped>0)return '需要救的 '+needing+' 个，其中 '+skipped+' 个猜不出位置没法救，其余没算出可用的中转';
-  if(alive<=0)return '需要救的 '+needing+' 个，但有测速数值的节点 0 个，凑不出中转';
+  if(isNum(d.alive)&&d.alive<=0)return '需要救的 '+needing+' 个，但有测速数值的节点 0 个，凑不出中转';
   return '需要救的 '+needing+' 个，这次没算出可用的中转';
 }
 // 按钮只说这次真会建几条：以前叫「全部自动试并建条目」，而「全部」只是表里那一段。
