@@ -1613,6 +1613,16 @@ const emptyReasons = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 0,
 check(emptyReasons.includes('5 个排不出候选'), '空态按 no_candidates 说清 → ' + emptyReasons);
 check(emptyReasons.includes('7 个链式只会更慢'), '空态按 not_improved 说清 → ' + emptyReasons);
 check(!emptyReasons.includes('全部在门限内'), '有待救节点时空态不许说全部在门限内 → ' + emptyReasons);
+// 缺 skipped_no_geo 时受 limit 截断算不出：不许拿 0 顶替，把差额全推给 limit。
+const missingSkipped = chainEmptyText({needing: 12, shown: 0,
+                                       no_candidates: 5, not_improved: 4, alive: 64});
+check(!missingSkipped.includes('受 limit 截断'), '缺 skipped_no_geo 不许编受 limit 截断 → ' + missingSkipped);
+check(missingSkipped.includes('5 个排不出候选'), '缺 skipped_no_geo 时已知原因照说 → ' + missingSkipped);
+check(missingSkipped.includes('4 个链式只会更慢'), '缺 skipped_no_geo 时已知原因照说 → ' + missingSkipped);
+const fullReasons = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 3,
+                                    no_candidates: 5, not_improved: 4, alive: 64});
+check(fullReasons === '需要救的 12 个，其中 3 个猜不出位置，5 个排不出候选，4 个链式只会更慢，没列出',
+      'skipped_no_geo 齐全时输出不许变 → ' + fullReasons);
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
