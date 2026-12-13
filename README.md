@@ -182,7 +182,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -206,6 +206,8 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 - 后台线程每 5 秒看护一次：内核应答消失就重新拉起 mihomo 并重新载入 `runtime/config.yaml`，日志写 `core lost: ...` / `core restarted: mihomo pid=N，已重新载入 config.yaml`。
 - 重启失败按指数退避（10s → 20s → 40s → … 上限 5 分钟一次），不会每 30 秒刷一行日志。没导入过配置时不看护（内核本来就不该在）。
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
+- **这条路上的四件事都在 `status.core_health` 里**（面板「运行状态」卡读它）：`failures` / `last_fail` / `last_fail_age_s` / `retry_in_s` 说「已经连续失败几次、为什么、多久后再试」——以前它们只进 `runtime/service.log`，面板永远只写一句「内核已退出·自动重启中」，「正在好转」和「一直在失败」在卡上长得一模一样；`restarts` / `last_restart_age_s` 说面板自己拉起过几次。
+- **拉起成功 ≠ 端口都回来了**：重启会把全部 listener 拆了重建，口在这几秒里被别人抢走时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`。所以拉起来之后跟 `reload` 一样逐口问「这个口上是谁在应答」，结果记进 `core_health`（`checked` / `listener_problems` / `listener_unchecked` / `listeners_age_s`）。同样的核对也接到了**开机那次 `reload`** 上（`check_kind: startup`）——它是每次上线都会发生的那次重建，回执以前拿到就扔。`checked: false` 是「没核对成」（探测自己出错），与「核对过、都没问题」（`checked: true` + `listener_problems: []`）必须分开读；`status` 里给不出时点时一律 `null`，绝不写 0。
 
 ## 门限与关键词
 - **门限 `max_ms`（默认 500ms）只管一个判据：「可用」= 未停用且延迟 ≤ 门限。** 它真正影响三处：

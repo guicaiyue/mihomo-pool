@@ -685,6 +685,72 @@ function renderAutoCard(at){
   if(at&&!at.error){const t=autoCardText(at);el.innerHTML=cardLine(t);return;}
   el.textContent=at?('上次出错: '+at.error):((STATUS.settings&&STATUS.settings.auto_test_s===0)?'已关闭（设置里可开）':'等待首轮…');
 }
+// ── 「运行状态」卡：内核自动重启这条路上，以前面板只会说三个字 ──
+// 内核退出后面板会自己把它拉回来，卡上写「内核已退出·自动重启中」——听着像在好转，
+// 可是**试了几次、为什么起不来、多久再试、拉起来之后那些端口还在不在**，四件事
+// 全在服务器日志里（runtime/service.log），面板一个字都不说。用户唯一能看到的
+// 「跑得好好的」和「一直在失败」在这张卡上长得一模一样。
+// 现在四件事全部照抄 status.core_health（见 core_health_view），这里不自己推断：
+// 「重启了几次」「核对过没有」这类结论在两处各算一遍，迟早会互相打脸。
+function runHealth(s){
+  const h=(s&&typeof s.core_health==='object'&&s.core_health)?s.core_health:{};
+  return h;
+}
+function runClip(t,n){
+  // 卡片只有一行：把「内核启动即退出(code=1)：…」这类长原因截断，完整原因在 title 里。
+  const s=String(t??'');
+  return s.length>n?(s.slice(0,n-1)+'…'):s;
+}
+function runCardText(s){
+  s=s||{};
+  const base=s.last_error?String(s.last_error):'';
+  if(s.runtime_ok)return {text:'运行中',title:base||'内核在应答；端口上是谁在应答看「端口」页'};
+  if(s.core_alive===false){
+    const h=runHealth(s);
+    const fails=Number(h.failures||0);
+    // 内核已经退出、但**还没失败过**：服务器还没轮到它试（或者正在试），这句不算谎。
+    if(!fails)return {text:'内核已退出·自动重启中',title:[base,'尚未记录到重启失败（后台每 5 秒探一次）'].filter(Boolean).join('；')};
+    const why=h.last_fail?runClip(h.last_fail,60):'';
+    const retry=(typeof h.retry_in_s==='number')
+      ?(h.retry_in_s>0?('；约 '+h.retry_in_s+' 秒后重试'):'；马上重试'):'';
+    const when=(typeof h.last_fail_age_s==='number')?('（最近一次失败在 '+ageText(h.last_fail_age_s)+'前）'):'';
+    return {
+      text:'内核已退出·自动重启中：已连续失败 '+fails+' 次'+(why?('（'+why+'）'):'')+retry,
+      title:[base,'已连续失败 '+fails+' 次'+when+(why?('：'+h.last_fail):''),
+             '自动重启是面板自己做的（后台每 5 秒探一次，失败按 10s→5min 退避）；内核起不来时端口一个都不会在']
+        .filter(Boolean).join('；')
+    };
+  }
+  return {text:'未就绪',title:base||'还没导入配置：内核本来就不该在'};
+}
+function runCardTitle(s){
+  s=s||{};
+  const h=runHealth(s);
+  const bits=[];
+  if(typeof h.restarts==='number'&&h.restarts>0){
+    const when=(typeof h.last_restart_age_s==='number')?('最近一次在 '+ageText(h.last_restart_age_s)+'前'):'不知道是多久以前';
+    bits.push('面板自动拉起过内核 '+h.restarts+' 次，'+when);
+  }
+  // 自动重建 listener 之后有没有逐口核对过：checked=false 是「没核对」，
+  // checked=true 且 problems 为空才是「查了，都由本池应答」。这两件事必须分开说。
+  const where=(h.check_kind==='startup')?'开机那次重载':'自动拉起内核之后';
+  if(h.checked===true){
+    const probs=Array.isArray(h.listener_problems)?h.listener_problems:[];
+    const un=Array.isArray(h.listener_unchecked)?h.listener_unchecked:[];
+    const when=(typeof h.listeners_age_s==='number')?(ageText(h.listeners_age_s)+'前'):'不知道哪一次';
+    if(probs.length){
+      bits.push(when+'的'+where+'逐口核对：'+probs.length+' 个口上不是本池在应答（'
+        +probs.map(x=>(x.port+'='+(x.state==='foreign'?'别人的服务在应答':(x.state==='none'?'没人听':x.state)))).join('、')
+        +'）。这是那次核对的结论，此刻的状态看「端口」页');
+    }else{
+      bits.push(when+'的'+where+'逐口核对：'+(h.listeners_count||0)+' 个口都还是本池在应答'
+        +(un.length?('（另有 '+un.length+' 个口没查到，不算核对过）'):''));
+    }
+  }else if(h.check_error){
+    bits.push(where+'没能核对端口（'+runClip(h.check_error,80)+'）：那时口上是谁在应答，面板不知道');
+  }
+  return bits.join('；');
+}
 // ── 状态文件读不出来：坏文件被按「空状态」启动，和「本来就没有」必须分得开 ──
 // 服务端把两件事分开给：state_errors 属于**这一次启动**（读不出来 → 已经按空状态起来了），
 // state_history 是**盘上留着的证据**（*.broken-* 文件）。前者说清丢了什么、代价是什么；
@@ -735,9 +801,13 @@ async function refresh(){
     const pv=s.panel_version;
     $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';
     // 内核没了和「还没导配置」要分开说：前者面板会自己拉回来，后者要人去导入。
-    $('#c-run').innerHTML=s.runtime_ok?'<span class="ok">运行中</span>'
-      :(s.core_alive===false?'<span class="err">内核已退出·自动重启中</span>':'<span class="err">未就绪</span>');
-    $('#c-run').title=s.last_error||'';
+    // 卡上的字与 title 都来自 runCardText / runCardTitle（只读 status.core_health，
+    // 不在这里自己推断「重启了几次、为什么失败」）。
+    const run=runCardText(s);
+    $('#c-run').innerHTML='<span class="'+(s.runtime_ok?'ok':'err')+'">'+esc(run.text)+'</span>';
+    // 卡上那行说「此刻为什么没在跑」；title 里再补「自动拉起过几次 / 拉起之后逐口核对
+    // 的结果」——后者是历史证据，不冒充此刻（此刻的端口状态看「端口」页）。
+    $('#c-run').title=[run.title,runCardTitle(s)].filter(Boolean).join('；');
     $('#c-nodes').textContent=s.node_count;
     // 条目数只是兜底：还没拿到 /portentries 之前先显示条数；拿到之后由
     // loadPortEntries 用同一份 listener 证据重画（这里再写一次会把 ⚠ 副行抹掉，

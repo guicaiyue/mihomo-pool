@@ -798,6 +798,27 @@ class Pool:
         self._core_retry_at = 0.0
         self._auto_fail = 0
         self.last_error = ""
+        # 内核看护这条路上的证据（以前只有 runtime/service.log 知道）：
+        #   · 起不来时失败了几次、为什么、多久再试——`_core_lost()` 只留一句
+        #     「内核未运行（控制口连不上）」，真正的原因（内核起不来 / 二进制不在）
+        #     只进日志，面板只会一直写「自动重启中」；
+        #   · 起来了之后那些端口还在不在——`_supervise` 的重启路径连重载回执都不生成，
+        #     `startup()` 拿到了 reload 的回执却把它丢掉，于是「内核回来了」被当成
+        #     「端口都回来了」（口在这几秒里被别人抢走时，内核照样回 204、只在
+        #     runtime/mihomo.log 打一行 listen err）。
+        self.core_health = {
+            "restarts": 0,            # 这次进程里自动拉起成功的次数
+            "last_restart_ts": None,
+            "failures": 0,            # 连续失败次数（成功一次就清零）
+            "last_fail": "",          # 最近一次失败的原因（人话）
+            "last_fail_ts": None,
+            # 最近一次自动重建 listener 之后逐口问到的结果。None = 没核对，
+            # 不是「查过、没问题」——这两件事在面板上是两句不同的话。
+            "listeners": None,
+            "listeners_ts": None,
+            "check_kind": "",         # core-restart / startup
+            "check_error": "",        # 没核对成的原因
+        }
         self.source_meta = self._scan_source_meta()
         self.sources = self._load_sources()
         self.source_groups = []
@@ -3968,16 +3989,33 @@ class Pool:
         if self._controller_alive():
             self.log("adopt existing mihomo on %s" % self.controller_addr)
             try:
-                self.reload()
+                self._record_startup_check(self.reload())
                 return
             except PoolError as exc:
                 self.log("adopt reload failed: %s" % exc)
                 if os.path.exists(self.runtime_path):
                     raise
         if os.path.exists(self.source_path):
-            self.reload()
+            self._record_startup_check(self.reload())
         else:
             self.log("no source config yet, waiting for import")
+
+    def _record_startup_check(self, res):
+        """开机那次 reload 已经逐口问过「谁在应答」，别把那份回执丢掉。
+
+        ``reload()`` 从 item 53 起就在回执里带 ``listeners`` / ``listener_problems``，
+        但开机这条路（``startup``）拿到就扔——而开机是**每次上线**都会发生的那次重建：
+        容器里那个口如果此刻被别人占着，listener 根本没建起来，证据生成完就没了，
+        只剩 service.log 里一行字。留进 ``core_health``，面板与 ``status`` 才答得出
+        「这一版上去之后，那三个口都还是本池的吗」。
+        """
+        res = res if isinstance(res, dict) else {}
+        listeners = res.get("listeners")
+        if not isinstance(listeners, list):
+            # 没走到探测那一步（reload 在写盘/加载阶段就抛了）：那是没核对，不是没故障。
+            self._record_listener_check(None, "startup", res.get("error") or "")
+            return
+        self._record_listener_check(listeners, "startup")
 
     def _controller_alive(self):
         try:
@@ -4050,6 +4088,12 @@ class Pool:
         面板是内核的父进程（start.sh 只起面板），内核退出后面板既不会重启它，
         也没人告诉用户——2026-12-11 实测：内核 22:48:33 退出，面板继续报
         runtime_ok=true，控制口到 23:00 还在刷 connection refused。
+
+        拉起成功**不等于**端口都回来了：重启会把全部 listener 拆了重建，口在这几秒里
+        被别人抢走时内核照样回 204、只在 ``runtime/mihomo.log`` 打一行 ``listen err``
+        （见 :func:`host_port_busy`）。所以拉起来之后要跟 ``reload`` 一样逐口去问
+        「这个口上是谁在应答」，结果记进 ``core_health``——这条路上没人按任何按钮，
+        没人会看到回执，证据只能自己留下来。
         """
         now = time.monotonic()
         if now < self._next_supervise:
@@ -4060,6 +4104,7 @@ class Pool:
                 self.log("core back: 内核恢复应答（此前连续失败 %d 次）" % self._supervise_fail)
             self._supervise_fail = 0
             self._core_retry_at = 0.0
+            self.core_health["failures"] = 0
             return
         if not self._ever_ok or not os.path.exists(self.runtime_path):
             return
@@ -4072,19 +4117,103 @@ class Pool:
             with self._lock:
                 self.runtime_ok = True
                 self.last_error = ""
+                # 这一轮内核会建哪些 listener：与 reload 里的取法一致（停用 / 越界 /
+                # 成员没了的条目不算）。条目表坏了不该把「重启成功」判成失败，
+                # 所以单独兜一层，拿不到就当「没有要核的口」。
+                try:
+                    ports = [item["port"] for item in self._entry_plan()[0]]
+                except Exception:  # noqa: BLE001 - 条目读不出来不是重启失败
+                    ports = []
             self._supervise_fail = 0
             self._core_retry_at = 0.0
+            self.core_health["restarts"] = int(
+                self.core_health.get("restarts") or 0) + 1
+            self.core_health["last_restart_ts"] = time.time()
+            self.core_health["failures"] = 0
             self.log(
                 "core restarted: mihomo pid=%s，已重新载入 %s"
                 % (self.proc.pid if self.proc else "?", os.path.basename(self.runtime_path))
             )
+            if ports:
+                # 锁外握手（最坏 0.5s/口）：别让一次网络 I/O 占住 _lock 挡住重载与测速。
+                try:
+                    report = self._listeners_report(ports)
+                except Exception as exc:  # noqa: BLE001 - 没核对成 ≠ 重启失败
+                    self._record_listener_check(None, "core-restart", str(exc))
+                else:
+                    self._record_listener_check(report, "core-restart")
         except Exception as exc:
             self._supervise_fail += 1
             wait = backoff_delay(self._supervise_fail, SUPERVISE_RETRY_MIN_S, SUPERVISE_RETRY_MAX_S)
             self._core_retry_at = now + wait
+            self.core_health["failures"] = self._supervise_fail
+            self.core_health["last_fail"] = str(exc)
+            self.core_health["last_fail_ts"] = time.time()
             self.log(
                 "core restart failed (%d): %s；%ds 后重试" % (self._supervise_fail, exc, wait)
             )
+
+    def _record_listener_check(self, listeners, kind, error=""):
+        """记下「这一轮自动重建 listener 之后，每个口上是谁在应答」。
+
+        ``listeners is None`` = **没核对成**（探测自己出错），不是「查过、没问题」：
+        面板据此说「没能核对」（:func:`core_health_view` 里 ``checked`` 为假），
+        ``listener_problems`` 给 ``None`` 而不是空数组——空数组读起来恰恰是
+        「查了，全绿」，那是把一次失败的探测说成一次成功的核对。
+        """
+        h = self.core_health
+        h["check_kind"] = kind
+        h["check_error"] = error or ""
+        if isinstance(listeners, list):
+            h["listeners"] = [dict(item) for item in listeners]
+            h["listeners_ts"] = time.time()
+        else:
+            h["listeners"] = None
+            h["listeners_ts"] = None
+
+    def core_health_view(self):
+        """内核看护这条路的证据（``status`` 用）：次数、原因、以及上一次逐口核对的结果。
+
+        三件事都带「什么时候」：``last_restart_age_s`` / ``last_fail_age_s`` 给不出
+        时点是 ``None``（绝不写 0 =「刚刚」），``checked`` 为假表示那次核对没做成。
+        """
+        h = self.core_health if isinstance(getattr(self, "core_health", None), dict) else {}
+        raw = h.get("listeners")
+        items = [dict(item) for item in raw] if isinstance(raw, list) else None
+        problems = None
+        unchecked = None
+        if items is not None:
+            problems = [item for item in items
+                        if item.get("state") in (LISTENER_FOREIGN, LISTENER_NONE)]
+            unchecked = [item["port"] for item in items if item.get("state") is None]
+        # 退避窗口还剩多久：_core_retry_at 是 monotonic，只有换算成「还剩几秒」才能对外。
+        retry_in = None
+        fail = int(h.get("failures") or 0)
+        retry_at = getattr(self, "_core_retry_at", 0.0)
+        if fail and retry_at:
+            retry_in = int(max(0, round(retry_at - time.monotonic())))
+        ts = h.get("last_restart_ts")
+        fail_ts = h.get("last_fail_ts")
+        return {
+            "restarts": int(h.get("restarts") or 0),
+            "last_restart_ts": ts if isinstance(ts, (int, float)) else None,
+            "last_restart_age_s": self._age_since(ts),
+            "failures": fail,
+            "last_fail": str(h.get("last_fail") or ""),
+            "last_fail_ts": fail_ts if isinstance(fail_ts, (int, float)) else None,
+            "last_fail_age_s": self._age_since(fail_ts),
+            "retry_in_s": retry_in,
+            # checked=False 是「没核对」，与「核对过、都没问题」（checked=True,
+            # listener_problems=[]）必须分得开。
+            "checked": items is not None,
+            "check_kind": str(h.get("check_kind") or ""),
+            "check_error": str(h.get("check_error") or ""),
+            "listeners_count": len(items) if items is not None else None,
+            "listener_problems": problems,
+            "listener_unchecked": unchecked,
+            "listeners_ts": h.get("listeners_ts") if items is not None else None,
+            "listeners_age_s": self._age_since(h.get("listeners_ts")) if items is not None else None,
+        }
 
     def _mihomo_log_tail(self):
         path = os.path.join(self.runtime_dir, "mihomo.log")
@@ -4650,5 +4779,9 @@ class Pool:
         errors, history = self.state_reports()
         st["state_errors"] = errors
         st["state_history"] = history
+        # 内核看护这条路的证据：自动拉起过几次、起不来时失败了几次 / 为什么 / 多久再试，
+        # 以及上一次自动重建 listener 之后逐口核对的结果（见 core_health_view）。
+        # 以前这三件事只有 runtime/service.log 知道，面板上只有一句「自动重启中」。
+        st["core_health"] = self.core_health_view()
         return st
 
