@@ -672,15 +672,6 @@ function processStartPhrase(st,now){
   const age=Math.max(0,nowS-p.ts);
   return '这次启动于 '+clockText(p.ts)+'（'+ageText(age)+'前）';
 }
-// 句子中间用：「…，起点是 14:32，2 小时前，…」。不带「这次启动于」是为了避免
-// 和前面的「这一次启动 / 本进程」叠成两句同义话（也避免再套一层括号）。
-function processStartBrief(st,now){
-  const p=processStart(st);
-  if(!p.known)return processStartPhrase(st,now);
-  const nowS=(typeof now==='number')?now:nowSec();
-  const age=Math.max(0,nowS-p.ts);
-  return '起点是 '+clockText(p.ts)+'，'+ageText(age)+'前';
-}
 // 可见文字里只给时刻、不给年龄：日志 / 状态横幅后面常跟着「最近 N 分钟前」这类年龄，
 // 两个年龄挨在一起既像重复又读不出哪个修饰哪个。年龄放 title 里（见 processScopeText
 // 与 processStartPhrase），那里不挤。
@@ -1343,7 +1334,7 @@ async function refresh(opts){
   // 出口 IP / 纯度这条后台路：失败 / 部分源 / 关掉 / 全绿四种话术都来自
   // status.ipq_health（服务端判据），面板不自己数次数、不自己减时间。
   const ipqHint=$('#home-ipq-hint');
-  if(ipqHint)ipqHint.textContent=ipqHealthText(s.ipq_health);
+  if(ipqHint)ipqHint.textContent=ipqHealthText(s.ipq_health,s);
   if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=sourceMetaText(s.source);}
   $('#src-err').textContent=s.last_error||'';
   // 设置是另一份回执：它取不到不该把已经拿到的状态一起判成失败。
@@ -1410,7 +1401,7 @@ function nodesAgeText(d){
 //   · 时点/年龄给不出 → 说「不知道是哪次刷的」，绝不写 0（0 读起来是「刚刚」）；
 //   · enabled=false → 「关掉了」，不是「没有数据」；
 //   · auto_test_s=0 → 只有手动测速才会重试，不假装有个定时器。
-function ipqHealthText(h){
+function ipqHealthText(h,st){
   if(!h||typeof h.enabled!=='boolean'){
     return '出口 IP / 纯度这条后台路的健康信息没拿到（服务端与面板版本不一致）：不知道这一栏是哪一刻刷的';
   }
@@ -1507,7 +1498,18 @@ function ipqHealthText(h){
   }
   // 这个进程还没跑过一轮。
   if(h.has_data){
-    parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）');
+    // 这句话说的是「比这次进程启动更早」，所以必须给出这次启动是哪一刻（item 140 的
+    // status.process）。起点可用时只给时刻 + 年龄；给不出时保留原句，并说清是
+    // 「服务端不知道」还是「这个服务端没给」——三句不同的话，都不编时间。
+    const p=processStart(st);
+    if(p.known){
+      const age=Math.max(0,nowSec()-p.ts);
+      parts.push('纯度这一栏是早于 '+clockText(p.ts)+' 这次启动（'+ageText(age)
+        +'前）刷的，不知道是哪次刷的（重启后只能读回旧记录）');
+    }else{
+      parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
+        +(p.why==='unknown'?'；服务端不知道这次进程是哪一刻起的':'；这个服务端没给进程起点'));
+    }
   }else{
     parts.push('还没有刷新过');
   }
@@ -1675,7 +1677,10 @@ async function loadNodes(){
   // 「纯度这一栏是哪一刻刷的、后来失败了几次」：与其它两套时间分开写一行，
   // 因为它说的是这条路自己的健康（失败原因 / 预算截断），不是单元格里的年龄。
   const ipqEl=$('#nodes-ipq');
-  if(ipqEl){const t=ipqHealthText(d.ipq_health);ipqEl.textContent=t;ipqEl.style.display=t?'':'none';}
+  // /api/v1/nodes 回执不带 status.process；这条路上唯一的起点来源是最近一次
+  // /status 的 STATUS（Pool 构造只发生一次，started_ts 不会变，所以它仍是同一个
+  // 真相源）。这里显式把它当参数传进去，函数里不读全局 STATUS。
+  if(ipqEl){const t=ipqHealthText(d.ipq_health,STATUS);ipqEl.textContent=t;ipqEl.style.display=t?'':'none';}
   $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
     const names=nodeNames(n);
     const allSel=names.length>0&&names.every(x=>SELECTED.has(x));
