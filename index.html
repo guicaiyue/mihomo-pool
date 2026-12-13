@@ -681,6 +681,19 @@ function processStartBrief(st,now){
   const age=Math.max(0,nowS-p.ts);
   return '起点是 '+clockText(p.ts)+'，'+ageText(age)+'前';
 }
+// 可见文字里只给时刻、不给年龄：日志 / 状态横幅后面常跟着「最近 N 分钟前」这类年龄，
+// 两个年龄挨在一起既像重复又读不出哪个修饰哪个。年龄放 title 里（见 processScopeText
+// 与 processStartPhrase），那里不挤。
+function processStartClockPhrase(st){
+  const p=processStart(st);
+  if(!p.known)return processStartPhrase(st);
+  return '自 '+clockText(p.ts)+' 这次启动起';
+}
+function processStartClockBrief(st){
+  const p=processStart(st);
+  if(!p.known)return processStartPhrase(st);
+  return '起点是 '+clockText(p.ts);
+}
 // 「自 <时刻> 这次启动以来」：只在起点可用时给；给不出时返回 false，调用方自己
 // 决定不说这句话，而不是拼一句没有落点的「自那以来」。
 function processSincePhrase(st,now){
@@ -1089,7 +1102,8 @@ function logCardText(logs,st){
   // 那时说「还没轮转过」就是假话（本仓库的规矩：证据不因重启消失）。
   // 「本进程」是哪一刻起的由 status.process 给，三处状态横幅（logs / state_write /
   // state_errors）都指向同一个起点；给不出时照实说不知道，绝不编一个时刻。
-  const startNote='，'+processStartBrief(st);
+  // 可见文字只给时刻（年龄在 title 里）：这句话后面紧跟着「最近 N 分钟前」。
+  const startNote='（'+processStartClockPhrase(st)+'）';
   let rot;
   if(m.last_rotate_source==='process'){
     const when=(typeof m.last_rotate_age_s==='number')
@@ -1130,7 +1144,7 @@ function logCardText(logs,st){
 // 服务端把两件事分开给：state_errors 属于**这一次启动**（读不出来 → 已经按空状态起来了），
 // state_history 是**盘上留着的证据**（*.broken-* 文件）。前者说清丢了什么、代价是什么；
 // 后者说这事发生过、原文件还在——重启会清掉前者，清不掉后者。
-function stateErrorLines(st){
+function stateErrorRows(st){
   const out=[];
   const errors=(st&&Array.isArray(st.state_errors))?st.state_errors:[];
   const hist=(st&&Array.isArray(st.state_history))?st.state_history:[];
@@ -1144,27 +1158,40 @@ function stateErrorLines(st){
     else if(e.kept_moved===false)kept='。原文件没能挪走，仍在原处——先手工备份它';
     else kept='。原文件没能另存';
     // 「这一次启动」到底是哪一刻：起点由 status.process 给（与 logs / state_write
-    // 同一处）；给不出就说不知道，绝不写「刚启动」。
-    out.push(file+' 读不出来'+why+'，这次按空的状态启动，'+processStartBrief(st)+cost+kept);
+    // 同一处）；可见文字只给时刻（后面常跟「N 分钟前」这类年龄），年龄进 title；
+    // 给不出就说不知道，绝不写「刚启动」。
+    out.push({
+      text:file+' 读不出来'+why+'，这次按空的状态启动，'+processStartClockBrief(st)+cost+kept,
+      title:processStartPhrase(st),
+    });
   });
   hist.forEach(raw=>{
     const h=raw||{};
     const file=h.file||'（未知文件）';
     const when=h.age_text||'时刻不明';
-    out.push('以前有一次启动时 '+file+' 读不出来（'+when+'）——那是当时留下的原文件，处理完可以删掉');
+    out.push({text:'以前有一次启动时 '+file+' 读不出来（'+when+'）——那是当时留下的原文件，处理完可以删掉',
+              title:''});
   });
   return out;
+}
+function stateErrorLines(st){
+  return stateErrorRows(st).map(row=>row.text);
+}
+// 与 stateErrorLines 逐行对齐的 title：可见行只给起点时刻，年龄在这里。
+function stateErrorTitles(st){
+  return stateErrorRows(st).map(row=>row.title);
 }
 // ── 写盘失败：和上面「读不出来」是两件事，各自一条横幅 ──
 // 服务端在 status.state_write 里给：本进程失败次数 + 最后一次的 file/reason/age_s/
 // consequence。年龄由服务端算；这里只照抄，不再减一次时间。age_s 为 null 时写
 // 「时刻不明」——写成 0 会被读成「刚失败的」。
-function stateWriteLine(st){
+function stateWriteParts(st){
   const w=(st&&typeof st.state_write==='object'&&st.state_write)?st.state_write:null;
-  if(!w)return '';
+  if(!w)return {text:'',title:''};
   if(w.last==null){
-    if(typeof w.failures!=='number')return '写盘失败记录不可用：不知道这个进程有没有写盘失败';
-    return '';
+    if(typeof w.failures!=='number')return {
+      text:'写盘失败记录不可用：不知道这个进程有没有写盘失败',title:''};
+    return {text:'',title:''};
   }
   const e=w.last||{};
   const file=e.file||'（服务端没说哪份文件）';
@@ -1174,9 +1201,16 @@ function stateWriteLine(st){
   let line='上一次写盘没成功：'+file+'（'+why+age+'），后果：'+cost;
   if(typeof w.failures==='number'&&w.failures>1)line+='；本进程已累计 '+w.failures+' 次';
   // 失败次数是进程内计数：起点由 status.process 给，与 logs / state_errors 同一处；
+  // 可见文字只给时刻（这行前面已经有「最近一次 N 分钟前」的年龄），年龄进 title；
   // 不知道起点时写「不知道」，绝不把它说成「刚启动」。
-  line+='；'+processScopeText(st);
-  return line;
+  line+='；'+processStartClockBrief(st);
+  return {text:line,title:processScopeText(st)};
+}
+function stateWriteLine(st){
+  return stateWriteParts(st).text;
+}
+function stateWriteTitle(st){
+  return stateWriteParts(st).title;
 }
 function renderStateWriteBanner(st){
   const box=$('#state-write');
@@ -1187,19 +1221,23 @@ function renderStateWriteBanner(st){
   box.style.display='block';
   const row=document.createElement('div');
   row.textContent='⚠ '+line;
+  row.title=stateWriteTitle(st);
   box.appendChild(row);
 }
 function renderStateBanner(st){
   const box=$('#state-errors');
   if(!box)return;
   const lines=stateErrorLines(st);
+  const titles=stateErrorTitles(st);
   box.textContent='';
   if(!lines.length){box.style.display='none';return}
   box.style.display='block';
-  lines.forEach(line=>{
+  lines.forEach((line,i)=>{
     const row=document.createElement('div');
     // 纯文本：这句话里没有 Markdown，塞进来的永远是字面量（文件名/异常串）
     row.textContent='⚠ '+line;
+    // 起点年龄在这里（可见行只给时刻，避免和后面的「N 分钟前」串成两个年龄）。
+    if(titles[i])row.title=titles[i];
     box.appendChild(row);
   });
 }

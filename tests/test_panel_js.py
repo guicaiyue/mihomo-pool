@@ -2762,8 +2762,8 @@ class TestStateErrorBanner(unittest.TestCase):
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("ageText", "clockText", "nowSec", "processStart",
-                                       "processStartPhrase", "processStartBrief",
-                                       "stateErrorLines"))
+                                       "processStartPhrase", "processStartClockBrief",
+                                       "stateErrorRows", "stateErrorLines"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             # 收尾由这里统一加：驱动自己忘了 `if (problems.length) process.exit(1)`
             # 时，整组断言会「永远全绿」——这个坑本轮和前面几轮都踩过。
@@ -3084,8 +3084,15 @@ const logBase = {mihomo: {exists: true, size_bytes: 1024, size_text: '1.0 KB',
   last_rotate_source: 'process', rotated_file: null, error: ''}};
 const logOk = logCardText(logBase, ok);
 check(logOk.text.includes('本进程轮转过 2 次'), '日志行仍说轮转次数 → ' + logOk.text);
-check(logOk.text.includes('起点是') && logOk.text.includes('2 小时前'),
-      '轮转次数带同一个起点 → ' + logOk.text);
+// 可见行只给时刻：这句话后面紧跟着「最近 2 分钟前」，再塞一个「2 小时前」就是两个年龄挨着。
+const logText = '内核日志 1.0 KB / 上限 8.0 MB（本进程轮转过 2 次（自 '
+  + clockText(started) + ' 这次启动起），最近 2 分钟前，从日志文件上截掉 0 B）';
+check(logOk.text === logText,
+      '日志可见行按「次数（自时刻这次启动起）→ 最近一次 → 截掉字节」排 → ' + logOk.text);
+check(!/，\d+ (秒|分钟|小时|天)前[）)]?，最近/.test(logOk.text),
+      '日志可见行不许两个年龄挨着（「，X 前[）]，最近」） → ' + logOk.text);
+check(!logOk.text.includes(ageText(7200) + '前'),
+      '起点年龄不进日志可见行（它在 title 里） → ' + logOk.text);
 check(logOk.title.includes('起点 ') && logOk.title.includes('2 小时前'),
       '日志 title 也指向同一个起点 → ' + logOk.title);
 const logUnknown = logCardText(logBase, unknown);
@@ -3104,8 +3111,12 @@ const write = {state_write: {failures: 3, last: {file: 'settings.json', reason: 
   age_s: 60, consequence: 'y'}}};
 const writeOk = stateWriteLine(Object.assign({process: ok.process}, write));
 check(writeOk.includes('本进程已累计 3 次'), '写盘横幅仍说累计次数 → ' + writeOk);
-check(writeOk.includes('起点 ') && writeOk.includes('2 小时前'),
-      '累计次数指向同一起点 → ' + writeOk);
+check(writeOk.includes('起点是 ' + clockText(started)),
+      '写盘可见行只给起点时刻 → ' + writeOk);
+check(!writeOk.includes('2 小时前'), '写盘可见行不许带起点年龄 → ' + writeOk);
+const writeOkTitle = stateWriteTitle(Object.assign({process: ok.process}, write));
+check(writeOkTitle.includes('起点 ' + clockText(started)) && writeOkTitle.includes('2 小时前'),
+      '写盘 title 里给完整起点（时刻 + 年龄） → ' + writeOkTitle);
 const writeUnknown = stateWriteLine(Object.assign({process: unknown.process}, write));
 check(writeUnknown.includes('服务端不知道这次进程是哪一刻起的'),
       '起点 null 时写盘横幅说不知道 → ' + writeUnknown);
@@ -3119,8 +3130,13 @@ const errs = {state_errors: [{file: 'port_entries.json', reason: 'JSONDecodeErro
 const errOk = stateErrorLines(Object.assign({process: ok.process}, errs));
 check(errOk.length === 1 && errOk[0].includes('这次按空的状态启动'),
       '状态文件横幅仍是「这一次启动」 → ' + JSON.stringify(errOk));
-check(errOk[0].includes('起点是') && errOk[0].includes('2 小时前'),
-      '「这一次启动」带同一个起点的时刻与年龄 → ' + errOk[0]);
+check(errOk[0].includes('起点是 ' + clockText(started)),
+      '状态横幅可见行只给起点时刻 → ' + errOk[0]);
+check(!errOk[0].includes('2 小时前'), '状态横幅可见行不许带起点年龄 → ' + errOk[0]);
+const errOkTitles = stateErrorTitles(Object.assign({process: ok.process}, errs));
+check(errOkTitles.length === 1 && errOkTitles[0].includes('这次启动于 ' + clockText(started))
+      && errOkTitles[0].includes('2 小时前'),
+      '状态横幅 title 里给完整起点（时刻 + 年龄） → ' + JSON.stringify(errOkTitles));
 const errUnknown = stateErrorLines(Object.assign({process: unknown.process}, errs));
 check(errUnknown[0].includes('服务端不知道这次进程是哪一刻起的'),
       '起点 null 时状态横幅说不知道 → ' + errUnknown[0]);
@@ -3145,8 +3161,9 @@ class TestProcessOriginText(unittest.TestCase):
 
     FUNCS = ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText", "clockText",
              "nowSec", "processStart", "processStartPhrase", "processStartBrief",
-             "processSincePhrase", "processScopeText", "logCardText", "stateWriteLine",
-             "stateErrorLines")
+             "processStartClockPhrase", "processStartClockBrief", "processSincePhrase",
+             "processScopeText", "logCardText", "stateWriteParts", "stateWriteLine",
+             "stateWriteTitle", "stateErrorRows", "stateErrorLines", "stateErrorTitles")
 
     def test_process_origin_text(self):
         node = shutil.which("node")
@@ -3185,6 +3202,15 @@ class TestProcessOriginText(unittest.TestCase):
         refresh = panel_function(html, "refresh")
         self.assertIn("logCardText(s.logs,s)", refresh,
                       "refresh 要把整份 status 交给日志那行，它才能读到同一起点")
+        # 年龄放在 title 里就必须真的接到 DOM 上：只写函数不设 title 等于年龄丢了。
+        write_banner = panel_function(html, "renderStateWriteBanner")
+        self.assertIn("stateWriteTitle(st)", write_banner,
+                      "写盘横幅的 title 要带起点年龄")
+        self.assertIn("row.title", write_banner)
+        err_banner = panel_function(html, "renderStateBanner")
+        self.assertIn("stateErrorTitles(st)", err_banner,
+                      "状态文件横幅的 title 要带起点年龄")
+        self.assertIn("row.title", err_banner)
 
 
 FRESHNESS_DRIVER = DRIVER_HEAD + """
@@ -3544,7 +3570,7 @@ class TestLogCardText(unittest.TestCase):
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("ageText", "clockText", "nowSec", "processStart",
-                                       "processStartPhrase", "processStartBrief",
+                                       "processStartPhrase", "processStartClockPhrase",
                                        "processScopeText",
                                        "logCardText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
@@ -3811,8 +3837,9 @@ class TestStateWriteTruth(unittest.TestCase):
     """
 
     FUNCS = ("ageText", "clockText", "nowSec", "processStart", "processStartPhrase",
-             "processScopeText", "stateWriteLine", "writeReceiptProblems",
-             "writeReceiptText", "writeReceiptBad", "actionToastText", "actionToastBad")
+             "processStartClockBrief", "processScopeText", "stateWriteParts",
+             "stateWriteLine", "writeReceiptProblems", "writeReceiptText",
+             "writeReceiptBad", "actionToastText", "actionToastBad")
 
     @staticmethod
     def _html():
