@@ -5275,18 +5275,24 @@ class Pool:
         items = [dict(item) for item in raw] if isinstance(raw, list) else None
         problems = None
         unchecked = None
+        unknown = None
         ok = None
         if items is not None:
             problems = [item for item in items
                         if item.get("state") in (LISTENER_FOREIGN, LISTENER_NONE)]
             unchecked = [item["port"] for item in items if item.get("state") is None]
             # 「确认是本池在应答」只数**真核到**的口：没查（state=None）的不算，
-            # 别人的服务/没人听（problems）自然也不算。面板只照抄这个数，
-            # 不许自己拿 listeners_count 去减 listener_unchecked——同一件事两处算，
-            # 迟早互相打脸（3 个口里 1 个没查到，以前面板写「3 个口都还是本池在应答」）。
-            ok = [item for item in items
-                  if item.get("state") is not None
-                  and item.get("state") not in (LISTENER_FOREIGN, LISTENER_NONE)]
+            # 判不了（LISTENER_UNKNOWN = 连上不回话 / 超时 / 回的字节不认识）的也不算——
+            # 那个 state 的语义就是「判不了，不据此报警」，把它数成「确认」是同一族的
+            # 假结论（3 个口 ok+unknown+none，面板会说「2 个口确认」）。别人的服务 /
+            # 没人听（problems）自然也不算。面板只照抄这个数，不许自己拿
+            # listeners_count 去减 listener_unchecked——同一件事两处算，迟早互相打脸。
+            ok = [item for item in items if item.get("state") == LISTENER_OK]
+            # 「判不了」与「没查到」是两件事，两个字段分开给；判不了不进
+            # listener_problems（服务端不据此报警），但面板必须说得出「另有 K 个口判不了」，
+            # 否则用户会把它读成「都确认了」。
+            unknown = [item["port"] for item in items
+                       if item.get("state") == LISTENER_UNKNOWN]
         # 退避窗口还剩多久：_core_retry_at 是 monotonic，只有换算成「还剩几秒」才能对外。
         retry_in = None
         fail = int(h.get("failures") or 0)
@@ -5314,6 +5320,8 @@ class Pool:
             "listeners_ok": len(ok) if ok is not None else None,
             "listener_problems": problems,
             "listener_unchecked": unchecked,
+            # 判不了的口（连上不回话 / 超时）：没核对成时是 None，不是 []。
+            "listener_unknown": unknown,
             "listeners_ts": h.get("listeners_ts") if items is not None else None,
             "listeners_age_s": self._age_since(h.get("listeners_ts")) if items is not None else None,
         }
