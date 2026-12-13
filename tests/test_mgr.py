@@ -6220,12 +6220,13 @@ class TestStateWriteFailures(unittest.TestCase):
     def test_port_entry_save_failure_is_memory_only(self):
         p = self._pool()
         p.node_list = ["a"]
+        port = portpool.free_port()
         with unittest.mock.patch.object(m, "host_port_busy", lambda port: False), \
                 self._fail_writes("port_entries.json"):
-            res = p.save_port_entry({"port": 20083, "name": "测试", "members": ["a"]})
+            res = p.save_port_entry({"port": port, "name": "测试", "members": ["a"]})
         self.assertFalse(res["saved"])
         self.assertEqual(res["write"]["file"], "port_entries.json")
-        self.assertEqual([e["port"] for e in p.port_entries], [20083],
+        self.assertEqual([e["port"] for e in p.port_entries], [port],
                          "写盘失败不等于回滚内存：条目已经生效，只是活不过重启")
         self.assertEqual(p.state_write_view()["last"]["file"], "port_entries.json")
 
@@ -6244,9 +6245,10 @@ class TestStateWriteFailures(unittest.TestCase):
         p.node_list = ["a"]
         p.sources = [{"id": "s1", "name": "s1", "enabled": True}]
         p.rebuild_source = lambda: {"sources": 1, "nodes": 1}
+        port = portpool.free_port()
         with unittest.mock.patch.object(m, "host_port_busy", lambda port: False), \
                 self._fail_writes("port_entries.json", "settings.json", "sources.json"):
-            entries = p.save_port_entry({"port": 20084, "members": ["a"]})
+            entries = p.save_port_entry({"port": port, "members": ["a"]})
             settings = p.update_settings_with_report({"keywords": "香港"})
             source = p.set_source_enabled("s1", False)
         for rep in (entries, settings, source):
@@ -6306,8 +6308,9 @@ class TestStateWriteFailures(unittest.TestCase):
         rep = p.set_node_disabled_with_report("a", True)
         self.assertTrue(rep["saved"])
         self.assertIsNone(rep["write"])
+        port = portpool.free_port()
         with unittest.mock.patch.object(m, "host_port_busy", lambda port: False):
-            entry = p.save_port_entry({"port": 20085, "members": ["a"]})
+            entry = p.save_port_entry({"port": port, "members": ["a"]})
         self.assertTrue(entry["saved"])
         self.assertIsNone(entry["write"])
         settings = p.update_settings_with_report({"keywords": "香港"})
