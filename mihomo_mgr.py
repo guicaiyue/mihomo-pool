@@ -5275,10 +5275,18 @@ class Pool:
         items = [dict(item) for item in raw] if isinstance(raw, list) else None
         problems = None
         unchecked = None
+        ok = None
         if items is not None:
             problems = [item for item in items
                         if item.get("state") in (LISTENER_FOREIGN, LISTENER_NONE)]
             unchecked = [item["port"] for item in items if item.get("state") is None]
+            # 「确认是本池在应答」只数**真核到**的口：没查（state=None）的不算，
+            # 别人的服务/没人听（problems）自然也不算。面板只照抄这个数，
+            # 不许自己拿 listeners_count 去减 listener_unchecked——同一件事两处算，
+            # 迟早互相打脸（3 个口里 1 个没查到，以前面板写「3 个口都还是本池在应答」）。
+            ok = [item for item in items
+                  if item.get("state") is not None
+                  and item.get("state") not in (LISTENER_FOREIGN, LISTENER_NONE)]
         # 退避窗口还剩多久：_core_retry_at 是 monotonic，只有换算成「还剩几秒」才能对外。
         retry_in = None
         fail = int(h.get("failures") or 0)
@@ -5302,6 +5310,8 @@ class Pool:
             "check_kind": str(h.get("check_kind") or ""),
             "check_error": str(h.get("check_error") or ""),
             "listeners_count": len(items) if items is not None else None,
+            # 没核对成（items is None）时给 None 而不是 0：0 读起来是「一个口都没在应答」。
+            "listeners_ok": len(ok) if ok is not None else None,
             "listener_problems": problems,
             "listener_unchecked": unchecked,
             "listeners_ts": h.get("listeners_ts") if items is not None else None,

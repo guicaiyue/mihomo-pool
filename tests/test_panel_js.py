@@ -2802,10 +2802,53 @@ check(/此刻的状态看/.test(lost), '这是那次核对的结论，不许冒�
 
 const clean = runCardTitle({ core_health: {
   restarts: 1, last_restart_age_s: 30, checked: true, check_kind: 'startup',
-  listeners_count: 3, listeners_age_s: 30, listener_problems: [], listener_unchecked: []
+  listeners_count: 3, listeners_ok: 3, listeners_age_s: 30,
+  listener_problems: [], listener_unchecked: []
 }});
-check(/都还是本池在应答/.test(clean), '核对过且全绿才可以说全绿 → ' + clean);
+check(/3 个口确认是本池在应答/.test(clean), '核对过且全绿才可以说全绿 → ' + clean);
+check(!/都还是本池在应答/.test(clean),
+      '「都还是本池在应答」把没查到的口也算进去了，这句话不许再出现 → ' + clean);
 check(/开机那次重载/.test(clean), '开机那次要说成开机（不是「自动拉起」） → ' + clean);
+
+// ── 3 个口里 1 个没查到：只能说「2 个确认」，不许说「3 个口都…」 ──
+const partial = runCardTitle({ core_health: {
+  restarts: 1, last_restart_age_s: 120, checked: true, check_kind: 'core-restart',
+  listeners_count: 3, listeners_ok: 2, listeners_age_s: 120,
+  listener_problems: [], listener_unchecked: [22003]
+}});
+check(!/3 个口都还是本池在应答/.test(partial),
+      '没查到的口不许算进「都还是本池在应答」 → ' + partial);
+check(/2 个口确认是本池在应答/.test(partial), '确认口数照抄服务端 → ' + partial);
+check(/另有 1 个口没查到/.test(partial), '没查到的口要单独说、且不算核对过 → ' + partial);
+
+// ── 全都没核到：不许写「0 个口都…」，也不许写「0 个口确认」 ──
+const allUnchecked = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 3, listeners_ok: 0,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: [22003, 22004, 22005]
+}});
+check(!/0 个口都/.test(allUnchecked), '「0 个口都还是本池在应答」是一句假结论 → ' + allUnchecked);
+check(!/0 个口确认是/.test(allUnchecked), '一个都没核到就别写「0 个口确认」 → ' + allUnchecked);
+check(/一个口都没核到/.test(allUnchecked), '全都没核到要说清楚 → ' + allUnchecked);
+check(/3 个口没查到/.test(allUnchecked), '还要说有几个口没查到 → ' + allUnchecked);
+
+// ── 一个端口条目都没有：说没什么可核对的，不许写「0 个口都…」 ──
+const noEntries = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 0, listeners_ok: 0,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: []
+}});
+check(/没有端口条目/.test(noEntries), '没有条目就要说没有条目 → ' + noEntries);
+check(!/0 个口都/.test(noEntries), '不许写「0 个口都还是本池在应答」 → ' + noEntries);
+
+// ── 老服务端（没有 listeners_ok）：不许印 undefined，也不许自己拿 count 减 unchecked ──
+const noOkField = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 3,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: [22003]
+}});
+check(!/undefined|NaN/.test(noOkField), '缺字段不许印 undefined → ' + noOkField);
+check(!/都还是本池在应答/.test(noOkField),
+      '服务端没给确认口数时不许自己推算「3 个口都…」 → ' + noOkField);
+check(/没给「确认是本池在应答」的口数/.test(noOkField),
+      '缺字段就说不知道确认了几个 → ' + noOkField);
 
 const unchecked = runCardTitle({ core_health: {
   checked: false, check_error: 'socket 自己出错了', listener_problems: null
@@ -2816,7 +2859,8 @@ check(!/都由本池应答|都还是本池在应答/.test(unchecked), '没核对
 // 时点给不出时：不许写 0 秒前 / 刚刚（那是「刚重启过」的另一种谎）
 const noTime = runCardTitle({ core_health: {
   restarts: 1, last_restart_age_s: null, checked: true,
-  listeners_count: 2, listeners_age_s: null, listener_problems: [], listener_unchecked: []
+  listeners_count: 2, listeners_ok: 2, listeners_age_s: null,
+  listener_problems: [], listener_unchecked: []
 }});
 check(/不知道是多久以前/.test(noTime), '时点给不出就说不知道 → ' + noTime);
 check(!/0 秒前|刚刚/.test(noTime), '不许把「不知道」写成「刚刚」 → ' + noTime);
