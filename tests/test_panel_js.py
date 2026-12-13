@@ -28,10 +28,12 @@
 每一轮，面板改坏了它们红着也能合进 master。最后那组用例（`TestPanelSmokeScripts`）
 把两个脚本以子进程真跑，退出码非 0 即红；缺 node 是失败而不是 SKIP（没验 ≠ 通过）。
 """
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -451,9 +453,13 @@ check(!/前测的|前选|前算/.test(zoneSettingHint(unknown) + zonesHint(unkno
 check(!/前测的/.test(zoneSettingHint({enabled: false, zones: []})), '没给 delays_age_s 时同样不编');
 
 // ── 链式推荐：中转按哪批延迟选的 ──
+// 90 秒是故意的：服务端 `_age_text` 在 90 秒才换分钟、写的是向下取整的「1 分钟前」，
+// 面板以前这里按四舍五入写「2 分钟前」——同一批测速在同一屏上两种年龄（条目徽标写
+// 1 分钟前、这句写 2 分钟前）。这个数字以前正是按旧口径写的，等于把漂移钉成了预期。
 const chainAged = chainHintText({alive: 64, delays_age_s: 90}, 3);
 check(chainAged.includes('有测速数值的中转 64 个'), '链式提示仍带「有测速数值的中转」 → ' + chainAged);
-check(/2 分钟前的延迟选/.test(chainAged), '链式提示带测速时间（别叠出两个「的」） → ' + chainAged);
+check(/1 分钟前的延迟选/.test(chainAged), '链式提示带测速时间（别叠出两个「的」） → ' + chainAged);
+check(!/2 分钟前/.test(chainAged), '链式提示的年龄与服务端同口径（90 秒 = 1 分钟前，不是 2 分钟） → ' + chainAged);
 check(!/活着的/.test(chainAged), '链式提示不许把 alive 说成「活着的」 → ' + chainAged);
 check(!/前选/.test(chainHintText({alive: 64}, 3)), '链式提示没有时间就不编');
 
@@ -1286,3 +1292,109 @@ class TestPanelSmokeScripts(unittest.TestCase):
                 src = fh.read()
             self.assertIn("index.html", src, "%s 必须读页面本身（index.html）" % script)
             self.assertIn("<script>", src, "%s 必须跑页面里的内联脚本" % script)
+
+
+class TestPanelDoesNotRejudgeTheServer(unittest.TestCase):
+    """面板不许把服务端的判据再写一遍：年龄文案与服务端逐值相等，可用性只认服务端结论。
+
+    2026-12-13（item 83）的教训：同一个年龄在两处各有一份实现——服务端
+    `Pool._age_text` 用 `int()` 截断、90 秒才切分钟，面板 `ageText` 用 `Math.round`、
+    60 秒切分钟。两边的用例都喂整数分钟，而整数分钟上两种算法相等，所以谁也没红；
+    真机上 90 秒那一批延迟让条目徽标写「按 1 分钟前那次测速」、同一屏的分区提示写
+    「按 2 分钟前的延迟算的」，5400 秒那一批是「1 小时前」和「2 小时」——同一批数据
+    被同一页说成两种年龄。判据：一个数/一句话在两处算，两处必须是**同一个**东西，
+    能对齐就对齐到一份实现上，对不齐（跨语言）就用一张边界值表把两份钉在一起。
+    """
+
+    # 只喂边界值：整数分钟上两份实现本来就相等，那种表拦不住漂移。
+    AGES = [0, 1, 30, 59, 60, 89, 90, 100, 119, 179, 3599, 3600, 5400, 7200,
+            86399, 86400, 90000, 172800, 3 * 86400]
+
+    def _run_age_text(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        script = panel_function(html, "ageText") + (
+            "\nconsole.log(JSON.stringify(%s.map(s => ageText(s))));\n" % json.dumps(self.AGES))
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, "跑 ageText 失败：\n%s" % proc.stderr[:800])
+        return json.loads(proc.stdout)
+
+    def test_panel_age_text_equals_server(self):
+        """同一个年龄，面板写的字必须与 `Pool._age_text` 一字不差（面板省掉「前」）。"""
+        sys.path.insert(0, ROOT)
+        from mihomo_mgr import Pool
+        panel = self._run_age_text()
+        self.assertEqual(len(panel), len(self.AGES))
+        for sec, got in zip(self.AGES, panel):
+            self.assertEqual(got + "前", Pool._age_text(sec),
+                             "年龄 %s 秒：面板写「%s前」，服务端（条目徽标/日志用这份）写「%s」——"
+                             "同一批测速不许有两种年龄" % (sec, got, Pool._age_text(sec)))
+
+    def test_panel_never_invents_a_shorter_age(self):
+        """边界写死：89 秒还是秒，90 秒才换分钟；向下取整，不四舍五入。"""
+        panel = dict(zip(self.AGES, self._run_age_text()))
+        for sec, want in ((89, "89 秒"), (90, "1 分钟"), (119, "1 分钟"),
+                          (3599, "59 分钟"), (5400, "1 小时"), (86399, "23 小时"),
+                          (90000, "1 天")):
+            self.assertEqual(panel[sec], want, "%s 秒应写「%s」" % (sec, want))
+
+    def _run_node_script(self, funcs, body):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        script = ("\n".join(panel_function(html, n) for n in funcs) + DRIVER_HEAD + body
+                  # check() 只把失败推进 problems：漏了这句的驱动永远全绿（2026-12-13 踩过）。
+                  # 放在这里而不是每个 body 末尾——驱动写不出漂绿的机会。
+                  + "\nif (problems.length) { for (const p of problems) console.error('FAIL ' + p);"
+                    " process.exit(1); }\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "面板判据断言失败：\n%s\n%s" % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        return proc.stdout
+
+    def test_availability_is_the_servers_answer(self):
+        """可用列只照抄 `node_availability`：少了判据就说不知道，不许自己判成可用。"""
+        out = self._run_node_script(("availCell",), """
+const ok = availCell({availability: 'ok', available: true, delay_ms: 100}, 500);
+check(ok.includes('可用'), 'availability=ok → 可用');
+const untested = availCell({availability: 'untested', available: false}, 500);
+check(untested.includes('未测'), 'availability=untested → 未测');
+// 回执少了 availability：老写法会拿 available/delay 自己判成「可用」。
+// 只看可见文字（title 里那句「这不等于可用」本身就含「可用」两个字）。
+const bare = availCell({available: true, delay_ms: 100, tested: true}, 500);
+check(!/>可用</.test(bare), '没有 availability 时不许自己判成可用 → ' + bare);
+check(/>未判</.test(bare), '没有判据时徽标写「未判」 → ' + bare);
+check(bare.includes('这不等于可用'), '没有判据时 title 说明这不等于可用 → ' + bare);
+const disabled = availCell({availability: 'disabled'}, 500);
+check(disabled.includes('已停用'), 'availability=disabled → 已停用');
+console.log('ok availability');
+""")
+        self.assertIn("ok availability", out)
+
+    def test_usable_filter_does_not_recompute_the_rule(self):
+        """「只看可用」不许按 delay_ms ≤ max 重算（那是服务端判据的第三份实现）。"""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("rows=rows.filter(n=>n.available===true)", html,
+                      "「只看可用」必须只用服务端给的 available")
+        for old in ("n.delay_ms<=max&&!n.disabled", "n.availability||(n.available?"):
+            # 用 assertFalse 而不是 assertNotIn：后者失败时会把整页 HTML 打出来。
+            self.assertFalse(old in html,
+                             "面板里不许再有一份可用性判据（%s）：少了字段时会替服务端下结论" % old)
