@@ -1621,33 +1621,42 @@ check(!/\d+ 秒前/.test(t) && !/0 秒/.test(t), '从没刷过：绝不写 0 →
 const RESTARTED = Object.assign({}, BASE, {
   last_run_ts: null, last_run_age_s: null, last_ok_ts: null, last_ok_age_s: null,
 });
-t = ipqHealthText(RESTARTED);
+// 四种形态都用应用真会产生的回执形状：
+// 空回执 {}（STATUS 初值，面板还没取到过 /status）/ 有别的键但没有 process（老服务端）/
+// process.started_ts=null / 有起点。
+const nowIpq = nowSec();
+const P_NO_RECEIPT = {};                 // STATUS 的初值就是 {}，不是 null
+const P_MISSING = {port_range: {first: 20000, last: 20999}};
+const P_NULL = {process: {started_ts: null, started_age_s: null}};
+const P_OK = {process: {started_ts: nowIpq - 7200, started_age_s: 7200}};
+t = ipqHealthText(RESTARTED, P_OK);
 check(t.includes('不知道是哪次刷的'), '未知年龄：写「不知道是哪次刷的」 → ' + t);
 check(!/\d+ 秒前/.test(t) && !/0 秒/.test(t), '未知年龄：绝不写 0 → ' + t);
 
 // 「这个进程启动前」要有落点（item 140 的 status.process），四种形态分开说：
-// 起点可用 / 面板还没取到状态回执（st == null，面板自己的缺失）/ 服务端确实没有
-// process 字段（st={}）/ started_ts 为 null（服务端不知道）——四句不同的话，都不编时间。
-const nowIpq = nowSec();
-const P_OK = {process: {started_ts: nowIpq - 10800, started_age_s: 10800}};
-const P_NULL = {process: {started_ts: null, started_age_s: null}};
-const P_MISSING = {};
+// 空回执 / 回执里没有 process 字段 / started_ts 为 null / 有起点——四句不同，都不编时间。
+// 判据是「面板有没有取到过回执」，不能只判 st == null：真界面传的是 STATUS 的初值 {}。
 const restartedOk = ipqHealthText(RESTARTED, P_OK);
-check(restartedOk.includes('早于 ' + clockText(nowIpq - 10800) + ' 这次启动（3 小时前）刷的'),
+check(restartedOk.includes('早于 ' + clockText(nowIpq - 7200) + ' 这次启动（2 小时前）刷的'),
       '起点可用：写「早于 <时刻> 这次启动（<年龄>）刷的」 → ' + restartedOk);
 check(!restartedOk.includes('是这个进程启动前刷的'),
       '起点可用时不再说没有落点的「这个进程启动前」 → ' + restartedOk);
-// st == null 是「面板还没取到 /status 回执」——面板自己的缺失，不许说成服务端的毛病。
-const restartedNoReceipt = ipqHealthText(RESTARTED, null);
+// 空回执 {} 是「面板还没取到过 /status」——面板自己的缺失，不许说成服务端的毛病。
+const restartedNoReceipt = ipqHealthText(RESTARTED, P_NO_RECEIPT);
 check(restartedNoReceipt.includes('面板还没取到状态回执')
       && restartedNoReceipt.includes('不知道这次进程是哪一刻起的（刷新后再看）'),
-      '面板没取到状态回执：说清是面板还没拿到，刷新后再看 → ' + restartedNoReceipt);
+      '空回执 {}：说清面板还没拿到，刷新后再看 → ' + restartedNoReceipt);
 check(!restartedNoReceipt.includes('这个服务端没给进程起点'),
-      '面板没取到状态回执时，不许说成「这个服务端没给进程起点」 → ' + restartedNoReceipt);
+      '空回执 {}：不许说成「这个服务端没给进程起点」 → ' + restartedNoReceipt);
 check(!/刚启动|刚刚|0 秒前/.test(restartedNoReceipt),
-      '面板没取到状态回执时也不许编时间 → ' + restartedNoReceipt);
-check(ipqHealthText(RESTARTED, undefined) === restartedNoReceipt,
-      'st 为 undefined 与 null 是同一件事（面板还没取到回执）');
+      '空回执 {}：也不许编时间 → ' + restartedNoReceipt);
+check(ipqHealthText(RESTARTED, null) === restartedNoReceipt
+      && ipqHealthText(RESTARTED, undefined) === restartedNoReceipt,
+      '{} / null / undefined 是同一件事（面板还没取到回执）');
+// processStart() 的语义不动：空回执对它仍是「这份回执里没有起点」，区别在调用方。
+const emptyStart = processStart(P_NO_RECEIPT);
+check(emptyStart.known === false && emptyStart.why === 'missing',
+      'processStart() 语义不变：空回执仍是 missing，区分在 ipqHealthText 的判据');
 const restartedNull = ipqHealthText(RESTARTED, P_NULL);
 check(restartedNull.includes('是这个进程启动前刷的')
       && restartedNull.includes('服务端不知道这次进程是哪一刻起的'),
@@ -1655,7 +1664,7 @@ check(restartedNull.includes('是这个进程启动前刷的')
 const restartedMissing = ipqHealthText(RESTARTED, P_MISSING);
 check(restartedMissing.includes('是这个进程启动前刷的')
       && restartedMissing.includes('这个服务端没给进程起点'),
-      '字段缺失：保留原句 + 说清这个服务端没给 → ' + restartedMissing);
+      '有别的键但没有 process：保留原句 + 说清这个服务端没给 → ' + restartedMissing);
 const fourStates = [restartedOk, restartedNoReceipt, restartedNull, restartedMissing];
 check(new Set(fourStates).size === 4, '起点四态必须是四句不同的话');
 fourStates.forEach((s, i) => {
