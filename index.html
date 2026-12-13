@@ -647,6 +647,58 @@ function clockText(ts){
   if(d.toDateString()===now.toDateString())return hh+':'+mm;
   return (d.getMonth()+1)+'/'+d.getDate()+' '+hh+':'+mm;
 }
+// ── 这次进程是哪一刻起的：面板上所有「本进程 / 这一次启动」的唯一落点 ──
+// `status.process = {started_ts, started_age_s}` 由服务端在 Pool 构造时取一次。
+// 三种情况必须分开说，而且**一律不编时间**：
+//   · 字段在且 started_ts 是数字 → 说起点（时刻 + 年龄）；
+//   · 字段在但 started_ts 不是数字 → 「服务端不知道这次进程是哪一刻起的」；
+//   · 字段整个没有（老服务端） → 「这个服务端没给进程起点」。
+// 绝不写「0 秒前 / 刚启动」：那是「起点就在此刻」的假话。
+// 年龄由 started_ts + 当前时刻现算（不是照抄 started_age_s 那个快照），所以
+// paintFreshness 每 10 秒重画一次时它会跟着浏览器开着的时间自己变长。
+function processStart(st){
+  const p=(st&&typeof st.process==='object'&&st.process)?st.process:null;
+  if(!p)return {known:false,why:'missing'};
+  const ts=p.started_ts;
+  if(typeof ts!=='number'||!isFinite(ts))return {known:false,why:'unknown'};
+  return {known:true,ts:ts};
+}
+function processStartPhrase(st,now){
+  const p=processStart(st);
+  if(!p.known)return p.why==='unknown'
+    ?'服务端不知道这次进程是哪一刻起的'
+    :'这个服务端没给进程起点';
+  const nowS=(typeof now==='number')?now:nowSec();
+  const age=Math.max(0,nowS-p.ts);
+  return '这次启动于 '+clockText(p.ts)+'（'+ageText(age)+'前）';
+}
+// 句子中间用：「…，起点是 14:32，2 小时前，…」。不带「这次启动于」是为了避免
+// 和前面的「这一次启动 / 本进程」叠成两句同义话（也避免再套一层括号）。
+function processStartBrief(st,now){
+  const p=processStart(st);
+  if(!p.known)return processStartPhrase(st,now);
+  const nowS=(typeof now==='number')?now:nowSec();
+  const age=Math.max(0,nowS-p.ts);
+  return '起点是 '+clockText(p.ts)+'，'+ageText(age)+'前';
+}
+// 「自 <时刻> 这次启动以来」：只在起点可用时给；给不出时返回 false，调用方自己
+// 决定不说这句话，而不是拼一句没有落点的「自那以来」。
+function processSincePhrase(st,now){
+  const p=processStart(st);
+  if(!p.known)return '';
+  return '自 '+clockText(p.ts)+' 这次启动以来';
+}
+// 「这些计数只算本进程」这类句子：logs / state_write / state_errors 三处共用，
+// 三种情况三句不同的话，绝不把「不知道起点」写成「刚启动」。
+function processScopeText(st,now){
+  const p=processStart(st);
+  if(p.known){
+    const nowS=(typeof now==='number')?now:nowSec();
+    const age=Math.max(0,nowS-p.ts);
+    return '这些计数只算这次进程（起点 '+clockText(p.ts)+'，'+ageText(age)+'前），重启就归零';
+  }
+  return processStartPhrase(st,now)+'，所以这些计数只算本进程、重启就归零，但边界在哪不知道';
+}
 // ── 整页数据的时刻：这一页的每个数都说清了自己是哪一刻的，唯独「这份页面是几时
 // 取的」没人说，而且取不到数的时候页面一个字的提示都不留 ──
 // 面板没有定时轮询（`refresh()` 只在进面板与每次动作之后跑），所以一张开了两小时的
@@ -710,6 +762,27 @@ function paintFreshness(){
     dot.title=(STATUS&&STATUS.runtime_ok?'上一次取数时内核在应答':'上一次取数时内核不在应答')
       +'；'+t.title;
   }
+  // 「这次启动于 14:32（3 小时前）」里的年龄要跟着浏览器开着的时间变长：复用这一个
+  // 10 秒的 tick（item 93），不另起定时器、也不重发请求。
+  paintProcessOrigins();
+}
+// 起点那几处（运行状态卡 title / 内核日志那行 / 两条状态横幅）由 STATUS 现算重画。
+// 只在有 STATUS 时动手；没有新数据时也绝不编时间。
+function paintProcessOrigins(){
+  const s=STATUS;
+  if(!s)return;
+  const el=$('#c-run');
+  const logs=logCardText(s.logs,s);
+  if(el){
+    el.title=[runCardText(s).title,runCardTitle(s),logs.title].filter(Boolean).join('；');
+    const sub=$('#c-run .sub');
+    if(sub){
+      sub.textContent=logs.text;
+      sub.className='sub'+(logs.bad?' err':'');
+    }
+  }
+  renderStateBanner(s);
+  renderStateWriteBanner(s);
 }
 // 「上次测速」卡：以前失败时整块换成一句「上次出错: …」，同时丢了三件事——
 // 上一次**成功**是哪一刻、那时测出多少个数（页面上每一处「按 N 分钟前那次测速」
@@ -910,9 +983,21 @@ function runCardTitle(s){
   s=s||{};
   const h=runHealth(s);
   const bits=[];
+  // 重启次数是**进程内**计数：没有起点就只能读成「累计」，而 3 次/10 分钟（内核在
+  // 崩溃循环里）与 3 次/5 天（偶发）在卡上一模一样。起点可用时把这句话挂在这次
+  // 启动上；不可用时照实说不知道——两者都不许编一个时刻。
   if(typeof h.restarts==='number'&&h.restarts>0){
     const when=(typeof h.last_restart_age_s==='number')?('最近一次在 '+ageText(h.last_restart_age_s)+'前'):'不知道是多久以前';
-    bits.push('面板自动拉起过内核 '+h.restarts+' 次，'+when);
+    if(processStart(s).known){
+      bits.push(processStartPhrase(s)+'，自那以来面板自动拉起过内核 '+h.restarts+' 次，'+when);
+    }else{
+      bits.push('面板自动拉起过内核 '+h.restarts+' 次（'+processStartPhrase(s)+'），'+when);
+    }
+  }else if(h.restarts===0){
+    // 「这次起来还没坏过」与「从来没坏过」以前在卡上完全一样（这句只在 restarts>0
+    // 时出现，面板一重启就消失）。起点可用时明确写成「自那一刻以来没重启过」。
+    const since=processSincePhrase(s);
+    if(since)bits.push(since+'，面板没自动重启过内核');
   }
   // 自动重建 listener 之后有没有逐口核对过：checked=false 是「没核对」，
   // checked=true 且 problems 为空才是「查了，都由本池应答」。这两件事必须分开说。
@@ -981,7 +1066,7 @@ function runCardTitle(s){
 // 注意「截掉」的语义：truncated_bytes 是本进程从 mihomo.log 上截掉的字节，其中最多
 // 1 MiB 就在 .1 里（而 .1 每轮被覆盖，更早的尾部已经不在了）——所以这里不写「丢」，
 // 「截掉」不等于「还能查到」，也不是「从盘上消失了多少」。
-function logCardText(logs){
+function logCardText(logs,st){
   const head='内核 stdout/stderr 都写在 runtime/mihomo.log：超过上限时先把尾部 1 MB 另存为 '
     +'mihomo.log.1（只留完整行），成功之后才把原文件截成 0——copytruncate，轮转那一瞬间'
     +'正在写的那一行可能被截掉；mihomo.log.1 每次轮转都会被覆盖，更早的尾部已经不在了，'
@@ -1002,17 +1087,20 @@ function logCardText(logs){
   }
   // 轮转这件事：本进程的计数重启会归零，但盘上的 .1 是上一轮的证据——
   // 那时说「还没轮转过」就是假话（本仓库的规矩：证据不因重启消失）。
+  // 「本进程」是哪一刻起的由 status.process 给，三处状态横幅（logs / state_write /
+  // state_errors）都指向同一个起点；给不出时照实说不知道，绝不编一个时刻。
+  const startNote='，'+processStartBrief(st);
   let rot;
   if(m.last_rotate_source==='process'){
     const when=(typeof m.last_rotate_age_s==='number')
       ?('最近 '+ageText(m.last_rotate_age_s)+'前'):'最近一次时刻不明';
-    rot='本进程轮转过 '+(Number(m.rotations)||0)+' 次，'+when
+    rot='本进程轮转过 '+(Number(m.rotations)||0)+' 次'+startNote+'，'+when
       +'，从日志文件上截掉 '
       +((typeof m.truncated_text==='string'&&m.truncated_text)?m.truncated_text:'不知道多少字节');
   }else if(m.last_rotate_source==='file'){
-    rot='进程重启前轮转过';
+    rot='进程重启前轮转过'+startNote;
   }else{
-    rot='还没轮转过';
+    rot='还没轮转过'+startNote;
   }
   // .1 的这句两个分支都要有（以前只有 file 分支说）：它才回答「还能查到多少」。
   let keptNote='';
@@ -1034,7 +1122,7 @@ function logCardText(logs){
     // 刚过上限、还没轮到 60 秒那次检查：照实说「超了」，但不冒充「已经处理」。
     text+='；已超过上限，后台检查时会轮转';
   }
-  return {text:text,bad:bad,title:head+'；这两个计数是本进程的，重启会归零；'
+  return {text:text,bad:bad,title:head+'；'+processScopeText(st)+'；'
     +'从日志文件上截掉的字节包括随后写进 .1 的那段（最多 1 MiB），不是「从盘上消失了'
     +'多少」，也不是「还能查到多少」；.1 每次轮转都被覆盖，更早的尾部已经不在了'};
 }
@@ -1055,7 +1143,9 @@ function stateErrorLines(st){
     if(e.kept)kept='。原文件已另存为 '+e.kept;
     else if(e.kept_moved===false)kept='。原文件没能挪走，仍在原处——先手工备份它';
     else kept='。原文件没能另存';
-    out.push(file+' 读不出来'+why+'，这次按空的状态启动'+cost+kept);
+    // 「这一次启动」到底是哪一刻：起点由 status.process 给（与 logs / state_write
+    // 同一处）；给不出就说不知道，绝不写「刚启动」。
+    out.push(file+' 读不出来'+why+'，这次按空的状态启动，'+processStartBrief(st)+cost+kept);
   });
   hist.forEach(raw=>{
     const h=raw||{};
@@ -1083,6 +1173,9 @@ function stateWriteLine(st){
   const cost=e.consequence?String(e.consequence):'服务端没给后果';
   let line='上一次写盘没成功：'+file+'（'+why+age+'），后果：'+cost;
   if(typeof w.failures==='number'&&w.failures>1)line+='；本进程已累计 '+w.failures+' 次';
+  // 失败次数是进程内计数：起点由 status.process 给，与 logs / state_errors 同一处；
+  // 不知道起点时写「不知道」，绝不把它说成「刚启动」。
+  line+='；'+processScopeText(st);
   return line;
 }
 function renderStateWriteBanner(st){
@@ -1193,7 +1286,7 @@ async function refresh(opts){
   // 「运行状态」卡下面那行小字是内核日志：只照抄 status.logs（服务端 logs_view 是
   // 唯一事实源），大小/次数/时点都不在面板重算。轮转失败时标红——`.card .v .sub.err`
   // 是单独一条规则，光在 span 上加 err 类名颜色不会变（sub 的选择器更重）。
-  const logs=logCardText(s.logs);
+  const logs=logCardText(s.logs,s);
   $('#c-run').innerHTML='<span class="'+(s.runtime_ok?'ok':'err')+'">'+esc(run.text)+'</span>'
     +'<span class="sub'+(logs.bad?' err':'')+'">'+esc(logs.text)+'</span>';
   // 卡上那行说「此刻为什么没在跑」；title 里再补「自动拉起过几次 / 拉起之后逐口核对

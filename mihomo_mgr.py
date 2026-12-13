@@ -862,6 +862,11 @@ class DelayRefresh(dict):
 class Pool:
     def __init__(self, root, bin_path, controller_addr, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, ipq_port=7894, port_range=None, history_max_files=None, history_max_bytes=None):
         self.root = os.path.abspath(root)
+        # 这次进程是什么时候起的：只在这里取一次。面板上所有「本进程 / 这一次启动」
+        # 的计数都要有同一个落点——以前服务端从来没给过这个时刻，那句「本进程轮转过
+        # 3 次」就只能读成「累计」，而重启面板之后「这次起来还没坏过」与「从来没坏过」
+        # 在卡上长得一模一样（item 140）。
+        self.started_ts = time.time()
         self.bin_path = os.path.abspath(bin_path)
         self.singbox_bin = os.path.abspath(singbox_bin) if singbox_bin else os.path.join(os.path.dirname(os.path.abspath(bin_path)), "sing-box")
         self.controller_addr = controller_addr
@@ -5277,6 +5282,20 @@ class Pool:
             h["listeners"] = None
             h["listeners_ts"] = None
 
+    def process_view(self):
+        """``status.process``：这次进程是什么时候起的——面板上所有「本进程」的唯一落点。
+
+        ``started_ts`` 是 ``Pool.__init__`` 里取的一次 ``time.time()``；``started_age_s``
+        用与 ``core_health`` / ``logs`` / ``state_write`` 同一把尺（:meth:`_age_since`）。
+        用例里的 ``Pool.__new__`` 池子没有这个属性、或时刻给不出来时一律 ``None``——
+        **不是 0**：0 会被面板读成「刚启动」，那是一句假话。
+        """
+        ts = getattr(self, "started_ts", None)
+        return {
+            "started_ts": ts if isinstance(ts, (int, float)) else None,
+            "started_age_s": self._age_since(ts),
+        }
+
     def core_health_view(self):
         """内核看护这条路的证据（``status`` 用）：次数、原因、以及上一次逐口核对的结果。
 
@@ -6229,6 +6248,10 @@ class Pool:
         # 与上面读侧的 state_errors 是两件事（一个是启动时读不出来，一个是这次没写进去），
         # 面板也分两条横幅；age_s 由这里算，面板不再自己减时间。
         st["state_write"] = self.state_write_view()
+        # 这次进程的起点：core_health.restarts、logs.rotations、state_write.failures、
+        # state_errors 都是**进程内**计数，没有起点就只能读成「累计」。这里给一次
+        # 构造时刻与同一把尺算出的年龄；面板四处「本进程 / 这一次启动」都指向它。
+        st["process"] = self.process_view()
         # 内核看护这条路的证据：自动拉起过几次、起不来时失败了几次 / 为什么 / 多久再试，
         # 以及上一次自动重建 listener 之后逐口核对的结果（见 core_health_view）。
         # 以前这三件事只有 runtime/service.log 知道，面板上只有一句「自动重启中」。

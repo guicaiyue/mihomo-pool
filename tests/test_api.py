@@ -43,7 +43,9 @@ class FakePool:
                 "settings": dict(m.DEFAULT_SETTINGS), "mihomo_version": "1.0",
                 "cache_fresh": 2, "port_entries": 1,
                 "port_range": {"first": 20000, "last": 20999, "source": "default"},
-                "state_write": {"failures": 0, "last": None}}
+                "state_write": {"failures": 0, "last": None},
+                # 这次进程的起点（item 140）：路由必须原样带出去，不许吞掉。
+                "process": {"started_ts": 1700000000.0, "started_age_s": 30}}
 
     nodes_kwargs = {}
 
@@ -958,6 +960,14 @@ class TestApi(unittest.TestCase):
         code, data = self.req("/api/v1/status")
         self.assertEqual(code, 200)
         self.assertEqual(data["status"]["state_write"], {"failures": 0, "last": None})
+
+    def test_status_carries_the_process_origin(self):
+        # 面板上所有「本进程 / 这一次启动」的计数都要有同一个落点：路由把
+        # Pool.status() 的 process 段原样发出去，别自己另算一份。
+        code, data = self.req("/api/v1/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["status"]["process"],
+                         {"started_ts": 1700000000.0, "started_age_s": 30})
 
 
     def test_settings_error_maps_409(self):

@@ -3032,6 +3032,62 @@ if __name__ == "__main__":
     unittest.main(verbosity=1)
 
 
+class TestProcessOrigin(unittest.TestCase):
+    """item 140：`status.process` 是面板上所有「本进程」计数的唯一起点。
+
+    重启次数 / 日志轮转次数 / 写盘失败次数 / 这次启动读不出来的状态文件都是**进程内**
+    计数；服务端以前从来没给过「这个进程是什么时候起的」，于是 3 次/10 分钟（崩溃循环）
+    与 3 次/5 天（偶发）在面板上一模一样。这里钉住数据本身：构造时取一次、状态里带出去、
+    给不出来是 null 而不是 0（0 会被读成「刚启动」）。
+    """
+
+    def _pool(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
+        p.log = lambda msg: None
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        return p
+
+    def test_pool_records_the_start_time_once(self):
+        before = time.time()
+        p = self._pool()
+        after = time.time()
+        self.assertIsInstance(p.started_ts, float)
+        self.assertGreaterEqual(p.started_ts, before)
+        self.assertLessEqual(p.started_ts, after)
+        first = p.process_view()
+        time.sleep(0.01)
+        second = p.process_view()
+        self.assertEqual(first["started_ts"], second["started_ts"],
+                         "起点只在构造时取一次，不会被每次 status 重新取（那会把「多久」清零）")
+        self.assertEqual(first["started_ts"], p.started_ts)
+        self.assertIsInstance(first["started_age_s"], int)
+        self.assertGreaterEqual(first["started_age_s"], 0)
+
+    def test_started_age_uses_the_same_clock_as_the_other_views(self):
+        p = self._pool()
+        p.started_ts = time.time() - 7200
+        age = p.process_view()["started_age_s"]
+        self.assertIn(age, (7200, 7201), "年龄走 _age_since 的同一把尺 → %r" % age)
+
+    def test_status_carries_process_origin(self):
+        p = self._pool()
+        st = p.status()
+        self.assertIn("process", st)
+        self.assertEqual(st["process"], p.process_view())
+        self.assertIsInstance(st["process"]["started_ts"], float)
+        self.assertIsInstance(st["process"]["started_age_s"], int)
+
+    def test_unknown_start_is_null_never_zero(self):
+        bare = m.Pool.__new__(m.Pool)      # 用例池：没有构造过，起点真的不知道
+        self.assertEqual(bare.process_view(), {"started_ts": None, "started_age_s": None})
+        self.assertIsNone(bare.process_view()["started_age_s"],
+                          "不知道起点时给 null，不是 0（0 = 刚启动，是一句假话）")
+        bare.started_ts = "not-a-number"   # 坏值同样按「不知道」处理
+        self.assertEqual(bare.process_view(), {"started_ts": None, "started_age_s": None})
+
+
 class TestChainSuggest(unittest.TestCase):
     """链式推荐：用地理距离 + 中转延迟给慢节点/超时节点排序候选。"""
 
