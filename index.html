@@ -920,28 +920,42 @@ function runCardTitle(s){
   if(h.checked===true){
     const probs=Array.isArray(h.listener_problems)?h.listener_problems:[];
     const un=Array.isArray(h.listener_unchecked)?h.listener_unchecked:[];
-    // 「确认是本池在应答的口数」只照抄服务端 listeners_ok，不在面板里拿
-    // listeners_count 去减 unchecked.length 再算一遍——同一件事两处算，迟早打脸
-    // （3 个口里 1 个没查到，以前这里写「3 个口都还是本池在应答」）。
+    // 「确认是本池在应答」的口数只照抄服务端 listeners_ok（服务端口径：只数 state==ok），
+    // 不在面板里拿 listeners_count 去减 unchecked.length 再算一遍——同一件事两处算，
+    // 迟早打脸（3 个口里 1 个没查到，以前这里写「3 个口都还是本池在应答」）。
     const okN=(typeof h.listeners_ok==='number')?h.listeners_ok:null;
+    // 「判不了」（连上不回话 / 超时 / 回的字节不认识）与「没查到」是两件事，服务端
+    // 分开给。老服务端没有这个字段时是 null：只说「这个服务端没给」，既不印 undefined，
+    // 也不把剩下的口推成「确认」——判不了就是判不了。
+    const unk=Array.isArray(h.listener_unknown)?h.listener_unknown:null;
     const when=(typeof h.listeners_age_s==='number')?(ageText(h.listeners_age_s)+'前'):'不知道哪一次';
+    const head=when+'的'+where+'逐口核对：';
     if(probs.length){
-      bits.push(when+'的'+where+'逐口核对：'+probs.length+' 个口上不是本池在应答（'
+      bits.push(head+probs.length+' 个口上不是本池在应答（'
         +probs.map(x=>(x.port+'='+(x.state==='foreign'?'别人的服务在应答':(x.state==='none'?'没人听':x.state)))).join('、')
         +'）。这是那次核对的结论，此刻的状态看「端口」页');
     }else if(okN===null){
-      bits.push(when+'的'+where+'逐口核对过，但这个服务端没给「确认是本池在应答」的口数'
+      bits.push(head+'这个服务端没给「确认是本池在应答」的口数'
         +'（面板与服务端版本不一致）：到底几个口确认了，面板不知道');
     }else if(okN>0){
-      // 只照抄 okN：没查到的口（un）单独说，不混进「确认」里。
-      bits.push(when+'的'+where+'逐口核对：'+okN+' 个口确认是本池在应答'
-        +(un.length?('（另有 '+un.length+' 个口没查到，不算核对过）'):''));
-    }else if(un.length){
-      // 全都没核到：不许出现「0 个口都…」，那是一句比证据强的结论。
-      bits.push(when+'的'+where+'逐口核对：这一轮一个口都没核到（'+un.length+' 个口没查到）');
+      // 三类分开说：确认照抄 okN；没查到（un）、判不了（unk）各占一个从句，
+      // 谁也不许并进「确认」那个数里。
+      const after=[];
+      if(un.length)after.push('另有 '+un.length+' 个口没查到（不算核对过）');
+      if(unk===null)after.push('「判不了」的口数这个服务端没给：上面那 '+okN
+        +' 个确认里有没有判不了的口，面板不知道');
+      else if(unk.length)after.push('另有 '+unk.length+' 个口判不了（连上不回话 / 超时，不算确认）');
+      bits.push(head+okN+' 个口确认是本池在应答'+(after.length?('；'+after.join('；')):''));
+    }else if(un.length||(unk&&unk.length)){
+      // 一个口都没确认：不许出现「0 个口都…」/「0 个口确认」，那是比证据强的结论。
+      // 没查到几个、判不了几个，分开数着一起说。
+      const why=[];
+      if(un.length)why.push(un.length+' 个口没查到');
+      if(unk&&unk.length)why.push(unk.length+' 个口判不了（连上不回话 / 超时）');
+      bits.push(head+'这一轮一个口都没核到（'+why.join('、')+'）');
     }else{
       // 一个端口条目都没有：也就没什么可核对的。
-      bits.push(when+'的'+where+'逐口核对：没有端口条目，没什么可核对的');
+      bits.push(head+'没有端口条目，没什么可核对的');
     }
   }else if(h.check_error){
     bits.push(where+'没能核对端口（'+runClip(h.check_error,80)+'）：那时口上是谁在应答，面板不知道');

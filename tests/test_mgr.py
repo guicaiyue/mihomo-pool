@@ -2911,6 +2911,8 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertEqual(h["listeners_ok"], h["listeners_count"],
                          "每个口都核到是本池在应答，确认口数要等于口数")
         self.assertEqual(h["listener_unchecked"], [])
+        self.assertEqual(h["listener_unknown"], [],
+                         "都核到是本池在应答时没有判不了的口：给 []，不是 None")
 
     def test_confirmed_port_count_excludes_ports_it_could_not_check(self):
         """没查到的口（state=None）不许算成「确认是本池在应答」。
@@ -2934,6 +2936,34 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertEqual(h["listener_unchecked"], [ports[1]],
                          "没查到的口要单独列出来（面板据此说「另有 M 个口没查到」）")
 
+    def test_unjudgeable_port_is_not_counted_as_confirmed(self):
+        """「判不了」的口不许算成「确认是本池在应答」。
+
+        现场：连上不回话 / 超时 / 回的字节不认识时 `listener_answer()` 给的是
+        `LISTENER_UNKNOWN`，它的语义就是「判不了，不据此报警」。旧口径按
+        「既不是 foreign/none 也不是 None」数确认口，把它一起数进去了——3 个口
+        （ok + unknown + none）面板会说「2 个口确认是本池在应答」，其中一个是判不出来的。
+        """
+        ports = (portpool.free_port(), portpool.free_port(), portpool.free_port())
+        p = self._supervised(ports=ports)
+        self._dead_then_alive(p)
+        p._listeners_report = lambda wanted, budget=None: [
+            {"port": wanted[0], "state": m.LISTENER_OK, "note": ""},
+            {"port": wanted[1], "state": m.LISTENER_UNKNOWN, "note": ""},
+            {"port": wanted[2], "state": m.LISTENER_NONE, "note": ""},
+        ]
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["listeners_count"], 3)
+        self.assertEqual(h["listeners_ok"], 1,
+                         "只有 state==ok 才算确认是本池在应答；判不了的那个不算")
+        self.assertEqual(h["listener_unknown"], [ports[1]],
+                         "判不了的口要单独列出来（面板据此说「另有 K 个口判不了」）")
+        self.assertEqual(h["listener_unchecked"], [],
+                         "「判不了」不是「没查到」：两类分开记，别混进 unchecked")
+        self.assertEqual([item["port"] for item in h["listener_problems"]], [ports[2]],
+                         "判不了不据此报警：listener_problems 里只许有确凿的故障")
+
     def test_restart_with_no_entries_does_not_claim_a_green_check(self):
         p = self._supervised(ports=())
         self._dead_then_alive(p)
@@ -2943,6 +2973,8 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertFalse(h["checked"], "没有条目就没有核对过任何口，不许说「核对过」")
         self.assertIsNone(h["listeners_ok"],
                           "没核对过就没有「确认口数」：给 None，不许给 0")
+        self.assertIsNone(h["listener_unknown"],
+                          "没核对过就没有「判不了」的口：给 None，不许给 []")
 
     def test_failed_probe_is_not_reported_as_a_clean_bill(self):
         p = self._supervised(ports=(portpool.free_port(),))
@@ -2958,6 +2990,8 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertFalse(h["checked"])
         self.assertIsNone(h["listeners_ok"],
                           "没核对成时确认口数是 None：0 读起来是「一个口都没在应答」")
+        self.assertIsNone(h["listener_unknown"],
+                          "没核对成时「判不了」的口也是 None，不是空数组")
         self.assertIn("socket", h["check_error"])
         self.assertIsNone(h["listener_problems"])
 

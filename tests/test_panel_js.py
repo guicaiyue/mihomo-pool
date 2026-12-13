@@ -2839,6 +2839,46 @@ const noEntries = runCardTitle({ core_health: {
 check(/没有端口条目/.test(noEntries), '没有条目就要说没有条目 → ' + noEntries);
 check(!/0 个口都/.test(noEntries), '不许写「0 个口都还是本池在应答」 → ' + noEntries);
 
+// ── 3 个口 = ok + unknown + none：「判不了」的不许算进「确认是本池在应答」 ──
+// 现场就是这条（item 135）：旧服务端把 LISTENER_UNKNOWN 也数进 listeners_ok，
+// 面板照抄完说「2 个口确认是本池在应答」，其中一个是连上不回话、判不出来的。
+const unjudged = runCardTitle({ core_health: {
+  restarts: 1, last_restart_age_s: 120, checked: true, check_kind: 'core-restart',
+  listeners_count: 3, listeners_ok: 1, listeners_age_s: 120,
+  listener_problems: [], listener_unchecked: [], listener_unknown: [22002]
+}});
+check(/1 个口确认是本池在应答/.test(unjudged),
+      '确认口数照抄服务端（只数 ok） → ' + unjudged);
+check(/1 个口判不了/.test(unjudged),
+      '判不了的口要单独说、并说清判不了是什么样 → ' + unjudged);
+check(!/2 个口确认/.test(unjudged),
+      '判不了的口不许并进确认数（否则又是一句比证据强的话） → ' + unjudged);
+check(/连上不回话/.test(unjudged), '判不了要说清是连上不回话 / 超时 → ' + unjudged);
+
+// ── 一个口都没确认、但有判不了的口：走「一个口都没核到」，把 K 一起说出来 ──
+const onlyUnjudged = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 2, listeners_ok: 0,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: [],
+  listener_unknown: [22002, 22003]
+}});
+check(!/0 个口都/.test(onlyUnjudged), '「0 个口都…」是一句假结论 → ' + onlyUnjudged);
+check(!/0 个口确认是/.test(onlyUnjudged), '一个都没确认就别写「0 个口确认」 → ' + onlyUnjudged);
+check(/一个口都没核到/.test(onlyUnjudged), '一个口都没确认要说清楚 → ' + onlyUnjudged);
+check(/2 个口判不了/.test(onlyUnjudged), '判不了的口数也要一起说出来 → ' + onlyUnjudged);
+
+// ── 老服务端（没有 listener_unknown）：只说这一类「这个服务端没给」，不印 undefined ──
+const noUnknownField = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 3, listeners_ok: 1,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: []
+}});
+check(!/undefined|NaN/.test(noUnknownField), '缺字段不许印 undefined → ' + noUnknownField);
+check(/1 个口确认是本池在应答/.test(noUnknownField),
+      '确认口数照抄服务端，不自己拿 count 推 → ' + noUnknownField);
+check(!/3 个口确认/.test(noUnknownField),
+      '服务端没给判不了的口数时，不许把剩下的口都算成确认 → ' + noUnknownField);
+check(/判不了/.test(noUnknownField) && /没给/.test(noUnknownField),
+      '缺字段时只说这一类「这个服务端没给」 → ' + noUnknownField);
+
 // ── 老服务端（没有 listeners_ok）：不许印 undefined，也不许自己拿 count 减 unchecked ──
 const noOkField = runCardTitle({ core_health: {
   checked: true, check_kind: 'core-restart', listeners_count: 3,

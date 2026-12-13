@@ -50,27 +50,43 @@ core restarted: mihomo pid=12345，已重新载入 config.yaml
 - `status.core_health`（`core_health_view()`）：三件事都带「什么时候」，
   给不出时点是 `null`，绝不写 0。
 
-### 「确认是本池在应答」是单独一个数（item 134）
+### 「确认是本池在应答」是单独一个数（item 134 / 135）
 
-`listeners_count` 数的是**全部**条目口，`listener_unchecked` 是其中 `state=None`
-（没查到）的那些。所以面板以前写「N 个口都还是本池在应答」是把没查到的口也算进了
-「答上来了」——3 个口里 1 个没查到，那句话说的是「3 个口都…」。
+`listeners_count` 数的是**全部**条目口。面板以前写「N 个口都还是本池在应答」，
+把没查到（`state=None`）的口也算进了「答上来了」——3 个口里 1 个没查到，那句话
+说的是「3 个口都…」（item 134）。
 
-现在 `core_health_view()` 多给一个 `listeners_ok`：口径 = `items` 里 `state`
-既不是 `foreign`/`none`、也不是 `None` 的口数；`items is None`（没核对成）时是
-`None`，不是 0。`listeners_count` / `listener_problems` / `listener_unchecked`
-语义都不动。
+item 135 补的是同一族里更隐蔽的一个：`LISTENER_UNKNOWN`——`listener_answer()` 在
+**连上不回话 / 超时 / 回的字节不认识**时给的状态，服务端自己的注释写着「判不了，
+不据此报警」。旧口径（「`state` 既不是 `foreign`/`none`，也不是 `None`」）正好把它
+落在「确认」里：实测 3 个口 ok + unknown + none → `listeners_ok=2`，面板说
+「**2 个口确认是本池在应答**」，其中一个是根本判不出来的。
 
-面板 `runCardTitle()` 只照抄 `listeners_ok`，**不在本地拿
-`listeners_count - listener_unchecked.length` 再算一遍**（同一件事两处算，
-迟早互相打脸）。三种边界各一句、互不混：
+现在 `core_health_view()` 给两个互相独立的数：
 
-- `X>0` 且 `M>0`：`X 个口确认是本池在应答（另有 M 个口没查到，不算核对过）`；
-- `X===0` 且 `M>0`：`这一轮一个口都没核到（M 个口没查到）`（不写「0 个口都…」）；
-- `X===0` 且 `M===0`：`没有端口条目，没什么可核对的`。
+- `listeners_ok`：口径 = `items` 里 `state == "ok"` 的口数（**只数 ok**）；
+- `listener_unknown`：`state == "unknown"`（判不了：连上不回话 / 超时）的**口号
+  列表**，没有就是 `[]`；
+- 两者在 `items is None`（没核对成）时都是 `None`，不是 0 / 空数组。
 
-老服务端没有 `listeners_ok` 时，面板说「没给确认口数，几个口确认了不知道」，
-既不许印 `undefined`，也不许退回去自己算。
+`listeners_count` / `listener_problems` / `listener_unchecked` 语义都不动。
+「确认」「没查到」（`listener_unchecked`）「判不了」（`listener_unknown`）是三类，
+面板必须分开说、谁也不许并进确认数。
+
+面板 `runCardTitle()` 只照抄 `listeners_ok` / `listener_unknown`，**不在本地拿
+`listeners_count` 去减再算一遍**（同一件事两处算，迟早互相打脸）。边界各一句、互不混：
+
+- `X>0`：`X 个口确认是本池在应答`，后面分开挂
+  `另有 M 个口没查到（不算核对过）` / `另有 K 个口判不了（连上不回话 / 超时，不算确认）`；
+- `X===0` 且 `M`、`K` 有其一大于 0：`这一轮一个口都没核到（M 个口没查到、K 个口判不了…）`
+  （不写「0 个口都…」，也不写「0 个口确认」）；
+- `X===0` 且 `M===K===0`：`没有端口条目，没什么可核对的`；
+- 有确凿问题口（`listener_problems`）时仍先点名问题口，这是那次核对的结论。
+
+老服务端没有 `listeners_ok` 时，面板说「没给确认口数，几个口确认了不知道」；
+没有 `listener_unknown` 时，只说这一类「这个服务端没给」，并明说那几个确认里有
+没有判不了的口面板不知道——既不印 `undefined`，也不退回去自己算，更不把剩下的口
+推成「确认」。
 
 三条边界（都是以前踩过的）：
 
@@ -87,16 +103,19 @@ core restarted: mihomo pid=12345，已重新载入 config.yaml
 
 ## 门禁
 
-- `tests/test_mgr.py::TestCoreSupervision`（+8）：失败原因/次数/退避、成功清零、
+- `tests/test_mgr.py::TestCoreSupervision`：失败原因/次数/退避、成功清零、
   真 socket 逐口核对（本池 22101 / 别人的服务 22102 / 没人听 22103）、
-  探测抛错时不算核对、开机回执、老回执形状、新池不许给 0 秒；另有
-  `listeners_ok` 的三种口径（全核到 = 口数、有一个没查到 = 口数-1 且进
-  `listener_unchecked`、没核对成 / 没有条目 = `None`）。
-- `tests/test_panel_js.py::TestCoreStateCard`（+2）：真跑 `runCardText` /
-  `runCardTitle`，含老服务端（没有 `core_health` / 没有 `listeners_ok`）、
-  时点给不出、什么都没发生（title 留空）、确认口数的三种边界（X>0/M>0、
-  X=0/M>0、0 条目），以及接线断言（refresh 里不许再写一份卡片文案）。
-- 变异八处各自红：失败原因不记 / 成功不核对 / 探测失败当全绿 / 没核对给空数组 /
-  开机回执照旧丢 / 面板回到一句「自动重启中」 / 有问题也说全绿 / 不知道写成 0 秒前。
-  item 134 再加两处：面板改回 `listeners_count` + `||0` / 服务端把 `state=None`
-  也算进 `listeners_ok`——各自都要红。
+  探测抛错时不算核对、开机回执、老回执形状、新池不许给 0 秒；`listeners_ok` 的
+  口径（**只数 ok**、有一个没查到 = 口数-1 且进 `listener_unchecked`、有一个判不了 =
+  不进确认数且进 `listener_unknown`、没核对成 / 没有条目时两者都是 `None`）。
+- `tests/test_panel_js.py::TestCoreStateCard`：真跑 `runCardText` / `runCardTitle`，
+  含老服务端（没有 `core_health` / 没有 `listeners_ok` / 没有 `listener_unknown`）、
+  时点给不出、什么都没发生（title 留空）、确认口数的边界（X>0/M>0、X=0/M>0、
+  ok+unknown+none 不许说「2 个口确认」、X=0/K>0、0 条目），以及接线断言
+  （refresh 里不许再写一份卡片文案）。
+- 变异各自红：失败原因不记 / 成功不核对 / 探测失败当全绿 / 没核对给空数组 /
+  开机回执照旧丢 / 面板回到一句「自动重启中」 / 有问题也说全绿 / 不知道写成 0 秒前；
+  item 134 两处：面板改回 `listeners_count` + `||0` / 服务端把 `state=None`
+  也算进 `listeners_ok`；item 135 两处：**服务端把 `LISTENER_UNKNOWN` 也算进
+  `listeners_ok`** / **面板把 `listener_unknown` 并进确认数（或干脆不提它）**——
+  各自都要红。
