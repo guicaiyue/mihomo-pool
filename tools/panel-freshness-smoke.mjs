@@ -9,7 +9,8 @@
  *   3. HTTP 401 时回登录层、清掉本机 token，并说清是 token 的事；
  *   4. 那个 10 秒的定时器只重画那行字，不发请求（面板没有定时轮询）；
  *   5. 一次 refresh 只取一次 /portentries（整页最贵的请求：服务端逐个端口做 SOCKS5 握手）
- *      ——取不到的那一路也一样，且示例照实说「这次没拿到」，不许再打一遍、不许退回写死的端口。
+ *      ——取不到的那一路也一样，且示例照实说「这次没拿到」，不许再打一遍、不许退回写死的端口；
+ *   6. 一次「改条目」的动作（存 / 启停 / 删除）也只取一次，而且 /status 抖了端口表照样画出来。
  *
  *   node tools/panel-freshness-smoke.mjs
  * 退出码 1 = 断言失败。它在 gate 里（tests/test_panel_js.py 以子进程真跑它），
@@ -240,6 +241,42 @@ assert(el('#api-snippets').textContent.includes('这次没拿到端口条目列�
   '取不到条目时示例要照实说这次没拿到：' + el('#api-snippets').textContent.split('\n').slice(-3).join(' | '));
 assert(!/20001/.test(el('#api-snippets').textContent), '取不到条目时不许拿写死的 20001 顶上');
 portentriesHttp = 200;
+
+// ── 9. 一次「改条目」的动作也只取一次 /portentries（item 95）──
+// 存 / 启停 / 删除条目会让全部 listener 拆了重建：三个处理器以前写成
+// `loadPortEntries(); refresh()`，而 refresh 里又取一遍 —— 一次动作两轮逐口握手。
+// 现在走 refreshAfterPortsChange()：取一次、先画表、再让 refresh 跳过这条请求。
+// 这里调的是**真的处理器**（toggleEntry），不是那个 helper——否则「把重复调用加回
+// 处理器」这种回退会从这条断言底下穿过去（helper 本身没变，数出来还是 1）。
+portentriesHttp = 200;
+statusError = null;
+paths = [];
+el('#ports-body').innerHTML = '';
+await read('toggleEntry(22000,false)');
+await flush();
+assert.strictEqual(peCount(), 1,
+  '一次动作只许取一次 /portentries（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
+assert(paths.includes('/api/v1/status'), '动作之后整页状态也要重取（顶栏那行与绿点）');
+assert(el('#ports-body').innerHTML.length > 0, '端口表要按新的 listener 证据重画');
+
+// /status 抖一下的时候：那张表照样得画出来——用户刚按完「保存」，最想看的就是它。
+// （只靠 refresh() 的话它会在取 /status 失败那一句 return，表停在上一次的样子。）
+statusError = 'connect ECONNREFUSED 127.0.0.1:9095';
+paths = [];
+el('#ports-body').innerHTML = '';
+await read('toggleEntry(22001,true)');
+await flush();
+statusError = null;
+assert.strictEqual(peCount(), 1,
+  '/status 失败时动作也只许取一次 /portentries（实际 ' + peCount() + ' 次）');
+assert(el('#ports-body').innerHTML.length > 0,
+  '/status 失败不该让端口表停在上一次的样子（表是先画的，与那次刷新无关）');
+assert(el('#fresh').textContent.startsWith('这次没取到数据'),
+  '/status 失败仍要如实写在顶栏那行：' + el('#fresh').textContent);
+
+// 收尾把面板恢复到「取到了」的状态，这样最后打印的那行就是正常的时刻（不是上一段的故障）。
+await read('refresh()');
+await flush();
 
 console.log('panel-freshness-smoke: OK · 数据取于 / 这次没取到 / 还没取到 三种状态都验过');
 console.log('  ' + el('#fresh').textContent + ' · 绿点 ' + el('#dot').className);

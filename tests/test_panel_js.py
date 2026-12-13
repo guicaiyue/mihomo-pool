@@ -1897,6 +1897,37 @@ console.log('ok api samples ' + Object.keys(byPort).length);
         self.assertIn("return d", load_entries,
                       "loadPortEntries 要把 payload 交回去（调用方转手给 buildApi）")
 
+    def test_a_port_entry_action_fetches_portentries_once(self):
+        """一次「改条目」的动作也只许打一次 `/api/v1/portentries`（item 95）。
+
+        存 / 启停 / 删除一条条目都会建、删 listener，三个处理器以前都写成
+        `loadPortEntries(); refresh()` —— 而 `refresh()` 自己也会取一遍，于是一次
+        「保存」就是两轮逐口 SOCKS5 握手。
+
+        那段写法不是没理由的，所以不能一删了事：`refresh()` 先取 `/status`，失败就
+        整段 `return`，只靠它的话控制口抖一下端口表就不重画 —— 而用户刚按完「保存」，
+        最想看的恰恰是这张表。`refreshAfterPortsChange()` 把两件事隔开：先取一次并画表
+        （/status 成败都画），再让 `refresh({skipPorts:true})` 跳过这条请求。
+        """
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        helper = panel_function(html, "refreshAfterPortsChange")
+        self.assertIn("await loadPortEntries()", helper,
+                      "这个入口要自己取一次（不能只靠 refresh，renderTable 会被 /status 的失败掐掉）")
+        self.assertIn("buildApi(d)", helper, "取到的那份要转手给 buildApi（示例端口同一份证据）")
+        self.assertIn("refresh({skipPorts:true})", helper,
+                      "整页刷新要跳过这条请求，否则一次动作还是两遍握手")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("opts.skipPorts", refresh, "refresh 要认 skipPorts 这个开关")
+        for name in ("savePortEntry", "toggleEntry", "removeEntry"):
+            body = panel_function(html, name)
+            self.assertNotIn("loadPortEntries()", body,
+                             "%s 不许再自己取一遍 /portentries（refresh 那条路已经有了）" % name)
+            self.assertNotIn("buildApi(", body,
+                             "%s 的事都交给 refreshAfterPortsChange，别在这里各拼一套" % name)
+            self.assertIn("refreshAfterPortsChange()", body,
+                          "%s 要经 refreshAfterPortsChange（一次动作一次握手）" % name)
+
 
 class TestLocalNodePageText(unittest.TestCase):
     """「本地节点」页：地址离开面板之前先回答「这个口上有没有人在听」。
