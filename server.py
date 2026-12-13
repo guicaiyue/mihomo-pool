@@ -200,16 +200,19 @@ def public_ip():
     return PUBLIC_IP_CACHE["ip"]
 
 
-def save_local_node_file():
-    try:
-        text = POOL.local_node_yaml(public_ip())
-        path = os.path.join(ROOT, "configs", "local-node.yaml")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        return path
-    except Exception as exc:
-        log("save local-node.yaml failed: %r" % exc)
-        return None
+def public_ip_info():
+    """缓存里那个公网 IP 是多少、是哪一刻探到的。
+
+    给不出就是 None——**不许退回 0**（0 秒前 = 刚探的，那是把「不知道」写成
+    「此刻的事实」）。这一页会把地址递出去，所以「哪个 IP」和「这 IP 是哪一刻的」
+    必须一起给：探测源失败时缓存是空的，而 ``<服务器公网IP>`` 这种占位符以前就被
+    原样写进 vmess 链接，旁边还配一个「复制」。
+    """
+    ip = str(PUBLIC_IP_CACHE.get("ip") or "").strip()
+    ts = PUBLIC_IP_CACHE.get("ts") or 0.0
+    if not ip:
+        return {"ip": "", "ts": None, "age_s": None}
+    return {"ip": ip, "ts": float(ts), "age_s": int(max(0, time.time() - ts))}
 
 
 def origin_url(headers):
@@ -223,9 +226,20 @@ def origin_url(headers):
     return "%s://%s" % (proto, host)
 
 
-def save_local_node_file():
+def save_local_node_file(text=None):
+    """把订阅写一份到 ``configs/local-node.yaml``（给了 text 就写它，别重算）。
+
+    一个能连上的节点都没有时**不写**（``LocalNodeUnavailable``）：写下去的是一份
+    谁也用不了的订阅，而磁盘上那份会被当成「上次还好好的」拿出去。重算还会让
+    「下载到的」和「存盘的」各自探一次口，两份内容可以不一样。
+    """
+    if text is None:
+        try:
+            text = POOL.local_node_yaml(public_ip(), POOL.cf_domain())
+        except mgr_mod.LocalNodeUnavailable as exc:
+            log("local-node.yaml 不生成：%s" % exc)
+            return None
     try:
-        text = POOL.local_node_yaml(public_ip(), POOL.cf_domain())
         path = os.path.join(ROOT, "configs", "local-node.yaml")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -246,23 +260,36 @@ def vmess_link(name, add, port, uuid, net="tcp", host="", path="", tls=""):
 
 
 def local_view(headers):
+    """「本地节点」页要的每一句话：这个地址是什么、以及现在有没有人在听。
+
+    这一页把地址递给三种消费者——面板上可复制的 vmess 链接、`/local-node.yaml`
+    订阅、`/local-merged.yaml` 合并订阅。三处以前都只回答「地址长什么样」，不回答
+    「有没有人在听」：公网 IP 探不到时链接里就是 `add: <服务器公网IP>`，CF 那个还
+    标着「推荐」，而镜像里根本没装 sing-box。地址离开面板就再没有机会解释自己。
+    """
     loc = POOL.local
-    ip = PUBLIC_IP_CACHE["ip"]
+    info = public_ip_info()
+    ip = info["ip"]
     origin = origin_url(headers)
     domain = POOL.cf_domain()
+    plan = POOL.local_node_plan(ip, domain)
+    by_kind = {n["kind"]: n for n in plan}
     name = POOL.node_display_name(ip)
     links = {}
-    if domain:
-        links["cf"] = vmess_link(name + "-CF", domain, 443, loc["uuid"], net="ws", host=domain, path=loc["path"], tls="tls")
-    links["direct"] = vmess_link(name + "-直连IP", ip or "<服务器公网IP>", loc["vless_port"], loc["uuid"])
+    if by_kind["cf"]["available"]:
+        links["cf"] = vmess_link(name + "-CF", domain, 443, loc["uuid"],
+                                 net="ws", host=domain, path=loc["path"], tls="tls")
+    if by_kind["direct"]["available"]:
+        links["direct"] = vmess_link(name + "-直连IP", ip, loc["vless_port"], loc["uuid"])
     snippet_lines = []
-    if domain:
+    if by_kind["cf"]["available"]:
         snippet_lines.append(
             "- name: \"%s-CF(推荐)\"\n  type: vmess\n  server: %s\n  port: 443\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true\n  network: ws\n  tls: true\n  servername: %s\n  client-fingerprint: chrome\n  ws-opts:\n    path: %s" % (name, domain, loc["uuid"], domain, loc["path"])
         )
-    snippet_lines.append(
-        "- name: \"%s-直连IP\"\n  type: vmess\n  server: %s\n  port: %s\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true" % (name, ip or "<服务器公网IP>", loc["vless_port"], loc["uuid"])
-    )
+    if by_kind["direct"]["available"]:
+        snippet_lines.append(
+            "- name: \"%s-直连IP\"\n  type: vmess\n  server: %s\n  port: %s\n  uuid: %s\n  alterId: 0\n  cipher: auto\n  udp: true" % (name, ip, loc["vless_port"], loc["uuid"])
+        )
     return {
         "mixed_port": loc["mixed_port"],
         "vless_port": loc["vless_port"],
@@ -270,10 +297,14 @@ def local_view(headers):
         "uuid": loc["uuid"],
         "node_name": POOL.settings.get("node_name", ""),
         "public_ip": ip,
+        # 这个 IP 是哪一刻探到的：给不出就是 None，绝不写 0（0 秒前 = 刚探的）。
+        "public_ip_ts": info["ts"],
+        "public_ip_age_s": info["age_s"],
         "domain": domain,
         "subscription_url": "%s/local-node.yaml" % origin,
         "vmess_urls": links,
         "snippets": {"clash": "\n".join(snippet_lines)},
+        "nodes": plan,
         "note": "CF=经平台域名 WebSocket（公网端口未放行时用它）；直连IP=需平台放行原始端口。出口都是本机 DIRECT。",
     }
 
@@ -405,8 +436,15 @@ class Handler(BaseHTTPRequestHandler):
                 with open(os.path.join(ROOT, "index.html"), "rb") as fh:
                     return self._send(200, fh.read(), "text/html; charset=utf-8")
             if path == "/local-node.yaml":
-                save_local_node_file()
-                body = POOL.local_node_yaml(public_ip(), POOL.cf_domain()).encode("utf-8")
+                try:
+                    text = POOL.local_node_yaml(public_ip(), POOL.cf_domain())
+                except mgr_mod.LocalNodeUnavailable as exc:
+                    # 一个能连上的节点都没有：409，不给文件。和 /api/v1/pick 口上是
+                    # 别人的服务时同一个道理——地址递出去就再也收不回来，而用户手里
+                    # 那份订阅不会自己变好。
+                    return self._error(409, str(exc))
+                save_local_node_file(text)
+                body = text.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", "attachment; filename=local-node.yaml")

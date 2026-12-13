@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1695,3 +1696,189 @@ console.log('ok api samples ' + Object.keys(byPort).length);
                          "不许再拿写死的 20001 当示例端口")
         self.assertNotIn("const first=(p.entries||[]).find(e=>e.enabled)", html,
                          "挑示例条目要看 listener_state / skip_reason，不能只看 enabled")
+
+
+class TestLocalNodePageText(unittest.TestCase):
+    """「本地节点」页：地址离开面板之前先回答「这个口上有没有人在听」。
+
+    2026-12-13（item 89）：这一族剩下最后三个消费者——可复制的 vmess 链接、
+    `/local-node.yaml` 订阅、`/local-merged.yaml` 合并订阅。三处以前都只说地址长
+    什么样：公网 IP 探不到时链接里就是 `add: <服务器公网IP>`（旁边一个「复制」），
+    CF 那个还标着「推荐」，而镜像里根本没装 sing-box（`.dockerignore` 把 `bin`
+    排除了），8443 上从来没有 listener。
+
+    这一组吃**真** `local_view()` 吐出来的 payload（不手搓形状——上一轮刚吃过
+    「用例喂了应用从不产生的形状」的亏），再喂面板真在跑的那几个渲染函数。
+    """
+
+    @staticmethod
+    def _view(cf_up, direct_up, ip="1.2.3.4", age=125):
+        from unittest import mock
+
+        sys.path.insert(0, ROOT)
+        import mihomo_mgr as m
+        import server as srv
+
+        socks = []
+
+        def listen():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", 0))
+            s.listen(8)
+            socks.append(s)
+            return s.getsockname()[1]
+
+        def closed():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+            return port
+
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": listen() if direct_up else closed(),
+                   "cfws_port": listen() if cf_up else closed(),
+                   "cf_base": "example.live"}
+        p.log = lambda s: None
+        ts = 1_700_000_000.0
+        try:
+            with mock.patch.object(srv, "POOL", p), \
+                    mock.patch.dict(srv.PUBLIC_IP_CACHE, {"ip": ip, "ts": ts}, clear=True), \
+                    mock.patch.object(srv.time, "time", return_value=ts + (age or 0)):
+                return srv.local_view({"Host": "nas.example.live"}), dict(p.local)
+        finally:
+            for s in socks:
+                s.close()
+
+    def _run(self, driver):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "localNodeText", "localIpText",
+                                       "localNoteText", "localRowsOk"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + "\n" + driver)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertNotIn("FAIL ", proc.stdout, "本地节点页断言失败：\n%s\n%s"
+                         % (proc.stdout[-2500:], proc.stderr[-2500:]))
+        self.assertEqual(proc.returncode, 0, "本地节点页断言失败：\n%s" % proc.stdout[-2500:])
+
+    def test_addresses_only_when_a_listener_is_up(self):
+        view, _ports = self._view(True, True)
+        driver = DRIVER_HEAD + """
+const L = __VIEW__;
+const cf = localNodeText('cf', L), direct = localNodeText('direct', L);
+check(cf.ok === true && cf.value === L.vmess_urls.cf, 'CF 口在听：给真地址');
+check(cf.note === '', 'CF 口在听：不插 warning');
+check(direct.ok === true && direct.value === L.vmess_urls.direct, '直连口在听：给真地址');
+check(localRowsOk(L) === true, '两个口都在听：订阅可以下载');
+const ip = localIpText(L);
+check(ip.includes('1.2.3.4'), 'IP 行写出公网 IP -> ' + ip);
+check(ip.includes('2 分钟前探的'), 'IP 行说清是哪一刻探的 -> ' + ip);
+check(localNoteText(L) === L.note, '没有缺失节点时，说明就是服务端那句');
+for (const p of problems) console.error('FAIL ' + p);
+process.exit(problems.length ? 1 : 0);
+""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
+        self._run(driver)
+
+    def test_no_listener_means_no_copyable_address(self):
+        view, ports = self._view(False, False)
+        driver = DRIVER_HEAD + """
+const L = __VIEW__;
+const cf = localNodeText('cf', L), direct = localNodeText('direct', L);
+check(cf.ok === false, 'CF 口没人听：不许给地址');
+check(cf.value.startsWith('（没有：'), 'CF 口没人听：说明这里没有地址 -> ' + cf.value);
+check(cf.value.includes(String(__PORTS__.cfws_port)), 'CF 口没人听：说清是哪个口 -> ' + cf.value);
+check(direct.ok === false && direct.value.includes(String(__PORTS__.vless_port)),
+      '直连口没人听：说清是哪个口 -> ' + direct.value);
+check(localRowsOk(L) === false, '一个口都没人听：订阅与复制按钮要停掉');
+const note = localNoteText(L);
+check(note.includes('这次没生成：'), '说明里写清哪些节点没生成 -> ' + note);
+check(note.includes('CF（') && note.includes('直连IP（'), '两种「没有」都在 -> ' + note);
+check((JSON.stringify(L.vmess_urls) + JSON.stringify(L.snippets)).indexOf('vmess://') < 0,
+      '没人听时 payload 里一个 vmess 链接都不该有');
+for (const p of problems) console.error('FAIL ' + p);
+process.exit(problems.length ? 1 : 0);
+""".replace("__VIEW__", json.dumps(view, ensure_ascii=False)) \
+           .replace("__PORTS__", json.dumps(ports))
+        self._run(driver)
+
+    def test_unknown_public_ip_is_said_not_papered_over(self):
+        view, _ports = self._view(True, False, ip="")
+        driver = DRIVER_HEAD + """
+const L = __VIEW__;
+check(!L.vmess_urls.direct, '公网 IP 没探到：直连那一条不生成');
+check(L.public_ip_age_s === null, '不知道是哪次探的就得是 null，不是 0');
+const ip = localIpText(L);
+check(ip.includes('没探到'), 'IP 行说「没探到」，不写 <未知> 当地址 -> ' + ip);
+const direct = localNodeText('direct', L);
+check(direct.ok === false, '直连口不可用');
+check(direct.value.includes('还没探到本机公网 IP'), '原因写明是 IP 没探到 -> ' + direct.value);
+check(JSON.stringify(L).indexOf('<服务器公网IP>') < 0, '占位符不许出现在任何会被复制走的地方');
+for (const p of problems) console.error('FAIL ' + p);
+process.exit(problems.length ? 1 : 0);
+""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
+        self._run(driver)
+
+    def test_panel_never_hands_out_what_the_server_called_unavailable(self):
+        """契约：服务端说 `available=false` 就不许渲染成地址——哪怕地址字符串还在。
+
+        这是「面板不许重写服务端判据」的同一把尺：今天服务端不会给不可用的节点配
+        地址，所以「看地址在不在」和「看 available」跑起来一样；可一旦哪天不一样，
+        偏的那一侧永远是「把地址递出去」。所以这里故意喂一个**矛盾**的 payload
+        （available=false + 地址还在），断言面板站 `available` 这一边。
+        """
+        view, _ports = self._view(True, True)
+        view["nodes"] = [dict(n, available=False, reason="端口被别人占着")
+                          for n in view["nodes"]]
+        driver = DRIVER_HEAD + """
+const L = __VIEW__;
+for (const kind of ['cf', 'direct']) {
+  const t = localNodeText(kind, L);
+  check(t.ok === false, kind + '：服务端说不可用就不许给地址');
+  check(t.value.startsWith('（没有：'), kind + '：写清这里没有地址 -> ' + t.value);
+  check(t.value.indexOf('vmess://') < 0, kind + '：不许把地址渲染出来');
+}
+check(localRowsOk(L) === false, '一个可用节点都没有：订阅/复制要停');
+for (const p of problems) console.error('FAIL ' + p);
+process.exit(problems.length ? 1 : 0);
+""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
+        self._run(driver)
+
+    def test_available_node_without_an_address_says_so(self):
+        """服务端说在听却没给地址：那是服务端的 bug，面板不许编一个地址出来。"""
+        view, _ports = self._view(True, True)
+        view["vmess_urls"] = {}
+        driver = DRIVER_HEAD + """
+const L = __VIEW__;
+const t = localNodeText('cf', L);
+check(t.ok === false, '没有地址就不许说可用');
+check(t.value.indexOf('vmess://') < 0, '不许编地址');
+check(t.note.indexOf('服务端') >= 0, '说清是服务端没给地址 -> ' + t.note);
+for (const p of problems) console.error('FAIL ' + p);
+process.exit(problems.length ? 1 : 0);
+""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
+        self._run(driver)
+
+    def test_load_local_renders_every_node_through_the_plan(self):
+        """接线：`loadLocal` 必须逐条渲染 nodes 并停掉不可用的复制按钮。"""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("localNodeText(kind,L)", html, "loadLocal 要按服务端的 local_node_plan 渲染")
+        self.assertIn("$('#vmess-'+kind+'-btn').disabled=!t.ok", html,
+                      "不可用的节点必须停掉「复制」——那是这页唯一会骗人的动作")
+        self.assertIn("localRowsOk(L)", html, "订阅下载/复制也要看有没有可用节点")
+        self.assertIn("localNoteText(L)", html, "没生成的节点要在页面上说清为什么")
+        self.assertNotIn("L.vmess_urls.cf||'（CF 域名未学习到", html,
+                         "不许再把「没有」渲染成一个看起来像地址的东西")
+        self.assertNotIn('ip or "<服务器公网IP>"', html, "面板侧不许再有占位符")

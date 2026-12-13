@@ -1,3 +1,4 @@
+import contextlib
 import inspect
 import json
 import os
@@ -1009,6 +1010,164 @@ class TestPanelVersionSource(unittest.TestCase):
             self.skipTest("这份检出没有 .git（源码包）")
         self.assertEqual(len(pv["commit"].split("+")[0]), 12)
         self.assertIsInstance(pv["dirty"], bool)
+
+
+class TestLocalNodeView(unittest.TestCase):
+    """「本地节点」页递给别人的地址：每个节点先回答「这个口上有没有人在听」。
+
+    2026-12-13（item 89）的教训：这一族前面每一处都是「把地址递出去之前先问一句」——
+    `/api/v1/pick` 口上是别人的服务时回 409（#72）、「连接信息」对话框在地址前插
+    一行 `# ⚠`（#69）、API 页的示例命令先挑一条能跑通的（#86）。剩下这一页同时递给
+    三种消费者：可复制的 vmess 链接、`/local-node.yaml` 订阅、`/local-merged.yaml`
+    合并订阅。它们以前只说「地址长什么样」：公网 IP 探不到时链接里就是
+    `add: <服务器公网IP>`，CF 那个还标着「推荐」，而镜像里根本没装 sing-box
+    （`.dockerignore` 把 `bin` 排除了），8443 上从来没有 listener。
+
+    这一组真起 listener（`port_listening` 只能真连一次才验得出来）喂真 `local_view`。
+    """
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _listen():
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(8)
+        try:
+            yield srv_sock.getsockname()[1]
+        finally:
+            srv_sock.close()
+
+    @staticmethod
+    def _closed_port():
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        port = srv_sock.getsockname()[1]
+        srv_sock.close()
+        return port
+
+    def _pool(self, cf_port, direct_port):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": direct_port, "cfws_port": cf_port,
+                   "cf_base": "example.live"}
+        p.log = lambda s: None
+        return p
+
+    def _view(self, p, ip="1.2.3.4", age=125):
+        with mock.patch.object(srv, "POOL", p):
+            with mock.patch.dict(srv.PUBLIC_IP_CACHE,
+                                 {"ip": ip, "ts": 1_700_000_000.0}, clear=True):
+                with mock.patch.object(srv.time, "time", return_value=1_700_000_000.0 + (age or 0)):
+                    return srv.local_view({"Host": "nas.example.live"})
+
+    def test_both_listeners_hand_out_real_addresses(self):
+        with self._listen() as cf_port, self._listen() as direct_port:
+            view = self._view(self._pool(cf_port, direct_port), age=125)
+        self.assertEqual(set(view["vmess_urls"]), {"cf", "direct"})
+
+        def decode(link):
+            import base64
+            self.assertTrue(link.startswith("vmess://"))
+            return json.loads(base64.b64decode(link[len("vmess://"):]).decode("utf-8"))
+
+        self.assertEqual(decode(view["vmess_urls"]["cf"])["add"], "%d-example.live" % cf_port)
+        self.assertEqual(decode(view["vmess_urls"]["direct"])["add"], "1.2.3.4")
+        self.assertEqual(view["public_ip_age_s"], 125)
+        self.assertEqual([n["available"] for n in view["nodes"]], [True, True])
+        self.assertIn("1.2.3.4-直连IP", view["snippets"]["clash"])
+
+    def test_no_listener_means_no_address(self):
+        """两个口都没人在听：一个地址都不递，并说清是哪种「没有」。"""
+        p = self._pool(self._closed_port(), self._closed_port())
+        view = self._view(p)
+        self.assertEqual(view["vmess_urls"], {})
+        self.assertNotIn("vmess://", view["snippets"]["clash"])
+        reasons = {n["kind"]: n["reason"] for n in view["nodes"]}
+        self.assertIn(str(p.local["cfws_port"]), reasons["cf"])
+        self.assertIn("%d" % p.local["vless_port"], reasons["direct"])
+        # 占位符绝不许出现在任何会被复制走的地方
+        self.assertNotIn("<服务器公网IP>", json.dumps(view, ensure_ascii=False))
+
+    def test_unknown_public_ip_is_said_not_guessed(self):
+        """公网 IP 没探到：直连那一条不生成，并且明写「还没探到」，不写 <未知> 当地址。"""
+        with self._listen() as cf_port:
+            view = self._view(self._pool(cf_port, self._closed_port()), ip="")
+        self.assertEqual(view["public_ip"], "")
+        self.assertIsNone(view["public_ip_ts"])
+        self.assertIsNone(view["public_ip_age_s"], "不知道是哪次探的就得是 None，不是 0")
+        self.assertNotIn("direct", view["vmess_urls"])
+        direct = {n["kind"]: n for n in view["nodes"]}["direct"]
+        self.assertFalse(direct["available"])
+        self.assertIn("还没探到本机公网 IP", direct["reason"])
+
+    def test_cf_reason_does_not_blame_the_domain_when_it_was_learned(self):
+        """域名学到了、口上没人听：原因必须是 sing-box，不是「域名没学习到」。"""
+        with self._listen() as direct_port:
+            view = self._view(self._pool(self._closed_port(), direct_port))
+        cf = {n["kind"]: n for n in view["nodes"]}["cf"]
+        self.assertFalse(cf["available"])
+        self.assertNotIn("域名还没学习到", cf["reason"])
+        self.assertIn("sing-box", cf["reason"])
+
+
+class TestLocalNodeYamlRoute(unittest.TestCase):
+    """下载那份订阅走同一句判据：给不出真地址就 409，不给文件。
+
+    订阅是「下载一次、用很久」的东西——用户装上之后不会再回来看这一页，所以
+    「这次有没有节点」只能在这一刻说清楚。
+    """
+
+    def setUp(self):
+        self.saved = []
+
+    @contextlib.contextmanager
+    def _server(self, cf_port, direct_port):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": direct_port, "cfws_port": cf_port,
+                   "cf_base": "example.live"}
+        p.log = lambda s: None
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "public_ip", lambda: "1.2.3.4"), \
+                mock.patch.object(srv, "save_local_node_file",
+                                  lambda text=None: self.saved.append(text)):
+            try:
+                yield "http://127.0.0.1:%d/local-node.yaml" % port
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def _get(self, url):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def test_route_refuses_with_409_when_nothing_listens(self):
+        with self._server(TestLocalNodeView._closed_port(),
+                          TestLocalNodeView._closed_port()) as url:
+            code, body = self._get(url)
+        self.assertEqual(code, 409, "口上没人在听时必须 409，不能给文件：%s" % body[:300])
+        self.assertIn("CF", body)
+        self.assertIn("直连IP", body)
+        self.assertEqual(self.saved, [], "没有节点的订阅不许写到 configs/local-node.yaml")
+
+    def test_route_serves_the_file_when_a_listener_is_up(self):
+        with TestLocalNodeView._listen() as direct_port:
+            with self._server(TestLocalNodeView._closed_port(), direct_port) as url:
+                code, body = self._get(url)
+        self.assertEqual(code, 200)
+        self.assertIn("-直连IP", body)
+        self.assertNotIn("<服务器公网IP>", body)
+        # 下载到的和存盘的是同一份（各探一次口会得到两份不一样的真相）
+        self.assertEqual(self.saved, [body])
 
 
 class TestDesignGuards(unittest.TestCase):
