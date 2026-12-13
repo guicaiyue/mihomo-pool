@@ -11,8 +11,10 @@ import unittest
 import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mihomo_mgr as m
+import portpool
 
 # 用例里那个假池子会被写一次 local.json（`save_local` 落在 `local_path` 上）。以前它写在
 # `/tmp/mpool-test-local-<pid>.json`、从不删——跑一次门禁就在 /tmp 留一个文件，2026-12-13
@@ -1934,17 +1936,15 @@ class TestPortModel(unittest.TestCase):
 
 
 class _FakePeer:
-    """在 127.0.0.1:<port> 上冒充这个口上的应答者（真 socket，不是 mock 掉的握手）。
+    """在端口池挑的 127.0.0.1 口上冒充应答者（真 socket，不是 mock 掉的握手）。
 
     ``reply=None`` = 连得上但一句话不说，那是 ``listener_answer`` 的 ``unknown``
     （超时 / 判不了），不是故障。
     """
 
-    def __init__(self, port, reply):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", port))
-        self.sock.listen(8)
+    def __init__(self, reply, port=None):
+        # 拿到的 socket 已经 bind + listen，不从「探空—关掉—再 bind」里来。
+        self.sock, self.port = portpool.bind("127.0.0.1", port)
         self.reply = reply
         threading.Thread(target=self._serve, daemon=True).start()
 
@@ -1994,44 +1994,46 @@ class TestPickAsksWhoAnswers(unittest.TestCase):
         return p
 
     def test_refuses_a_port_where_someone_elses_service_answers(self):
-        p = self._pool([TestPortModel._entry(20021, "random", ["a"])])
-        peer = _FakePeer(20021, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        peer = _FakePeer(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        p = self._pool([TestPortModel._entry(peer.port, "random", ["a"])])
+        port = peer.port
         try:
-            self.assertEqual(m.listener_answer(20021), m.LISTENER_FOREIGN)
+            self.assertEqual(m.listener_answer(port), m.LISTENER_FOREIGN)
             with self.assertRaises(m.PoolError) as ctx:
-                p.pick(port=20021)
+                p.pick(port=port)
         finally:
             peer.close()
         msg = str(ctx.exception)
-        self.assertIn("20021", msg)
+        self.assertIn(str(port), msg)
         self.assertIn("别人的服务", msg)
 
     def test_refuses_a_port_where_nothing_listens(self):
-        p = self._pool([TestPortModel._entry(20022, "random", ["a"])])
+        port = portpool.free_port()
+        p = self._pool([TestPortModel._entry(port, "random", ["a"])])
         with self.assertRaises(m.PoolError) as ctx:
-            p.pick(port=20022)
+            p.pick(port=port)
         self.assertIn("没有任何进程在监听", str(ctx.exception))
 
     def test_hands_the_url_out_when_the_answer_is_unreadable(self):
-        p = self._pool([TestPortModel._entry(20023, "random", ["a"])])
-        peer = _FakePeer(20023, None)
+        peer = _FakePeer(None)
+        p = self._pool([TestPortModel._entry(peer.port, "random", ["a"])])
         try:
-            self.assertEqual(m.listener_answer(20023), m.LISTENER_UNKNOWN)
-            res = p.pick(port=20023)
+            self.assertEqual(m.listener_answer(peer.port), m.LISTENER_UNKNOWN)
+            res = p.pick(port=peer.port)
         finally:
             peer.close()
-        self.assertEqual(res["port"], 20023)
+        self.assertEqual(res["port"], peer.port)
 
     def test_goes_through_when_our_own_listener_answers(self):
         # 本池的 mixed listener 对 sticky/specify 回 05 02（要账号），一样算「是我们的」。
         with tempfile.TemporaryDirectory() as d:
-            p = TestPortModel._pool(self, d=d, entries=[
-                TestPortModel._entry(20024, "sticky", ["a", "b"])])
-            p.runtime_ok = True
-            peer = _FakePeer(20024, b"\x05\x02")
+            peer = _FakePeer(b"\x05\x02")
             try:
-                self.assertEqual(m.listener_answer(20024), m.LISTENER_OK)
-                res = p.pick(port=20024, key="acct-1")
+                p = TestPortModel._pool(self, d=d, entries=[
+                    TestPortModel._entry(peer.port, "sticky", ["a", "b"])])
+                p.runtime_ok = True
+                self.assertEqual(m.listener_answer(peer.port), m.LISTENER_OK)
+                res = p.pick(port=peer.port, key="acct-1")
             finally:
                 peer.close()
             self.assertEqual(res["user"], "acct-1")
@@ -2040,13 +2042,13 @@ class TestPickAsksWhoAnswers(unittest.TestCase):
         # pick 有副作用：sticky 的新账号会写进条目并重生成 listener。先问口、后动手
         # ——口是别人的时候不该留下一个「已登记但永远用不上」的账号。
         with tempfile.TemporaryDirectory() as d:
-            p = TestPortModel._pool(self, d=d, entries=[
-                TestPortModel._entry(20025, "sticky", ["a", "b"])])
-            p.runtime_ok = True
-            peer = _FakePeer(20025, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            peer = _FakePeer(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             try:
+                p = TestPortModel._pool(self, d=d, entries=[
+                    TestPortModel._entry(peer.port, "sticky", ["a", "b"])])
+                p.runtime_ok = True
                 with self.assertRaises(m.PoolError):
-                    p.pick(port=20025, key="acct-7")
+                    p.pick(port=peer.port, key="acct-7")
             finally:
                 peer.close()
             self.assertEqual(p.port_entries[0]["users"], {})
@@ -2055,7 +2057,8 @@ class TestPickAsksWhoAnswers(unittest.TestCase):
     def test_does_not_hold_the_lock_while_asking(self):
         # 握手最坏 0.5s、判到故障还要隔 150ms 复问：拿着 _lock 做这件事会把
         # reload / 测速 / 建条目一起堵住。这一问必须在锁外。
-        p = self._pool([TestPortModel._entry(20026, "random", ["a"])])
+        port = portpool.free_port()
+        p = self._pool([TestPortModel._entry(port, "random", ["a"])])
         seen = []
 
         def ask(port):
@@ -2070,21 +2073,22 @@ class TestPickAsksWhoAnswers(unittest.TestCase):
             return m.LISTENER_OK
 
         p._ensure_our_listener = ask
-        res = p.pick(port=20026)
-        self.assertEqual(res["port"], 20026)
+        res = p.pick(port=port)
+        self.assertEqual(res["port"], port)
         self.assertEqual(seen, [True], "问「谁在应答」的时候不该拿着 _lock")
 
     def test_does_not_ask_before_the_core_has_the_config(self):
         # 还没加载过配置时根本没有 listener 可言，那是「没查」而不是端口故障：
         # 别让刚导入完的第一次 pick 报「这个口没人听」。
-        p = self._pool([TestPortModel._entry(20027, "random", ["a"])], runtime_ok=False)
+        port = portpool.free_port()
+        p = self._pool([TestPortModel._entry(port, "random", ["a"])], runtime_ok=False)
 
         def boom(port):
             raise AssertionError("配置还没被内核收下，不该去问端口")
 
         p._ensure_our_listener = boom
-        res = p.pick(port=20027)
-        self.assertEqual(res["port"], 20027)
+        res = p.pick(port=port)
+        self.assertEqual(res["port"], port)
 
 
 class TestExportConfig(unittest.TestCase):
@@ -2694,37 +2698,34 @@ class TestCoreSupervision(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _foreign_peer(port):
+    def _foreign_peer(port=None):
         """冒充别人的服务：对 SOCKS5 问候回一句 HTTP（不是 05 xx）。"""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        srv.settimeout(0.2)
-        stop = threading.Event()
+        with portpool.hold("0.0.0.0", port) as (srv, bound):
+            srv.settimeout(0.2)
+            stop = threading.Event()
 
-        def serve():
-            while not stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except (socket.timeout, OSError):
-                    continue
-                try:
-                    conn.recv(16)
-                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
+            def serve():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except (socket.timeout, OSError):
+                        continue
+                    try:
+                        conn.recv(16)
+                        conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        try:
-            yield srv
-        finally:
-            stop.set()
-            srv.close()
-            thread.join(timeout=2)
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield bound
+            finally:
+                stop.set()
+                srv.close()
+                thread.join(timeout=2)
 
     def _supervised(self, ports=(), nodes=("a",)):
         """已经加载过一次配置、内核刚好退出的池子：看护会尝试拉起它。"""
@@ -2737,7 +2738,7 @@ class TestCoreSupervision(unittest.TestCase):
             fh.write("proxies: []\n")
         p.ctrl.version = self._dead
         p.node_list = list(nodes)
-        p.port_range = (22101, 22199)
+        p.port_range = m.DEFAULT_PORT_RANGE
         p.port_entries = [
             {"port": port, "name": "e%d" % port, "mode": "random", "members": list(nodes),
              "users": {}, "via": "", "note": "", "enabled": True}
@@ -2801,9 +2802,10 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertIsNotNone(h["last_restart_age_s"])
 
     def test_restart_checks_who_answers_on_every_port(self):
-        p = self._supervised(ports=(22101, 22102, 22103))
-        with TestPortOccupancy._our_listener(22101):
-            with self._foreign_peer(22102):
+        with TestPortOccupancy._our_listener() as own_port:
+            with self._foreign_peer() as foreign_port:
+                none_port = portpool.free_port()
+                p = self._supervised(ports=(own_port, foreign_port, none_port))
                 self._dead_then_alive(p)
                 p._supervise()
         h = p.status()["core_health"]
@@ -2811,9 +2813,10 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertEqual(h["listeners_count"], 3)
         self.assertEqual(h["check_kind"], "core-restart")
         states = {item["port"]: item["state"] for item in h["listener_problems"]}
-        self.assertEqual(states, {22102: m.LISTENER_FOREIGN, 22103: m.LISTENER_NONE},
+        self.assertEqual(states, {foreign_port: m.LISTENER_FOREIGN,
+                                  none_port: m.LISTENER_NONE},
                          "别人的服务占着 / 根本没建成，两个都要点名")
-        self.assertNotIn(22101, states, "本池在应答的口不许报警")
+        self.assertNotIn(own_port, states, "本池在应答的口不许报警")
 
     def test_restart_with_no_entries_does_not_claim_a_green_check(self):
         p = self._supervised(ports=())
@@ -2824,7 +2827,7 @@ class TestCoreSupervision(unittest.TestCase):
         self.assertFalse(h["checked"], "没有条目就没有核对过任何口，不许说「核对过」")
 
     def test_failed_probe_is_not_reported_as_a_clean_bill(self):
-        p = self._supervised(ports=(22101,))
+        p = self._supervised(ports=(portpool.free_port(),))
         self._dead_then_alive(p)
 
         def boom(ports, budget=None):
@@ -2841,17 +2844,18 @@ class TestCoreSupervision(unittest.TestCase):
     def test_startup_keeps_the_reload_receipt(self):
         p = self._supervised()
         p._controller_alive = lambda: False
+        port = portpool.free_port()
         p.reload = lambda: {
             "nodes": 1, "port_entries": 1,
-            "listeners": [{"port": 22101, "state": m.LISTENER_FOREIGN,
-                           "note": m._listen_note(22101, m.LISTENER_FOREIGN)}],
-            "listener_problems": [{"port": 22101, "state": m.LISTENER_FOREIGN}],
+            "listeners": [{"port": port, "state": m.LISTENER_FOREIGN,
+                           "note": m._listen_note(port, m.LISTENER_FOREIGN)}],
+            "listener_problems": [{"port": port, "state": m.LISTENER_FOREIGN}],
         }
         p.startup()
         h = p.status()["core_health"]
         self.assertTrue(h["checked"], "开机那次 reload 的回执以前拿到就扔了")
         self.assertEqual(h["check_kind"], "startup")
-        self.assertEqual([item["port"] for item in h["listener_problems"]], [22101])
+        self.assertEqual([item["port"] for item in h["listener_problems"]], [port])
 
     def test_startup_receipt_without_listeners_is_unchecked(self):
         p = self._supervised()
@@ -3682,83 +3686,82 @@ class TestPortOccupancy(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _occupied(port):
-        """真占一个口：普通 socket 在 0.0.0.0:<port> listen，冒充宿主上别人的服务。"""
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(("0.0.0.0", port))
-            sock.listen(1)
-            yield sock
-        finally:
-            sock.close()
+    def _occupied(port=None):
+        """真占一个口：从端口池拿一个已经 bind+listen 的 socket，yield 它的口。"""
+        with portpool.hold("0.0.0.0", port, listen=1) as (_sock, bound):
+            yield bound
 
     def test_host_port_busy_sees_a_real_listener_and_a_free_port(self):
-        with self._occupied(20097):
-            self.assertTrue(m.host_port_busy(20097), "自己占着的口要报占用")
-        self.assertFalse(m.host_port_busy(20097), "socket 关了就不该再报占用")
+        with self._occupied() as port:
+            self.assertTrue(m.host_port_busy(port), "端口 %d 自己占着要报占用" % port)
+        self.assertFalse(m.host_port_busy(port), "端口 %d socket 关了就不该再报占用" % port)
 
     def test_save_new_entry_on_an_occupied_port_is_a_409_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "老条目", "members": ["a"]})
+            old_port, free_port, busy = portpool.free_ports(3)
+            p.save_port_entry({"port": old_port, "name": "老条目", "members": ["a"]})
             before_entries = [dict(e) for e in p.port_entries]
             with open(p._entries_path, "r", encoding="utf-8") as fh:
                 before_file = fh.read()
-            with self._occupied(20098):
+            with self._occupied(busy):
                 with self.assertRaises(m.PoolError) as ctx:
-                    p.save_port_entry({"port": 20098, "name": "抢别人的口", "members": ["a"]})
-                self.assertIn("端口 20098 已被别的进程占用", str(ctx.exception))
+                    p.save_port_entry({"port": busy, "name": "抢别人的口", "members": ["a"]})
+                self.assertIn("端口 %d 已被别的进程占用" % busy, str(ctx.exception))
                 self.assertEqual(p.port_entries, before_entries, "被占的端口不该动现有条目")
                 with open(p._entries_path, "r", encoding="utf-8") as fh:
                     self.assertEqual(fh.read(), before_file, "被占的端口不该写盘")
                 # 同一个进程、同一时刻：没被占的口照建（检查是按端口做的，不是一刀切）
-                res = p.save_port_entry({"port": 20002, "name": "空口", "members": ["a"]})
-                self.assertEqual(res["entry"]["port"], 20002)
-            self.assertEqual([e["port"] for e in p.port_entries], [20001, 20002])
+                res = p.save_port_entry({"port": free_port, "name": "空口", "members": ["a"]})
+                self.assertEqual(res["entry"]["port"], free_port)
+            self.assertEqual([e["port"] for e in p.port_entries], [old_port, free_port])
 
     def test_existing_entry_is_exempt_from_the_occupancy_check(self):
         # 我们自己的 mihomo listener 天天占着条目端口，那正是「不是别人的」：
         # 若把这种情况也当冲突，改个名字都会 409，等于把运维锁在门外。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
-            p.save_port_entry({"port": 20002, "name": "原名", "members": ["a"]})
+            port, other = portpool.free_ports(2)
+            p.save_port_entry({"port": port, "name": "原名", "members": ["a"]})
             with unittest.mock.patch.object(m, "host_port_busy", return_value=True) as busy:
-                res = p.save_port_entry({"port": 20002, "name": "改名", "members": ["a", "b"]})
+                res = p.save_port_entry({"port": port, "name": "改名", "members": ["a", "b"]})
                 self.assertEqual(res["entry"]["name"], "改名")
-                self.assertEqual([e["port"] for e in p.port_entries], [20002])
+                self.assertEqual([e["port"] for e in p.port_entries], [port])
                 # mock 确实生效：同时新建别人的口仍然被拦住
                 with self.assertRaises(m.PoolError):
-                    p.save_port_entry({"port": 20003, "name": "新口", "members": ["a"]})
+                    p.save_port_entry({"port": other, "name": "新口", "members": ["a"]})
                 self.assertGreater(busy.call_count, 0)
 
     def test_zone_sync_and_preview_skip_a_port_occupied_on_the_host(self):
-        # 20000 是默认范围第一个口，正好是「谁先来谁拿到」的那个。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
-            with self._occupied(20000):
+            # 占住窗口里的第一个口，把下一个口让给分配器：这样验的还是「低往高找、
+            # 跳过被外人占着的那个」，但不依赖 20000 这两个具体数字。
+            with portpool.hold_pair("0.0.0.0", listen=1) as (_held, busy, next_sock, next_port):
+                next_sock.close()
+                p.port_range = (busy, next_port)
                 preview = p.preview_country_zones()
                 res = p.sync_country_zones()
-            self.assertTrue(res["ok"], res.get("error"))
-            self.assertNotEqual(res["ports"]["JP"], 20000, "被外人占着的口不许分给国家")
-            self.assertEqual(res["ports"], {"JP": 20001})
-            self.assertEqual(preview["ports"], res["ports"], "预览与同步必须是同一批端口")
-            self.assertEqual([e["port"] for e in p.port_entries], [20001])
-            self.assertEqual(p.settings["country_bindings"], {"JP": 20001})
-            # 再同步一次不该无谓换口（端口被我们自己的条目占着，属于「我们的」）
-            again = p.sync_country_zones()
-            self.assertEqual(again["ports"], {"JP": 20001})
+                self.assertTrue(res["ok"], res.get("error"))
+                self.assertNotEqual(res["ports"]["JP"], busy, "被外人占着的口不许分给国家")
+                self.assertEqual(res["ports"], {"JP": next_port})
+                self.assertEqual(preview["ports"], res["ports"], "预览与同步必须是同一批端口")
+                self.assertEqual([e["port"] for e in p.port_entries], [next_port])
+                self.assertEqual(p.settings["country_bindings"], {"JP": next_port})
+                # 再同步一次不该无谓换口（端口被我们自己的条目占着，属于「我们的」）
+                again = p.sync_country_zones()
+                self.assertEqual(again["ports"], {"JP": next_port})
 
     def test_zone_binding_moves_off_an_occupied_port(self):
         # 绑定口是「上次定的」，不是「我们的 listener 正在听的」：被别人占了就得换口，
         # 并把新口写回绑定表，否则下一轮还会回到那个口。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
-            p.settings["country_bindings"] = {"JP": 20050}
-            with self._occupied(20050):
+            with self._occupied() as busy:
+                p.settings["country_bindings"] = {"JP": busy}
                 res = p.sync_country_zones()
             self.assertTrue(res["ok"], res.get("error"))
-            self.assertNotEqual(res["ports"]["JP"], 20050)
+            self.assertNotEqual(res["ports"]["JP"], busy)
             self.assertEqual(p.settings["country_bindings"], {"JP": res["ports"]["JP"]})
             self.assertEqual([e["port"] for e in p.port_entries], [res["ports"]["JP"]])
 
@@ -3780,50 +3783,49 @@ class TestPortOccupancy(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _socks_listener(port):
+    def _socks_listener(port=None):
         """冒充别人的服务：接得上、但对 SOCKS5 问候回一段不知道是什么的字节。"""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        srv.settimeout(0.2)
-        stop = threading.Event()
+        with portpool.hold("0.0.0.0", port) as (srv, bound):
+            srv.settimeout(0.2)
+            stop = threading.Event()
 
-        def serve():
-            while not stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except (socket.timeout, OSError):
-                    continue
-                try:
-                    conn.recv(16)
-                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
+            def serve():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except (socket.timeout, OSError):
+                        continue
+                    try:
+                        conn.recv(16)
+                        conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        try:
-            yield srv
-        finally:
-            stop.set()
-            srv.close()
-            thread.join(timeout=2)
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield bound
+            finally:
+                stop.set()
+                srv.close()
+                thread.join(timeout=2)
 
     def test_listener_answer_tells_ours_from_foreign_and_nobody(self):
         # 真起一个「别人的服务」：对 SOCKS5 问候回 HTTP 400 → foreign
-        with self._socks_listener(20095):
-            self.assertEqual(m.listener_answer(20095), m.LISTENER_FOREIGN)
+        with self._socks_listener() as port:
+            self.assertEqual(m.listener_answer(port), m.LISTENER_FOREIGN)
         # 关掉之后没人听 → none
-        self.assertEqual(m.listener_answer(20095), m.LISTENER_NONE)
+        self.assertEqual(m.listener_answer(port), m.LISTENER_NONE)
 
     def test_view_flags_a_listener_that_was_never_created(self):
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "空口", "members": ["a"]})
-            self._view_with_ctrl(p)
+            p.save_port_entry({"port": port, "name": "空口", "members": ["a"]})
+            self._view_with_ctrl(
+                p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
             view = p.port_entries_view()["entries"][0]
             self.assertEqual(view["listener_state"], m.LISTENER_NONE)
             self.assertIn("没有任何进程在监听", view["bind_note"])
@@ -3834,10 +3836,10 @@ class TestPortOccupancy(unittest.TestCase):
     def test_view_flags_a_port_taken_by_someone_else(self):
         # 这条才是最难发现的：端口上有人应答，但那个人不是本池内核。
         with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "被占", "members": ["a"]})
-            self._view_with_ctrl(p)
-            with self._socks_listener(20001):
+            with self._socks_listener() as port:
+                p = self._reload_pool(d, [{"port": port, "name": "被占", "members": ["a"]}])
+                self._view_with_ctrl(
+                    p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
                 view = p.port_entries_view()["entries"][0]
             self.assertEqual(view["listener_state"], m.LISTENER_FOREIGN)
             self.assertIn("别人的服务", view["bind_note"])
@@ -3849,27 +3851,26 @@ class TestPortOccupancy(unittest.TestCase):
 
     def test_probe_does_not_send_a_request_to_a_foreign_service(self):
         with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "被占", "members": ["a"]})
-
             def no_request(*a, **kw):
                 raise AssertionError("端口上是别人的服务，不该再往它身上发 CONNECT")
 
-            with self._socks_listener(20001), \
+            with self._socks_listener() as port, \
                  unittest.mock.patch.object(m.urllib.request, "build_opener", no_request):
-                res = p.probe_port_entry(20001)
+                p = self._reload_pool(d, [{"port": port, "name": "被占", "members": ["a"]}])
+                res = p.probe_port_entry(port)
             self.assertFalse(res["ok"])
             self.assertEqual(res["listener_state"], m.LISTENER_FOREIGN)
             self.assertIn("别人的服务", res["error"])
             self.assertIn("不是本池的出口", res["error"])
             # 同一条证据要进「最近一次测通」：chain 条目的第三态与 warn_reason 都读它。
-            self.assertIn("别人的服务", p._probe_of(20001)["error"])
+            self.assertIn("别人的服务", p._probe_of(port)["error"])
 
     def test_probe_says_nobody_listens_instead_of_a_url_error(self):
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "空口", "members": ["a"]})
-            res = p.probe_port_entry(20001)   # 这个口上真没人听
+            p.save_port_entry({"port": port, "name": "空口", "members": ["a"]})
+            res = p.probe_port_entry(port)   # 这个口上真没人听
             self.assertFalse(res["ok"])
             self.assertEqual(res["listener_state"], m.LISTENER_NONE)
             self.assertIn("没有任何进程在监听", res["error"])
@@ -3879,8 +3880,9 @@ class TestPortOccupancy(unittest.TestCase):
     def test_probe_still_runs_when_the_answer_is_unclear(self):
         # unknown 是「判不了」，不是故障：照旧真打一次，别拿它拦掉一次正常的测通。
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
             sink = {}
 
             class _Resp:
@@ -3905,21 +3907,21 @@ class TestPortOccupancy(unittest.TestCase):
 
             with unittest.mock.patch.object(m, "listener_answer", return_value=m.LISTENER_UNKNOWN), \
                  unittest.mock.patch.object(m.urllib.request, "build_opener", build):
-                res = p.probe_port_entry(20001)
+                res = p.probe_port_entry(port)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["listener_state"], m.LISTENER_UNKNOWN)
-            self.assertEqual(sink["https"], "http://127.0.0.1:20001")
+            self.assertEqual(sink["https"], "http://127.0.0.1:%d" % port)
 
     def test_probe_failure_is_reported_as_the_port_not_the_chain(self):
         # 链式条目：端口被别人占着时，第三态要按「端口上是谁在应答」说，
         # 而不是甩一句 Tunnel connection failed 让人去换中转节点。
         with tempfile.TemporaryDirectory() as d:
-            p = self._pool(d, nodes=("a", "b"))
-            p.save_port_entry({"port": 20001, "name": "链", "mode": "chain",
-                               "members": ["a"], "via": "b"})
-            self._view_with_ctrl(p)
-            with self._socks_listener(20001):
-                res = p.probe_port_entry(20001)
+            with self._socks_listener() as port:
+                p = self._reload_pool(d, [{"port": port, "name": "链", "mode": "chain",
+                                           "members": ["a"], "via": "b"}])
+                self._view_with_ctrl(
+                    p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
+                res = p.probe_port_entry(port)
                 view = p.port_entries_view()["entries"][0]
             self.assertFalse(res["ok"])
             self.assertEqual(view["state"], "dead")
@@ -3931,7 +3933,8 @@ class TestPortOccupancy(unittest.TestCase):
         # 预算用完就停：剩下的条目留 None（面板按「没查」渲染），下一轮再轮到它们。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a",))
-            for port in range(20001, 20006):
+            ports = portpool.free_ports(5)
+            for port in ports:
                 p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
             self._view_with_ctrl(p)
             probed = []
@@ -3953,8 +3956,9 @@ class TestPortOccupancy(unittest.TestCase):
         # 内核没应答时 listener 天然都不在，这时报「没在监听」等于把「内核挂了」
         # 这条已经有的信息再说一遍：留 None，面板自己降级。
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
             self._view_with_ctrl(p, core_up=False)
             view = p.port_entries_view()["entries"][0]
             self.assertIsNone(view["listener_state"])
@@ -3964,9 +3968,10 @@ class TestPortOccupancy(unittest.TestCase):
     def test_disabled_entry_is_not_probed(self):
         # 停用条目的口本来就该是空的：探了必然报 none，等于给每条停用条目挂个故障。
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
-            p.toggle_port_entry(20001, False)
+            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            p.toggle_port_entry(port, False)
             self._view_with_ctrl(p)
             view = p.port_entries_view()["entries"][0]
             self.assertIsNone(view["listener_state"])
@@ -3976,8 +3981,9 @@ class TestPortOccupancy(unittest.TestCase):
         # 成员全没了（这一轮根本没生成 listener）时原因归 skip_reason，
         # 别再叠一句「端口没人在听」。
         with tempfile.TemporaryDirectory() as d:
+            port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": 20001, "name": "x", "members": ["a"]})
+            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
             p.node_list = ["b"]       # 成员节点被删掉了（不在名单里）
             p.disabled_nodes = set()
             self._view_with_ctrl(p)
@@ -4008,6 +4014,8 @@ class TestPortOccupancy(unittest.TestCase):
 
     def _auto_zone_pool(self, d):
         p = self._pool(d, nodes=("JP-a",), delays={"JP-a": 100})
+        # 让生产代码只在本进程的窗口里分配，两个门禁进程不会盯上同一个口。
+        p.port_range = portpool.process_range(20)
         res = p.sync_country_zones()
         self.assertTrue(res["ok"], res.get("error"))
         port = res["ports"]["JP"]
@@ -4080,37 +4088,34 @@ class TestPortOccupancy(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _our_listener(port):
+    def _our_listener(port=None):
         """冒充本池的 mixed listener：对 SOCKS5 问候回 05 00（免认证）。"""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        srv.settimeout(0.2)
-        stop = threading.Event()
+        with portpool.hold("0.0.0.0", port) as (srv, bound):
+            srv.settimeout(0.2)
+            stop = threading.Event()
 
-        def serve():
-            while not stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except (socket.timeout, OSError):
-                    continue
-                try:
-                    conn.recv(16)
-                    conn.sendall(b"\x05\x00")
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
+            def serve():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except (socket.timeout, OSError):
+                        continue
+                    try:
+                        conn.recv(16)
+                        conn.sendall(b"\x05\x00")
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        try:
-            yield srv
-        finally:
-            stop.set()
-            srv.close()
-            thread.join(timeout=2)
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield bound
+            finally:
+                stop.set()
+                srv.close()
+                thread.join(timeout=2)
 
     def _reload_pool(self, d, entries, nodes=("a", "b")):
         """能真跑完一次 reload() 的 pool：假控制口 + 一份只有 a/b 的 source.yaml。
@@ -4156,48 +4161,50 @@ class TestPortOccupancy(unittest.TestCase):
 
     def test_reload_reports_who_answers_each_generated_port(self):
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [
-                {"port": 20001, "name": "本池在听", "members": ["a"]},
-                {"port": 20002, "name": "没人听", "members": ["a"]},
-            ])
-            with self._our_listener(20001):
+            with self._our_listener() as own_port:
+                none_port = portpool.free_port()
+                p = self._reload_pool(d, [
+                    {"port": own_port, "name": "本池在听", "members": ["a"]},
+                    {"port": none_port, "name": "没人听", "members": ["a"]},
+                ])
                 res = p.reload()
             by_port = {item["port"]: item for item in res["listeners"]}
-            self.assertEqual(by_port[20001]["state"], m.LISTENER_OK)
-            self.assertEqual(by_port[20001]["note"], "", "本池应答时没什么好说的")
-            self.assertEqual(by_port[20002]["state"], m.LISTENER_NONE)
-            self.assertIn("没有任何进程在监听", by_port[20002]["note"])
+            self.assertEqual(by_port[own_port]["state"], m.LISTENER_OK)
+            self.assertEqual(by_port[own_port]["note"], "", "本池应答时没什么好说的")
+            self.assertEqual(by_port[none_port]["state"], m.LISTENER_NONE)
+            self.assertIn("没有任何进程在监听", by_port[none_port]["note"])
             # listener_problems 只圈确凿的故障，且是回执里的独立字段（面板直接拿它标红）
-            self.assertEqual([x["port"] for x in res["listener_problems"]], [20002])
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [none_port])
             self.assertEqual(res["port_entries"], 2, "配置层面照样两条都生成了")
-            self.assertTrue(any("20002" in line for line in p.logs),
+            self.assertTrue(any(str(none_port) in line for line in p.logs),
                             "日志里要留一行，事后能对上时间线")
 
     def test_reload_flags_a_port_taken_by_someone_else(self):
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [{"port": 20003, "name": "被别人占", "members": ["a"]}])
-            with self._socks_listener(20003):
+            with self._socks_listener() as port:
+                p = self._reload_pool(d, [{"port": port, "name": "被别人占", "members": ["a"]}])
                 res = p.reload()
             item = res["listeners"][0]
             self.assertEqual(item["state"], m.LISTENER_FOREIGN)
             self.assertIn("别人的服务", item["note"])
-            self.assertEqual([x["port"] for x in res["listener_problems"]], [20003])
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [port])
 
     def test_reload_only_asks_ports_it_actually_generated(self):
         # 停用的、越界的都不会建成 listener：去问它们等于给自己造一条没来由的故障。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [
-                {"port": 20004, "name": "停用", "members": ["a"], "enabled": False},
-                {"port": 20999, "name": "越界", "members": ["a"]},
-                {"port": 20005, "name": "正常", "members": ["a"]},
-            ])
-            p.port_range = (20000, 20998)  # 让 20999 越界（模拟改小范围后的旧条目）
-            with self._our_listener(20005):
+            with self._our_listener() as ok_port:
+                disabled_port = portpool.free_port()
+                p = self._reload_pool(d, [
+                    {"port": disabled_port, "name": "停用", "members": ["a"], "enabled": False},
+                    {"port": 20999, "name": "越界", "members": ["a"]},
+                    {"port": ok_port, "name": "正常", "members": ["a"]},
+                ])
+                p.port_range = (20000, 20998)  # 让 20999 越界（模拟改小范围后的旧条目）
                 res = p.reload()
-            self.assertEqual([item["port"] for item in res["listeners"]], [20005])
+            self.assertEqual([item["port"] for item in res["listeners"]], [ok_port])
             self.assertEqual(res["listener_problems"], [],
                              "停用 / 越界的口没建 listener，不该被报成故障")
-            self.assertEqual({x["port"] for x in res["skipped_entries"]}, {20004, 20999})
+            self.assertEqual({x["port"] for x in res["skipped_entries"]}, {disabled_port, 20999})
 
     def test_reload_probe_runs_outside_the_lock(self):
         # 握手是网络 I/O：占着 _lock 会让「重载」这两秒把测速 / 建条目 / 另一个请求一起堵住。
@@ -4302,55 +4309,54 @@ class TestListenersSweep(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _answering(port, reply):
-        """在 `<port>` 上冒充那个口上的应答者（真 socket，真回一句话）。"""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        srv.settimeout(0.2)
-        stop = threading.Event()
+    def _answering(reply, port=None):
+        """在端口池挑的口上冒充应答者（真 socket，真回一句话）。"""
+        with portpool.hold("0.0.0.0", port) as (srv, bound):
+            srv.settimeout(0.2)
+            stop = threading.Event()
 
-        def serve():
-            while not stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except (socket.timeout, OSError):
-                    continue
-                try:
-                    conn.recv(16)
-                    conn.sendall(reply)
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
+            def serve():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except (socket.timeout, OSError):
+                        continue
+                    try:
+                        conn.recv(16)
+                        conn.sendall(reply)
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        try:
-            yield srv
-        finally:
-            stop.set()
-            srv.close()
-            thread.join(timeout=2)
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield bound
+            finally:
+                stop.set()
+                srv.close()
+                thread.join(timeout=2)
 
     def test_our_own_listener_is_ok_and_someone_elses_is_a_problem(self):
         # 一对真 socket 走同一条判据：回 05 00 的是本池内核，回 HTTP 400 的是别人。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [
-                {"port": 20811, "name": "自己的口", "members": ["a"]},
-                {"port": 20812, "name": "别人的口", "members": ["a"]},
-                {"port": 20813, "name": "空口", "members": ["a"]},
-            ])
-            p.runtime_ok = True
-            with self._answering(20811, b"\x05\x00"), \
-                 self._answering(20812, b"HTTP/1.1 400 Bad Request\r\n\r\n"):
+            with self._answering(b"\x05\x00") as own_port, \
+                 self._answering(b"HTTP/1.1 400 Bad Request\r\n\r\n") as foreign_port:
+                none_port = portpool.free_port()
+                p = self._reload_pool(d, [
+                    {"port": own_port, "name": "自己的口", "members": ["a"]},
+                    {"port": foreign_port, "name": "别人的口", "members": ["a"]},
+                    {"port": none_port, "name": "空口", "members": ["a"]},
+                ])
+                p.runtime_ok = True
                 res = p.listeners_view()
             states = {row["port"]: row["state"] for row in res["listeners"]}
-            self.assertEqual(states[20811], m.LISTENER_OK)
-            self.assertEqual(states[20812], m.LISTENER_FOREIGN)
-            self.assertEqual(states[20813], m.LISTENER_NONE)
-            self.assertEqual([row["port"] for row in res["problems"]], [20812, 20813],
+            self.assertEqual(states[own_port], m.LISTENER_OK)
+            self.assertEqual(states[foreign_port], m.LISTENER_FOREIGN)
+            self.assertEqual(states[none_port], m.LISTENER_NONE)
+            self.assertEqual([row["port"] for row in res["problems"]],
+                             [foreign_port, none_port],
                              "problems 只圈确凿故障，ok 不算")
             self.assertEqual(res["unchecked"], [])
             self.assertEqual(res["count"], 3)
