@@ -19,6 +19,7 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mihomo_mgr as m
+import porthelp
 import server as srv
 
 
@@ -28,6 +29,13 @@ class FakePool:
     node_list = ["a", "b"]
     source_meta = {"name": "s.yaml", "size": 3, "sha256": "x", "imported_at": "t"}
     port_range = (20000, 20999)
+    # 假池子台账里**登记过**的端口。路由用例要验「不存在的口回 409」时，从
+    # 这里推一个没登记的号出来，别再写死 20099 那种魔法数。
+    entry_ports = (20001, 20002)
+    # pick 真正能递出去的口只有视图里那一条；20002 是给「测通」那条路由留的。
+    pick_entries = (20001,)
+    # 台账里存在、但已停用的口：测通应当回「已停用」。
+    disabled_entry_ports = (20001,)
 
     def status(self):
         return {"runtime_ok": True, "node_count": 2,
@@ -152,7 +160,7 @@ class FakePool:
         # 转发都不该发生（路由层就 400 了），这条断言把「悄悄透传」钉住。
         FakePool.pick_kwargs = {"key": key, "port": port}
         port = int(port) if port not in (None, "") else None
-        if port not in (None, 20001):
+        if port not in (None,) + self.pick_entries:
             raise m.PoolError("没有端口 %s 的条目" % port)
         if key == "acc":
             return {"node": "b", "port": 20001, "user": "acc", "password": "pw-1",
@@ -204,9 +212,9 @@ class FakePool:
         return {"source": self.source_meta, "action": "added"}
 
     def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
-        if int(port) == 20099:
+        if int(port) not in self.entry_ports:
             raise m.PoolError("没有端口 %d 的条目" % int(port))
-        if int(port) == 20001:
+        if int(port) in self.disabled_entry_ports:
             raise m.PoolError("端口 %d 的条目已停用" % int(port))
         res = {"ok": True, "port": int(port), "ip": "1.2.3.4", "ms": 12, "mode": "random"}
         if user is not None:
@@ -285,6 +293,15 @@ class _AnsweringPort:
             self.sock.close()
         except OSError:
             pass
+
+
+def unregistered_port():
+    """从假池子的端口范围里取一个**没登记**的口，供「不存在 / 已删除」那些路由用例。"""
+    first, last = FakePool.port_range
+    for port in range(first, last + 1):
+        if port not in FakePool.entry_ports:
+            return port
+    raise AssertionError("假池子把范围内的口全登记了，挑不出「不存在」的那个")
 
 
 class TestApi(unittest.TestCase):
@@ -491,14 +508,16 @@ class TestApi(unittest.TestCase):
         self.assertIn("acc:pw-1@", data["proxy_url"])
 
     def test_pick_unknown_port_maps_409(self):
-        code, data = self.req("/api/v1/pick?port=20099")
+        unknown = unregistered_port()
+        code, data = self.req("/api/v1/pick?port=%d" % unknown)
         self.assertEqual(code, 409)
-        self.assertIn("20099", data["error"])
+        self.assertIn(str(unknown), data["error"])
 
     def test_pick_on_a_port_someone_else_answers_is_409(self):
         # 端到端（真 Pool + 真回话的 socket）：pick 递出去的是程序真会拿去用的
         # proxy_url。口上是别人的服务时不能递——不然流量、sticky/specify 连凭据
         # 一起交给对方，而调用方（只看 200 和地址）以为什么都正常。
+        port = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
@@ -508,15 +527,15 @@ class TestApi(unittest.TestCase):
             peer = None
             try:
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20096, "name": "被别人占着",
+                                      json.dumps({"port": port, "name": "被别人占着",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 200, data)
                 # 内核启动那一刻没建成 listener（配置照样收下），所以「该问这个口」。
                 pool.runtime_ok = True
-                peer = _AnsweringPort(20096, b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                code, data = self.req("/api/v1/pick?port=20096")
+                peer = _AnsweringPort(port, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                code, data = self.req("/api/v1/pick?port=%d" % port)
                 self.assertEqual(code, 409, "口上是别人的服务，pick 不该把地址给出去")
-                self.assertIn("20096", data.get("error", ""))
+                self.assertIn(str(port), data.get("error", ""))
                 self.assertIn("别人的服务", data.get("error", ""))
                 self.assertNotIn("proxy_url", data, "拒绝之后不该还带着能用的地址")
             finally:
@@ -527,6 +546,7 @@ class TestApi(unittest.TestCase):
     def test_pick_on_our_own_listener_still_hands_out_the_url(self):
         # 反证：同一个口上是本池内核（回 05 00）时 pick 照旧 200 且带 proxy_url，
         # 这道门不能把正常取路拦死。
+        port = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
@@ -536,15 +556,15 @@ class TestApi(unittest.TestCase):
             peer = None
             try:
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20094, "name": "自己的口",
+                                      json.dumps({"port": port, "name": "自己的口",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 200, data)
                 pool.runtime_ok = True
-                peer = _AnsweringPort(20094, b"\x05\x00")
-                code, data = self.req("/api/v1/pick?port=20094")
+                peer = _AnsweringPort(port, b"\x05\x00")
+                code, data = self.req("/api/v1/pick?port=%d" % port)
                 self.assertEqual(code, 200, data)
-                self.assertTrue(data["proxy_url"].endswith(":20094"))
-                self.assertEqual(data["port"], 20094)
+                self.assertTrue(data["proxy_url"].endswith(":%d" % port))
+                self.assertEqual(data["port"], port)
             finally:
                 srv.POOL = old
                 if peer is not None:
@@ -664,27 +684,29 @@ class TestApi(unittest.TestCase):
         self.assertTrue(data["ok"])
 
     def test_portentries_save_on_an_occupied_port_is_409_and_writes_nothing(self):
-        # 端到端：真 Pool + 真 socket 占着 20098。内核那边不会报错（PUT /configs 回 204），
+        # 端到端：真 Pool + 真 socket 占着一个口。内核那边不会报错（PUT /configs 回 204），
         # 所以面板这层必须自己拦住，而且走既有的 PoolError → 409 那条路（不是 500）。
+        busy = porthelp.free_port()
+        fresh = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
             holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            holder.bind(("0.0.0.0", 20098))
+            holder.bind(("0.0.0.0", busy))
             holder.listen(1)
             old = srv.POOL
             srv.POOL = pool
             try:
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20098, "name": "抢口",
+                                      json.dumps({"port": busy, "name": "抢口",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 409)
-                self.assertIn("端口 20098 已被别的进程占用", data.get("error", ""))
+                self.assertIn("端口 %d 已被别的进程占用" % busy, data.get("error", ""))
                 self.assertEqual(pool.port_entries, [])
                 self.assertFalse(os.path.exists(pool._entries_path), "被占的端口不该落盘")
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20001, "name": "空口",
+                                      json.dumps({"port": fresh, "name": "空口",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 200)
                 self.assertTrue(data["ok"])
@@ -696,6 +718,7 @@ class TestApi(unittest.TestCase):
         # 停用期间那个口不在内核里，宿主上别的进程可以占走：再启用时必须自己查到、
         # 拦在改表之前。否则内核回 204（见 host_port_busy），面板说「已启用」而
         # 应答的是别人的服务。
+        port = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
@@ -704,21 +727,21 @@ class TestApi(unittest.TestCase):
             holder = None
             try:
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20098, "name": "抢口",
+                                      json.dumps({"port": port, "name": "抢口",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 200, data)
                 code, data = self.req("/api/v1/portentries/toggle", "POST",
-                                      json.dumps({"port": 20098, "enabled": False}))
+                                      json.dumps({"port": port, "enabled": False}))
                 self.assertEqual(code, 200, data)
                 self.assertFalse(data["enabled"])
                 holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                holder.bind(("0.0.0.0", 20098))
+                holder.bind(("0.0.0.0", port))
                 holder.listen(1)
                 code, data = self.req("/api/v1/portentries/toggle", "POST",
-                                      json.dumps({"port": 20098, "enabled": True}))
+                                      json.dumps({"port": port, "enabled": True}))
                 self.assertEqual(code, 409, "被占的端口不该「启用成功」")
-                self.assertIn("端口 20098 已被别的进程占用", data.get("error", ""))
+                self.assertIn("端口 %d 已被别的进程占用" % port, data.get("error", ""))
                 self.assertEqual(pool.port_entries[0]["enabled"], False,
                                  "被拦下时条目要留在停用态，别只报错却把状态改了")
                 with open(pool._entries_path, encoding="utf-8") as fh:
@@ -728,7 +751,7 @@ class TestApi(unittest.TestCase):
                 holder.close()
                 holder = None
                 code, data = self.req("/api/v1/portentries/toggle", "POST",
-                                      json.dumps({"port": 20098, "enabled": True}))
+                                      json.dumps({"port": port, "enabled": True}))
                 self.assertEqual(code, 200, "口空出来之后就该能启用")
                 self.assertTrue(data["enabled"])
             finally:
@@ -739,6 +762,7 @@ class TestApi(unittest.TestCase):
     def test_portentries_save_reenable_on_an_occupied_port_is_409(self):
         # 第二扇门：对已停用的条目再 save 一次、带 enabled=true，效果和 toggle 一样，
         # 所以也得查占用，不能只拦 toggle 那条路。
+        port = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
@@ -746,20 +770,20 @@ class TestApi(unittest.TestCase):
             srv.POOL = pool
             holder = None
             try:
-                body = {"port": 20097, "name": "抢口", "mode": "random", "members": ["a"]}
+                body = {"port": port, "name": "抢口", "mode": "random", "members": ["a"]}
                 code, data = self.req("/api/v1/portentries/save", "POST", json.dumps(body))
                 self.assertEqual(code, 200, data)
                 code, data = self.req("/api/v1/portentries/toggle", "POST",
-                                      json.dumps({"port": 20097, "enabled": False}))
+                                      json.dumps({"port": port, "enabled": False}))
                 self.assertEqual(code, 200, data)
                 holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                holder.bind(("0.0.0.0", 20097))
+                holder.bind(("0.0.0.0", port))
                 holder.listen(1)
                 body["enabled"] = True
                 code, data = self.req("/api/v1/portentries/save", "POST", json.dumps(body))
                 self.assertEqual(code, 409, "停用条目 save 成启用也要查占用")
-                self.assertIn("端口 20097 已被别的进程占用", data.get("error", ""))
+                self.assertIn("端口 %d 已被别的进程占用" % port, data.get("error", ""))
                 self.assertEqual(pool.port_entries[0]["enabled"], False)
                 # 不带 enabled 的 save（保持停用）不该被拦：它没让端口开始监听。
                 body.pop("enabled")
@@ -774,6 +798,7 @@ class TestApi(unittest.TestCase):
         # 反证：已启用的条目那个口正是自己 mihomo 的 listener（同样 bind 不上）。
         # 真实顺序是「建条目 → 内核在口上听 → 用户再点一次启用」，这时幂等成功，
         # 不能因为「端口被占」就把请求打回去。
+        port = porthelp.free_port()
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
@@ -783,14 +808,14 @@ class TestApi(unittest.TestCase):
             holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 code, data = self.req("/api/v1/portentries/save", "POST",
-                                      json.dumps({"port": 20095, "name": "自己的口",
+                                      json.dumps({"port": port, "name": "自己的口",
                                                   "mode": "random", "members": ["a"]}))
                 self.assertEqual(code, 200, data)
                 # 模拟内核已经在这条条目上 listen（就是那个「占用」）。
-                holder.bind(("0.0.0.0", 20095))
+                holder.bind(("0.0.0.0", port))
                 holder.listen(1)
                 code, data = self.req("/api/v1/portentries/toggle", "POST",
-                                      json.dumps({"port": 20095, "enabled": True}))
+                                      json.dumps({"port": port, "enabled": True}))
                 self.assertEqual(code, 200, "已启用条目重复启用要幂等成功")
                 self.assertTrue(data["enabled"])
             finally:
@@ -799,7 +824,9 @@ class TestApi(unittest.TestCase):
 
     def test_portentries_probe_unknown_port_is_409(self):
         # 测通只对真实条目有意义：不存在的端口要说清楚，而不是去连一个随机端口。
-        code, data = self.req("/api/v1/portentries/probe", "POST", json.dumps({"port": 20099}))
+        unknown = unregistered_port()
+        code, data = self.req("/api/v1/portentries/probe", "POST",
+                              json.dumps({"port": unknown}))
         self.assertEqual(code, 409)
         self.assertIn("没有端口", data.get("error", ""))
 
@@ -826,7 +853,7 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(data["removed"], 20001)
         code, _ = self.req("/api/v1/portentries/remove", "POST",
-                           json.dumps({"port": 20099}))
+                           json.dumps({"port": unregistered_port()}))
         self.assertEqual(code, 409)
 
     def test_retired_endpoints_are_gone(self):
@@ -1030,14 +1057,17 @@ class TestApi(unittest.TestCase):
     def test_static_rejects_symlink_escape(self):
         """abspath 挡不住符号链接：static/ 里放一个指向 /etc/passwd 的 pwn.png
         就能把文件读出去。用 realpath 之后必须 404。"""
+        # 文件名带 pid：同一台机器上并行跑两套门禁时，共用的 static/ 里不能撞同一个
+        # 符号链接（后到的会 FileExistsError 被 skip，而 SKIP 不算通过）。
         link = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "static", "pwn-test.png")
+                            "static", "pwn-test-%d.png" % os.getpid())
         try:
             os.symlink("/etc/passwd", link)
         except (OSError, NotImplementedError):
             self.skipTest("当前环境不能创建符号链接")
         try:
-            req = urllib.request.Request("http://127.0.0.1:%d/static/pwn-test.png" % self.port)
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/static/%s" % (self.port, os.path.basename(link)))
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 404)
