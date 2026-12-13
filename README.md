@@ -409,12 +409,19 @@ docker run -d --name mihomo-pool --restart unless-stopped --network host \
 tag 构建失败。tag 推完还会自动上线，见下一节。
 
 镜像到底能不能用，只跑一遍才知道：`deploy/docker-smoke.sh` 把镜像当服务起在 `18076`（不占 8006），
-走完「/health 200 → geo 补进卷 → 导订阅后内核 core_alive → 端口条目的 listener 在听 → 容器自检 healthy」，
-任何一环断都退非零并 dump 面板日志。本地验镜像、CI 的 docker workflow 用的都是这一条：
+走完「/health 200 → 镜像自报的版本 = tag、来源是 image → geo 补进卷 → 导订阅后内核 core_alive →
+端口条目的 listener 在听 → **每个端口条目都由本池在应答** → 容器自检 healthy」，任何一环断都退
+非零并 dump 面板日志。倒数第二环跑的就是下面「上线核对」那个脚本（`tools/listeners-watch.py`，
+退出码 0 才算过）——冒烟与上线核对用同一把尺，它另放一条已停用的条目，被认成「已停用」而不是故障。
+本地验镜像、CI 的 docker workflow 用的都是这一条：
 
 ```bash
 docker build -t mihomo-pool:local . && ./deploy/docker-smoke.sh mihomo-pool:local
 ```
+
+上线前想先在自己机器上把「新镜像 + 生产数据**副本**」跑一遍（既有 `runtime/`、`configs/` 撞上新
+代码会不会出事，CI 的空卷冒烟验不到这一层），做法和实录见
+[docs/plan/deploy-rehearsal.md](docs/plan/deploy-rehearsal.md)。
 
 ### 生产部署（NAS）：打 tag 才上线
 
