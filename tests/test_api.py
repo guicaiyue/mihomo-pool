@@ -898,8 +898,9 @@ class TestApi(unittest.TestCase):
         FakePool.port_entry_write = {
             "file": "port_entries.json", "reason": "OSError: 只读",
             "consequence": "只在内存里生效：重启后会退回上一份", "age_s": None}
+        port = portpool.free_port()
         code, data = self.req("/api/v1/portentries/save", "POST",
-                              json.dumps({"port": 20005, "members": ["a"]}))
+                              json.dumps({"port": port, "members": ["a"]}))
         self.assertEqual(code, 200)
         self.assertFalse(data["saved"])
         self.assertIsNone(data["write"]["age_s"], "给不出时刻是 null，不是 0")
