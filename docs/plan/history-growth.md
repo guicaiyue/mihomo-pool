@@ -156,19 +156,19 @@ history: kept=3 pruned=1 pruned_bytes=10 failed=0 reason=
 ## 门禁（实测）
 
 ```
-.venv/bin/python tests/run_all.py     → 623/623 passed, 0 skipped
+.venv/bin/python tests/run_all.py     → 632/632 passed, 0 skipped
 node tools/ui-audit.mjs               → 52 pass / 0 warn / 0 fail · 14 项检查域
 node tools/contrast-check.mjs         → 42/42 过 4.5:1
 ```
 
 面板相关改动（表上方提示 + 空态/读不出来两句）连跑门禁三次全绿。连跑中撞到过一次
 固定测试端口被并发门禁占着（`20023` / `20024` 等 `Address already in use`，同一台机器
-上另一个 worktree 的门禁在跑），不是本改动引入；那之后连续三次 620/620（评审补充的
-3 条并发/同秒用例加入后是 623/623）。
+上另一个 worktree 的门禁在跑），不是本改动引入；那之后连续三次 620/620，评审补充的
+3 条并发/同秒用例加入后是 623/623；再 rebase 到 `6f8fa10`（#80/#81 合入）后是 632/632。
 
 开 PR 前 `git fetch` 到 origin/master 已前进（item 97 的 #78 合入，`a144a62`），已 rebase：
-`size_text()` 复用 item 97 那份，本分支没有再留第二份实现；623 个用例含 item 97 的
-日志轮转用例，全部通过。
+`size_text()` 复用 item 97 那份，本分支没有再留第二份实现；632 个用例含 item 97 / item 100
+的用例，全部通过。
 
 ## 变异验证
 
