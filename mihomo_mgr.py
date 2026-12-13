@@ -163,6 +163,12 @@ ZONE_NAME_PREFIX = "自动分区 · "
 # 光纤往返约 100km/ms；再给每条链加一个固定握手开销（中转要再拨一次上游）。
 KM_PER_MS = 100.0
 CHAIN_OVERHEAD_MS = 60.0
+# 链式推荐的两个「只取一段」：有延迟的节点里只拿最快的 TRANSIT_POOL 个当中转
+# （第 21 快的哪怕地理上更近也不会进候选），每条目标只给 CANDIDATES_PER_TARGET 个
+# 候选（真实值要 probe，多给只是多花时间）。这两个值本来就是取舍，本轮只提成常量
+# 并如实报出来（回执的 transits_used / candidates_per_target），不改判据。
+TRANSIT_POOL = 20
+CANDIDATES_PER_TARGET = 3
 # 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
 AUTO_PATH_MAX_HOPS = 3
 
@@ -1341,10 +1347,18 @@ class Pool:
         """给「超时 / 慢」的节点挑中转，估一条最快能通的链。
 
         判据（都能量出来，不靠感觉）：
-        - 中转只能是**当前有延迟**的节点（实测活着），延迟越低越好；
+        - 中转只能是**当前有延迟**的节点（实测活着），而且只拿延迟最低的 TRANSIT_POOL 个；
         - 目标节点的位置优先用实测出口 IP 的经纬度，没有就按名字里的地区码取国家质心；
         - 估算总延迟 = 中转延迟 + 大圆距离/100km/ms + 固定握手开销；
-        - 同一个目标只给前 3 个中转，估算值只是排序依据，真实值必须 probe。
+        - 同一个目标只给 CANDIDATES_PER_TARGET 个中转，估算值只是排序依据，真实值必须 probe。
+
+        回执里的数都是「到底取了多大一段」的实数，不许拿截断后的条数冒充全部：
+        - alive：有测速数值的节点数（**不是**中转数，超门限的也在里面）；
+        - transits_used：真正被当中转算过的池大小（min(TRANSIT_POOL, alive)）；
+        - needing：截断前需要救的节点数（超时 + 超门限），**含**猜不出位置被跳过的；
+        - shown：这次 targets 实际几条（受 limit 截断）；
+        - candidates_per_target：每条给几个候选；
+        - skipped_no_geo：猜不出位置、没法救的节点数（这些也算在 needing 里）。
         """
         max_ms = int(target_ms or self.settings.get("max_ms") or 500)
         alive = []
@@ -1353,19 +1367,23 @@ class Pool:
             if isinstance(delay, int):
                 alive.append((name, delay))
         alive.sort(key=lambda x: x[1])
-        if not alive:
-            return {"targets": [], "alive": 0}
+        pool = alive[:TRANSIT_POOL]          # 真正被当中转算过的那一段
+        needing = 0
+        skipped_no_geo = 0
         out = []
         for name in self.node_list:
             delay = self.last_delays.get(name)
             delay = delay if isinstance(delay, int) else None
             if isinstance(delay, int) and delay <= max_ms:
                 continue  # 本来就够快，不需要救
+            needing += 1
             geo, geo_src = self.node_geo(name)
             if geo is None:
-                continue  # 连位置都猜不出来就不硬推荐，免得给个没意义的数
+                # 连位置都猜不出来就不硬推荐，免得给个没意义的数；但它仍然「需要救」。
+                skipped_no_geo += 1
+                continue
             cands = []
-            for tname, tdelay in alive[:20]:
+            for tname, tdelay in pool:
                 if tname == name:
                     continue
                 tgeo, _ = self.node_geo(tname)
@@ -1390,14 +1408,20 @@ class Pool:
                 "gain_ms": (delay - best["est_ms"]) if kind == "slow" else None,
                 "target_geo": [round(geo[0], 2), round(geo[1], 2)],
                 "geo_source": geo_src,
-                "candidates": cands[:3],
+                "candidates": cands[:CANDIDATES_PER_TARGET],
             })
         # 超时的先列（它们最需要救），其次是「链式能变快」的慢节点，按预估收益降序
         out.sort(key=lambda t: (0 if t["kind"] == "timeout" else 1,
                                 -(t["gain_ms"] if isinstance(t.get("gain_ms"), int) else 0),
                                 t["target"]))
+        shown = out[:limit]
         ts, age = self._delays_stamp()
-        return {"targets": out[:limit], "alive": len(alive), "max_ms": max_ms,
+        return {"targets": shown, "alive": len(alive), "max_ms": max_ms,
+                "transits_used": len(pool),
+                "needing": needing,
+                "shown": len(shown),
+                "candidates_per_target": CANDIDATES_PER_TARGET,
+                "skipped_no_geo": skipped_no_geo,
                 # 中转是「当前有延迟的节点」里挑的、排序也按那批延迟：带上时间。
                 "delays_ts": ts, "delays_age_s": age}
 

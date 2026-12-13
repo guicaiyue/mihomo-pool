@@ -252,7 +252,7 @@
           <h3>链式推荐</h3>
           <div class="row">
             <button class="btn gray" onclick="loadChainSuggest()">给超时 / 慢节点找中转</button>
-            <button class="btn" onclick="applyChainPlans()">全部自动试并建条目</button>
+            <button class="btn" id="chain-apply-all" onclick="applyChainPlans()">自动试建列出的条目</button>
             <span class="muted" style="font-size:12px" id="chain-hint">估算只用来排序；建完会自动 probe，通不过的候选会被删掉、换下一个。</span>
           </div>
           <div class="tbl">
@@ -1381,10 +1381,51 @@ function entryState(e){
 // 链式推荐下方的提示：中转是从「有延迟的节点」里挑的、排序也按那批延迟，
 // 所以得说清是哪一次测速的数字（换订阅/重启之后可能是几小时前的）。
 // 别写「活着的中转」：alive 是「有测速数值」的节点数，超门限的也在里面。
-function chainHintText(d,n){
+// 三个数以前都读起来像「全部」：alive 不等于中转数（真正当候选的只有最快的
+// transits_used 个）；needing 是截断前的条数；shown 才是这次真列出来的条数。
+function chainHintText(d){
+  d=d||{};
+  const num=v=>typeof v==='number'?v:0;
+  const alive=num(d.alive), used=num(d.transits_used), needing=num(d.needing),
+        shown=num(d.shown), skipped=num(d.skipped_no_geo), per=num(d.candidates_per_target);
+  const parts=[];
+  if(alive<=0){
+    parts.push('有测速数值的节点 0 个，没有可用的中转');
+  }else if(alive===used){
+    parts.push('有测速数值的节点 '+alive+' 个，都当中转');
+  }else{
+    parts.push('有测速数值的节点 '+alive+' 个，按延迟取最快的 '+used+' 个当中转');
+  }
+  if(needing>0){
+    parts.push(shown>0
+      ?'需要救的 '+needing+' 个，这次列出前 '+shown+' 个'+(needing>shown?'，另有 '+(needing-shown)+' 个没列出':'')
+      :'需要救的 '+needing+' 个，这次一条也没列出');
+  }else{
+    parts.push('需要救的 0 个（全部在门限内）');
+  }
+  if(per>0)parts.push('每条给 '+per+' 个候选');
+  if(skipped>0)parts.push('另有 '+skipped+' 个猜不出位置，没法救');
   const stamp=delaysStampText(d);
-  return '有测速数值的中转 '+(d&&d.alive||0)+' 个；待救 '+n+' 个（超时优先）'
-    +(stamp?('；中转按 '+stamp+'的延迟选，估算值只做排序，建成前会实测'):'；估算值只做排序，建成前会实测');
+  parts.push(stamp?('中转按 '+stamp+'的延迟选，估算值只做排序，建成前会实测')
+                  :'估算值只做排序，建成前会实测');
+  return parts.join('；')+'。';
+}
+// 空表时的那句话：真没有待救才说「全部在门限内」；有节点待救但全被跳过时，
+// 必须说清是哪一种没法救（猜不出位置 / 凑不出中转），不许再写「全部在门限内」。
+function chainEmptyText(d){
+  d=d||{};
+  const num=v=>typeof v==='number'?v:0;
+  const needing=num(d.needing), skipped=num(d.skipped_no_geo), alive=num(d.alive);
+  if(needing<=0)return '没有需要救的节点（全部在门限内）';
+  if(skipped>=needing)return needing+' 个超门限节点都猜不出位置，没法救';
+  if(skipped>0)return '需要救的 '+needing+' 个，其中 '+skipped+' 个猜不出位置没法救，其余没算出可用的中转';
+  if(alive<=0)return '需要救的 '+needing+' 个，但有测速数值的节点 0 个，凑不出中转';
+  return '需要救的 '+needing+' 个，这次没算出可用的中转';
+}
+// 按钮只说这次真会建几条：以前叫「全部自动试并建条目」，而「全部」只是表里那一段。
+function chainApplyLabel(d){
+  const n=(d&&typeof d.shown==='number')?d.shown:0;
+  return n>0?'自动试建列出的 '+n+' 条':'自动试建列出的条目';
 }
 let CHAIN_SUGGEST=[];
 async function loadChainSuggest(){
@@ -1401,9 +1442,10 @@ async function loadChainSuggest(){
         +`<td class="muted" style="font-size:11px">${rest}</td>`
         +`<td class="act"><button class="btn mini gray" data-act="chain-one" data-i="${i}">建这条</button></td></tr>`;
     }).join('');
-    $('#chain-body').innerHTML=rows||'<tr><td colspan="6" class="muted">没有需要救的节点（全部在门限内）</td></tr>';
+    $('#chain-body').innerHTML=rows||('<tr><td colspan="6" class="muted">'+chainEmptyText(d)+'</td></tr>');
     // 别写「活着的中转」：这里的 alive 是「有测速数值」的节点数，超门限的也在里面。
-    $('#chain-hint').textContent=chainHintText(d,CHAIN_SUGGEST.length);
+    $('#chain-hint').textContent=chainHintText(d);
+    $('#chain-apply-all').textContent=chainApplyLabel(d);
   }catch(e){toast(e.message,1)}
 }
 async function applyChainPlans(only){

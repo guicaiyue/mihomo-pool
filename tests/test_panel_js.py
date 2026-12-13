@@ -532,12 +532,16 @@ check(!/前测的/.test(zoneSettingHint({enabled: false, zones: []})), '没给 d
 // 90 秒是故意的：服务端 `_age_text` 在 90 秒才换分钟、写的是向下取整的「1 分钟前」，
 // 面板以前这里按四舍五入写「2 分钟前」——同一批测速在同一屏上两种年龄（条目徽标写
 // 1 分钟前、这句写 2 分钟前）。这个数字以前正是按旧口径写的，等于把漂移钉成了预期。
-const chainAged = chainHintText({alive: 64, delays_age_s: 90}, 3);
-check(chainAged.includes('有测速数值的中转 64 个'), '链式提示仍带「有测速数值的中转」 → ' + chainAged);
+const chainAged = chainHintText({alive: 64, transits_used: 20, needing: 3, shown: 3,
+                                 skipped_no_geo: 0, candidates_per_target: 3, delays_age_s: 90});
+check(chainAged.includes('有测速数值的节点 64 个'), '链式提示说清有数值的节点数（不是中转数） → ' + chainAged);
+check(chainAged.includes('取最快的 20 个当中转'), '链式提示说清只有最快 20 个当中转 → ' + chainAged);
 check(/1 分钟前的延迟选/.test(chainAged), '链式提示带测速时间（别叠出两个「的」） → ' + chainAged);
 check(!/2 分钟前/.test(chainAged), '链式提示的年龄与服务端同口径（90 秒 = 1 分钟前，不是 2 分钟） → ' + chainAged);
 check(!/活着的/.test(chainAged), '链式提示不许把 alive 说成「活着的」 → ' + chainAged);
-check(!/前选/.test(chainHintText({alive: 64}, 3)), '链式提示没有时间就不编');
+check(!/前选/.test(chainHintText({alive: 64, transits_used: 20, needing: 0, shown: 0,
+                                  skipped_no_geo: 0, candidates_per_target: 3})),
+      '链式提示没有时间就不编');
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
@@ -1480,6 +1484,120 @@ class TestPortsHintText(unittest.TestCase):
                       r"没测过——出口不变，只写提示）/ 实测不通（「测通」明确失败）；"
                       r"手写的 via 不会被改写。';$", html),
             "旧的整段内联提示要删掉（否则两条说明并存，一条说错）")
+
+# ── item 100：链式推荐的三个数都读起来像「全部」，实际是截断后的一小段 ──────────
+# 服务端把「有数值的节点数」/「真当中转的池」/「截断前的待救数」/「这次列了几条」/
+# 「猜不出位置几个」分开报（test_mgr.TestChainSuggest 钉），面板必须照着说：
+# 一个数都不许冒充全部；有待救节点时空态不许再说「全部在门限内」。
+CHAIN_HINT_DRIVER = DRIVER_HEAD + """
+// \u2500\u2500 1 \u751f\u4ea7\u5f62\u72b6\uff1a64 \u4e2a\u6709\u6570\u503c\u3001\u771f\u5f53\u4e2d\u8f6c\u53ea\u6709 20 \u4e2a\uff1b\u5f85\u6551 30\u3001\u5217\u51fa 12\u3001\u53e6\u6709 3 \u4e2a\u6ca1\u4f4d\u7f6e \u2500\u2500
+const prod = chainHintText({alive: 64, transits_used: 20, needing: 30, shown: 12,
+                            skipped_no_geo: 3, candidates_per_target: 3, delays_age_s: 720});
+check(prod.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 64 \u4e2a'), 'N>K\uff1a\u8981\u8bf4\u6e05\u6709\u6570\u503c\u7684\u8282\u70b9\u6570 \u2192 ' + prod);
+check(prod.includes('\u53d6\u6700\u5feb\u7684 20 \u4e2a\u5f53\u4e2d\u8f6c'), 'N>K\uff1a\u8981\u8bf4\u6e05\u53ea\u6709\u6700\u5feb\u7684 20 \u4e2a\u5f53\u4e2d\u8f6c \u2192 ' + prod);
+check(!prod.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u4e2d\u8f6c'), '\u4e0d\u8bb8\u518d\u628a alive \u5199\u6210\u300c\u4e2d\u8f6c\u300d \u2192 ' + prod);
+check(prod.includes('\u9700\u8981\u6551\u7684 30 \u4e2a'), 'M>L\uff1a\u8981\u8bf4\u622a\u65ad\u524d\u7684\u5f85\u6551\u6570 \u2192 ' + prod);
+check(prod.includes('\u8fd9\u6b21\u5217\u51fa\u524d 12 \u4e2a'), 'M>L\uff1a\u8981\u8bf4\u8fd9\u6b21\u5217\u51fa\u51e0\u6761 \u2192 ' + prod);
+check(prod.includes('\u53e6\u6709 18 \u4e2a\u6ca1\u5217\u51fa'), 'M>L\uff1a\u8981\u8865\u4e0a\u6ca1\u5217\u51fa\u7684 M-L \u4e2a \u2192 ' + prod);
+check(prod.includes('\u6bcf\u6761\u7ed9 3 \u4e2a\u5019\u9009'), '\u8981\u8bf4\u6bcf\u6761\u53ea\u7ed9\u51e0\u4e2a\u5019\u9009 \u2192 ' + prod);
+check(prod.includes('\u53e6\u6709 3 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e\uff0c\u6ca1\u6cd5\u6551'), 'skipped_no_geo>0 \u8981\u5355\u72ec\u8bf4\u4e00\u53e5 \u2192 ' + prod);
+check((prod.match(/12 \u5206\u949f\u524d/g) || []).length === 1, '\u65f6\u523b\u6587\u6848\u53ea\u8bf4\u4e00\u6b21 \u2192 ' + prod);
+
+// \u2500\u2500 2 N==K\uff1a\u53ea\u5199\u4e00\u4e2a\u6570\uff1bM==L\uff1a\u4e0d\u5199\u300c\u53e6\u6709 0 \u4e2a\u6ca1\u5217\u51fa\u300d \u2500\u2500
+const even = chainHintText({alive: 20, transits_used: 20, needing: 12, shown: 12,
+                            skipped_no_geo: 0, candidates_per_target: 3, delays_age_s: 60});
+check(even.includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 20 \u4e2a\uff0c\u90fd\u5f53\u4e2d\u8f6c'), 'N==K \u53ea\u5199\u4e00\u4e2a\u6570 \u2192 ' + even);
+check(!even.includes('\u53d6\u6700\u5feb\u7684'), 'N==K \u4e0d\u8bb8\u518d\u5199\u4e00\u904d K \u2192 ' + even);
+check(!/另有 0 \u4e2a\u6ca1\u5217\u51fa/.test(even), 'M==L \u4e0d\u8bb8\u5199\u300c\u53e6\u6709 0 \u4e2a\u6ca1\u5217\u51fa\u300d \u2192 ' + even);
+check(!even.includes('\u6ca1\u5217\u51fa'), 'M==L \u4e0d\u8bb8\u8bf4\u6709\u4eba\u6ca1\u5217\u51fa \u2192 ' + even);
+check(even.includes('\u8fd9\u6b21\u5217\u51fa\u524d 12 \u4e2a'), 'M==L \u7167\u6837\u8bf4\u5217\u51fa\u4e86\u591a\u5c11 \u2192 ' + even);
+
+// \u2500\u2500 3 \u771f\u7684\u6ca1\u4e8b\uff1aM==0 \u624d\u80fd\u51fa\u73b0\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
+const none = {alive: 64, transits_used: 20, needing: 0, shown: 0, skipped_no_geo: 0,
+              candidates_per_target: 3, delays_age_s: 30};
+check(chainEmptyText(none).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u771f\u6ca1\u4e8b\u7684\u7a7a\u6001\u8981\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText(none));
+check(chainHintText(none).includes('\u9700\u8981\u6551\u7684 0 \u4e2a'), '\u63d0\u793a\u91cc\u7684\u5f85\u6551\u6570\u7167\u5199 0 \u2192 ' + chainHintText(none));
+check(!chainHintText(none).includes('\u6ca1\u5217\u51fa'), 'M==0 \u4e0d\u8bb8\u8bf4\u6709\u4eba\u6ca1\u5217\u51fa \u2192 ' + chainHintText(none));
+
+// \u2500\u2500 4 \u5168\u662f\u731c\u4e0d\u51fa\u4f4d\u7f6e\u7684\uff1a\u7a7a\u6001\u8981\u6309 skipped_no_geo \u8bf4\u6e05\uff0c\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
+const skipped = chainHintText({alive: 64, transits_used: 20, needing: 12, shown: 0,
+                               skipped_no_geo: 12, candidates_per_target: 3, delays_age_s: 120});
+check(skipped.includes('\u9700\u8981\u6551\u7684 12 \u4e2a\uff0c\u8fd9\u6b21\u4e00\u6761\u4e5f\u6ca1\u5217\u51fa'), '\u4e00\u6761\u4e5f\u6ca1\u5217\u51fa\u8981\u7167\u5b9e\u8bf4 \u2192 ' + skipped);
+check(skipped.includes('\u53e6\u6709 12 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e\uff0c\u6ca1\u6cd5\u6551'), '\u73af\u5883\u539f\u56e0\u8981\u5199 skipped_no_geo \u2192 ' + skipped);
+const skippedEmpty = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 12, alive: 64});
+check(skippedEmpty.includes('12 \u4e2a\u8d85\u95e8\u9650\u8282\u70b9\u90fd\u731c\u4e0d\u51fa\u4f4d\u7f6e\uff0c\u6ca1\u6cd5\u6551'), '\u5168\u90e8\u88ab\u8df3\u8fc7\u7684\u7a7a\u6001 \u2192 ' + skippedEmpty);
+check(!skippedEmpty.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6709\u5f85\u6551\u8282\u70b9\u65f6\u7a7a\u6001\u4e0d\u8bb8\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + skippedEmpty);
+
+// \u2500\u2500 5 \u90e8\u5206\u88ab\u8df3\u8fc7\uff1a\u4e0d\u8bb8\u5199\u300c\u90fd\u731c\u4e0d\u51fa\u4f4d\u7f6e\u300d \u2500\u2500
+const partial = chainEmptyText({needing: 12, shown: 0, skipped_no_geo: 3, alive: 64});
+check(partial.includes('\u5176\u4e2d 3 \u4e2a\u731c\u4e0d\u51fa\u4f4d\u7f6e'), '\u90e8\u5206\u88ab\u8df3\u8fc7\u8981\u8bf4\u5177\u4f53\u51e0\u4e2a \u2192 ' + partial);
+check(!partial.includes('\u90fd\u731c\u4e0d\u51fa\u4f4d\u7f6e'), '\u90e8\u5206\u88ab\u8df3\u8fc7\u4e0d\u8bb8\u5199\u300c\u90fd\u300d \u2192 ' + partial);
+check(!partial.includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6709\u5f85\u6551\u8282\u70b9\u65f6\u7a7a\u6001\u4e0d\u8bb8\u8bf4\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + partial);
+
+// \u2500\u2500 6 \u4e00\u4e2a\u6d4b\u901f\u6570\u503c\u90fd\u6ca1\u6709\uff1a\u8bf4\u51fa\u300c\u51d1\u4e0d\u51fa\u4e2d\u8f6c\u300d\uff0c\u4e5f\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2500\u2500
+const noAlive = {alive: 0, transits_used: 0, needing: 5, shown: 0, skipped_no_geo: 0,
+                 candidates_per_target: 3, delays_age_s: null};
+check(chainEmptyText(noAlive).includes('\u6709\u6d4b\u901f\u6570\u503c\u7684\u8282\u70b9 0 \u4e2a\uff0c\u51d1\u4e0d\u51fa\u4e2d\u8f6c'), '\u4e00\u4e2a\u6570\u503c\u90fd\u6ca1\u6709\u8981\u8bf4\u6e05\u695a \u2192 ' + chainEmptyText(noAlive));
+check(!chainEmptyText(noAlive).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u6b64\u65f6\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainEmptyText(noAlive));
+check(chainHintText(noAlive).includes('\u6ca1\u6709\u53ef\u7528\u7684\u4e2d\u8f6c'), '\u63d0\u793a\u91cc\u4e0d\u8bb8\u628a 0 \u5199\u6210\u300c\u90fd\u5f53\u4e2d\u8f6c\u300d \u2192 ' + chainHintText(noAlive));
+check(!chainHintText(noAlive).includes('\u5168\u90e8\u5728\u95e8\u9650\u5185'), '\u63d0\u793a\u91cc\u4e5f\u4e0d\u8bb8\u5199\u300c\u5168\u90e8\u5728\u95e8\u9650\u5185\u300d \u2192 ' + chainHintText(noAlive));
+
+// \u2500\u2500 7 \u6309\u94ae\uff1a\u53ea\u8bf4\u8fd9\u6b21\u4f1a\u5efa\u51e0\u6761\uff0c\u4e0d\u8bb8\u518d\u5199\u300c\u5168\u90e8\u300d \u2500\u2500
+const label12 = chainApplyLabel({shown: 12});
+check(label12.includes('12') && label12.includes('\u5217\u51fa\u7684'), '\u6309\u94ae\u8981\u5199\u6e05\u8303\u56f4\u4e0e\u6761\u6570 \u2192 ' + label12);
+check(!label12.includes('\u5168\u90e8'), '\u6309\u94ae\u4e0d\u8bb8\u518d\u5199\u300c\u5168\u90e8\u300d \u2192 ' + label12);
+const label0 = chainApplyLabel({shown: 0});
+check(label0.includes('\u5217\u51fa\u7684') && !label0.includes('0'), '\u6ca1\u6709\u884c\u65f6\u4e0d\u8bb8\u5199\u300c0 \u6761\u300d \u2192 ' + label0);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('chain hint: all checks passed');
+"""
+
+
+class TestChainSuggestText(unittest.TestCase):
+    """链式推荐提示 / 空态 / 按钮：真跑 index.html 的函数，按可见文字断言（item 100）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_hint_and_empty_state_say_what_was_truncated(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，链式推荐文案没法验（没验不算通过）。装 node 再跑门禁。")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "delaysStampText", "chainHintText",
+                                       "chainEmptyText", "chainApplyLabel"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + CHAIN_HINT_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "链式推荐文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_page_wires_the_three_counts_and_the_button(self):
+        html = self._index()
+        self.assertIn("$('#chain-hint').textContent=chainHintText(d);", html,
+                      "提示只读回执（chainHintText(d)），别再拿 CHAIN_SUGGEST.length 当待救数")
+        self.assertNotIn("chainHintText(d,CHAIN_SUGGEST.length)", html)
+        self.assertIn("chainEmptyText(d)", html, "空态要走 chainEmptyText(d)")
+        self.assertIn("$('#chain-apply-all').textContent=chainApplyLabel(d);", html,
+                      "按钮文案要跟着这次列出的条数变")
+        # 按钮的默认文案也不许再叫「全部」：还没加载时它是页面上唯一的那句话。
+        button = re.search(r'<button class="btn" id="chain-apply-all"[^>]*>(.*?)</button>', html)
+        self.assertIsNotNone(button, "找不到「自动试建」按钮（id=chain-apply-all）")
+        label = button.group(1)
+        self.assertNotIn("全部", label, "按钮默认文案不许写「全部」")
+        self.assertIn("列出", label, "按钮默认文案要写清范围（列出的条目）")
+
 
 SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs", "panel-freshness-smoke.mjs")
 
