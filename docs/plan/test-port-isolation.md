@@ -332,3 +332,163 @@ OK
 字面量，但它们**不调 `save_port_entry` 建新条目、也不真探测**（`listener_answer` 被
 mock，或探针预算为 0，或那条口是停用/越界条目）。本机 20000-20031 有真实监听时它们
 不会红——判据仍见上：运行时碰不碰宿主端口。真改成动态口只会扩大 diff，不值得。
+
+## item 106：唯一文件名只在同一个 pid 命名空间内唯一
+
+> 分支 `fix/pwn-test-unique-name`（从 `origin/master` 128dbd4 切出）。**只改
+> `tests/test_api.py` 的这一条用例**（+1 行 `import uuid`）与本文；生产代码、面板、
+> 部署件、其它用例一律没动，用例条数不变（657 → 657）。
+
+### 为什么 item 104 不够
+
+item 104 把 `static/pwn-test.png` 换成 `static/pwn-test-<pid>.png`，堵住的是「同一个
+pid 命名空间里两套门禁并发」。**但 `os.getpid()` 只在一个 pid 命名空间内唯一。** 本仓库
+的 worker 沙箱就是 bwrap（只 `--unshare-pid`，共享网络命名空间），所以：
+
+```
+$ bwrap --dev-bind / / --unshare-pid ./.venv/bin/python -c 'import os; print(os.getpid())'
+2
+$ bwrap --dev-bind / / --unshare-pid ./.venv/bin/python -c 'import os; print(os.getpid())'
+2
+```
+
+两套门禁各跑在独立 pid 命名空间、共享同一个 checkout 的 `static/` 时，两边算出同一个
+`pwn-test-2.png`：先到的 symlink 成功，后到的 `FileExistsError`（`OSError` 子类）被
+`except (OSError, NotImplementedError)` 吞成 `skipTest`，而 `run_all.py` 把 SKIP 判红——
+红的还是环境，不是改动。
+
+### 结论
+
+**pid 只在同一命名空间内唯一，所以唯一名要带随机后缀。**
+
+改动就两行：`import uuid`，文件名从 `pwn-test-%d.png` 改成
+`pwn-test-%d-%s.png % (os.getpid(), uuid.uuid4().hex[:8])`（32 位随机，两套门禁撞名概率
+可忽略）。判据一个字没放宽：`static/` 下指向 `/etc/passwd` 的符号链接仍然必须 404；
+`os.symlink` 真抛 `OSError`/`NotImplementedError` 仍然 `skipTest`；`finally` 的
+`unlink` 仍对 `FileNotFoundError` 容错（#89 那一条保留）。
+
+### 验收（本工作树实测，2026-12-13）
+
+#### a. 确定性撞车反证（同一进程里预造「另一个命名空间刚建好的同名链接」）
+
+```bash
+./.venv/bin/python -c '
+import os, sys, unittest
+sys.path.insert(0, "tests")
+p = os.path.join("static", "pwn-test-%d.png" % os.getpid())
+os.symlink("/etc/passwd", p)
+try:
+    import test_api
+    r = unittest.TextTestRunner(verbosity=2).run(
+        unittest.TestLoader().loadTestsFromName("test_api.TestApi.test_static_rejects_symlink_escape"))
+    print("skipped=%d failures=%d errors=%d" % (len(r.skipped), len(r.failures), len(r.errors)))
+finally:
+    os.unlink(p)
+'
+```
+
+改前（只有 pid）：
+
+```
+... skipped '当前环境不能创建符号链接'
+Ran 1 test in 0.502s
+OK (skipped=1)
+skipped=1 failures=0 errors=0
+```
+
+改后：
+
+```
+... ok
+Ran 1 test in 0.506s
+OK
+skipped=0 failures=0 errors=0
+```
+
+#### b. 真两个 pid 命名空间（bwrap，本沙箱可跑，不是嵌套造出来的）
+
+命名空间 A 先建好「pid-only 版本会用的那个名字」，命名空间 B 再跑这条用例：
+
+```
+# A（bwrap --dev-bind / / --unshare-pid）：created in ns pid=2 -> static/pwn-test-2.png
+# B（同样 bwrap，独立命名空间）
+改前：ns pid=2 skipped=1 failures=0 errors=0   ← 文件已存在，skipTest
+改后：ns pid=2 skipped=0 failures=0 errors=0   ← 用随机后缀，同名链接留着也不挡
+```
+
+注意改后那一跑里 `static/pwn-test-2.png` 仍然存在（模拟别的门禁留下的残留），照样绿。
+
+#### c. 整套门禁（改动后）
+
+```
+$ ./.venv/bin/python tests/run_all.py
+Ran 657 tests in 39.330s
+
+OK
+mihomo-pool tests: 657/657 passed
+exit=0
+```
+
+`0 skipped`（`run_all` 只在有 skipped 时才打印那一段）。改动前同一工作树也是 657 条，
+**条数不变**。
+
+三条门禁一起：
+
+- `tests/run_all.py`：`657/657 passed`，exit 0；
+- `node tools/ui-audit.mjs`：`52 pass / 0 warn / 0 fail · 14 项检查域`，exit 0；
+- `node tools/contrast-check.mjs`：`42/42 过 4.5:1`，exit 0。
+
+#### d. 同一 checkout 两套门禁并发
+
+普通并发（`MODE=plain`）连续三轮，两边各跑整套：
+
+```
+round 1: A exit=0 657/657 · B exit=0 657/657 · 0 SKIP
+round 2: A exit=0 657/657 · B exit=0 657/657 · 0 SKIP
+round 3: A exit=0 657/657 · B exit=0 657/657 · 0 SKIP
+```
+
+两组各跑在 `bwrap --unshare-pid` 里（`MODE=bwrap`）连续三轮——这正是「两个 pid 命名
+空间」的真实形态：
+
+```
+round 1: A 657/657 exit=0 | B 654/657 exit=1
+round 2: A 657/657 exit=0 | B 654/657 exit=1
+round 3: A 656/657 exit=1 | B 654/657 exit=1
+```
+
+**这九条红跟本条改动无关，而且不是 SKIP**（`SKIP 不算通过` 横幅 0 次，符号链接用例
+在这六次里既没红也没 skip）。红的是本文「还剩哪些只能靠重跑」里点名的那几条窗口型用例：
+`test_restart_checks_who_answers_on_every_port`、
+`test_our_own_listener_is_ok_and_someone_elses_is_a_problem`、
+`test_probe_says_nobody_listens_instead_of_a_url_error`、
+`test_reload_reports_who_answers_each_generated_port`。
+
+根因是同一类「pid 只在命名空间内唯一」，但位置在 `tests/portpool.py`：
+`_scan_start() = 20200 + (pid * 37) % 799`，两个命名空间算出的都是 `20274`，于是两套
+门禁从同一个口开始扫、互抢对方 `free_port()` 探空之后的口：
+
+```
+$ bwrap ... --unshare-pid ... portpool._scan_start()   → ns pid=2 _scan_start()=20274
+$ bwrap ... --unshare-pid ... portpool._scan_start()   → ns pid=2 _scan_start()=20274
+```
+
+反证：把 `tests/test_api.py` 退回 `HEAD`（本条改动全部撤掉）再跑同一组 bwrap 双跑，
+`A exit=1 655/657`、失败项同样是
+`test_restart_checks_who_answers_on_every_port` /
+`test_our_own_listener_is_ok_and_someone_elses_is_a_problem`——说明这批红是既有残余，
+不是本条引入的。**`tests/portpool.py` 不在本条边界内（只许改 `tests/test_api.py`），
+留给单独一条。**
+
+#### e. 变异反证
+
+把随机后缀去掉（`name = "pwn-test-%d.png" % os.getpid()`），清 `__pycache__`，再跑 a 的
+「预造同名链接」：`skipped=1 failures=0 errors=0`（SKIP 判红）。恢复后重跑：
+`skipped=0 failures=0 errors=0`。b 的 bwrap 双命名空间同样：变异 `skipped=1`、恢复
+`skipped=0`。绿是靠随机后缀，不是靠「正好没有别人用了这个名字」。
+
+### 改了哪些文件
+
+- `tests/test_api.py`：`import uuid`；`test_static_rejects_symlink_escape` 的文件名加
+  8 位随机后缀，注释写清「pid 只在同一命名空间内唯一」；
+- `docs/plan/test-port-isolation.md`：本节。
