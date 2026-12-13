@@ -783,6 +783,25 @@ function pathCell(n){
   const hops=p.slice(1).map(x=>esc(x.split('-').slice(0,2).join('-'))).join(' → ');
   return `<span class="badge" title="${esc(p.join(' → '))}">经 ${hops}</span>`;
 }
+// 延迟格：数字是测出来的事实，绿/红是**可用性判断**——判断只照抄服务端的
+// `availability`，面板不再按 `delay_ms<=max` 自己算一次。那份「第二实现」会和
+// 服务端在合并行上打脸：组里最快的别名已停用时整行的 `delay_ms` 是那个别名的旧数，
+// 而 `available` 要求组里有未停用且达标的行，于是同一行「100ms 绿着 + 可用列写超时」。
+// 数字与判断分开：有数字就照给，判不了就不上色——颜色本身就是一句结论。
+function delayCellHtml(n){
+  const a=n.availability;
+  const ms=(typeof n.delay_ms==='number')?n.delay_ms:null;
+  if(a==='disabled')return '<td class="muted" title="该节点已停用：不参与测速与选路">已禁用</td>';
+  if(a==='ok')return ms==null
+    ?'<td class="muted" title="服务端说可用，但没给延迟数值">—</td>'
+    :'<td class="d-ok" title="服务端判为可用：未停用且延迟在门限内">'+ms+'ms</td>';
+  if(a==='timeout')return ms==null
+    ?'<td class="d-bad" title="测速超时，没有延迟数据">超时</td>'
+    :'<td class="d-bad" title="服务端判为超时或超过门限（本行延迟 '+ms+'ms）">'+ms+'ms</td>';
+  if(a==='untested')return '<td class="muted" title="这一轮还没测过速">未测</td>';
+  if(ms!=null)return '<td class="muted" title="服务端没给可用性判据：这个数字不代表可用">'+ms+'ms</td>';
+  return '<td class="muted" title="服务端没给可用性判据">'+(n.tested?'超时':'未测')+'</td>';
+}
 function availCell(n,max){
   const a=n.availability;
   if(a==='ok')return '<span class="badge on">可用</span>';
@@ -860,10 +879,6 @@ async function loadNodes(){
   $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
     const names=nodeNames(n);
     const allSel=names.length>0&&names.every(x=>SELECTED.has(x));
-    let dcls,dtxt;
-    if(n.disabled){dcls='muted';dtxt='已禁用'}
-    else if(n.delay_ms==null){if(n.tested){dcls='d-bad';dtxt='超时'}else{dcls='muted';dtxt='未测'}}
-    else{dcls=n.delay_ms<=max?'d-ok':'d-bad';dtxt=n.delay_ms+'ms'}
     const alias=n.aliases>1
       ?` <span class="badge plain alias-toggle" data-act="alias" data-i="${idx}" title="${esc(names.join('、'))}">别名 ${n.aliases}</span>`
       :'';
@@ -878,7 +893,7 @@ async function loadNodes(){
     const geo=geoCellHtml(n,IPQ_TTL);
     const ip=ipCellHtml(n,IP_TTL);
     const tags=(n.tags&&n.tags.length)?n.tags.map(t=>`<span class="badge">${esc(tagText(t))}</span>`).join(' '):'<span class="muted">—</span>';
-    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td><td class="${dcls}">${dtxt}</td><td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality,n.quality_age_s,IPQ_TTL)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
+    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality,n.quality_age_s,IPQ_TTL)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
     const detail=multi
       ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="10" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
       :'';

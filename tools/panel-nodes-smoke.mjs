@@ -95,7 +95,10 @@ for (const needle of ['别名 2', 'fast', 'slow', '1.2.3.4', 'NL · Amsterdam',
   '家宽', '可用', '未测', 'colspan="10"']) {
   assert(body.includes(needle), 'missing ' + needle + ' in rendered rows');
 }
-assert(!body.includes('门限'), '门限 leaked into node rows');
+// 只查**可见文字**：title 里解释「超过门限」是正常的，以前这条按整段 HTML 比，
+// 一行 title 就会把它骗红（真正的错是列名/徽标写着「门限」，见下一条 header 断言）。
+const visibleBody = body.replace(/<[^>]*>/g, ' ');
+assert(!visibleBody.includes('门限'), '门限 leaked into node rows: ' + visibleBody.slice(0, 300));
 const heads = ths.filter(t => t.dataset.k).map(t => t.textContent);
 assert.deepStrictEqual(heads,
   ['节点', '类型', '延迟', '出口 IP', '地理位置', '标签', '纯度', '关键词', '可用']);
@@ -109,6 +112,21 @@ assert(ageLine.includes('出口 IP 最旧 1 小时前测得'), 'missing ip age i
 assert(ageLine.includes('纯度最旧 2 小时前查的'), 'missing quality age in header: ' + ageLine);
 assert(body.includes('出口 IP 于 1 小时前测得'), 'ip cell lost its measured-at title');
 assert(body.includes('这条 IP 的情报是 2 小时前查的'), 'quality cell lost its intel age');
+
+// 延迟格的绿/红只跟服务端的 availability 走：把合并行改成「服务端说超时、数字却很小」
+// 再渲染一次。旧写法按 delay_ms<=max 会判成绿色，正是这一轮删掉的第二份判据。
+context.__fixture.nodes[0].availability = 'timeout';
+context.__fixture.nodes[0].available = false;
+context.__fixture.nodes[0].delay_ms = 120;
+await vm.runInContext('loadNodes()', context);
+const timed = el('#nodes-body').innerHTML;
+assert(/<td class="d-bad"[^>]*>120ms<\/td>/.test(timed),
+  'delay cell must follow availability, not delay_ms<=max: ' + timed.slice(0, 400));
+assert(/超时/.test(timed), 'availability cell still says 超时');
+context.__fixture.nodes[0].availability = 'ok';
+context.__fixture.nodes[0].available = true;
+context.__fixture.nodes[0].delay_ms = 100;
+await vm.runInContext('loadNodes()', context);
 
 // 关掉合并 → dedupe=0
 el('#dedupe').checked = false;
