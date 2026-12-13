@@ -253,7 +253,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
 - **这条路上的四件事都在 `status.core_health` 里**（面板「运行状态」卡读它）：`failures` / `last_fail` / `last_fail_age_s` / `retry_in_s` 说「已经连续失败几次、为什么、多久后再试」——以前它们只进 `runtime/service.log`，面板永远只写一句「内核已退出·自动重启中」，「正在好转」和「一直在失败」在卡上长得一模一样；`restarts` / `last_restart_age_s` 说面板自己拉起过几次。
 - **拉起成功 ≠ 端口都回来了**：重启会把全部 listener 拆了重建，口在这几秒里被别人抢走时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`。所以拉起来之后跟 `reload` 一样逐口问「这个口上是谁在应答」，结果记进 `core_health`（`checked` / `listeners_count` / `listeners_ok` / `listener_unknown` / `listener_problems` / `listener_unchecked` / `listeners_age_s`）。`listeners_ok` 是「确认是本池在应答」的口数，口径**只数 `state == "ok"`**；另外两类单独给、不算确认：`listener_unchecked`（`state=None`，没查到）与 `listener_unknown`（`LISTENER_UNKNOWN`：连上不回话 / 超时 / 回的字节不认识——服务端不据此报警，口号列表）。`checked: false` 时 `listeners_ok` / `listener_unknown` 都是 `null`；面板那句「N 个口确认是本池在应答」只照抄 `listeners_ok`，并把「另有 M 个口没查到」「另有 K 个口判不了」分开说，不自己拿 `listeners_count` 去减。同样的核对也接到了**开机那次 `reload`** 上（`check_kind: startup`）——它是每次上线都会发生的那次重建，回执以前拿到就扔。`checked: false` 是「没核对成」（探测自己出错），与「核对过、都没问题」（`checked: true` + `listener_problems: []`）必须分开读；`status` 里给不出时点时一律 `null`，绝不写 0。
-- **「本进程」的起点**：`status.process` 给 `started_ts`（`Pool` 构造时取一次 `time.time()`）与 `started_age_s`（`_age_since`，与 `core_health` / `logs` / `state_write` 同一把尺）。`core_health.restarts` / `logs.rotations` / `state_write.failures` / 这次启动读不出来的状态文件都是**进程内**计数；没有起点时 3 次/10 分钟（内核在崩溃循环里）与 3 次/5 天（偶发）在面板上一模一样。面板四处「本进程 / 这一次启动」都指向同一个起点：重启那句写「这次启动于 14:32（3 小时前），自那以来面板自动拉起过内核 3 次」，`restarts == 0` 时写「自 14:32 这次启动以来，面板没自动重启过内核」。`process` 缺失 / `started_ts` 为 `null` 时分别说「这个服务端没给进程起点」/「服务端不知道这次进程是哪一刻起的」，**绝不写 0 秒前 / 刚启动**；年龄由面板按 `started_ts` 现算，跟着整页那个 10 秒 tick 变长（不另起定时器）。
+- **「本进程」的起点**：`status.process` 给 `started_ts`（`Pool` 构造时取一次 `time.time()`）与 `started_age_s`（`_age_since`，与 `core_health` / `logs` / `state_write` 同一把尺）。`core_health.restarts` / `logs.rotations` / `state_write.failures` / 这次启动读不出来的状态文件都是**进程内**计数；没有起点时 3 次/10 分钟（内核在崩溃循环里）与 3 次/5 天（偶发）在面板上一模一样。面板五处「本进程 / 这一次启动」都指向同一个起点（运行状态卡、日志行、状态文件横幅、写盘失败横幅，以及纯度行「这个进程启动前刷的」）：重启那句写「这次启动于 14:32（3 小时前），自那以来面板自动拉起过内核 3 次」，`restarts == 0` 时写「自 14:32 这次启动以来，面板没自动重启过内核」，纯度行写「早于 14:32 这次启动（3 小时前）刷的」。`process` 缺失 / `started_ts` 为 `null` 时分别说「这个服务端没给进程起点」/「服务端不知道这次进程是哪一刻起的」，**绝不写 0 秒前 / 刚启动**；年龄由面板按 `started_ts` 现算，跟着整页那个 10 秒 tick 变长（不另起定时器）。
 
 ## 内核日志（有上限、会轮转）
 
@@ -399,6 +399,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 
 **时点给不出就是 `null`，绝不写 `0`**（0 读起来是「刚刚」）。每次运行在 `runtime/service.log` 留**一行**（成功 / 部分成功 / 失败 + 各源计数 + 预算与上限截掉多少），不再把 traceback 折进日志行。
 面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。
+还有一种是「这个进程还没跑过一轮、但盘上有旧记录」：以前只写「这个进程启动前刷的」，而「启动」没有落点；现在用 `status.process` 分四种形态说，且都不编时间：起点可用 → 「早于 14:32 这次启动（3 小时前）刷的」；`st == null`（面板还没取到 `/status` 回执，**这是面板自己的缺失，不是服务端的毛病**）→ 「面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）」；`started_ts` 为 `null` → 「服务端不知道这次进程是哪一刻起的」；`process` 字段缺失（老服务端）→ 「这个服务端没给进程起点」。节点页这条路由 `loadNodes()` 渲染，`/api/v1/nodes` 回执不带 `process`，所以显式把最近一次 `/status` 的 `STATUS` 传进 `ipqHealthText()`（`Pool` 构造只发生一次，起点不会变）。
 
 **这些数各自是什么时候量的**（两套缓存各有窗口：出口 IP 6h、IP 情报 48h）——复用是省外部请求的设计，
 但复用来的和刚探的在格子里长得一样，而这一页正是拿来挑节点、勾进端口条目、判断「这条链出口落在哪」的。

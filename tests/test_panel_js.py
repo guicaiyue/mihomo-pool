@@ -1625,6 +1625,43 @@ t = ipqHealthText(RESTARTED);
 check(t.includes('不知道是哪次刷的'), '未知年龄：写「不知道是哪次刷的」 → ' + t);
 check(!/\d+ 秒前/.test(t) && !/0 秒/.test(t), '未知年龄：绝不写 0 → ' + t);
 
+// 「这个进程启动前」要有落点（item 140 的 status.process），四种形态分开说：
+// 起点可用 / 面板还没取到状态回执（st == null，面板自己的缺失）/ 服务端确实没有
+// process 字段（st={}）/ started_ts 为 null（服务端不知道）——四句不同的话，都不编时间。
+const nowIpq = nowSec();
+const P_OK = {process: {started_ts: nowIpq - 10800, started_age_s: 10800}};
+const P_NULL = {process: {started_ts: null, started_age_s: null}};
+const P_MISSING = {};
+const restartedOk = ipqHealthText(RESTARTED, P_OK);
+check(restartedOk.includes('早于 ' + clockText(nowIpq - 10800) + ' 这次启动（3 小时前）刷的'),
+      '起点可用：写「早于 <时刻> 这次启动（<年龄>）刷的」 → ' + restartedOk);
+check(!restartedOk.includes('是这个进程启动前刷的'),
+      '起点可用时不再说没有落点的「这个进程启动前」 → ' + restartedOk);
+// st == null 是「面板还没取到 /status 回执」——面板自己的缺失，不许说成服务端的毛病。
+const restartedNoReceipt = ipqHealthText(RESTARTED, null);
+check(restartedNoReceipt.includes('面板还没取到状态回执')
+      && restartedNoReceipt.includes('不知道这次进程是哪一刻起的（刷新后再看）'),
+      '面板没取到状态回执：说清是面板还没拿到，刷新后再看 → ' + restartedNoReceipt);
+check(!restartedNoReceipt.includes('这个服务端没给进程起点'),
+      '面板没取到状态回执时，不许说成「这个服务端没给进程起点」 → ' + restartedNoReceipt);
+check(!/刚启动|刚刚|0 秒前/.test(restartedNoReceipt),
+      '面板没取到状态回执时也不许编时间 → ' + restartedNoReceipt);
+check(ipqHealthText(RESTARTED, undefined) === restartedNoReceipt,
+      'st 为 undefined 与 null 是同一件事（面板还没取到回执）');
+const restartedNull = ipqHealthText(RESTARTED, P_NULL);
+check(restartedNull.includes('是这个进程启动前刷的')
+      && restartedNull.includes('服务端不知道这次进程是哪一刻起的'),
+      '起点 null：保留原句 + 说清服务端不知道 → ' + restartedNull);
+const restartedMissing = ipqHealthText(RESTARTED, P_MISSING);
+check(restartedMissing.includes('是这个进程启动前刷的')
+      && restartedMissing.includes('这个服务端没给进程起点'),
+      '字段缺失：保留原句 + 说清这个服务端没给 → ' + restartedMissing);
+const fourStates = [restartedOk, restartedNoReceipt, restartedNull, restartedMissing];
+check(new Set(fourStates).size === 4, '起点四态必须是四句不同的话');
+fourStates.forEach((s, i) => {
+  check(!/刚启动|刚刚|0 秒前/.test(s), '第 ' + i + ' 态不许编时间 → ' + s);
+});
+
 // 预算与上限截断：正常运营里常常不是 0，要说出来。
 const CUT = Object.assign({}, BASE, {skipped_budget: 3, skipped_cap: 2});
 t = ipqHealthText(CUT);
@@ -1682,8 +1719,8 @@ class TestIpqHealthText(unittest.TestCase):
             self.skipTest("没有 node，跳过 ipq 健康文案断言")
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in
-                          ("esc", "ageText", "infoAgeNote", "qualityCoverageNote",
-                           "qcell", "ipqHealthText"))
+                          ("esc", "ageText", "clockText", "nowSec", "processStart",
+                           "infoAgeNote", "qualityCoverageNote", "qcell", "ipqHealthText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IPQ_HEALTH_DRIVER)
             path = fh.name
@@ -1699,14 +1736,15 @@ class TestIpqHealthText(unittest.TestCase):
         # 函数写对了但没人调用，是这类改动最容易漏的一步。
         html = self._index()
         self.assertIn('id="home-ipq-hint"', html, "概览要有放这句话的位置")
-        self.assertIn("ipqHint.textContent=ipqHealthText(s.ipq_health)", html,
-                      "refresh() 要把 status.ipq_health 递给概览提示")
+        self.assertIn("ipqHint.textContent=ipqHealthText(s.ipq_health,s)", html,
+                      "refresh() 要把 status.ipq_health 与同一份 status.process 递给概览提示")
 
     def test_nodes_page_renders_the_purity_health_line(self):
         html = self._index()
         self.assertIn('<div id="nodes-ipq"', html, "节点页要有放这句话的位置")
-        self.assertIn("const t=ipqHealthText(d.ipq_health);", html,
-                      "loadNodes 要把 /api/v1/nodes 的 ipq_health 画出来")
+        self.assertIn("const t=ipqHealthText(d.ipq_health,STATUS);", html,
+                      "loadNodes 要把 /api/v1/nodes 的 ipq_health 与 status.process 的"
+                      "来源 STATUS 一起传进去")
         self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
                       "纯度单元格要照旧带上这一行的情报年龄")
         self.assertIn("IPQ_SRC_TOTAL=hSources", html,
@@ -3160,7 +3198,7 @@ class TestProcessOriginText(unittest.TestCase):
     """item 140：进程内计数的起点，真跑 index.html 里的四处渲染函数断言。"""
 
     FUNCS = ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText", "clockText",
-             "nowSec", "processStart", "processStartPhrase", "processStartBrief",
+             "nowSec", "processStart", "processStartPhrase",
              "processStartClockPhrase", "processStartClockBrief", "processSincePhrase",
              "processScopeText", "logCardText", "stateWriteParts", "stateWriteLine",
              "stateWriteTitle", "stateErrorRows", "stateErrorLines", "stateErrorTitles")
