@@ -46,6 +46,11 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 
 内核不需要重开 fd：`O_APPEND` 的写者在文件被截断后从 0 继续写。实测见文末。
 
+记下来的量是**「从 `mihomo.log` 上截掉多少」**（截断那一刻的真实大小），不是「从盘上
+消失了多少」：其中最多 1 MiB 就在 `.1` 里。也不是「还能查到多少」——`.1` 每次轮转都会
+被 `os.replace` 覆盖，更早那一轮的尾部已经不在了。这个语义写死在 `logs_view()` 的
+docstring 与 `truncated_bytes` 字段名里，面板措辞里不出现「丢」。
+
 ### 三、失败不许静默，也不许动原文件
 
 `.1` 写不进去（权限 / 盘满 / 目录只读）时**原文件保持完整**：宁可还超着，也不丢证据。
@@ -86,7 +91,7 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 | `cap_bytes` / `cap_text` | 上限（8 MiB） |
 | `keep_bytes` / `keep_text` | 轮转保留量（1 MiB） |
 | `rotations` | **本进程**成功轮转次数 |
-| `dropped_bytes` / `dropped_text` | **本进程**累计被截掉的字节 |
+| `truncated_bytes` / `truncated_text` | **本进程**累计从 `mihomo.log` 上截掉的字节（含随后写进 `.1` 的那段，最多 1 MiB）；**不是**「丢了多少」，也**不是**「还能查到多少」——`.1` 每轮被覆盖，更早的尾部同样不在了 |
 | `rotate_failures` | 本进程轮转失败次数 |
 | `last_rotate_ts` / `last_rotate_age_s` | 最近一次轮转的时刻 / 多久以前；给不出是 `null` |
 | `last_rotate_source` | `process`（本进程转过）/ `file`（本进程没转过，但盘上有 `.1`，时点取它的 mtime）/ `""`（不知道） |
@@ -95,7 +100,7 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 
 两条约定：
 
-- **`rotations` / `dropped_bytes` 只是本进程的**，重启归零是事实；证据不因重启消失靠
+- **`rotations` / `truncated_bytes` 只是本进程的**，重启归零是事实；证据不因重启消失靠
   的是 `.1` 与它的 mtime（`last_rotate_source: file`）。
 - **给不出的时点一律 `null`，绝不写 0**——0 读起来是「刚刚」。
 
@@ -108,11 +113,15 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 | 没有 `logs` 字段（旧服务端） | 不知道内核日志多大（**绝不显示 0 MB**） |
 | `exists: false` | 内核日志还没有（内核还没启动过） |
 | `size_bytes: null` + `error` | 内核日志多大读不出来：<原因>（标红） |
-| `last_rotate_source: process` | `3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，共丢 8.0 MB）` |
-| `last_rotate_source: file` | `…（进程重启前轮转过：mihomo.log.1，30 分钟前，1.0 MB）` |
+| `last_rotate_source: process` | `3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，从日志文件上截掉 8.0 MB）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（2 小时前）` |
+| `last_rotate_source: file` | `…（进程重启前轮转过）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（30 分钟前）` |
+| `rotated_file` 有值（两个分支都算） | 追加 `；mihomo.log.1 留着最近一次轮转的尾部 Z（W 前）`——它才回答「还能查到多少」 |
 | 都没有 | `…（还没轮转过）` |
 | `error`（轮转失败） | 标红 + 原话（含「原文件没动」） |
 | 刚过上限、还没轮到检查 | `…；已超过上限，后台检查时会轮转`（不标红，不冒充已处理） |
+
+措辞约定：面板这一行**不出现「丢」字**。「截掉」既不是「从盘上消失了多少」（`.1` 里
+就有最多 1 MiB），也不是「还能查到多少」（`.1` 每轮被覆盖）。
 
 红色要自己一条 CSS：`.card .v .sub`(0,3,0) 压得过 `.err`(0,1,0)，所以
 `static/app.css` 里必须有 `.card .v .sub.err{color:var(--danger-text)}`（上一轮已加，
@@ -126,9 +135,11 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 
 ## 边界（写下来，不只写在代码里）
 
-- **copytruncate 的诚实**：从「读尾部」到「截断」之间内核新写进来的字节会被一起截掉。
-  那些字节真的丢了（`.1` 里没有），所以 `dropped_bytes` 记的是**截断那一刻的文件大小**，
-  不是「超过上限的字节数」，更不假装字节守恒。实测下面有具体数字。
+- **copytruncate 的诚实**：从「读尾部」到「截断」之间内核新写进来的字节会被一起截掉；
+  而截掉的字节里最多 1 MiB 就在 `.1` 里。所以 `truncated_bytes` 记的是**截断那一刻的
+  文件大小**（这一次从 `mihomo.log` 上截掉的量），既不是「超过上限多少」，也不是「从盘上
+  消失了多少」；`.1` 每轮被覆盖，更早的尾部同样不在了——「截掉」不等于「还能查到」。
+  实测下面有具体数字。
 - **只在本进程做**：面板是唯一知道 fd 语义的人；外部脚本（logrotate）轮转这个名字等于
   跟内核手里的 fd 抢字节，不在本仓库的责任范围里。
 - **不碰 `start.sh` / `deploy/mihomo-pool.service`**：`runtime/service.log` 是 shell
@@ -141,24 +152,29 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 
 ## 门禁
 
-- `tests/test_mgr.py::TestCoreLogRotation`（19 条）：上限常量、没超上限一字节不动、
+- `tests/test_mgr.py::TestCoreLogRotation`（21 条）：上限常量、没超上限一字节不动、
   超上限 copytruncate 且 `.1` 只留完整行（含「截断点正好在行首不白丢一行」）、
-  丢弃字节 = 截断那一刻大小（模拟轮转中途内核又写）、写者边写边轮转时保留量也不超过 KEEP、.1 写失败时原文件原样 + error
-  说清 + 不计成功、失败之后又成功不继续标红（失败次数留着）、尾读只读尾部（记录
-  `read()` 真实字节数）、missing/empty/unreadable 三句话分开且不抛、上一次进程的
-  `.1` 仍在（`source: file` + age）、新池给 `null` 不写 0、`status` 给 `logs` 且连取
-  三次也不轮转、`_supervise()` 在内核活着时也查（且 60 秒内不再动）、轮转抛异常时
-  看护不退出、`ensure_running()` 先轮转再 `open`。
+  `truncated_bytes` = 截断那一刻大小且**严格大于**留在 `.1` 里的字节数（把「留下的那段
+  也算在截掉里」钉成明写语义；改成 `size - len(tail)` 这条就红）、连续两轮后 `.1` 是
+  第二次的尾部（不拼接、不是第一次的；`rotated_file` 的大小与年龄跟着第二次）、
+  写者边写边轮转时保留量也不超过 KEEP、.1 写失败时原文件原样 + error 说清 + 不计成功、
+  失败之后又成功不继续标红（失败次数留着）、尾读只读尾部（记录 `read()` 真实字节数）、
+  missing/empty/unreadable 三句话分开且不抛、上一次进程的 `.1` 仍在（`source: file` +
+  age）、新池给 `null` 不写 0、`status` 给 `logs` 且连取三次也不轮转、`status` 契约里
+  只有 `truncated_*`、没有 `dropped_*`、`_supervise()` 在内核活着时也查（且 60 秒内不再动）、
+  轮转抛异常时看护不退出、`ensure_running()` 先轮转再 `open`。
 - `tests/test_panel_js.py::TestLogCardText` 真跑 `index.html` 的 `logCardText`：
   旧服务端 / 读不出来 / 没轮转过 / 本进程轮转 / 只有 `.1` / 轮转失败 / 刚超上限 /
-  还没有文件，八种话各断言；不许出现 `0 MB`、`undefined`、半角括号。
+  还没有文件，八种话各断言；不许出现 `0 MB`、`undefined`、半角括号；**process 与 file
+  两个分支都不许出现「丢」字**，且 `rotated_file` 有值时必须写出 `mihomo.log.1` 与它的
+  `bytes_text`。
   （这条驱动自己的方法名必须是 `test_` 开头：第一版写成 `_run`，unittest 一条都不跑，
   变异 7/9 全绿——正是本仓库「驱动漏尾巴、变异全绿」那一族，靠变异验证抓了出来。）
 - `tests/test_panel_js.py::TestLogCardWiring`：`refresh()` 递的是 `status.logs`、
   标红走 `logs.bad`、面板不许自己算 `size_bytes`、CSS 里有 `.card .v .sub.err`。
 - `tests/test_docker.py::TestCompose.test_container_logs_are_capped_in_both_sample_compose_files`：
   两份 compose 的 `logging` 三个值都在。
-- 全量 `tests/run_all.py` **602/602**（基线 579/579，+23，无 SKIP，exit 0）；
+- 全量 `tests/run_all.py` **604/604**（本轮基线是 master a144a62 的 602/602，+2，无 SKIP，exit 0）；
   `node tools/ui-audit.mjs` 52 pass / 0 fail；`node tools/contrast-check.mjs` 42/42。
 
 ## 变异（各自红，逐一跑过门禁）
@@ -166,7 +182,7 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 | # | 变异 | 变红的门禁 |
 |---|---|---|
 | 1 | 删掉超上限判断（永远不轮转） | `test_over_the_cap_rotates_by_copytruncate_keeping_whole_lines` |
-| 2 | 转完不截断（`.1` 写好就返回） | 同上：`size` 应为 0 |
+| 2 | 转完不截断（`.1` 写好就返回） | 同上：`mihomo.log` 应为 0 字节 |
 | 3 | 保留半行（`return data` 不找换行） | 同上：`.1` 第一行不是行首 |
 | 4 | 尾读退回 `fh.read()[-800:]` | `test_log_tail_reads_only_the_tail`（read 字节数 > 16 KiB） |
 | 5 | 读不出来返回 `""` | `test_log_tail_says_missing_empty_and_unreadable_differently` |
@@ -174,6 +190,10 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 | 7 | `.1` 存在但面板说「还没轮转过」 | `TestLogCardText` |
 | 8 | `status()` 里顺手轮转 | `test_status_reports_logs_and_never_rotates` |
 | 9 | 面板把没有 `logs` 当 0 MB | `TestLogCardText` |
+| 10 | 面板改回「共丢」 | `TestLogCardText`（「共丢」与「不许出现丢」两条断言） |
+| 11 | `truncated` 改成 `size - len(tail)` | `test_over_the_cap_rotates_by_copytruncate_keeping_whole_lines`（`truncated_bytes` 必须等于截断那一刻的大小） |
+| 12 | process 分支去掉 `.1` 那句 | `TestLogCardText`（process 必须含 `mihomo.log.1` 与它的 `bytes_text`） |
+| 13 | 只改服务端字段名、`status` 里仍发旧字段名 | `test_status_exposes_truncated_bytes_and_no_dropped_alias` |
 
 ## 实际验过的（真实文件，不是 mock）
 
@@ -182,8 +202,8 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条检查的限频
 
 ```
 size at check:                        8,535,156 B
-rotate result:                        rotated=True, size=8,544,744, kept=1,048,560
-「读尾部」到「截断」之间写进来的字节:    9,588 B（一起被截掉，记进 dropped_bytes）
+rotate result:                        rotated=True, truncated=8,544,744, kept=1,048,560
+「读尾部」到「截断」之间写进来的字节:    9,588 B（一起被截掉，记进 truncated_bytes）
 轮转后 mihomo.log:                     0 B（写者立刻从 0 继续追加）
 300ms 之后 mihomo.log:                7,145,712 B（fd 不用重开，copytruncate 成立）
 mihomo.log.1:                         1,048,560 B（≤ 1 MiB），开头是完整一行（无半行乱码）
@@ -198,8 +218,8 @@ last_rotate_source:                   process；rotations=1；error=""
 再把这台假池子的真 `logs_view()` 回执喂给面板真在跑的 `logCardText()`：
 
 ```
-本进程轮转过: 内核日志 0 B / 上限 8.0 MB（本进程轮转过 1 次，最近 0 秒前，共丢 8.0 MB）
-只有 .1:     内核日志 32 B / 上限 8.0 MB（进程重启前轮转过：mihomo.log.1，30 分钟前，1.0 MB）
+本进程轮转过: 内核日志 0 B / 上限 8.0 MB（本进程轮转过 1 次，最近 0 秒前，从日志文件上截掉 8.0 MB）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（0 秒前）
+只有 .1:     内核日志 32 B / 上限 8.0 MB（进程重启前轮转过）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（30 分钟前）
 ```
 
 ## 记法
@@ -211,3 +231,7 @@ last_rotate_source:                   process；rotations=1；error=""
   （那会变成一个永远消不掉的假警报）。
 - 证据不因重启消失这条规矩，这轮又用了一次：`rotations` 是本进程的，`.1` 的 mtime 是
   上一轮的；面板把两者分开说，而不是把「本进程 0 次」读成「从来没轮转过」。
+- 「截掉」和「丢掉」是两件事：copytruncate 先复制尾部再截断，被截掉的字节里有一段
+  （≤ 1 MiB）还留在 `.1`；而 `.1` 每轮被覆盖。一个数同时被当成「丢了多少」和「还能
+  查到多少」时，用户会以为日志已经查不到了——所以字段叫 `truncated_bytes`，面板措辞
+  里不出现「丢」。

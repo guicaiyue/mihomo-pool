@@ -2512,7 +2512,7 @@ class TestPageFreshness(unittest.TestCase):
 LOG_CARD_DRIVER = DRIVER_HEAD + r"""
 const base=(over)=>Object.assign({exists:true,size_bytes:3355443,size_text:'3.2 MB',
   cap_bytes:8388608,cap_text:'8.0 MB',keep_bytes:1048576,keep_text:'1.0 MB',
-  rotations:0,dropped_bytes:0,dropped_text:'0 B',
+  rotations:0,truncated_bytes:0,truncated_text:'0 B',
   last_rotate_ts:null,last_rotate_age_s:null,last_rotate_source:'',
   rotated_file:null,error:''}, over||{});
 const sizeRe=/(^|[^0-9.])0(\.0)?\s*(B|KB|MB)/;
@@ -2526,29 +2526,36 @@ check(none.bad===false, '旧服务端不算故障，不标红');
 check(logCardText({}).text===none.text, 'logs 是空对象时同样按「不知道」处理');
 check(logCardText(null).text===none.text, 'logs 是 null 时同样按「不知道」处理');
 
-// 2. 本进程轮转过：次数 + 最近一次多久前 + 丢了多少。
-const rp=logCardText({mihomo:base({rotations:1,dropped_bytes:8388608,dropped_text:'8.0 MB',
+// 2. 本进程轮转过：次数 + 最近一次多久前 + 从日志文件上截掉多少；.1 那句也要有。
+const rp=logCardText({mihomo:base({rotations:1,truncated_bytes:8388608,truncated_text:'8.0 MB',
   last_rotate_ts:1,last_rotate_age_s:7200,last_rotate_source:'process',
   rotated_file:{name:'mihomo.log.1',bytes:1048576,bytes_text:'1.0 MB',age_s:7200}})});
 check(rp.text.includes('3.2 MB'), '能读出来时写大小 → '+rp.text);
 check(rp.text.includes('8.0 MB'), '同时写上限（大小与上限不能只给一个） → '+rp.text);
 check(rp.text.includes('本进程轮转过 1 次'), '写轮转次数 → '+rp.text);
 check(rp.text.includes('2 小时前'), '写最近一次多久以前 → '+rp.text);
-check(rp.text.includes('共丢 8.0 MB'), '写丢了多少字节 → '+rp.text);
+check(rp.text.includes('从日志文件上截掉 8.0 MB'), '写从日志文件上截掉多少 → '+rp.text);
+check(!/丢/.test(rp.text), '本进程分支不许出现「丢」：截掉的不等于从盘上消失的 → '+rp.text);
+check(!rp.text.includes('共丢'), '旧的「共丢」措辞不许回来 → '+rp.text);
+check(rp.text.includes('mihomo.log.1')&&rp.text.includes('1.0 MB'),
+      'process 分支也要说 .1 留着尾部（大小） → '+rp.text);
 check(rp.bad===false, '正常的轮转不标红');
 
 // 3. 从没轮转过（也没 .1）。
 const never=logCardText({mihomo:base()});
 check(never.text.includes('还没轮转过'), '从没轮转过就说「还没轮转过」 → '+never.text);
 check(!never.text.includes('本进程轮转过'), '没轮转过不许写次数 → '+never.text);
+check(!never.text.includes('mihomo.log.1'), '没有 .1 时不许凭空说它留着尾部 → '+never.text);
 
 // 4. 本进程没转过、但盘上有 .1（上一次进程 = 上一次上线轮转过）。
 const prev=logCardText({mihomo:base({last_rotate_age_s:1800,last_rotate_source:'file',
   rotated_file:{name:'mihomo.log.1',bytes:1048576,bytes_text:'1.0 MB',age_s:1800}})});
 check(prev.text.includes('进程重启前轮转过'), '.1 在就写「进程重启前轮转过」 → '+prev.text);
 check(!prev.text.includes('还没轮转过'), '.1 在时绝不许说「还没轮转过」 → '+prev.text);
-check(prev.text.includes('mihomo.log.1')&&prev.text.includes('30 分钟前'),
-      '点名 .1 并给多久以前 → '+prev.text);
+check(!/丢/.test(prev.text), 'file 分支同样不许出现「丢」 → '+prev.text);
+check(prev.text.includes('mihomo.log.1')&&prev.text.includes('1.0 MB')
+      &&prev.text.includes('30 分钟前'),
+      '点名 .1、给出它的大小与多久以前 → '+prev.text);
 
 // 5. 大小读不出来：说读不出来 + 原因，不写 0 B。
 const bad=logCardText({mihomo:base({exists:null,size_bytes:null,size_text:'',
@@ -2580,6 +2587,7 @@ check(cold.bad===false, '没有日志不是故障');
 [rp,never,prev,bad,fail,none,cold,over].forEach((t,i)=>{
   check(!/undefined|null|NaN/.test(t.text), '第 '+i+' 句里不许出现 undefined/null/NaN → '+t.text);
   check(!/[()]/.test(t.text), '整句不许混进半角括号 → '+t.text);
+  check(!/丢/.test(t.text), '第 '+i+' 句不许出现「丢」：截掉 ≠ 从盘上消失 → '+t.text);
 });
 
 if (problems.length) {
