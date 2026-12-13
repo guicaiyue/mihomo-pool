@@ -2,16 +2,20 @@
 
 item 104 / 106 那一族修的是「唯一文件名」，这里修的是**端口号**，根因相同：唯一性
 的适用范围是「共享同一份网络命名空间的进程集合」，不是「同一个 pid 命名空间」。
-两个 bwrap ``--unshare-pid`` 门禁的 ``os.getpid()`` 都是 2，按 pid 派生的
-``_scan_start()`` 必然相同（20274），于是两套门禁按同一条候选序列扫，
-``free_port()`` 探空之后互抢同一批口——红的是窗口型用例，读起来却像改动坏了。
+两个 bwrap ``--unshare-pid`` 门禁的 ``os.getpid()`` 都是 2，按 pid 派生的起点必然
+相同，于是两套门禁按同一条候选序列扫，``free_port()`` 探空之后互抢同一批口——红的
+是窗口型用例，读起来却像改动坏了。
 
-这些用例钉住 ``tests/portpool.py`` 的认领机制本身：子进程里各认领一段、段不相交、
-候选不越段、段内不够用时明确报错、单进程拿第一段。它们是**行为**断言，不 grep 代码。
+这里钉住 ``tests/portpool.py`` 的两半保证：
 
-子进程用的 ``portpool.py`` 是从本文件旁边复制到临时目录的同一个文件：模块的 ROOT
-由文件位置推出来，复制一份就让认领目录是全新的，测试不必跟正在跑这套用例的门禁
-抢段，也不用为了测试给生产路径加开关。
+- **同一棵 checkout**：段锁让并发进程各拿一段（确定，不看 pid、不看运气）；
+- **两棵不同 checkout**（item 119）：没有共享锁，只能靠「起始段 + 段内偏移」都由
+  checkout 绝对路径哈希派生来错开——跨 checkout 的子进程断言这三样互不相同。
+
+它们是**行为**断言，不 grep 代码。子进程用的 ``portpool.py`` 是从本文件旁边复制到
+临时目录的同一个文件：模块的 ROOT 由文件位置推出来，复制一份就让认领目录是全新的，
+测试不必跟正在跑这套用例的门禁抢段，也不用为了测试给生产路径加开关；跨 checkout
+那组就靠「拷进两棵不同临时 checkout」把两条路径分开。
 """
 import json
 import os
@@ -64,7 +68,8 @@ import portpool
 index, first, last = portpool.claim()
 port = portpool.free_port()
 print(json.dumps({"pid": os.getpid(), "segment": index,
-                  "first": first, "last": last, "port": port}), flush=True)
+                  "first": first, "last": last, "port": port,
+                  "start": portpool._scan_start()}), flush=True)
 # 停在这里等父进程确认：两个子进程必须**同时**活着，才谈得上并发认领。
 sys.stdin.readline()
 '''
@@ -80,6 +85,42 @@ import portpool
 
 print(json.dumps({"pid": os.getpid(), "start": portpool._scan_start(),
                   "first": next(iter(portpool._candidates()))}), flush=True)
+sys.stdin.readline()
+'''
+
+# 跨 checkout 用：只用父提交上也有的接口（``claim`` / ``_scan_start`` /
+# ``_candidates``），所以父提交上红的是**行为**——两棵 checkout 都从第 0 段、
+# 20200 起扫——不是「新接口不存在」的 AttributeError。
+_CROSS_SCRIPT = r'''
+import json
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import portpool
+
+index, first, last = portpool.claim()
+print(json.dumps({"pid": os.getpid(), "segment": index, "first": first,
+                  "last": last, "start": portpool._scan_start(),
+                  "first_candidate": next(iter(portpool._candidates()))}), flush=True)
+sys.stdin.readline()
+'''
+
+# item 119 新增的派生接口：段序前 3 段、段内偏移（都只看路径，不看锁）。
+_ORDER_SCRIPT = r'''
+import json
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import portpool
+
+plan = portpool._segment_plan()
+index, first, last = portpool.claim()
+width = last - first + 1
+print(json.dumps({"pid": os.getpid(), "segment": index,
+                  "order3": [seg[0] for seg in plan[:3]],
+                  "offset_mod": portpool._offset() % width}), flush=True)
 sys.stdin.readline()
 '''
 
@@ -172,6 +213,41 @@ def _release(procs):
                 pass
 
 
+def _one_shot(base, script_text, use_bwrap):
+    """在 ``base`` 这棵临时 checkout 里起一个子进程，读回它打印的那行 JSON。
+
+    ``base`` 同时是模块的 ROOT（``<base>/lib/portpool.py``），所以两棵不同的 ``base``
+    就是两棵不同的 checkout：哈希不同、认领目录也不同。
+    """
+    lib, script = _prepare_module_copy(base, script_text)
+    proc = _spawn(script, lib, use_bwrap=use_bwrap)
+    try:
+        return _read_claim(proc)
+    finally:
+        _release([proc])
+
+
+_CROSS_ATTEMPTS = 16
+
+
+def _cross_pair(tmp, script_text, use_bwrap, want):
+    """在两棵临时 checkout 里各起一个子进程，直到它们的派生结果满足 ``want``。
+
+    不对临时目录名做任何假设：名字随机，哈希也就随机；「两棵刚好派到同一段/同一
+    偏移」是概率事件（约 1/9 / 1/900），用有界重试把它排除掉，免得用例偶发。反过来，
+    对「固定从第 0 段开始」「按 pid 派生」这两种坏法，重试只会一直拿到相同结果，
+    循环走完就断言红——这正是变异要的红，不会挂住。
+    """
+    last = None
+    for attempt in range(_CROSS_ATTEMPTS):
+        a = _one_shot(os.path.join(tmp, "ck-%02d-a" % attempt), script_text, use_bwrap)
+        b = _one_shot(os.path.join(tmp, "ck-%02d-b" % attempt), script_text, use_bwrap)
+        last = (a, b)
+        if want(a, b):
+            return last
+    return last
+
+
 class TestClaimCoordination(unittest.TestCase):
     """两个独立进程（一个套 bwrap、一个不套）各认领一段，段与段互不相交。"""
 
@@ -239,6 +315,82 @@ class TestClaimCoordination(unittest.TestCase):
         self.assertNotEqual(first["first"], second["first"])
 
 
+class TestCrossCheckoutDerivation(unittest.TestCase):
+    """两棵不同 checkout 没有共享锁：起点与段序必须按路径派生而错开（item 119）。
+
+    跨 checkout 的「不会撞」只是概率：这里不让用例去撞那个概率；``_cross_pair``
+    用有界重试换一对临时目录，把「两棵刚好派到同一段/同一偏移」排除掉。反过来，
+    固定从第 0 段起、或按 pid 派生这两种坏法重试也只会一直拿到相同结果，循环走完
+    就断言红——变异要的红是这条路径给的，不是偶发。
+    """
+
+    def _pair(self, tmp, script_text, want):
+        return _cross_pair(tmp, script_text, _bwrap() is not None, want)
+
+    def test_two_checkouts_claim_different_segments_and_scan_from_different_ports(self):
+        with tempfile.TemporaryDirectory(prefix="mpool-portpool-",
+                                         dir=_runtime_dir()) as tmp:
+            a, b = self._pair(tmp, _CROSS_SCRIPT,
+                              lambda x, y: x["segment"] != y["segment"])
+        self.assertNotEqual(a["segment"], b["segment"],
+                            "两棵 checkout 都认领了第 %d 段：跨 checkout 完全没错开"
+                            % a["segment"])
+        self.assertNotEqual(a["first"], b["first"],
+                            "两棵 checkout 的段起点相同：%d-%d"
+                            % (a["first"], a["last"]))
+        self.assertNotEqual(a["start"], b["start"],
+                            "两棵 checkout 从同一个口起扫：候选序列会完全相同")
+        self.assertNotEqual(a["first_candidate"], b["first_candidate"])
+        self.assertEqual(set(range(a["first"], a["last"] + 1))
+                         & set(range(b["first"], b["last"] + 1)), set(),
+                         "两棵 checkout 认领的段有重叠")
+        if _bwrap() is not None:
+            self.assertEqual(a["pid"], b["pid"],
+                             "两个独立 pid 命名空间的进程号应当相同（本机实测都是 2）："
+                             "这条要证明派生不看 pid")
+
+    def test_two_checkouts_have_different_segment_order_and_offset(self):
+        with tempfile.TemporaryDirectory(prefix="mpool-portpool-",
+                                         dir=_runtime_dir()) as tmp:
+            a, b = self._pair(tmp, _ORDER_SCRIPT,
+                              lambda x, y: (x["order3"] != y["order3"]
+                                            and x["offset_mod"] != y["offset_mod"]))
+        self.assertNotEqual(a["order3"], b["order3"],
+                            "段序前 3 段相同（%r）：两棵 checkout 会从同一段起扫"
+                            % (a["order3"],))
+        self.assertNotEqual(a["offset_mod"], b["offset_mod"],
+                            "段内偏移相同（%d）：段首往上的扫描口径一模一样"
+                            % a["offset_mod"])
+        self.assertEqual(a["segment"], a["order3"][0],
+                         "实际认领段必须是段序的第一段")
+        self.assertEqual(b["segment"], b["order3"][0])
+
+    def test_derivation_depends_only_on_the_checkout_path(self):
+        self.assertEqual(portpool._derived(portpool.ROOT),
+                         portpool._derived(portpool.ROOT),
+                         "同一棵 checkout 必须派生出同一个结果（可复现）")
+        self.assertEqual(portpool._derived(), portpool._derived(portpool.ROOT),
+                         "不传 root 时默认就是本 checkout 的 ROOT")
+        self.assertNotEqual(portpool._derived("/tmp/checkout-left"),
+                            portpool._derived("/tmp/checkout-right"),
+                            "两棵 checkout 派生出了同一个 (段序起点, 段内偏移)："
+                            "按 pid / 常量派生就会这样")
+        self.assertNotEqual(portpool._segment_plan("/tmp/checkout-left")[0][0],
+                            portpool._segment_plan("/tmp/checkout-right")[0][0],
+                            "两棵 checkout 从同一段起扫：段序没有按路径派生")
+        self.assertNotEqual(portpool._offset("/tmp/checkout-left"),
+                            portpool._offset("/tmp/checkout-right"),
+                            "两棵 checkout 的段内偏移没有按路径派生")
+
+    def test_segment_plan_is_a_ring_from_the_derived_segment(self):
+        segments = portpool._segments()
+        root = "/tmp/checkout-ring"
+        pivot = portpool._derived(root)[0] % len(segments)
+        self.assertEqual(portpool._segment_plan(root),
+                         segments[pivot:] + segments[:pivot],
+                         "段序必须从路径派生的那一段起、环形绕一圈，不能跳段或重段")
+
+
 class TestClaimScope(unittest.TestCase):
     """认领段把候选口、窗口、相邻口都关在段内，不越到别人的段去。"""
 
@@ -259,8 +411,15 @@ class TestClaimScope(unittest.TestCase):
         _index, first, last = portpool.claim()
         inside = lambda port: first <= port <= last  # noqa: E731
         self.assertGreaterEqual(last - first + 1, 32)
-        self.assertEqual(list(portpool._candidates()), list(range(first, last + 1)),
-                         "候选序列必须正好是本段，不越界也不漏")
+        width = last - first + 1
+        pivot = portpool._offset() % width
+        self.assertEqual(list(portpool._candidates()),
+                         [first + (pivot + step) % width for step in range(width)],
+                         "候选序列必须正好是本段（从派生偏移起、环形一圈），"
+                         "不越界也不漏")
+        self.assertEqual(sorted(portpool._candidates()), list(range(first, last + 1)))
+        self.assertEqual(portpool._scan_start(), first + pivot,
+                         "段内起点必须落在派生的偏移上")
         block = portpool.process_range(20)
         self.assertTrue(inside(block[0]) and inside(block[1]), block)
         self.assertEqual(block[1] - block[0] + 1, 20)
@@ -311,7 +470,7 @@ class TestClaimScope(unittest.TestCase):
 
 
 class TestSingleProcess(unittest.TestCase):
-    """单进程（CI）拿第一段；进程退出后段锁自动释放。"""
+    """单进程（CI）拿路径派生的那一段；进程退出后段锁自动释放。"""
 
     def _claim_once(self, tmp):
         lib, script = _prepare_module_copy(tmp)
@@ -320,17 +479,21 @@ class TestSingleProcess(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
-    def test_single_process_claims_the_first_segment(self):
+    def test_single_process_claims_the_derived_segment(self):
         with tempfile.TemporaryDirectory(prefix="mpool-portpool-",
                                          dir=_runtime_dir()) as tmp:
             claim = self._claim_once(tmp)
-        self.assertEqual((claim["segment"], claim["first"], claim["last"]),
-                         (0, portpool.SCAN_FIRST,
-                          portpool.SCAN_FIRST + portpool.SEGMENT_WIDTH - 1),
-                         "单进程必须直接拿第一段，行为才和以前一样")
+        segments = portpool._segments()
+        start, offset = portpool._derived(tmp)
+        expected = segments[start % len(segments)]
+        self.assertEqual((claim["segment"], claim["first"], claim["last"]), expected,
+                         "单进程应当拿本 checkout 路径派生的那一段")
+        width = expected[2] - expected[1] + 1
+        self.assertEqual(claim["start"], expected[1] + offset % width,
+                         "单进程的段内起点必须落在派生的偏移上")
         self.assertGreaterEqual(claim["port"], claim["first"])
         self.assertLessEqual(claim["port"], claim["last"],
-                             "单进程发的口跑出第一段了")
+                             "单进程发的口跑出自己的段了")
 
     def test_segment_is_released_when_the_claimer_exits(self):
         with tempfile.TemporaryDirectory(prefix="mpool-portpool-",
