@@ -44,7 +44,7 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
-`chain` 条目的判据分两层——**测速不达标不等于死**。线上 20004 反证：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok（3.7–3.8s，出口 `138.199.35.198` 正是落点自己的 IP）；线上 `max_ms: 500` 时 301 个节点只有 58 个 ok，门限这么紧，「测速 timeout」多半只是这一轮没抢到测速名额。
+`chain` 条目的判据分两层——**测速不达标不等于死**。一次现场反证（2026-12-12 的一条 `chain` 条目，当晚已经删掉）：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok（3.7–3.8s，出口 IP 正是落点自己的）。原因是门限很紧：`max_ms` 是 500ms 时，301 个节点里这一轮能测出数的只有几十个（那一天是 58 个），「测速 timeout」多半只是这一轮没抢到测速名额。**这个个数每轮都在变，别把上面这句当当前数字**——现在是多少看 `GET /api/v1/status` 的 `cache_measured` / `cache_usable`。
 
 - **`hard_dead`（才允许摘）**：`via` 或落点不在本次加载的节点名单里 → 整条条目跳过，原因 `via 节点不可用: <节点>` / `落点节点不可用: <节点>`。这是唯一的硬判据；没有加真实探活（生成配置是热路径，全量探活会拖慢），代码注释里写了为什么不用 `last_delays` 判死。
 - **`slow`（不摘）**：`via` 测速超门限 / timeout / 没测过 → **照旧拼进 `dialer-proxy`**，出口路径一个字节都不改，只写提示：`via 偏慢：TH-Bangkok-h-471533-xxmu（测速 timeout，门限 500ms）`、`via 偏慢：<节点>（1127ms > 门限 500ms）`、`via 未测速：<节点>`；落点自己另一句 `落点偏慢：…`，两条用 `；` 分开。
@@ -60,7 +60,7 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 | `state` / `state_label` | `ok` 可用 / `degraded` 慢但可用 / `dead` 实测不通 |
 
 - `dead`（实测不通）只认「测通」明确失败、且结果在 `PROBE_STATE_TTL_S`（600s）内——不额外探活，也不拿一次旧失败把条目永远钉死；过期就退回测速口径。重启后 `probe` 记录清空，要重新点一次「测通」。
-- 「测通」成功是比测速更硬的证据：只要有新鲜的 `ok` 结果，条目就是 `可用`，不管测速怎么说（线上 20004 就是这一态），生成结果也不再喊「偏慢」。
+- 「测通」成功是比测速更硬的证据：只要有新鲜的 `ok` 结果，条目就是 `可用`，不管测速怎么说（上面那条 2026-12-12 的 `chain` 条目就是这一态），生成结果也不再喊「偏慢」。
 - 生成结果的 `entry_reasons` 带 `kind`：`landing_slow` / `via_slow`（生成成功、出口不变）与 `via_dead` / `landing_dead`（确凿死、条目没生成，原因同时进 `skipped_entries`）。
 - 其余模式 `alive` 仍是「成员里当前有**测速数值**的个数」，`state` 为空——那是成员池的活跃度，不是可用性。它和节点表读**同一批延迟**（同一份 `_visible_delays_with_ts`：ttl 内结果 → 本轮结果 → 上次落盘的记录），所以整份回执带 `delays_ts` / `delays_age_s`：这两个数是**某一轮测速**的结果，不知道是哪一轮时是 `null`（不是 0——`0` 会被读成「刚测的」）。
 
