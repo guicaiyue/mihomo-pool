@@ -684,15 +684,50 @@ function paintFreshness(){
       +'；'+t.title;
   }
 }
-function autoCardText(at){
+// 「上次测速」卡：以前失败时整块换成一句「上次出错: …」，同时丢了三件事——
+// 上一次**成功**是哪一刻、那时测出多少个数（页面上每一处「按 N 分钟前那次测速」
+// 用的正是那批数）、以及这是第几次失败、多久再试。现在失败走 status.auto_health，
+// last_auto_test 永远是上一次成功的那轮，两件事分开说：
+//   主行 = 那次成功的数（带钟点）  副行 = 「此后自动测速一直在失败」+ 次数 + 最近一次 + 多久重试
+// 判据全在服务端（auto_health_view），这里不自己数次数、不自己算退避。
+function autoCardText(at,h){
+  h=h||{};
+  const fails=Number(h.failures||0)||0;
   const measured=typeof at.measured==='number'?at.measured:at.ok;
   const usable=typeof at.usable==='number'?at.usable:null;
   const when='上次 '+(typeof at.ts==='number'?clockText(at.ts):'—');
-  if(usable===null)return {html:esc(when+' · '+measured+'/'+at.total+' 测出数值'),sub:''};
-  return {html:esc(when+' · '+usable+'/'+at.total+' 可用'),sub:measured+' 个测出数值'};
+  const main=(usable===null)?(when+' · '+measured+'/'+at.total+' 测出数值'):(when+' · '+usable+'/'+at.total+' 可用');
+  const counts=(usable===null)?'':(measured+' 个测出数值');
+  if(!fails)return {html:esc(main),sub:counts};
+  // 失败这条路。时点与退避给不出就整段不写——「0 秒前」「马上重试」比不写更坏。
+  const why=h.last_fail?runClip(String(h.last_fail),60):'';
+  const ago=(typeof h.last_fail_age_s==='number')?('最近一次在 '+ageText(h.last_fail_age_s)+'前'):'';
+  const retry=(typeof h.retry_in_s==='number')?(h.retry_in_s>0?('约 '+h.retry_in_s+' 秒后重试'):'正在重试'):'';
+  const bits=[ago,why?'原因：'+why:'',retry].filter(Boolean).join('，');
+  const sub=(counts?counts+'；':'')+'自动测速已连续失败 '+fails+' 次'+(bits?('（'+bits+'）'):'');
+  const title='这张卡上面的数是上一次成功那轮的（'+when+'）；此后自动测速一直在失败，'
+    +'已连续 '+fails+' 次'+(bits?('（'+bits+'）'):'')
+    +'。这一页其它地方的延迟也还是那次成功测出来的——每处自己写着是哪一刻的。';
+  return {html:esc(main),sub:sub,subBad:true,title:title};
+}
+// 一次都没成功过时的正文：这时候写「等待首轮…」是假话——它已经试过很多次了。
+// 与 autoCardText 分开是因为两者说的不是同一件事（一个说「数是旧的」，一个说「还没有数」）。
+function autoCardEmptyText(h){
+  h=h||{};
+  const fails=Number(h.failures||0)||0;
+  const why=h.last_fail?runClip(String(h.last_fail),60):'';
+  const ago=(typeof h.last_fail_age_s==='number')?('，最近一次在 '+ageText(h.last_fail_age_s)+'前'):'';
+  const retry=(typeof h.retry_in_s==='number')?(h.retry_in_s>0?('，约 '+h.retry_in_s+' 秒后重试'):'，正在重试'):'';
+  return {
+    text:'自动测速一直没成功过（已连续失败 '+fails+' 次'+ago+'）'
+      +(why?('：'+why):'')+retry,
+    title:'自动测速在服务器后台运行，与本网页是否打开无关；它一次都没成功过，'
+      +'所以现在没有任何延迟数字可用（不是「刚测过、全部超时」）。原因：'+(why||'服务端没给'),
+  };
 }
 // 卡片正文 = 主行 + 副行；两张概览卡共用，别各拼各的（拼法不一致时副行样式会走样）。
-function cardLine(t){return t.html+(t.sub?('<span class="sub">'+t.sub+'</span>'):'')}
+// subBad 只是给副行换个颜色——形状不变的那句话也要看得见（与绿点同一套做法）。
+function cardLine(t){return t.html+(t.sub?('<span class="sub'+(t.subBad?' err':'')+'">'+t.sub+'</span>'):'')}
 // 「端口条目」卡：以前只数条数（来自 /status.port_entries），于是「运行中 · 3」在
 // 一条 listener 被宿主上别的服务占走时照样这么写——条目表挂红徽标是后面才有的
 // （listener_state），可是概览才是先看的那一页。判据与 port_entries_view 同源：
@@ -777,11 +812,34 @@ function renderEntryCard(entries,fallback){
   el.title=t.title;
   el.innerHTML=cardLine(t);
 }
-function renderAutoCard(at){
+function renderAutoCard(at,h){
   const el=$('#c-auto');
-  el.title='可用 = 未停用且延迟 ≤ 门限；测出数值 = 本轮拿到延迟数字的节点数（超时不计）。自动测速在服务器后台运行，与本网页是否打开无关';
-  if(at&&!at.error){const t=autoCardText(at);el.innerHTML=cardLine(t);return;}
-  el.textContent=at?('上次出错: '+at.error):((STATUS.settings&&STATUS.settings.auto_test_s===0)?'已关闭（设置里可开）':'等待首轮…');
+  const head='可用 = 未停用且延迟 ≤ 门限；测出数值 = 本轮拿到延迟数字的节点数（超时不计）。自动测速在服务器后台运行，与本网页是否打开无关';
+  el.title=head;
+  h=h||{};
+  // 老服务端的回执（失败时 last_auto_test 就是 {ts,error}）：照实说，并说清这时
+  // 「上一次成功是什么时候」它没给——那也是不知道，不许编一个。
+  if(at&&at.error){
+    el.innerHTML='<span class="err">'+esc('上次测速出错：'+at.error)+'</span>';
+    el.title=head+'；这张回执没说上一次成功是哪一刻，所以面板不知道这页上的旧延迟有多旧——看各处的时刻';
+    return;
+  }
+  const off=(h.enabled===false)||(h.enabled===undefined&&!!(STATUS.settings&&STATUS.settings.auto_test_s===0));
+  if(at&&typeof at==='object'&&typeof at.ts==='number'){
+    const t=autoCardText(at,h);
+    el.innerHTML=cardLine(t);
+    if(t.title)el.title=head+'；'+t.title;
+    return;
+  }
+  if(off){el.textContent='已关闭（设置里可开）';return;}
+  const fails=Number(h.failures||0)||0;
+  if(fails){
+    const t=autoCardEmptyText(h);
+    el.innerHTML='<span class="err">'+esc(t.text)+'</span>';
+    el.title=head+'；'+t.title;
+    return;
+  }
+  el.textContent='等待首轮…';
 }
 // ── 「运行状态」卡：内核自动重启这条路上，以前面板只会说三个字 ──
 // 内核退出后面板会自己把它拉回来，卡上写「内核已退出·自动重启中」——听着像在好转，
@@ -924,7 +982,9 @@ async function refresh(opts){
   if(!PORTENTRIES.length)$('#c-entries').textContent=s.port_entries??0;
   renderCacheCard(s);
   const at=s.last_auto_test;
-  renderAutoCard(at);
+  // 同一份 status 里就有这条路的证据（连续失败几次 / 为什么 / 多久再试），
+  // 与 last_auto_test 一起递进去：卡上两句话各说各的事，不在一处拼。
+  renderAutoCard(at,s.auto_health);
   if(s.source){$('#src-box').style.display='block';$('#src-info').textContent=`${s.source.name} · ${s.source.size}B · sha:${s.source.sha256} · 导入于 ${s.source.imported_at}`;}
   $('#src-err').textContent=s.last_error||'';
   // 设置是另一份回执：它取不到不该把已经拿到的状态一起判成失败。

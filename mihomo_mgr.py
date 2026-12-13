@@ -827,6 +827,16 @@ class Pool:
         self._auto_thread = None
         self._next_auto = 0.0
         self.last_auto_test = None
+        # 自动测速这条路上的证据（``status.auto_health``）：连续失败了几次、最近一次
+        # 为什么 / 什么时候、上一次**成功**是哪一刻。以前这四件事只有
+        # ``runtime/service.log`` 知道，面板上的「上次测速」卡一失败就整块换成
+        # 「上次出错: …」——连同「上次成功是什么时候、那时测出多少个数」一起删掉，
+        # 而页面上每一处「按 N 分钟前那次测速」用的正是那批数。
+        # 失败次数只在 ``_auto_fail`` 一处数（两处各数一次迟早打脸），这里只记时点与原因。
+        self.auto_health = {
+            "last_fail": "",       # 最近一次失败的原因（人话）
+            "last_fail_ts": None,
+        }
 
     def _delays_stamp(self):
         """`self.last_delays` 这批延迟是什么时候测的：(ts, age_s)。
@@ -4215,6 +4225,42 @@ class Pool:
             "listeners_age_s": self._age_since(h.get("listeners_ts")) if items is not None else None,
         }
 
+    def auto_health_view(self):
+        """自动测速这条路的证据（``status`` 用）——与 ``core_health_view`` 同一副骨架。
+
+        面板以前在失败时把整张「上次测速」卡换成一句「上次出错: …」，于是同时丢了三件事：
+        上一次**成功**是哪一刻、那时测出多少个数（页面上每一处「按 N 分钟前那次测速」
+        用的正是那批数）、以及这是第几次失败、多久再试。
+
+        两个约定：
+        · ``failures`` 的计数只在 ``_auto_fail`` 一处数，``last_ok_ts`` 直接取
+          ``last_auto_test["ts"]``——同一个数不在两处各算一遍；
+        · 时点/时长给不出就是 ``None``，绝不写 0（0 读起来是「刚刚」「马上重试」）。
+        """
+        h = self._auto_health_state()
+        last = getattr(self, "last_auto_test", None)
+        ok_ts = last.get("ts") if isinstance(last, dict) else None
+        fail_ts = h.get("last_fail_ts")
+        failures = int(getattr(self, "_auto_fail", 0) or 0)
+        # 「N 秒后重试」只在**正在失败**时才有意义：成功那一轮把下一次排在 period 之后，
+        # 那不是重试。失败之后 _next_auto 是按退避算的，才可以说是「多久再试」。
+        retry_in = None
+        if failures > 0:
+            next_at = getattr(self, "_next_auto", 0.0)
+            if isinstance(next_at, (int, float)):
+                retry_in = int(max(0, round(float(next_at) - time.time())))
+        return {
+            "failures": failures,
+            "last_fail": str(h.get("last_fail") or ""),
+            "last_fail_ts": fail_ts if isinstance(fail_ts, (int, float)) else None,
+            "last_fail_age_s": self._age_since(fail_ts),
+            "retry_in_s": retry_in,
+            "last_ok_ts": ok_ts if isinstance(ok_ts, (int, float)) else None,
+            "last_ok_age_s": self._age_since(ok_ts),
+            # 设置里关掉自动测速时，这里的历史只是历史：面板照实说「已关闭」。
+            "enabled": bool(int(self.settings.get("auto_test_s") or 0) > 0),
+        }
+
     def _mihomo_log_tail(self):
         path = os.path.join(self.runtime_dir, "mihomo.log")
         try:
@@ -4299,6 +4345,14 @@ class Pool:
         self._auto_thread = threading.Thread(target=self._auto_loop, name="autotest", daemon=True)
         self._auto_thread.start()
 
+    def _auto_health_state(self):
+        """自动测速那份证据的字典本体（缺了就补一个：``Pool.__new__`` 摆的用例池没有）。"""
+        h = getattr(self, "auto_health", None)
+        if not isinstance(h, dict):
+            h = {"last_fail": "", "last_fail_ts": None}
+            self.auto_health = h
+        return h
+
     def _auto_loop(self):
         while not self._auto_stop.wait(1.0):
             # 看护先于测速：内核没了要先把它拉回来，测速才有意义。
@@ -4339,7 +4393,11 @@ class Pool:
                 # 连不上内核时别每 30s 刷一行：指数退避，稳态最多 5 分钟一条。
                 self._auto_fail += 1
                 wait = backoff_delay(self._auto_fail, AUTO_RETRY_MIN_S, AUTO_RETRY_MAX_S)
-                self.last_auto_test = {"ts": time.time(), "error": str(exc)}
+                # 失败**不**写进 last_auto_test：那个位置放的是「上一次成功的那批数」，
+                # 一失败就整份换成 {"error"} 等于把「上次成功在什么时候、多少个数」也删了，
+                # 而页面上每一处「按 N 分钟前那次测速」用的还是那批数。失败进 auto_health。
+                self._auto_health_state()["last_fail"] = str(exc)
+                self._auto_health_state()["last_fail_ts"] = time.time()
                 self._next_auto = time.time() + wait
                 self.log("auto-test error（连续 %d 次，%ds 后重试）: %s" % (self._auto_fail, wait, exc))
 
@@ -4783,5 +4841,9 @@ class Pool:
         # 以及上一次自动重建 listener 之后逐口核对的结果（见 core_health_view）。
         # 以前这三件事只有 runtime/service.log 知道，面板上只有一句「自动重启中」。
         st["core_health"] = self.core_health_view()
+        # 自动测速那条路的证据：连续失败几次 / 为什么 / 多久再试，以及上一次成功是哪一刻。
+        # last_auto_test 永远是上一次**成功**的那轮（失败不再覆盖它），这张卡的两句话
+        # 于是各说各的事：上面那批数是什么时候测的、此后有没有一直在失败。
+        st["auto_health"] = self.auto_health_view()
         return st
 

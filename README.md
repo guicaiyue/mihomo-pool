@@ -182,7 +182,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -236,6 +236,10 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
   `usable`（**可用**：未停用且 `delay_ms <= max_ms`）、`measured`（本轮**测出数值**的节点数，测速超时记 `"x"`、不计入）、`total`（节点总数）。
   面板写的是 `上次 HH:MM:SS · <usable>/<total> 可用（<measured> 个测出数值）`。`ok` 是 `measured` 的老名字，只留兼容，**不能当可用数读**：
   2026-12-12 的线上快照是 `total=301、measured=64、usable=2`，把两者当同一个数会把可用数放大 32 倍。
+- **`last_auto_test` 永远是上一次成功的那轮**（`auto_health` 里是失败那条路）：失败不再覆盖它，否则「上次成功是什么时候、那时测出多少个数」会被一句 error 抹掉，
+  而页面上每一处「按 N 分钟前那次测速」用的正是那批数。`status.auto_health` 给 `failures` / `last_fail` / `last_fail_age_s` / `retry_in_s`（连续失败几次、为什么、多久再试）
+  与 `last_ok_ts` / `last_ok_age_s`（上一次成功在哪一刻）；`retry_in_s` 只在**正在失败**时给，成功那轮排的是下一次定时测速、不是重试；
+  给不出时点/退避时一律 `null`，绝不写 0（0 读起来是「刚刚」「马上重试」）。设置里关掉自动测速时 `enabled: false`，面板写「已关闭」而不是拿旧的失败记录报警。
 - **概览「门限内可用（缓存）」那张卡读哪个数**：`GET /api/v1/status` 另有三个缓存口径的字段，同样别混——
   `cache_usable`（缓存里**未停用且 `delay_ms <= max_ms`** 的节点数）、`cache_measured`（缓存里**拿到延迟数值**的节点数，超时记 `"x"`、不计入）、
   `cache_fresh`（缓存里**有测速记录**的节点数，含超时那批）。
