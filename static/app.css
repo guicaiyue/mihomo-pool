@@ -141,9 +141,15 @@ body{
 }
 .dot{width:6px;height:6px;border-radius:999px;background:var(--danger);display:inline-block;flex:0 0 6px}
 .dot.on{background:var(--ok)}
+/* 这次没取到数：形状也跟着变，不只是颜色——绿点在这里恰恰是「没事」的错觉，
+   而红/绿对色觉障碍不友好，空心的看不出「这次没问到」。 */
+.dot.stale{background:transparent;box-shadow:inset 0 0 0 1px var(--ink-3)}
 .topbar .title{font-size:14px;font-weight:650;letter-spacing:-.01em}
 .ver{color:var(--ink-3);font-size:12px;white-space:nowrap}
 .ver:empty{display:none}
+/* 顶栏那行取数时刻可点（重新取一次）：虚线一眼看出「这里能按」。 */
+.ver[data-act]{cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}
+.ver[data-act]:hover{color:var(--ink)}
 .spacer{flex:1}
 .icon-btn{
   display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;

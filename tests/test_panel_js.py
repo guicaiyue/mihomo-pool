@@ -1412,7 +1412,7 @@ class TestPortsHintText(unittest.TestCase):
                       r"手写的 via 不会被改写。';$", html),
             "旧的整段内联提示要删掉（否则两条说明并存，一条说错）")
 
-SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs")
+SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs", "panel-freshness-smoke.mjs")
 
 
 class TestPanelSmokeScripts(unittest.TestCase):
@@ -1449,6 +1449,13 @@ class TestPanelSmokeScripts(unittest.TestCase):
         out = self._run("panel-zones-smoke.mjs")
         self.assertIn("panel-zones-smoke: OK", out)
         self.assertIn("手写 1 行", out)
+
+    def test_freshness_smoke_passes(self):
+        """整页的时刻：取数成功 / 这次没取到 / 从没取到过 / Token 失效 四条路。"""
+        out = self._run("panel-freshness-smoke.mjs")
+        self.assertIn("panel-freshness-smoke: OK", out)
+        # 输出里带上它**真画出来**的那行字：脚本被掏空成一句 OK 就露馅。
+        self.assertIn("数据取于", out)
 
     def test_the_smokes_render_the_real_page(self):
         """防「脚本被掏空」：它必须真读 index.html、真跑页面里的内联脚本。
@@ -2256,3 +2263,111 @@ class TestCoreStateCard(unittest.TestCase):
         # 那句老话只许留在 runCardText 里：refresh() 里再写一份，两处就又开始各说各的。
         self.assertNotIn("内核已退出·自动重启中", refresh,
                          "卡片文案只许有一个来源（runCardText），不许在 refresh() 里再写一遍")
+
+
+FRESHNESS_DRIVER = DRIVER_HEAD + """
+// ── 成功：时刻 + 「刚刚」 ──
+const t0 = nowSec();
+let r = freshnessText(t0, null, t0);
+check(r.bad === false && /^数据取于 \\d\\d:\\d\\d（刚刚）$/.test(r.text),
+  '取到数时写「数据取于 HH:MM（刚刚）」 → ' + r.text);
+check(r.title.includes('点一下重新取一次'), '那行可点要说清（title） → ' + r.title);
+r = freshnessText(t0, null, t0 + 1800);
+check(r.text.includes('30 分钟前'), '年龄按服务端那把尺写 → ' + r.text);
+r = freshnessText(t0 - 5400, null, t0);
+check(r.text.includes('1 小时前'), '5400 秒 = 「1 小时前」 → ' + r.text);
+// ── 这次失败、以前成功过：先说失败，再说上次成功的时刻与年龄 ──
+const fail = {ts: t0 + 60, msg: 'HTTP 503'};
+r = freshnessText(t0, fail, t0 + 180);
+check(r.bad === true, '这次没取到 = 坏（红字），不是「一切正常」');
+check(r.text.startsWith('这次没取到数据（上次成功 '), '先失败再上次成功 → ' + r.text);
+check(r.text.includes('HTTP 503'), '失败原因照实写 → ' + r.text);
+check(r.text.includes('3 分钟前'), '上次成功的年龄也要写 → ' + r.text);
+// ── 从没成功过：不许提「上次成功」，更不许写「刚刚」 ──
+r = freshnessText(null, {ts: t0, msg: 'ECONNREFUSED'}, t0);
+check(r.bad === true && r.text.startsWith('这次没取到数据：'), '没有上一次时只写原因 → ' + r.text);
+check(!r.text.includes('上次成功'), '没成功过就别编一个「上次成功」 → ' + r.text);
+check(!/刚刚|秒前/.test(r.text), '取不到的时候写「刚刚/秒前」＝ 把不知道说成新鲜 → ' + r.text);
+// ── 什么都没有（还没进过面板的数据） ──
+r = freshnessText(null, null, t0);
+check(r.text === '还没有取到数据' && r.bad === true, '没取过就说没取过 → ' + r.text);
+check(!/刚刚|秒前/.test(r.text), '同上：不许假装「此刻」 → ' + r.text);
+// ── 绿点是个结论：这一次没取到就一律不亮 ──
+check(dotClass(true, null) === 'dot on', '取到且内核在应答 = 绿点');
+check(dotClass(false, null) === 'dot', '取到但内核没应答 = 红点');
+check(dotClass(true, {msg: 'x'}) === 'dot stale', '这次没取到 = 空心 stale，绝不亮');
+check(dotClass(false, {msg: 'x'}) === 'dot stale', '没取到就是没取到，不沿用上一次的颜色');
+"""
+
+
+class TestPageFreshness(unittest.TestCase):
+    """整页数据的时刻（item 93）：每个数都有时刻了，唯独整页没有。
+
+    面板没有定时轮询，取不到数时更是连一个字都不变（只有一个 3.2 秒的 toast），
+    而绿点还亮着——绿点是「此刻内核在应答」的结论。这里钉三件事：
+    三种状态（取到 / 这次没取到 / 从没取到过）必须分开说；绿点由 dotClass 一处
+    决定；被画出来的那行字随时间自己变长，但不发请求。
+    """
+
+    def _run(self, driver):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，整页时刻的断言没法验（没验不算通过）。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(
+            panel_function(html, name)
+            for name in ("ageText", "clockText", "nowSec", "freshnessText", "dotClass"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + driver + DRIVER_TAIL)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "整页时刻断言失败：\n%s\n%s" % (proc.stdout[-3000:], proc.stderr[-2000:]))
+        self.assertNotIn("FAIL ", proc.stdout)
+
+    def test_freshness_text_says_when_and_never_pretends(self):
+        self._run(FRESHNESS_DRIVER)
+
+    def test_page_wires_the_freshness_line(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="fresh"', html, "顶栏要有那行取数时刻")
+        self.assertIn('data-act="refresh-all"', html, "那行要可点（重新取一次）")
+        self.assertIn("act==='refresh-all'", html, "点击委托要接住它")
+        self.assertIn("function refreshAll", html)
+        refresh = panel_function(html, "refresh")
+        self.assertIn("LAST_LOAD=nowSec()", refresh, "取到 /status 要记下时刻")
+        self.assertIn("LAST_FAIL={ts:nowSec(),msg:e.message}", refresh, "取不到也要记下原因")
+        # 失败那条路自己也要重画：只在成功路径重画，失败时页面就一个字的提示都不留
+        # （以前只有一个 3.2 秒的 toast）。两种都钉住，别只钉「函数里出现过」。
+        self.assertRegex(refresh, r"LAST_FAIL=\{ts:nowSec\(\),msg:e\.message\};\s*\n\s*paintFreshness\(\)",
+                         "失败时要记下原因并立刻重画那行")
+        self.assertIn("paintFreshness()", refresh, "成败都要重画那行")
+        self.assertIn("LAST_FAIL=null", refresh, "取到之后要把「这次没取到」清掉（否则绿点永远不亮）")
+        # 绿点只许在 paintFreshness 里按 dotClass 画：refresh() 再自己拼一次，两处就又开始各说各的。
+        self.assertNotIn("$('#dot')", refresh, "绿点的判据只能有一处（paintFreshness/dotClass）")
+        # 设置是另一份回执，取不到不该把已经拿到的状态一起判成失败、也不该掐掉后面的请求。
+        self.assertIn("设置没取到", refresh)
+        self.assertLess(refresh.index("设置没取到"), refresh.index("loadPortEntries()"),
+                        "设置失败之后仍要把端口条目取回来")
+        enter = panel_function(html, "enterPanel")
+        self.assertIn("setInterval(paintFreshness", enter,
+                      "年龄要随时间自己变长，否则一小时后还写着「30 秒前」")
+        # 面板不做定时轮询：每个 /portentries 会逐口握手，拿它当轮询就是让面板不停敲内核。
+        for call in ("setInterval(refresh", "setInterval(load", "setInterval(()=>", "setInterval(async"):
+            self.assertNotIn(call, html, "不许加定时轮询：%s" % call)
+
+    def test_token_expiry_goes_back_to_the_login_layer(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        api_src = panel_function(html, "api")
+        self.assertIn("r.status===401", api_src, "401 不能当成普通的「加载失败」")
+        self.assertIn("tokenExpired()", api_src)
+        te = panel_function(html, "tokenExpired")
+        self.assertIn("removeItem", te, "失效的 token 要从本机清掉")
+        self.assertIn("#login", te, "Token 失效要回登录层，别让旧数冒充现况")
+        self.assertIn("Token 已失效", te)
