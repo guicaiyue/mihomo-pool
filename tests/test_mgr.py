@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import json
 import os
 import socket
@@ -6162,3 +6163,201 @@ class TestHistoryGrowth(unittest.TestCase):
         self.assertTrue(u["oldest_age_text"].endswith("前"))
         self.assertEqual(2, len(self._archives(p)), "GET /status 绝不删留档")
         self.assertIn("history_usage", st)
+
+
+class TestStateWriteFailures(unittest.TestCase):
+    """写盘失败要有真话（item 101）。
+
+    以前两类地方各缺一半：吞掉 OSError 的照样回「已保存」，抛出去的只回 500 而没有
+    「内存改了、盘没改」这一半；status 也答不出「上一次写盘是什么时候失败的」。
+    这里真跑 Pool 的方法，把 `_write_state_json` 按路径注入 ENOSPC，逐条钉回执。
+    """
+
+    def _pool(self):
+        d = tempfile.mkdtemp(prefix="mpool-state-write-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090",
+                   mixed_port=7893, ipq_port=7894)
+        p.logs = []
+        p.log = p.logs.append
+        return p
+
+    def _fail_writes(self, *names):
+        real = m.Pool._write_state_json
+
+        def fake(path, data, **kw):
+            if os.path.basename(path) in names:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data, **kw)
+
+        return unittest.mock.patch.object(m.Pool, "_write_state_json", side_effect=fake)
+
+    @staticmethod
+    def _alive_ctrl(p):
+        p.ctrl = type("C", (), {
+            "version": lambda self, timeout=None: {"version": "1.19.0"},
+        })()
+
+    def test_disabled_save_failure_is_in_the_receipt_not_swallowed(self):
+        p = self._pool()
+        p.node_list = ["a", "b"]
+        with self._fail_writes("disabled_nodes.json"):
+            rep = p.set_node_disabled_with_report("b", True)
+        # 既有语义不变：内存里的改动算数；但回执必须说清它活不过重启。
+        self.assertTrue(rep["disabled"])
+        self.assertIn("b", p.disabled_nodes)
+        self.assertFalse(rep["saved"])
+        self.assertEqual(rep["write"]["file"], "disabled_nodes.json")
+        self.assertIn("No space left", rep["write"]["reason"])
+        self.assertTrue(rep["write"]["consequence"])
+        view = p.state_write_view()
+        self.assertEqual(view["failures"], 1)
+        self.assertEqual(view["last"]["file"], "disabled_nodes.json")
+        self.assertIsNotNone(view["last"]["age_s"])
+        self.assertTrue(any("state write failed" in line for line in p.logs),
+                        "写盘失败必须往 service.log 打一行")
+
+    def test_port_entry_save_failure_is_memory_only(self):
+        p = self._pool()
+        p.node_list = ["a"]
+        with unittest.mock.patch.object(m, "host_port_busy", lambda port: False), \
+                self._fail_writes("port_entries.json"):
+            res = p.save_port_entry({"port": 20083, "name": "测试", "members": ["a"]})
+        self.assertFalse(res["saved"])
+        self.assertEqual(res["write"]["file"], "port_entries.json")
+        self.assertEqual([e["port"] for e in p.port_entries], [20083],
+                         "写盘失败不等于回滚内存：条目已经生效，只是活不过重启")
+        self.assertEqual(p.state_write_view()["last"]["file"], "port_entries.json")
+
+    def test_settings_save_failure_keeps_memory_and_says_memory_only(self):
+        p = self._pool()
+        with self._fail_writes("settings.json"):
+            rep = p.update_settings_with_report({"max_ms": 321})
+        self.assertEqual(rep["settings"]["max_ms"], 321)
+        self.assertEqual(p.settings["max_ms"], 321)
+        self.assertFalse(rep["saved"])
+        self.assertEqual(rep["write"]["file"], "settings.json")
+        self.assertEqual(rep["write"]["consequence"], m.Pool.MEMORY_ONLY_CONSEQUENCE)
+
+    def test_three_throwing_savers_share_one_wording(self):
+        p = self._pool()
+        p.node_list = ["a"]
+        p.sources = [{"id": "s1", "name": "s1", "enabled": True}]
+        p.rebuild_source = lambda: {"sources": 1, "nodes": 1}
+        with unittest.mock.patch.object(m, "host_port_busy", lambda port: False), \
+                self._fail_writes("port_entries.json", "settings.json", "sources.json"):
+            entries = p.save_port_entry({"port": 20084, "members": ["a"]})
+            settings = p.update_settings_with_report({"keywords": "香港"})
+            source = p.set_source_enabled("s1", False)
+        for rep in (entries, settings, source):
+            self.assertFalse(rep["saved"])
+            self.assertEqual(rep["write"]["consequence"],
+                             m.Pool.MEMORY_ONLY_CONSEQUENCE,
+                             "条目/设置/来源三处必须是同一段文案，不是各写一份")
+
+    def test_remove_source_reports_index_and_file_separately(self):
+        p = self._pool()
+        p.sources = [{"id": "s1", "name": "s1", "url": "", "enabled": True, "order": 0}]
+        os.makedirs(p.sources_dir, exist_ok=True)
+        source_file = p._source_file("s1")
+        with open(source_file, "wb") as fh:
+            fh.write(b"proxies: []\n")
+        p.rebuild_source = lambda: {"sources": 0, "nodes": 0}
+        with self._fail_writes("sources.json"), \
+                unittest.mock.patch.object(m.os, "remove",
+                                           side_effect=OSError(errno.EACCES, "Permission denied")):
+            res = p.remove_source("s1")
+        self.assertEqual(res["removed"], "s1")
+        self.assertFalse(res["saved"])
+        self.assertEqual(res["write"]["file"], "sources.json")
+        self.assertFalse(res["file_removed"])
+        self.assertIn("Permission denied", res["file_reason"])
+        self.assertTrue(os.path.exists(source_file), "删不掉的来源文件必须还在盘上")
+        # 两次失败都进了同一本账（最后一次是索引），孤儿文件的后果也在记录里。
+        self.assertGreaterEqual(p.state_write_view()["failures"], 2)
+        self.assertTrue(any("sources/s1.yaml" in line for line in p.logs))
+
+    def test_last_delays_save_failure_is_recorded_without_raising(self):
+        p = self._pool()
+        with self._fail_writes("last_delays.json"):
+            p._save_last_delays({"a": 123})
+        view = p.state_write_view()
+        self.assertEqual(view["last"]["file"], "last_delays.json")
+        self.assertEqual(view["last"]["consequence"],
+                         m.Pool.STATE_WRITE_CONSEQUENCE["last_delays.json"])
+        self.assertFalse(os.path.exists(p._last_delays_path()))
+
+    def test_text_primitive_failure_is_recorded_too(self):
+        # 门禁也可以在 _write_state_text 这一层注入：learn_cf_base 走的就是它。
+        p = self._pool()
+        boom = OSError(errno.ENOSPC, "No space left on device")
+        with unittest.mock.patch.object(m.Pool, "_write_state_text", side_effect=boom):
+            self.assertTrue(p.learn_cf_base("8443-abc.example.live"))
+        view = p.state_write_view()
+        self.assertEqual(view["last"]["file"], "local.json")
+        self.assertEqual(view["last"]["consequence"],
+                         m.Pool.STATE_WRITE_CONSEQUENCE["local.json"])
+        self.assertEqual(p.local["cf_base"], "abc.example.live",
+                         "内存里学到了；写盘失败只是活不过重启")
+
+    def test_success_path_has_no_false_alarm(self):
+        p = self._pool()
+        p.node_list = ["a"]
+        rep = p.set_node_disabled_with_report("a", True)
+        self.assertTrue(rep["saved"])
+        self.assertIsNone(rep["write"])
+        with unittest.mock.patch.object(m, "host_port_busy", lambda port: False):
+            entry = p.save_port_entry({"port": 20085, "members": ["a"]})
+        self.assertTrue(entry["saved"])
+        self.assertIsNone(entry["write"])
+        settings = p.update_settings_with_report({"keywords": "香港"})
+        self.assertTrue(settings["saved"])
+        self.assertIsNone(settings["write"])
+        self.assertEqual(p.state_write_view(), {"failures": 0, "last": None})
+
+    def test_age_is_null_when_the_timestamp_is_unknown(self):
+        p = self._pool()
+        p.state_write_last = {"file": "settings.json", "reason": "OSError: x",
+                              "ts": None, "consequence": "只在内存里生效"}
+        self.assertIsNone(p.state_write_view()["last"]["age_s"])
+        p.state_write_last = {"file": "settings.json", "reason": "OSError: x",
+                              "consequence": "只在内存里生效"}
+        self.assertIsNone(p.state_write_view()["last"]["age_s"],
+                          "没有 ts 时必须说不知道，不许编 0")
+
+    def test_never_failed_and_unknown_are_different(self):
+        p = self._pool()
+        self.assertEqual(p.state_write_view(), {"failures": 0, "last": None})
+        bare = m.Pool.__new__(m.Pool)
+        self.assertEqual(bare.state_write_view(), {"failures": None, "last": None},
+                         "没有这本账的对象是「不知道」，不是「一次都没失败过」")
+
+    def test_every_state_saver_goes_through_the_one_record_point(self):
+        p = self._pool()
+        with self._fail_writes("last_delays.json", "disabled_nodes.json",
+                               "settings.json", "sources.json", "port_entries.json",
+                               "ipq.json"):
+            p._save_last_delays({"a": 1})
+            p._save_disabled()
+            p.save_settings()
+            p._save_sources()
+            p._save_port_entries()
+            p._save_ipq()
+        view = p.state_write_view()
+        self.assertEqual(view["failures"], 6)
+        lines = [line for line in p.logs if "state write failed" in line]
+        self.assertEqual(len(lines), 6, "每次失败都要在 service.log 留一行")
+        for name in ("last_delays.json", "disabled_nodes.json", "settings.json",
+                     "sources.json", "port_entries.json", "ipq.json"):
+            self.assertTrue(any(name in line for line in lines), name)
+
+    def test_status_carries_the_write_side_record(self):
+        p = self._pool()
+        p.node_list = ["a"]
+        self._alive_ctrl(p)
+        with self._fail_writes("disabled_nodes.json"):
+            p.set_node_disabled_with_report("a", True)
+        st = p.status()
+        self.assertEqual(st["state_write"]["failures"], 1)
+        self.assertEqual(st["state_write"]["last"]["file"], "disabled_nodes.json")
+        self.assertIsInstance(st["state_write"]["last"]["age_s"], int)

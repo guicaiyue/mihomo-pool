@@ -209,7 +209,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）

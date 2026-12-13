@@ -30,12 +30,19 @@ class FakePool:
     node_list = ["a", "b"]
     source_meta = {"name": "s.yaml", "size": 3, "sha256": "x", "imported_at": "t"}
     port_range = (20000, 20999)
+    # 写盘回执：默认成功；用例按动作改成「只在内存」来钉路由有没有把字段带出去。
+    port_entry_saved = True
+    port_entry_write = None
+    source_saved = True
+    source_write = None
+    source_file_removed = True
 
     def status(self):
         return {"runtime_ok": True, "node_count": 2,
                 "settings": dict(m.DEFAULT_SETTINGS), "mihomo_version": "1.0",
                 "cache_fresh": 2, "port_entries": 1,
-                "port_range": {"first": 20000, "last": 20999, "source": "default"}}
+                "port_range": {"first": 20000, "last": 20999, "source": "default"},
+                "state_write": {"failures": 0, "last": None}}
 
     nodes_kwargs = {}
 
@@ -135,7 +142,9 @@ class FakePool:
         if not 20000 <= port <= 20999:
             raise m.PoolError("端口 %d 不在允许范围 20000-20999 内" % port)
         return {"entry": {"port": port, "mode": patch.get("mode") or "random"},
-                "applied": {"applied": False}}
+                "applied": {"applied": False},
+                "saved": FakePool.port_entry_saved,
+                "write": FakePool.port_entry_write}
 
     def remove_port_entry(self, port):
         if int(port) != 20001:
@@ -178,11 +187,16 @@ class FakePool:
 
     report = {"settings": dict(m.DEFAULT_SETTINGS), "zone_sync": None}
 
+    settings_saved = True
+    settings_write = None
+
     def update_settings_with_report(self, patch):
         if "max_ms" in patch:
             raise m.PoolError("max_ms 需在 50-10000 之间")
         return {"settings": dict(FakePool.report["settings"]),
-                "zone_sync": FakePool.report.get("zone_sync")}
+                "zone_sync": FakePool.report.get("zone_sync"),
+                "saved": FakePool.settings_saved,
+                "write": FakePool.settings_write}
 
     def reload(self):
         return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
@@ -192,6 +206,12 @@ class FakePool:
             raise m.PoolError("未知节点: %s" % name)
         self.disabled = (name, disabled)
         return bool(disabled)
+
+    disable_report = {"saved": True, "write": None}
+
+    def set_node_disabled_with_report(self, name, disabled):
+        self.set_node_disabled(name, disabled)
+        return {"disabled": bool(disabled), **FakePool.disable_report}
 
     def import_source(self, data, name="upload.yaml"):
         if b"broken" in data:
@@ -226,7 +246,10 @@ class FakePool:
     def remove_source(self, source_id):
         if source_id != "s1":
             raise m.PoolError("来源不存在: %s" % source_id)
-        return {"removed": source_id, "remaining": 0}
+        return {"removed": source_id, "remaining": 0,
+                "saved": FakePool.source_saved, "write": FakePool.source_write,
+                "file_removed": FakePool.source_file_removed,
+                "file_reason": None, "file_consequence": None}
 
     def set_source_enabled(self, source_id, enabled):
         if source_id != "s1":
@@ -837,6 +860,70 @@ class TestApi(unittest.TestCase):
         code, data = self.req("/api/v1/nodes/disable", "POST",
                               json.dumps({"node": "nope", "disabled": True}))
         self.assertEqual(code, 409)
+
+    def test_node_disable_receipt_carries_memory_only_write(self):
+        # 写盘失败不再被吞成成功：路由要把 set_node_disabled_with_report 的 saved/write
+        # 原样带给面板，否则 toast 只能说「已停用」。
+        self.addCleanup(setattr, FakePool, "disable_report", FakePool.disable_report)
+        write = {"file": "disabled_nodes.json",
+                 "reason": "OSError: [Errno 28] No space left on device",
+                 "consequence": "重启后会退回上一份：停用/启用只在内存里生效",
+                 "age_s": 0}
+        FakePool.disable_report = {"saved": False, "write": write}
+        code, data = self.req("/api/v1/nodes/disable", "POST",
+                              json.dumps({"node": "a", "disabled": True}))
+        self.assertEqual(code, 200)
+        self.assertFalse(data["saved"])
+        self.assertEqual(data["write"]["file"], "disabled_nodes.json")
+        self.assertIn("No space left", data["write"]["reason"])
+        self.assertTrue(data["write"]["consequence"])
+
+    def test_settings_receipt_carries_memory_only_write(self):
+        self.addCleanup(setattr, FakePool, "settings_saved", FakePool.settings_saved)
+        self.addCleanup(setattr, FakePool, "settings_write", FakePool.settings_write)
+        FakePool.settings_saved = False
+        FakePool.settings_write = {
+            "file": "settings.json", "reason": "OSError: 只读",
+            "consequence": "只在内存里生效：重启后会退回上一份", "age_s": 3}
+        code, data = self.req("/api/v1/settings", "POST",
+                              json.dumps({"keywords": "香港"}))
+        self.assertEqual(code, 200)
+        self.assertFalse(data["saved"])
+        self.assertEqual(data["write"]["file"], "settings.json")
+
+    def test_portentries_save_receipt_carries_memory_only_write(self):
+        self.addCleanup(setattr, FakePool, "port_entry_saved", FakePool.port_entry_saved)
+        self.addCleanup(setattr, FakePool, "port_entry_write", FakePool.port_entry_write)
+        FakePool.port_entry_saved = False
+        FakePool.port_entry_write = {
+            "file": "port_entries.json", "reason": "OSError: 只读",
+            "consequence": "只在内存里生效：重启后会退回上一份", "age_s": None}
+        code, data = self.req("/api/v1/portentries/save", "POST",
+                              json.dumps({"port": 20005, "members": ["a"]}))
+        self.assertEqual(code, 200)
+        self.assertFalse(data["saved"])
+        self.assertIsNone(data["write"]["age_s"], "给不出时刻是 null，不是 0")
+
+    def test_source_remove_receipt_says_what_stayed_on_disk(self):
+        self.addCleanup(setattr, FakePool, "source_saved", FakePool.source_saved)
+        self.addCleanup(setattr, FakePool, "source_write", FakePool.source_write)
+        self.addCleanup(setattr, FakePool, "source_file_removed",
+                        FakePool.source_file_removed)
+        FakePool.source_saved = False
+        FakePool.source_write = {
+            "file": "sources.json", "reason": "OSError: 只读",
+            "consequence": "只在内存里生效：重启后会退回上一份", "age_s": 1}
+        FakePool.source_file_removed = False
+        code, data = self.req("/api/v1/sources/remove", "POST",
+                              json.dumps({"id": "s1"}))
+        self.assertEqual(code, 200)
+        self.assertFalse(data["saved"])
+        self.assertFalse(data["file_removed"])
+
+    def test_status_carries_the_write_side_slot(self):
+        code, data = self.req("/api/v1/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["status"]["state_write"], {"failures": 0, "last": None})
 
 
     def test_settings_error_maps_409(self):

@@ -92,6 +92,8 @@
     <main>
       <!-- 状态文件读不出来时的横幅：坏文件被按「空状态」启动，和「本来就没有」必须分得开 -->
       <div id="state-errors" role="status"></div>
+      <!-- 写盘失败是另一件事：这次没写进去（读侧那条是启动时读不出来）。两条横幅分开，别混成一句 -->
+      <div id="state-write" role="status"></div>
       <div class="page act" id="p-home">
         <div class="page-head">
           <h1>概览</h1>
@@ -1008,6 +1010,37 @@ function stateErrorLines(st){
   });
   return out;
 }
+// ── 写盘失败：和上面「读不出来」是两件事，各自一条横幅 ──
+// 服务端在 status.state_write 里给：本进程失败次数 + 最后一次的 file/reason/age_s/
+// consequence。年龄由服务端算；这里只照抄，不再减一次时间。age_s 为 null 时写
+// 「时刻不明」——写成 0 会被读成「刚失败的」。
+function stateWriteLine(st){
+  const w=(st&&typeof st.state_write==='object'&&st.state_write)?st.state_write:null;
+  if(!w)return '';
+  if(w.last==null){
+    if(typeof w.failures!=='number')return '写盘失败记录不可用：不知道这个进程有没有写盘失败';
+    return '';
+  }
+  const e=w.last||{};
+  const file=e.file||'（服务端没说哪份文件）';
+  const why=e.reason?String(e.reason):'服务端没给原因';
+  const age=(typeof e.age_s==='number')?('，'+ageText(e.age_s)+'前'):'，时刻不明';
+  const cost=e.consequence?String(e.consequence):'服务端没给后果';
+  let line='上一次写盘没成功：'+file+'（'+why+age+'），后果：'+cost;
+  if(typeof w.failures==='number'&&w.failures>1)line+='；本进程已累计 '+w.failures+' 次';
+  return line;
+}
+function renderStateWriteBanner(st){
+  const box=$('#state-write');
+  if(!box)return;
+  const line=stateWriteLine(st);
+  box.textContent='';
+  if(!line){box.style.display='none';return}
+  box.style.display='block';
+  const row=document.createElement('div');
+  row.textContent='⚠ '+line;
+  box.appendChild(row);
+}
 function renderStateBanner(st){
   const box=$('#state-errors');
   if(!box)return;
@@ -1038,6 +1071,7 @@ async function refresh(opts){
   STATUS=d.status;const s=d.status;
   paintFreshness();
   renderStateBanner(s);
+  renderStateWriteBanner(s);
   $('#ver').textContent=s.mihomo_version?('mihomo '+s.mihomo_version):'';
   const pv=s.panel_version;
   $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';
@@ -1356,10 +1390,10 @@ async function toggleNode(btn){
   btn.disabled=true;
   try{
     const d=await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:disable})});
-    toast(changeToastText((disable?'已禁用 ':'已启用 ')+names.length+' 个节点',d.reload),
-          changeToastBad(d.reload)?1:0);
+    toast(changeToastText(actionToastText((disable?'已禁用 ':'已启用 ')+names.length+' 个节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
     loadNodes();refresh();
-  }catch(e){toast(e.message,1);btn.disabled=false}
+  }catch(e){toast(actionToastText(disable?'停用节点':'启用节点',{error:e.message}),1);btn.disabled=false}
 }
 // ── 端口条目 ───────────────────────────────────────────────────────────────
 // 端口是条目的身份：列表按端口排，编辑时端口不可改（要换端口就新建一条）。
@@ -1657,9 +1691,10 @@ async function syncZones(){
     const label=d.enabled===false
       ?('国家分区没开：同步只清掉自动条目（没建任何分区）'+removed+'；要看会分几个国家用「预览」')
       :('国家分区已同步：'+d.zones+' 个国家'+removed);
-    toast(changeToastText(label,d.applied),changeToastBad(d.applied)?1:0);
+    toast(changeToastText(actionToastText(label,d),d.applied),
+          actionToastBad(d,changeToastBad(d.applied))?1:0);
     await refresh();
-  }catch(e){toast(e.message,1)}
+  }catch(e){toast(actionToastText('同步国家分区',{error:e.message}),1)}
 }
 // 301 个节点塞进一个原生多选框根本没法用：加一层筛选，选择状态单独存，
 // 筛选只影响「看得见哪些」，不影响「已经选了哪些」。
@@ -1765,23 +1800,26 @@ async function savePortEntry(){
     const d=await api('/api/v1/portentries/save',{method:'POST',body:JSON.stringify(body)});
     // applied 是 apply_port_entries() 的回执：{applied:false, reason:…} 表示条目存下了、
     // 但这一轮没往内核下发——那时候这个口上没有 listener，不能说「已保存」就完事。
-    toast(changeToastText('已保存端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
+    const savedLabel=writeReceiptBad(d)?('端口 '+port+' 已生效'):('已保存端口 '+port);
+    toast(changeToastText(actionToastText(savedLabel,d),d.applied),
+          actionToastBad(d,changeToastBad(d.applied))?1:0);
     $('#pe-msg').textContent='';
     resetPortForm();await refreshAfterPortsChange();
-  }catch(e){$('#pe-msg').textContent='';toast(e.message,1)}
+  }catch(e){$('#pe-msg').textContent='';toast(actionToastText('保存端口 '+port,{error:e.message}),1)}
 }
 async function toggleEntry(port,enable){
   try{const d=await api('/api/v1/portentries/toggle',{method:'POST',body:JSON.stringify({port,enabled:!!enable})});
-    toast(changeToastText((enable?'已启用端口 ':'已停用端口 ')+port,d.applied),
-          changeToastBad(d.applied)?1:0);
-    await refreshAfterPortsChange()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText((enable?'已启用端口 ':'已停用端口 ')+port,d),d.applied),
+          actionToastBad(d,changeToastBad(d.applied))?1:0);
+    await refreshAfterPortsChange()}catch(e){toast(actionToastText((enable?'启用端口 ':'停用端口 ')+port,{error:e.message}),1)}
 }
 async function removeEntry(port,name){
   if(!confirm('删除端口 '+port+' 的条目「'+name+'」？\n删除后这条 listener 立即消失，正在连它的客户端会断。'))return;
   try{const d=await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
     // 删掉一条会重建其余全部 listener：别的条目可能因为这轮重建没生成，得一起说出来。
-    toast(changeToastText('已删除端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
-    if(EDIT_PORT===port)resetPortForm();await refreshAfterPortsChange()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText('已删除端口 '+port,d),d.applied),
+          actionToastBad(d,changeToastBad(d.applied))?1:0);
+    if(EDIT_PORT===port)resetPortForm();await refreshAfterPortsChange()}catch(e){toast(actionToastText('删除端口 '+port,{error:e.message}),1)}
 }
 // 「连接」对话框给出去的是「怎么连」，所以它也必须回答「这个口现在是谁在应答」——
 // 这是同一条线上第四个「用户的动作」：条目表挂了红徽标、测通也会先问一句，但用户真正
@@ -1870,6 +1908,43 @@ function changeNotApplied(rec){
   if(!rec||rec.applied!==false)return '';
   return rec.reason||'服务端没给原因';
 }
+// 写盘回执的三种形态，只在这一个函数里说：
+//   saved:true            → 动作自己那句话（已保存/已停用）
+//   saved:false + write   → 「已生效，但没写进盘（原因）；后果：…」
+//   error                 → 「失败：原因；后果：这次改动没有生效」
+// 后两种都带原因与后果，且和成功那句一定不同；动作的 toast 不再各写一份。
+function writeReceiptProblems(rec){
+  const out=[];
+  if(!rec)return out;
+  if(rec.error)out.push({kind:'error', reason:String(rec.error)});
+  const w=(rec.write&&typeof rec.write==='object')?rec.write:null;
+  if(rec.saved===false){
+    out.push({kind:'write',
+      reason:(w&&w.reason)?String(w.reason):'服务端没给原因',
+      consequence:(w&&w.consequence)?String(w.consequence):'只在内存里生效：重启后会退回上一份'});
+  }
+  if(rec.file_removed===false){
+    out.push({kind:'file',
+      reason:rec.file_reason?String(rec.file_reason):'服务端没给原因',
+      consequence:rec.file_consequence?String(rec.file_consequence):'盘上留下一个孤儿文件'});
+  }
+  return out;
+}
+function writeReceiptText(rec){
+  const probs=writeReceiptProblems(rec);
+  if(!probs.length)return '';
+  let out='';
+  probs.forEach((p,i)=>{
+    const lead=i?'；':'，';
+    if(p.kind==='error')out+=lead+'失败：'+p.reason+'；后果：这次改动没有确认生效，刷新后以服务端状态为准';
+    else if(p.kind==='file')out+=lead+'来源文件没删掉（'+p.reason+'）；后果：'+p.consequence;
+    else out+=lead+'但没写进盘（'+p.reason+'）；后果：'+p.consequence;
+  });
+  return out;
+}
+function writeReceiptBad(rec){return writeReceiptProblems(rec).length>0}
+function actionToastText(label,rec){return label+writeReceiptText(rec)}
+function actionToastBad(rec,otherBad){return writeReceiptBad(rec)||!!otherBad}
 // 一次「改一下」的结果：动作自己那句话 + 这一轮重建 listener 的结果。
 function changeToastText(label,rec){
   const skipped=changeSkipped(rec),bad=changeListenerProblems(rec),na=changeNotApplied(rec);
@@ -1900,15 +1975,15 @@ async function doReload(){
 }
 async function impUrl(){
   try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});
-    toast(changeToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d.reload),
-          changeToastBad(d.reload)?1:0);
-    loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    loadHistory();loadSources();refresh()}catch(e){toast(actionToastText('导入订阅',{error:e.message}),1)}
 }
 async function impPath(){
   try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});
-    toast(changeToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d.reload),
-          changeToastBad(d.reload)?1:0);
-    loadHistory();loadSources();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    loadHistory();loadSources();refresh()}catch(e){toast(actionToastText('导入配置文件',{error:e.message}),1)}
 }
 // 设置页「门限」提示：只写实现事实（门限影响什么、不影响什么）。
 // 2026-12-12 之前这行把「pick 认门限」「端口条目存活统计认门限」两句都写了上去，两件事都不成立：
@@ -1985,15 +2060,16 @@ async function toggleSource(id,enable){
   try{const d=await api('/api/v1/sources/toggle',{method:'POST',body:JSON.stringify({id,enabled:!!enable})});
     // 停用来源最容易被当成「只是不测速了」，而它的节点同时会从端口条目成员里消失——
     // 成员全没了的条目这一轮根本不生成 listener，那个口直接连不上。所以结果照实说。
-    toast(changeToastText((enable?'已启用来源：':'已停用来源：')+d.reload.nodes+' 节点',d.reload),
-          changeToastBad(d.reload)?1:0);
-    loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText((enable?'已启用来源：':'已停用来源：')+d.reload.nodes+' 节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    loadSources();loadNodes();refresh()}catch(e){toast(actionToastText((enable?'启用':'停用')+'来源',{error:e.message}),1)}
 }
 async function removeSource(id,name){
   if(!confirm('删除来源「'+name+'」？\n该来源的节点会从合并配置里移除。历史版本里仍留有备份。'))return;
   try{const d=await api('/api/v1/sources/remove',{method:'POST',body:JSON.stringify({id})});
-    toast(changeToastText('已删除来源：'+d.reload.nodes+' 节点',d.reload),changeToastBad(d.reload)?1:0);
-    loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText('已删除来源：'+d.reload.nodes+' 节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('删除来源',{error:e.message}),1)}
 }
 async function refreshSources(){
   toast('正在刷新订阅…');
@@ -2009,8 +2085,9 @@ async function refreshSources(){
       ?('刷新完成：'+(rs.length-bad.length)+' 个来源，'+bad.length+' 个失败（'+bad[0].id+'：'
         +(bad[0].error||'没给原因')+(bad.length>1?' 等':'')+'）')
       :('刷新完成：'+rs.length+' 个来源'));
-    toast(changeToastText(label,d.reload),(bad.length||changeToastBad(d.reload))?1:0);
-    loadSources();loadNodes();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText(label,d),d.reload),
+          actionToastBad(d,bad.length||changeToastBad(d.reload))?1:0);
+    loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('刷新订阅',{error:e.message}),1)}
 }
 // 批量启用/停用：作用范围是节点页的勾选集合，一次请求一次重载。
 async function bulkToggle(disable){
@@ -2019,9 +2096,9 @@ async function bulkToggle(disable){
   if(disable && !confirm('批量禁用 '+names.length+' 个节点？'))return;
   try{const d=await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:!!disable})});
     // 确认框里已经说过「禁用后不再属于任何端口条目」：那句话的后果就在这份回执里。
-    toast(changeToastText((disable?'已禁用 ':'已启用 ')+d.changed+' 个节点',d.reload),
-          changeToastBad(d.reload)?1:0);
-    clearSelection();loadNodes();refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText((disable?'已禁用 ':'已启用 ')+d.changed+' 个节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    clearSelection();loadNodes();refresh()}catch(e){toast(actionToastText(disable?'批量停用节点':'批量启用节点',{error:e.message}),1)}
 }
 // 历史版目录的用量：只照抄服务端 history_usage（数字与时刻出自同一次扫描）。
 // 「查过、确实是空」和「读不出来」必须是两句话——count 是 null 时绝不写 0 份。
@@ -2072,8 +2149,9 @@ async function loadHistory(){
 }
 async function restore(f){
   try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});
-    toast(changeToastText('已恢复：'+d.reload.nodes+' 节点',d.reload),changeToastBad(d.reload)?1:0);
-    refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText('已恢复：'+d.reload.nodes+' 节点',d),d.reload),
+          actionToastBad(d,changeToastBad(d.reload))?1:0);
+    refresh()}catch(e){toast(actionToastText('恢复历史',{error:e.message}),1)}
 }
 // 绑定表按行写 JP=20010：解析坏行不静默丢，交给后端报错（少一条绑定比报错更难查）。
 function bindingsText(b){
@@ -2097,16 +2175,18 @@ async function saveSettings(){
     // 这一步会建/删 listener，失败也只写服务端 last_error。以前 toast 只有「已保存」，
     // 于是「打开 country_zones 却一个分区都没建起来」在面板上看起来是保存成功。
     const z=d.zone_sync;
-    let label='已保存';
+    const savedWord=writeReceiptBad(d)?'设置已生效':'设置已保存';
+    let label=writeReceiptBad(d)?'设置已生效':'已保存';
     let red=false;
     if(z){
       const removed=(z.removed||[]).length?('，停用 '+(z.removed||[]).join('、')):'';
-      if(z.ok===false){label='设置已保存，但国家分区同步失败：'+(z.error||'服务端没给原因');red=true}
-      else label='设置已保存，国家分区同步：'+(z.zones??0)+' 个国家'+removed+(removed?'':'（阈值内没有节点）');
+      if(z.ok===false){label=savedWord+'，但国家分区同步失败：'+(z.error||'服务端没给原因');red=true}
+      else label=savedWord+'，国家分区同步：'+(z.zones??0)+' 个国家'+removed+(removed?'':'（阈值内没有节点）');
     }
     const rec=(z&&z.applied&&typeof z.applied==='object')?z.applied:null;
-    toast(changeToastText(label,rec),red||(rec&&changeToastBad(rec))?1:0);
-    refresh()}catch(e){toast(e.message,1)}
+    toast(changeToastText(actionToastText(label,d),rec),
+          actionToastBad(d,red||(rec&&changeToastBad(rec)))?1:0);
+    refresh()}catch(e){toast(actionToastText('保存设置',{error:e.message}),1)}
 }
 // 「本地节点」页是把地址递给别人的地方：可复制的 vmess 链接、下载的订阅、合并订阅——
 // 一离开面板就再没人解释它。所以每个节点先回答「这个口上现在有没有人在听」：有就给
@@ -2162,10 +2242,15 @@ async function loadLocal(){
 }
 async function saveNodeName(){
   try{
-    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#node-name').value})});
-    $('#nn-msg').textContent='已保存，重新下载/更新订阅生效';
+    const d=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#node-name').value})});
+    if(writeReceiptBad(d)){
+      $('#nn-msg').textContent='只在内存里生效，没写进盘；重启后会退回上一份';
+      toast(actionToastText('保存节点名',d),1);
+    }else{
+      $('#nn-msg').textContent='已保存，重新下载/更新订阅生效';
+    }
     loadLocal();
-  }catch(e){toast(e.message,1)}
+  }catch(e){toast(actionToastText('保存节点名',{error:e.message}),1)}
 }
 function updMerge(){
   const u=$('#merge-url').value.trim();
