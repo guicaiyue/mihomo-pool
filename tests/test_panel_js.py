@@ -1857,7 +1857,7 @@ console.log('ok api samples ' + Object.keys(byPort).length);
         """接线：示例端口必须来自 apiSampleEntry（带 listener 证据），不许再退回写死的端口。"""
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
-        self.assertIn("apiSampleEntry(entries,failed)", html,
+        self.assertIn("apiSampleEntry(got?portentries.entries:null,!got)", html,
                       "buildApi 要按 /portentries 的 listener 证据挑示例端口")
         self.assertIn("apiSnippetsText({base:b,token:t,ip:ip,host:location.hostname,sample:sample})", html,
                       "示例正文要由 apiSnippetsText 生成（才能带上 ⚠ 与来源说明）")
@@ -1865,6 +1865,37 @@ console.log('ok api samples ' + Object.keys(byPort).length);
                          "不许再拿写死的 20001 当示例端口")
         self.assertNotIn("const first=(p.entries||[]).find(e=>e.enabled)", html,
                          "挑示例条目要看 listener_state / skip_reason，不能只看 enabled")
+
+    def test_a_refresh_fetches_portentries_once(self):
+        """接线：一次 `refresh()` 只许打一次 `/api/v1/portentries`（item 94）。
+
+        `/api/v1/portentries` 是整页最贵的请求：`port_entries_view()` 服务端**逐个端口**
+        做一次 SOCKS5 握手（整次 2 秒预算）。以前面板一次 `refresh()` 取两遍——一遍是
+        `loadPortEntries()` 画条目表/分区表/概览卡，一遍是 `buildApi()` 自己再 fetch 一遍
+        （它只要挑一条示例端口）。每按一次「刷新」就白多打一轮逐口握手。
+
+        这一条按**真实源码**断言（`panel_function` 抽的是页面里那段代码）：
+        `buildApi` 自己不许再出现这条请求，`refresh()` 必须把 `loadPortEntries()` 拿到的
+        payload 递过去。请求次数的端到端计数在 `tools/panel-freshness-smoke.mjs`（假 fetch
+        记每一个路径，也在 gate 里），那条才是「数字」；这里钉的是接线形状。
+        """
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        build_api = panel_function(html, "buildApi")
+        self.assertNotIn("/api/v1/portentries", build_api,
+                         "buildApi 不许自己再取一遍 /portentries（那等于多打一轮逐口握手）")
+        self.assertIn("portentries", build_api,
+                      "buildApi 要收下 loadPortEntries 递来的那份 payload")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("loadPortEntries().then(d=>buildApi(d))", refresh,
+                      "refresh() 要把 loadPortEntries 拿到的那份交给 buildApi（只打一遍）")
+        self.assertIn("buildApi(null)", refresh,
+                      "取不到条目时也要画示例，并让 buildApi 知道「这次没取到」")
+        self.assertIsNone(re.search(r"\bbuildApi\(\s*\)", refresh),
+                          "refresh() 不许再有独立的一次 buildApi()（就是它以前自己 fetch 的那遍）")
+        load_entries = panel_function(html, "loadPortEntries")
+        self.assertIn("return d", load_entries,
+                      "loadPortEntries 要把 payload 交回去（调用方转手给 buildApi）")
 
 
 class TestLocalNodePageText(unittest.TestCase):
