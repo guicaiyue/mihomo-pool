@@ -56,9 +56,67 @@ FETCH_HEADERS = {
 }
 # 可选：内容不是 Clash 配置时交给 subconverter 转换（base64 订阅、分享链接等）。
 SUBCONVERTER = (ENV.get("MPOOL_SUBCONVERTER") or "").rstrip("/")
+CONVERT_TIMEOUT = 60
+# 四种失败原因各有各的下一步；只有 not_configured 才该让用户去配 MPOOL_SUBCONVERTER。
+# 每条都按「一行、给 3.2 秒 toast 看」写，别拼多段。
 _CONVERT_HINT = (
-    "这份内容不是 Clash 配置（可能是 base64 订阅、分享链接，或订阅站返回了 HTML 挑战页）。"
-    " 配 MPOOL_SUBCONVERTER=<subconverter 地址> 后会自动转换；未配置时请换一个直出 Clash 的订阅地址。")
+    "这份内容不是 Clash 配置（可能是 base64 订阅、分享链接或 HTML 挑战页）。"
+    "配 MPOOL_SUBCONVERTER=<地址> 后会自动转换；未配置时请换一个直出 Clash 的订阅地址。")
+_CONVERT_HINTS = {
+    "unreachable": (
+        "已配置的 subconverter 连不上（%s）：检查转换器地址指向的服务在不在、"
+        "地址写得对不对。"),
+    "bad_output": (
+        "subconverter 回了 200，但内容不是 Clash 配置（可能是订阅站返回的 HTML 挑战页，"
+        "或转换器自己报错）：先确认订阅 URL 能直出 Clash，再看转换器日志。"),
+    "too_big": "subconverter 转出来的配置超过 10MB：换一个节点更少的订阅或分组。",
+}
+
+
+def _clean_detail(text):
+    """把异常文本压成一行、限长：它要进 toast/日志，不能带换行也不能无限长。"""
+    return " ".join(str(text or "").split())[:160]
+
+
+def _scrub(text, url):
+    """把订阅地址（含 token）从人读文本里抹掉，原样与 URL 编码两种形态都抹。
+
+    真实错误文本一般只有 `Connection refused` / `HTTP 500`，但构造请求 URL 失败时
+    urllib 的异常会把整条 `.../sub?url=<订阅地址>` 带出来——那不是给用户和日志看的东西。
+    """
+    out = str(text or "")
+    if not url:
+        return out
+    for variant in (url, urllib.parse.quote(url, safe=""), urllib.parse.quote(url)):
+        if variant and variant in out:
+            out = out.replace(variant, "<订阅地址已隐藏>")
+    return out
+
+
+def _output_kind(data):
+    """转换器回来的那坨东西粗略是什么——只用于把 bad_output 说得具体。"""
+    head = (data or b"")[:512].lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+        return "HTML"
+    if head.startswith(b"<"):
+        return "HTML/XML"
+    if not head:
+        return "空内容"
+    return "非 Clash 文本"
+
+
+def _convert_hint(convert):
+    """把结构化失败原因翻成一句「下一步该看哪里」。"""
+    reason = (convert or {}).get("reason") or ""
+    detail = _clean_detail((convert or {}).get("detail") or "")
+    if reason == "not_configured":
+        return _CONVERT_HINT
+    template = _CONVERT_HINTS.get(reason)
+    if template is None:
+        return "转换失败（%s）：检查 subconverter 服务与订阅地址，再看这一轮日志。" % detail
+    if "%s" in template:
+        return template % detail
+    return template
 
 
 def query_flag(value, default=True):
@@ -74,20 +132,55 @@ def query_flag(value, default=True):
 
 
 def _convert_or_explain(data, url):
-    """不是 Clash 配置时把原始 URL 交给 subconverter 转；转不了返回 None。"""
+    """不是 Clash 配置时把原始 URL 交给 subconverter 转。
+
+    返回 ``(content, convert)``：转成时 ``content`` 是字节、``convert`` 为 None；
+    转不了时 ``content`` 为 None、``convert`` 是结构化原因（reason/detail）。四种
+    reason 对应四种不同的下一步，调用点别再把它们折回一句话。
+
+    ``data`` 是刚从订阅地址拉回来的原始内容；转换走的是「让 subconverter 自己去拉
+    URL」，所以这里用不到它，保留参数只为不动这个函数的既有签名。
+    """
+    started = time.monotonic()
+    host = urllib.parse.urlsplit(url).hostname or "?"
+
+    def done(reason, detail="", content=None):
+        elapsed_ms = int(round((time.monotonic() - started) * 1000))
+        ok = reason == "ok"
+        detail = _clean_detail(_scrub(detail, url))
+        # 目标主机 + 原因 + 耗时 + 成功与否：一行够定位，且不含订阅 token。
+        log("import convert: host=%s reason=%s elapsed_ms=%d ok=%s detail=%s"
+            % (host, reason, elapsed_ms, "yes" if ok else "no", detail))
+        if ok:
+            return content, None
+        return None, {"attempted": True, "reason": reason, "detail": detail}
+
     if not SUBCONVERTER:
-        return None
+        return done("not_configured", "未设置 MPOOL_SUBCONVERTER")
     try:
         query = urllib.parse.urlencode({"target": "clash", "url": url})
         req = urllib.request.Request(
             "%s/sub?%s" % (SUBCONVERTER, query), headers=FETCH_HEADERS)
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=CONVERT_TIMEOUT) as resp:
             out = resp.read(MAX_IMPORT_BYTES + 1)
-    except Exception:  # noqa: BLE001 - 转换失败按「没转成」处理
-        return None
-    if len(out) > MAX_IMPORT_BYTES or not mgr_mod.Pool.looks_like_clash(out):
-        return None
-    return out
+    except urllib.error.HTTPError as exc:
+        # 4xx/5xx 一律算「转换器这条路不通」；不要把响应体当配置往下走。
+        return done("unreachable", "HTTP %s" % exc.code)
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            return done("unreachable", "timed out after %ss" % CONVERT_TIMEOUT)
+        return done("unreachable", str(reason))
+    except TimeoutError:
+        return done("unreachable", "timed out after %ss" % CONVERT_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - 其他失败也要给可读原因
+        return done("unreachable", "%s: %s" % (type(exc).__name__, exc))
+    if len(out) > MAX_IMPORT_BYTES:
+        return done("too_big", "转换结果 %d 字节，超过上限 %d 字节"
+                    % (len(out), MAX_IMPORT_BYTES))
+    if not mgr_mod.Pool.looks_like_clash(out):
+        return done("bad_output", "不是 Clash 配置（拿到 %s）" % _output_kind(out))
+    return done("ok", content=out)
 
 
 def panel_version():
@@ -703,12 +796,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "配置超过 10MB")
             name = os.path.basename(urllib.parse.urlsplit(url).path) or "subscription.yaml"
             if not mgr_mod.Pool.looks_like_clash(data):
-                data = _convert_or_explain(data, url)
-                if data is None:
-                    return self._error(400, _CONVERT_HINT)
+                data, convert = _convert_or_explain(data, url)
+                if convert is not None:
+                    # 失败回执带结构化原因：面板仍然只显示 error（它已经会弹 e.message），
+                    # 但脚本/日志能看清这次卡在哪一步。
+                    return self._json(400, {"ok": False,
+                                            "error": _convert_hint(convert),
+                                            "convert": convert})
             res = POOL.add_source(data, name, url=url)
             reload_res = POOL.reload()
-            return self._json(200, {"ok": True, **res, "reload": reload_res})
+            # 成功路径固定带 convert: null；失败转成时是同形 object，别混两种形态。
+            return self._json(200, {"ok": True, **res, "reload": reload_res,
+                                    "convert": None})
         if path == "/api/v1/config/import_path":
             body = self._json_body()
             fp = os.path.abspath(str(body.get("path") or ""))

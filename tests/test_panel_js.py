@@ -67,6 +67,24 @@ class TestPanelScript(unittest.TestCase):
                              "index.html 第 %d 块 <script> 语法错误：\n%s" % (i + 1, proc.stderr[:800]))
 
 
+class TestImportUrlToast(unittest.TestCase):
+    """item 114：转换失败的四种原因由服务端 `error` 给出，面板不用改代码。
+
+    只钉一件事：`impUrl` 的 catch 仍然把 `e.message`（= 服务端 error）显示出来。
+    如果面板吞掉 e.message、改弹一句自己的话，这四句话就永远到不了用户眼前。
+    """
+
+    def test_imp_url_catch_shows_server_error(self):
+        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        body = panel_function(html, "impUrl")
+        self.assertIn("catch(e)", body, "impUrl 的失败分支不见了")
+        self.assertIn("e.message", body, "impUrl 的失败提示没有用服务端的 error")
+        self.assertIn("toast(", body)
+        self.assertIn("'导入订阅'", body)
+        self.assertNotIn("MPOOL_SUBCONVERTER", body,
+                         "面板不该自己写转换器配置提示：四种原因由服务端回执给")
+
+
 def panel_function(html, name):
     """从 index.html 里按函数名抽出整段源码（圆括号/花括号配平，不做正则截断）。
 

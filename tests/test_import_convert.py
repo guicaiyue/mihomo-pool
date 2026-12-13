@@ -1,0 +1,321 @@
+"""item 114：导入订阅「转换不了」必须说清是哪一步，且不许漏订阅 token。
+
+这组用例里的服务都是真 socket：`ThreadingHTTPServer` 起桩、`127.0.0.1` 上刚关掉的
+端口模拟连接被拒。被 mock 掉的 urllib 恰恰是 `_convert_or_explain` 的整套判断来源，
+mock 它等于把被测代码换掉——所以一条都不 mock 网络层。
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import server as srv
+
+
+SUB_URL = "https://sub.example.test/path?token=SECRET-TOKEN"
+CLASH_YAML = (
+    b"mixed-port: 7893\n"
+    b"proxies:\n"
+    b"  - {name: node-a, type: ss, server: 1.2.3.4, port: 443,"
+    b" cipher: aes-128-gcm, password: x}\n"
+    b"proxy-groups:\n"
+    b"  - {name: PROXY, type: select, proxies: [node-a]}\n"
+)
+HTML_PAGE = (
+    b"<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
+    b"<body>challenge</body></html>"
+)
+
+
+class _Stub:
+    """真监听一个随机端口的桩服务；body/path 由用例决定。"""
+
+    def __init__(self, body=b"", status=200, ctype="text/plain"):
+        self.paths = []
+        self.body = body
+        self.status = status
+        self.ctype = ctype
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                stub.paths.append(self.path)
+                self.send_response(stub.status)
+                self.send_header("Content-Type", stub.ctype)
+                self.send_header("Content-Length", str(len(stub.body)))
+                self.end_headers()
+                self.wfile.write(stub.body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base(self):
+        return "http://127.0.0.1:%d" % self.port
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+def closed_port():
+    """占一个随机口再立刻释放：连接它必然被拒，且不必依赖某个固定端口此刻空闲。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+class ConvertCase(unittest.TestCase):
+    def setUp(self):
+        self.logs = []
+        self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
+        self._patch_log.start()
+        self.addCleanup(self._patch_log.stop)
+
+    def set_subconverter(self, base):
+        patcher = mock.patch.object(srv, "SUBCONVERTER", base)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def convert(self):
+        return srv._convert_or_explain(b"not-clash", SUB_URL)
+
+    def assert_one_log(self, reason, ok=False):
+        self.assertEqual(1, len(self.logs), "每次尝试应恰好一行日志：%r" % self.logs)
+        line = self.logs[0]
+        for token in ("host=sub.example.test", "reason=%s" % reason,
+                      "elapsed_ms=", "ok=%s" % ("yes" if ok else "no")):
+            self.assertIn(token, line, "日志缺 %r：%s" % (token, line))
+        self.assertNotIn(SUB_URL, line, "日志里出现了整条订阅 URL")
+        self.assertNotIn("SECRET-TOKEN", line, "日志里出现了订阅 token")
+        return line
+
+    def assert_reason(self, convert, reason, *detail_bits):
+        self.assertIsNotNone(convert)
+        self.assertEqual({"attempted": True, "reason": reason, "detail": convert["detail"]},
+                         convert)
+        for bit in detail_bits:
+            self.assertIn(bit, convert["detail"])
+        self.assertNotIn(SUB_URL, convert["detail"], "detail 里出现了整条订阅 URL")
+        self.assertNotIn("SECRET-TOKEN", convert["detail"], "detail 里出现了订阅 token")
+
+
+class TestConvertOrExplain(ConvertCase):
+    def test_not_configured(self):
+        self.set_subconverter("")
+        data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assert_reason(convert, "not_configured", "未设置 MPOOL_SUBCONVERTER")
+        hint = srv._convert_hint(convert)
+        self.assertIn("MPOOL_SUBCONVERTER", hint)
+        self.assertIn("未配置时请换一个直出 Clash 的订阅地址", hint)
+        self.assert_one_log("not_configured")
+
+    def test_connection_refused(self):
+        self.set_subconverter("http://127.0.0.1:%d" % closed_port())
+        data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assert_reason(convert, "unreachable", "Connection refused")
+        hint = srv._convert_hint(convert)
+        self.assertIn("连不上", hint)
+        self.assertIn("Connection refused", hint)
+        # item 114：只有 not_configured 才提 MPOOL_SUBCONVERTER；这里不能再说「配一下」。
+        self.assertNotIn("MPOOL_SUBCONVERTER", hint)
+        self.assert_one_log("unreachable")
+
+    def test_converter_http_500(self):
+        stub = _Stub(body=b"internal boom", status=500)
+        self.addCleanup(stub.close)
+        self.set_subconverter(stub.base)
+        data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assert_reason(convert, "unreachable", "HTTP 500")
+        hint = srv._convert_hint(convert)
+        self.assertIn("连不上", hint)
+        self.assertIn("HTTP 500", hint)
+        self.assertNotIn("MPOOL_SUBCONVERTER", hint)
+        self.assert_one_log("unreachable")
+
+    def test_converter_returns_html(self):
+        stub = _Stub(body=HTML_PAGE, ctype="text/html")
+        self.addCleanup(stub.close)
+        self.set_subconverter(stub.base)
+        data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assert_reason(convert, "bad_output", "不是 Clash", "HTML")
+        hint = srv._convert_hint(convert)
+        self.assertIn("回了 200", hint)
+        self.assertIn("HTML 挑战页", hint)
+        self.assertNotIn("MPOOL_SUBCONVERTER", hint)
+        self.assert_one_log("bad_output")
+        # 转换器真的被请求到了：/sub?target=clash&url=<编码后的订阅地址>。
+        self.assertEqual(1, len(stub.paths))
+        self.assertIn("target=clash", stub.paths[0])
+        self.assertIn(urllib.parse.quote(SUB_URL, safe=""), stub.paths[0])
+
+    def test_output_over_limit_is_too_big(self):
+        # 10MB 的桩内容没必要真生成：上限本身就是模块常量，patch 小到 64 字节
+        # 就能走到同一条分支；用例只关心「超限被判成 too_big」而不是造 10MB。
+        stub = _Stub(body=CLASH_YAML)
+        self.addCleanup(stub.close)
+        self.set_subconverter(stub.base)
+        with mock.patch.object(srv, "MAX_IMPORT_BYTES", 64):
+            data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assert_reason(convert, "too_big", "超过上限")
+        hint = srv._convert_hint(convert)
+        self.assertIn("超过 10MB", hint)
+        self.assertIn("节点更少", hint)
+        self.assertNotIn("MPOOL_SUBCONVERTER", hint)
+        self.assert_one_log("too_big")
+
+    def test_invalid_converter_base_does_not_leak_url(self):
+        # 地址写错时 urllib 的 ValueError 会把整个请求 URL（含 url= 里的订阅 token）
+        # 带出来；detail 必须把订阅地址抹掉。
+        self.set_subconverter("not-a-url")
+        data, convert = self.convert()
+        self.assertIsNone(data)
+        self.assertEqual("unreachable", convert["reason"])
+        self.assertIn("ValueError", convert["detail"])
+        self.assertNotIn("SECRET-TOKEN", convert["detail"])
+        self.assertNotIn(SUB_URL, convert["detail"])
+        self.assert_one_log("unreachable")
+
+    def test_success_logs_and_returns_none_convert(self):
+        stub = _Stub(body=CLASH_YAML)
+        self.addCleanup(stub.close)
+        self.set_subconverter(stub.base)
+        data, convert = self.convert()
+        self.assertEqual(CLASH_YAML, data)
+        self.assertIsNone(convert)
+        self.assert_one_log("ok", ok=True)
+
+
+class TestConvertHints(unittest.TestCase):
+    def test_four_reasons_have_four_next_steps(self):
+        cases = {
+            "not_configured": ("这份内容不是 Clash 配置", "MPOOL_SUBCONVERTER"),
+            "unreachable": ("连不上", "Connection refused"),
+            "bad_output": ("回了 200", "HTML 挑战页"),
+            "too_big": ("超过 10MB", "节点更少"),
+        }
+        seen = []
+        for reason, bits in cases.items():
+            text = srv._convert_hint(
+                {"attempted": True, "reason": reason, "detail": "Connection refused"})
+            self.assertNotIn("\n", text, "toast 文案必须一行：%s" % reason)
+            self.assertLessEqual(len(text), 130, "toast 文案太长（%d）：%s" % (len(text), reason))
+            for bit in bits:
+                self.assertIn(bit, text, "%s 的文案缺 %r：%s" % (reason, bit, text))
+            if reason != "not_configured":
+                self.assertNotIn("MPOOL_SUBCONVERTER", text,
+                                 "只有 not_configured 才能提 MPOOL_SUBCONVERTER：%s" % text)
+            seen.append(text)
+        self.assertEqual(len(seen), len(set(seen)), "四种原因必须有四句不同的话")
+
+
+class FakePool:
+    """端到端用例只关心路由怎么回话，来源合并交给已有的 test_api 假池子同一套形状。"""
+
+    def __init__(self):
+        self.added = []
+
+    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+        self.added.append({"data": data, "name": name, "url": url})
+        return {"source": {"name": name, "size": len(data), "sha256": "x",
+                           "imported_at": "t"}, "action": "added"}
+
+    def reload(self):
+        return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
+
+
+class TestImportUrlReceipts(unittest.TestCase):
+    def setUp(self):
+        self.saved = (srv.POOL, srv.TOKEN, srv.SUBCONVERTER)
+        self.pool = FakePool()
+        srv.POOL = self.pool
+        srv.TOKEN = ""
+        self.logs = []
+        self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
+        self._patch_log.start()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.sub = _Stub(body=HTML_PAGE, ctype="text/html")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self._patch_log.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        self.sub.close()
+        srv.POOL, srv.TOKEN, srv.SUBCONVERTER = self.saved
+
+    def post_import(self, url):
+        payload = json.dumps({"url": url}).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/v1/config/import_url" % self.port,
+            data=payload, method="POST",
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_unreachable_converter_does_not_say_configure_it(self):
+        srv.SUBCONVERTER = "http://127.0.0.1:%d" % closed_port()
+        code, data = self.post_import(self.sub.base + "/sub.txt?token=SECRET-TOKEN")
+        self.assertEqual(400, code)
+        self.assertFalse(data["ok"])
+        self.assertEqual("unreachable", data["convert"]["reason"])
+        self.assertTrue(data["convert"]["attempted"])
+        self.assertIn("连不上", data["error"])
+        self.assertNotIn("MPOOL_SUBCONVERTER", data["error"])
+        self.assertNotIn("SECRET-TOKEN", json.dumps(data, ensure_ascii=False))
+        self.assertEqual([], self.pool.added, "转换失败时不该写来源")
+
+    def test_converted_subscription_is_imported(self):
+        clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
+        self.addCleanup(clash_stub.close)
+        srv.SUBCONVERTER = clash_stub.base
+        code, data = self.post_import(self.sub.base + "/sub.txt?token=SECRET-TOKEN")
+        self.assertEqual(200, code)
+        self.assertTrue(data["ok"])
+        self.assertEqual("added", data["action"])
+        self.assertIsNone(data["convert"])
+        self.assertEqual(2, data["reload"]["nodes"])
+        self.assertEqual(1, len(self.pool.added))
+        self.assertEqual(CLASH_YAML, self.pool.added[0]["data"])
+        self.assertNotIn("SECRET-TOKEN", json.dumps(data, ensure_ascii=False))
+        # 每次尝试一行日志：这里也验证成功那行。
+        self.assertEqual(1, len(self.logs))
+        self.assertIn("reason=ok", self.logs[0])
+        self.assertIn("ok=yes", self.logs[0])
+        self.assertNotIn("SECRET-TOKEN", self.logs[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
