@@ -57,10 +57,14 @@ def process_range(width=20):
     ``sync_country_zones`` 这类用例不自己 bind，而是让生产代码按 port_range
     从低往高找空闲口。两个门禁进程各给一段按 pid 派生的窗口，分配结果就不会
     在同一批口上互相踩。
+
+    窗口**整段**都是此刻真空着的（见 ``free_block``）：生产分配器会跳过宿主上已
+    被占的口，窗口里只要有一个口被别的进程占着，分配结果就往后挪一格——断言
+    「按窗口依次分配」会红得像生产代码坏了。先挑一段干净的，把这种巧合压掉。
+    用 ``0.0.0.0`` 验，与生产 ``host_port_busy()`` 的那次 bind 同一口径。
     """
     width = max(1, min(int(width), SCAN_LAST - SCAN_FIRST + 1))
-    start = min(_scan_start(), SCAN_LAST - width + 1)
-    return start, start + width - 1
+    return free_block(width, host="0.0.0.0")
 
 
 def _bind_one(host, port, listen):
@@ -165,3 +169,42 @@ def free_ports(count, host="127.0.0.1"):
     finally:
         for sock, _port in held:
             sock.close()
+
+
+def free_block(count, host="127.0.0.1"):
+    """返回 ``count`` 个**连续**、此刻都能 bind 的端口段 ``(first, last)``。
+
+    别新写一套扫描：仍然从 ``_candidates()`` 的 pid 派生起点向上找，只是要求
+    整段连号都空。扫描时把整段一起 bind 住（扫完才一起放掉），这样「连续」
+    不是逐个探完再拼出来的结论。
+
+    给「让生产代码自己按 port_range 从低往高分配」的用例用（见 ``process_range``）：
+    段里任何一个口被别的进程占着，分配结果就会跳格，断言红得与改动无关。
+    """
+    count = int(count)
+    if count < 1:
+        raise ValueError("free_block 的 count 至少为 1")
+    if count > SCAN_LAST - SCAN_FIRST + 1:
+        raise ValueError("free_block 的 count 超过可扫端口数")
+    tried = []
+    for candidate in _candidates():
+        if candidate + count - 1 > SCAN_LAST:
+            continue
+        held = []
+        try:
+            for port in range(candidate, candidate + count):
+                held.append(_bind_one(host, port, 1))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            tried.append(candidate)
+            if len(tried) >= MAX_TRIES:
+                break
+        finally:
+            for sock in held:
+                sock.close()
+        if len(held) == count:
+            return candidate, candidate + count - 1
+    raise PortPoolError(
+        "端口池 %d-%d 里找不到连续 %d 个空闲口（%s 上试了 %d 段）：%s"
+        % (FIRST, LAST, count, host, len(tried), ", ".join(str(p) for p in tried)))
