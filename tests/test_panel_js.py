@@ -823,6 +823,7 @@ const foreign = base({listener_state: 'foreign',
 const foreignText = state(foreign);
 check(/端口被别的服务占着/.test(foreignText), 'foreign 时状态写「端口被别的服务占着」 → ' + foreignText);
 check(!/运行中/.test(foreignText), 'foreign 绝不许说「运行中」 → ' + foreignText);
+check(/badge off/.test(entryState(foreign)), 'foreign 仍挂红 badge off → ' + entryState(foreign));
 check(/不是本池的出口/.test(entryState(foreign)), 'foreign 的 title 要说明连到的是别人的服务');
 
 // 根本没人听（listener 没建成）：另给一句，别和 foreign 混成一句。
@@ -830,27 +831,47 @@ const none = base({listener_state: 'none', bind_note: '端口 22005 上没有任
 const noneText = state(none);
 check(/端口没在监听/.test(noneText), 'none 时状态写「端口没在监听」 → ' + noneText);
 check(!/运行中/.test(noneText), 'none 绝不许说「运行中」 → ' + noneText);
+check(/badge off/.test(entryState(none)), 'none 仍挂红 badge off → ' + entryState(none));
 check(/listen err/.test(entryState(none)), 'none 的 title 要指路到日志里的 listen err');
 
 // 本池内核在应答：运行中，title 说清依据（SOCKS5 握手）。
 const ok = base({listener_state: 'ok'});
 check(/运行中/.test(state(ok)), 'ok 仍是「运行中」 → ' + state(ok));
+check(/badge on/.test(entryState(ok)), 'ok 仍用绿色 badge on → ' + entryState(ok));
 check(/SOCKS5/.test(entryState(ok)), '「运行中」的 title 要写清依据是 SOCKS5 握手');
 
-// 没查清 / 没查（内核没应答）：不乱报故障，也不说满。
+// 判不了 / 没查：既不是红故障，也不是绿「运行中」——「unknown 不报警」不等于
+// 「unknown 说它在跑」。第三种说法：短徽标 + title 说清「配置被收下、口上没核清」。
+// 下一个人别把「不报警」又改回 badge on +「运行中」：那不是不报警，那是一句确认。
+function checkUnchecked(label, e) {
+  const html = entryState(e), text = state(e);
+  check(!/运行中/.test(text), label + ' 绝不许说「运行中」 → ' + text);
+  check(!/badge on/.test(html), label + ' 不许用绿色 badge on → ' + html);
+  check(!/badge off/.test(html), label + ' 不报警（不用红 badge off）→ ' + html);
+  check(/没核清|没问清/.test(html), label + ' 的 title 要说「没核清 / 没问清」→ ' + html);
+  check(/收下了配置|配置被收下/.test(html), label + ' 的 title 要说清内核收下了配置 → ' + html);
+  check(text.length > 0 && text.length <= 6, label + ' 的徽标要短（≤6 字）→ ' + text);
+}
 const unknown = base({listener_state: 'unknown', bind_note: '端口 22005 没问清是谁在应答……'});
-check(/运行中/.test(state(unknown)), 'unknown 不据此报警 → ' + state(unknown));
-check(/没问清/.test(entryState(unknown)), 'unknown 的 title 要说明没问清是谁在应答');
-const noCore = base({listener_ok: false, listener_state: null});
-check(/未生成/.test(state(noCore)), '内核没应答 / 没生成时按原样写「未生成」 → ' + state(noCore));
+checkUnchecked('unknown', unknown);
+const notChecked = base({listener_state: null});
+checkUnchecked('没查（null）', notChecked);
+const missing = base({listener_state: undefined});
+checkUnchecked('字段缺失', missing);
 
-// 已经停用的条目：先说「已停用」，不许因为 listener_state 是 null 改口。
-const off = base({enabled: false, listener_ok: false, listener_state: null});
+// 已经停用的条目：先说「已停用」，listener_state 是 unknown 也不许改口。
+const off = base({enabled: false, listener_ok: false, listener_state: 'unknown'});
 check(/已停用/.test(state(off)), '停用条目照旧写「已停用」 → ' + state(off));
 
-// 顺序：没生成（skip_reason）优先于「端口没在监听」，别给同一件事两个说法。
-const skipped = base({listener_ok: false, skip_reason: '成员都被禁用或不可用'});
+// 没生成（skip_reason）优先于「没核清」，listener_state 是 unknown 也一样。
+const skipped = base({listener_ok: false, skip_reason: '成员都被禁用或不可用', listener_state: 'unknown'});
 check(/成员都被禁用或不可用/.test(state(skipped)), 'skip_reason 优先 → ' + state(skipped));
+const skippedLive = base({listener_state: 'unknown', skip_reason: 'via 节点 TH-Bangkok 不可用'});
+check(/via 节点 TH-Bangkok 不可用/.test(state(skippedLive)), '没核清也不许盖过 skip_reason → ' + state(skippedLive));
+
+// 内核根本没应答（!listener_ok）优先于「没核清」：这条压根没生成 listener。
+const noCore = base({listener_ok: false, listener_state: 'unknown'});
+check(/未生成/.test(state(noCore)), '内核没应答 / 没生成时按原样写「未生成」 → ' + state(noCore));
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
@@ -923,6 +944,16 @@ check(/启用/.test(warns(off)), '停用条目要给出下一步（点启用）�
 check(warns(base({listener_state: 'ok'})) === '', 'ok 不报警');
 check(warns(base({listener_state: 'unknown'})) === '', 'unknown 判不了，不据此报警');
 check(warns(base({listener_state: null})) === '', '没查（null）不报警');
+// 不报警 ≠ 复制出去的东西可以读起来像已经确认。地址照给，但文本里要留一行
+// 「这次没核清 / 没查到」，且是普通注释，不是 ⚠ 报警。
+const unknownCopy = credsText(base({listener_state: 'unknown'}), '127.0.0.1');
+check(unknownCopy.indexOf('# \\u26a0') < 0, 'unknown 不挂 ⚠ 报警 → ' + unknownCopy);
+check(/# .*没核清/.test(unknownCopy), 'unknown 的复制文本要写明这次没核清口上是谁 → ' + unknownCopy);
+check(/http:\\/\\/u7:p7@127\\.0\\.0\\.1:22007/.test(unknownCopy), 'unknown 也照给地址 → ' + unknownCopy);
+const noLookCopy = credsText(base({listener_state: null}), '127.0.0.1');
+check(noLookCopy.indexOf('# \\u26a0') < 0, '没查（null）不挂 ⚠ 报警 → ' + noLookCopy);
+check(/# .*没查到/.test(noLookCopy), '没查的复制文本要写明这次没查到 → ' + noLookCopy);
+check(/http:\\/\\/u7:p7@127\\.0\\.0\\.1:22007/.test(noLookCopy), '没查也照给地址 → ' + noLookCopy);
 const okText = credsText(base({listener_state: 'ok'}), '127.0.0.1');
 check(okText.indexOf('\\u26a0') < 0, 'ok 的可复制文本里没有警告行 → ' + okText);
 check(/无需认证/.test(credsText(base({listener_state: 'ok', credentials: []}), '127.0.0.1')),
@@ -2377,6 +2408,12 @@ const unk = JSON.parse(JSON.stringify(byPort['22001']));
 unk.listener_state = null;
 check(apiSampleEntry([unk], false).warn === '', '没查到谁在应答时不报警');
 check(/这次没查到谁在应答/.test(text1([unk])), '没查到的时候也要照实说没查到');
+const unkGuess = JSON.parse(JSON.stringify(byPort['22001']));
+unkGuess.listener_state = 'unknown';
+check(apiSampleEntry([unkGuess], false).warn === '', '判不了（unknown）时不报警');
+check(/这次没查到谁在应答|没核清/.test(text1([unkGuess])),
+      'unknown 也要照实说这次没查清是谁在应答');
+check(!text1([unkGuess]).includes('# ⚠'), 'unknown 不插 ⚠（判不了不是故障）');
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
