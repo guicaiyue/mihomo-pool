@@ -161,11 +161,12 @@ B: FileNotFoundError: [Errno 2] No such file or directory:
 ```
 
 这是 import `server.py` 时两进程抢同一个 `.tmp`，不是端口问题；已在 `tests/run_all.py`
-用 import 锁修掉。修后连续两轮：
+用 import 锁修掉。修后连续三轮：
 
 ```
 第 2 轮：A 611/611 exit=0，B 611/611 exit=0
 第 3 轮：A 611/611 exit=0，B 611/611 exit=0
+第 4 轮：A 611/611 exit=0，B 611/611 exit=0
 ```
 
 ### d. 变异反证
@@ -199,4 +200,6 @@ portpool.PortPoolError: 端口池 20000-20999 里找不到能 bind 的口
   没有逐个改成动态口：它们不 bind，只在「同机真有服务占住该口」时才红；助手已避开
   这段，旧版门禁仍占着时属于已知残余（见「不保证」）。
 - 没有改生产代码、`deploy/`、compose、版本号；没有合并 master。
-- CI（gate + docker）结果见 PR checks；本机证据如上。
+- CI：`gate` 已过（PR checks）；`docker.yml` 的 PR `paths` 不含 `tests/`、`docs/`，
+  build 不会自动触发，本轮手动 `workflow_dispatch` 跑过 build + 冒烟并通过
+  （`publish=false`，deploy 跳过）。本机证据如上。
