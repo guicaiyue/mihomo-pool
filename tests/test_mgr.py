@@ -5736,3 +5736,423 @@ class TestCoreLogRotation(unittest.TestCase):
                          "必须先轮转、再 open(..., \"ab\")：那时没有写者，最安全")
         self.assertEqual(0, os.path.getsize(path))
         self.assertTrue(os.path.exists(p._core_log_prev_path()))
+
+
+class TestHistoryGrowth(unittest.TestCase):
+    """`configs/history/` 只增不减（看板 item 98）。
+
+    这个目录每导入一次就多一份完整副本，而全仓库没有上限、没有删除、面板也不说
+    它占了多少。生产上它是持久卷：盘满之后先坏的是所有状态写盘，不是留档本身。
+    本轮把它收进条数 / 可选字节上限，并把「占多少、上限多少、上次清理删了什么」
+    交给同一个从盘上重算的视图。
+    """
+
+    def _pool(self, d):
+        # 与 TestMultiSource 同一套最小假池子：add_source / history_usage 都只需要这些。
+        p = m.Pool.__new__(m.Pool)
+        p.root = d
+        p.cfg_dir = os.path.join(d, "configs")
+        p.hist_dir = os.path.join(p.cfg_dir, "history")
+        p.sources_dir = os.path.join(p.cfg_dir, "sources")
+        p.sources_index_path = os.path.join(p.cfg_dir, "sources.json")
+        p.source_path = os.path.join(p.cfg_dir, "source.yaml")
+        p.disabled_nodes = set()
+        p._disabled_path = os.path.join(d, "disabled.json")
+        p.source_meta = None
+        p.source_groups = []
+        p.node_list = []
+        p.sources = []
+        p.log = lambda s: None
+        for x in (p.cfg_dir, p.hist_dir, p.sources_dir):
+            os.makedirs(x, exist_ok=True)
+        return p
+
+    @staticmethod
+    def _cfg(*names, prefix="hk"):
+        return ("proxies:\n" + "".join(
+            "  - {name: %s, type: ss, server: %s.example.com, port: 443,"
+            " cipher: aes-128-gcm, password: p}\n" % (n, prefix + str(i))
+            for i, n in enumerate(names)
+        ) + "rules:\n  - MATCH,DIRECT\n").encode()
+
+    @staticmethod
+    def _archive(p, name, data=b"x", age_s=0):
+        fp = os.path.join(p.hist_dir, name)
+        with open(fp, "wb") as fh:
+            fh.write(data)
+        ts = time.time() - age_s
+        os.utime(fp, (ts, ts))
+        return fp
+
+    @staticmethod
+    def _archives(p):
+        """目录里真正的留档（排除 `.prune-state.json` 这类点文件）。"""
+        return sorted(n for n in os.listdir(p.hist_dir) if not n.startswith("."))
+
+    def test_count_cap_deletes_oldest_and_keeps_the_new_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 3
+            oldest = self._archive(p, "20240101-000000-oldest.yaml", b"a" * 10, age_s=300)
+            self._archive(p, "20240102-000000-middle.yaml", b"b" * 20, age_s=200)
+            self._archive(p, "20240103-000000-newer.yaml", b"c" * 30, age_s=100)
+            lines = []
+            p.log = lines.append
+            r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            h = r["history"]
+            self.assertTrue(h["written"], "留档应该写成了 → %r" % h)
+            self.assertEqual(3, h["kept"], "kept 是清理后目录里剩几份 → %r" % h)
+            self.assertEqual(1, h["pruned"])
+            self.assertEqual(10, h["pruned_bytes"], "只删最老那一份的字节")
+            self.assertEqual([os.path.basename(oldest)], h["pruned_files"])
+            self.assertEqual(0, h["failed"])
+            self.assertEqual("", h["reason"])
+            self.assertFalse(os.path.exists(oldest), "最老的那份应该被删掉")
+            self.assertTrue(os.path.exists(os.path.join(p.hist_dir, h["file"])),
+                            "刚写的那一份绝不能被删")
+            self.assertEqual(3, len(self._archives(p)))
+            line = next(x for x in lines if x.startswith("history:"))
+            for bit in ("kept=3", "pruned=1", "pruned_bytes=10", "failed=0", "reason="):
+                self.assertIn(bit, line, "日志里五个字段都要有 → %r" % line)
+
+    def test_default_count_limit_is_fifty(self):
+        # 没设环境变量时默认 50：50 份旧档 + 新写一份 = 51 → 删一份。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            for i in range(50):
+                self._archive(p, "202401%02d-000000-old-%02d.yaml" % (i % 28 + 1, i),
+                              b"x", age_s=1000 - i)
+            with unittest.mock.patch.dict(os.environ,
+                                          {"MPOOL_HISTORY_MAX_FILES": "",
+                                           "MPOOL_HISTORY_MAX_BYTES": ""}):
+                r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            self.assertEqual(50, r["history"]["kept"])
+            self.assertEqual(1, r["history"]["pruned"])
+            self.assertEqual(50, len(self._archives(p)))
+
+    def test_byte_cap_prunes_until_under_the_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 50
+            p.history_max_bytes = 1000
+            self._archive(p, "20240101-000000-a.yaml", b"a" * 450, age_s=300)
+            self._archive(p, "20240102-000000-b.yaml", b"b" * 450, age_s=200)
+            self._archive(p, "20240103-000000-c.yaml", b"c" * 450, age_s=100)
+            r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            h = r["history"]
+            self.assertGreaterEqual(h["pruned"], 2, "450×3 + 新档 > 1000，至少要删两份 → %r" % h)
+            u = p.history_usage()
+            self.assertLessEqual(u["bytes"], 1000, "清完总字节要在上限内 → %r" % u)
+            self.assertTrue(os.path.exists(os.path.join(p.hist_dir, h["file"])))
+            self.assertEqual("", h["reason"])
+            self.assertEqual(0, h["failed"])
+
+    def test_new_archive_over_byte_cap_is_kept_and_reported(self):
+        # 新档自己就比上限大：不许删它，也不许假装清理成功。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 50
+            p.history_max_bytes = 10
+            r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            h = r["history"]
+            self.assertTrue(os.path.exists(os.path.join(p.hist_dir, h["file"])),
+                            "刚写的那一份绝不能被删")
+            self.assertEqual(0, h["pruned"])
+            self.assertGreaterEqual(h["failed"], 1, "上限没达到要算一次失败 → %r" % h)
+            self.assertIn("超过总字节上限", h["reason"])
+            self.assertIn("不能删", h["reason"])
+
+    def test_delete_failure_is_counted_and_reported_not_swallowed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 3
+            blocked = self._archive(p, "20240101-000000-blocked.yaml", b"a" * 10, age_s=300)
+            self._archive(p, "20240102-000000-b.yaml", b"b" * 20, age_s=200)
+            self._archive(p, "20240103-000000-c.yaml", b"c" * 30, age_s=100)
+            real_unlink = os.unlink
+            lines = []
+            p.log = lines.append
+
+            def fake_unlink(path):
+                if os.path.basename(path) == os.path.basename(blocked):
+                    raise PermissionError(13, "Permission denied", path)
+                return real_unlink(path)
+
+            with unittest.mock.patch.object(m.os, "unlink", side_effect=fake_unlink):
+                r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            h = r["history"]
+            self.assertTrue(os.path.exists(blocked), "删不动的文件必须原样留着")
+            self.assertEqual(1, h["failed"], "删不掉一次就要报一次 → %r" % h)
+            self.assertIn(os.path.basename(blocked), h["reason"])
+            self.assertIn("Permission denied", h["reason"])
+            self.assertEqual(1, h["pruned"], "删不动最老的，继续删下一份把数量收进上限")
+            line = next(x for x in lines if x.startswith("history:"))
+            self.assertIn("failed=1", line)
+            self.assertIn("reason=", line)
+
+    def test_archive_write_failure_does_not_fail_the_import(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            real_open = open
+
+            def fake_open(path, *args, **kwargs):
+                if str(path).startswith(p.hist_dir):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_open(path, *args, **kwargs)
+
+            with unittest.mock.patch("builtins.open", side_effect=fake_open):
+                r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            h = r["history"]
+            self.assertFalse(h["written"], "留档写失败要照实说 → %r" % h)
+            self.assertIn("Permission denied", h["write_error"])
+            self.assertGreaterEqual(h["failed"], 1)
+            self.assertIn("留档没写成", h["reason"])
+            self.assertEqual("added", r["action"], "留档失败不把导入判成失败")
+            self.assertEqual(1, len(os.listdir(p.sources_dir)), "来源本体照常写盘")
+            self.assertTrue(os.path.exists(p.sources_index_path))
+
+    def test_unreadable_dir_is_not_reported_as_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            # 空目录：查过、确实是空。
+            empty = p.history_usage()
+            self.assertEqual(0, empty["count"])
+            self.assertEqual(0, empty["bytes"])
+            self.assertIsNone(empty["oldest_ts"])
+            self.assertEqual("", empty["error"])
+            # 目录不在了：没查成，不许报 0 条。
+            os.rmdir(p.hist_dir)
+            gone = p.history_usage()
+            self.assertIsNone(gone["count"], "读不出来时 count 必须是 null，不是 0")
+            self.assertIsNone(gone["bytes"])
+            self.assertIsNone(gone["oldest_ts"])
+            self.assertIsNone(gone["oldest_age_s"])
+            self.assertTrue(gone["error"], "读不出来必须带原因")
+            self.assertNotIn("0 条", gone["error"])
+
+    def test_oldest_age_text_comes_from_the_same_scan(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            fp = self._archive(p, "20240101-000000-old.yaml", b"x" * 5, age_s=7200)
+            self._archive(p, "20240102-000000-new.yaml", b"y" * 7, age_s=60)
+            u = p.history_usage()
+            self.assertEqual(2, u["count"])
+            self.assertEqual(12, u["bytes"])
+            self.assertEqual("20240101-000000-old.yaml", u["oldest_file"])
+            self.assertAlmostEqual(os.path.getmtime(fp), u["oldest_ts"], places=3)
+            self.assertTrue(7100 <= u["oldest_age_s"] <= 7300, u)
+            self.assertEqual(m.Pool._age_text(u["oldest_age_s"]), u["oldest_age_text"])
+            self.assertTrue(u["oldest_age_text"].endswith("前"))
+            self.assertEqual("20240101-000000-old.yaml", u["oldest_file"])
+            # 给不出时点的时点写 null，不是 0。
+            empty = self._pool(os.path.join(d, "other"))
+            self.assertIsNone(empty.history_usage()["oldest_age_s"])
+
+    def test_usage_is_recomputed_from_disk_not_from_memory(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a = self._archive(p, "20240101-000000-a.yaml", b"a" * 10, age_s=300)
+            self._archive(p, "20240102-000000-b.yaml", b"b" * 20, age_s=200)
+            first = p.history_usage()
+            self.assertEqual(2, first["count"])
+            self.assertEqual(30, first["bytes"])
+            os.unlink(a)
+            second = p.history_usage()
+            self.assertEqual(1, second["count"], "盘上少了一份就要少报一份（不靠内存计数）")
+            self.assertEqual(20, second["bytes"])
+            # 「重启」= 新对象、同一块盘：数字必须一样。
+            p2 = self._pool(d)
+            third = p2.history_usage()
+            self.assertEqual(second["count"], third["count"])
+            self.assertEqual(second["bytes"], third["bytes"])
+            self.assertEqual(second["oldest_ts"], third["oldest_ts"])
+
+    def test_last_prune_survives_restart_and_unknown_is_null(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            fresh = p.history_usage()
+            self.assertIsNone(fresh["last_prune"], "还没清理过时 last_prune 是 null，不是 0")
+            p.history_max_files = 2
+            self._archive(p, "20240101-000000-a.yaml", b"a" * 10, age_s=300)
+            self._archive(p, "20240102-000000-b.yaml", b"b" * 20, age_s=200)
+            r = p.add_source(self._cfg("hk-01"), "sub.yaml", merge=False)
+            self.assertEqual(1, r["history"]["pruned"])
+            used = p.history_usage()["last_prune"]
+            self.assertIsNotNone(used)
+            self.assertEqual(1, used["pruned"])
+            self.assertEqual(10, used["pruned_bytes"])
+            self.assertIsInstance(used["ts"], float)
+            self.assertIsInstance(used["age_s"], int)
+            self.assertTrue(used["age_text"].endswith("前"))
+            # 重启后从盘上的记录里读回来，内存里那份没有也要有。
+            p2 = self._pool(d)
+            again = p2.history_usage()["last_prune"]
+            self.assertEqual(used["ts"], again["ts"])
+            self.assertEqual(1, again["pruned"])
+            self.assertEqual(10, again["pruned_bytes"])
+
+    def test_config_payload_lists_newest_first_and_carries_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self._archive(p, "20240101-000000-a.yaml", b"a" * 10, age_s=300)
+            self._archive(p, "20240102-000000-b.yaml", b"b" * 20, age_s=200)
+            self._archive(p, "20240103-000000-c.yaml", b"c" * 30, age_s=100)
+            payload = p.history_payload(limit=2)
+            self.assertEqual(["20240103-000000-c.yaml", "20240102-000000-b.yaml"],
+                             [x["file"] for x in payload["files"]],
+                             "表里给最新的在前（与原接口一致）")
+            self.assertEqual([30, 20], [x["size"] for x in payload["files"]])
+            usage = payload["usage"]
+            self.assertEqual(3, usage["count"])
+            self.assertEqual(60, usage["bytes"])
+            self.assertEqual(2, usage["list_limit"])
+            self.assertEqual(50, usage["max_files"])
+            self.assertIn("oldest_age_text", usage)
+
+    def test_import_source_also_prunes(self):
+        # 同一目录还有一条老写入路径 import_source；上限必须对它也生效，
+        # 否则留档目录仍能从另一条路长起来。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 1
+            self._archive(p, "20240101-000000-old.yaml", b"x" * 5, age_s=300)
+            p.import_source(self._cfg("hk-01"), "sub.yaml")
+            self.assertEqual(1, len(self._archives(p)))
+            self.assertFalse(os.path.exists(os.path.join(p.hist_dir,
+                                                        "20240101-000000-old.yaml")))
+
+    def test_env_overrides_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            with unittest.mock.patch.dict(os.environ,
+                                          {"MPOOL_HISTORY_MAX_FILES": "7",
+                                           "MPOOL_HISTORY_MAX_BYTES": "1234"}):
+                self.assertEqual((7, 1234), p.history_limits())
+            with unittest.mock.patch.dict(os.environ,
+                                          {"MPOOL_HISTORY_MAX_FILES": "",
+                                           "MPOOL_HISTORY_MAX_BYTES": ""}):
+                self.assertEqual((50, 0), p.history_limits(),
+                                 "没配时条数默认 50、字节默认不限")
+
+    def test_corrupt_prune_record_is_reported_not_treated_as_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self._archive(p, "20240101-000000-a.yaml", b"a", age_s=10)
+            with open(p._history_state_path(), "w", encoding="utf-8") as fh:
+                fh.write("{半截")
+            u = p.history_usage()
+            self.assertEqual(1, u["count"], "清理记录坏了不影响留档本身的条数")
+            self.assertIsNone(u["last_prune"])
+            self.assertTrue(u["last_prune_error"], "记录读不出来要说出来，不能当没有")
+
+    def test_write_and_prune_run_under_the_pool_lock(self):
+        # 服务是 ThreadingHTTPServer：两条导入可以同时进来。要是「写 + 清理」不串行，
+        # A 的清理会把 B 刚写的那份删掉、B 的清理再删掉 A 的，两边回执都写 kept=1，
+        # 盘上却可能一份不剩。这里用一把间谍锁钉住：进锁/出锁各一次，而且出锁时
+        # 清理已经跑完（上限 1 份时盘上只剩刚写的那一份）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 1
+            self._archive(p, "20240101-000000-old.yaml", b"x" * 5, age_s=300)
+            events, at_release = [], []
+            hist_dir = p.hist_dir
+
+            class SpyLock:
+                def __enter__(self):
+                    events.append("acquire")
+                    return self
+
+                def __exit__(self, *exc):
+                    events.append("release")
+                    at_release.append(sorted(n for n in os.listdir(hist_dir)
+                                             if not n.startswith(".")))
+                    return False
+
+            p._lock = SpyLock()
+            r = p._write_history(b"y" * 7, "sub.yaml")
+            self.assertEqual(["acquire", "release"], events,
+                             "「写 + 清理」必须在 Pool._lock 里跑")
+            self.assertTrue(r["written"])
+            self.assertEqual(1, r["kept"])
+            self.assertEqual(1, len(at_release), "出锁时清理应该已经跑完")
+            self.assertEqual([r["file"]], at_release[0],
+                             "上限 1 份：出锁时盘上只剩刚写的那一份")
+
+    def test_concurrent_writes_with_cap_one_leave_exactly_one_archive(self):
+        # 两个线程同时导入、上限 1：每轮结束后目录里必须正好 1 份，且两份回执
+        # 报的 kept 都要对得上（不能出现「回执说留下 1 份、盘上一份没有」）。
+        # 不用 sleep 凑时序：Barrier 让两个线程同时出发。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 1
+            p._lock = threading.RLock()
+            for round_no in range(30):
+                barrier = threading.Barrier(2)
+                receipts, errors = [], []
+
+                def worker(i):
+                    try:
+                        barrier.wait(timeout=10)
+                        rec = p._write_history(
+                            ("proxies: []\n# %d-%d\n" % (round_no, i)).encode(),
+                            "concurrent-%d-%d.yaml" % (round_no, i))
+                        receipts.append(rec)
+                    except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in (0, 1)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual([], errors, "第 %d 轮线程异常：%r" % (round_no, errors))
+                self.assertEqual(2, len(receipts))
+                self.assertTrue(all(r["written"] for r in receipts))
+                self.assertEqual(1, len(self._archives(p)),
+                                 "第 %d 轮结束后盘上必须正好 1 份 → %r"
+                                 % (round_no, self._archives(p)))
+                for r in receipts:
+                    self.assertEqual(1, r["kept"],
+                                     "第 %d 轮回执说留下的份数要和上限一致 → %r"
+                                     % (round_no, r))
+
+    def test_same_second_writes_get_distinct_names_and_both_files(self):
+        # 文件名只到秒：同一秒内同名导入两次，第二份以前会直接盖掉第一份，回执照样
+        # written:true / file:<同名>。加 -2 / -3 后缀，前缀 YYYYmmdd-HHMMSS 不变。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p._lock = threading.RLock()
+            with unittest.mock.patch.object(m.time, "strftime",
+                                            return_value="20240101-000000"):
+                r1 = p._write_history(b"first", "sub.yaml")
+                r2 = p._write_history(b"second", "sub.yaml")
+            self.assertTrue(r1["written"] and r2["written"])
+            self.assertNotEqual(r1["file"], r2["file"], "同一秒的两份留档不能互相覆盖")
+            self.assertEqual(2, len(self._archives(p)))
+            for rec, payload in ((r1, b"first"), (r2, b"second")):
+                self.assertTrue(rec["file"].startswith("20240101-000000-"),
+                                "时间戳前缀形状不变 → %r" % rec["file"])
+                with open(os.path.join(p.hist_dir, rec["file"]), "rb") as fh:
+                    self.assertEqual(payload, fh.read(), "两份内容都要还在")
+
+    def test_status_carries_history_usage_and_never_prunes(self):
+        import shutil
+        d = tempfile.mkdtemp(prefix="mpool-history-status-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
+        p.log = lambda s: None
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        p.runtime_ok = True
+        # 上限调到 1、盘上放 2 份：status 是 GET，只许读，不许因为超上限就删文件。
+        p.history_max_files = 1
+        for i, name in enumerate(("20240101-000000-old.yaml", "20240102-000000-new.yaml")):
+            with open(os.path.join(p.hist_dir, name), "wb") as fh:
+                fh.write(b"x" * (7 + i))
+        st = p.status()
+        u = st["history_usage"]
+        self.assertEqual(2, u["count"])
+        self.assertEqual(15, u["bytes"])
+        self.assertEqual(1, u["max_files"])
+        self.assertTrue(u["oldest_age_text"].endswith("前"))
+        self.assertEqual(2, len(self._archives(p)), "GET /status 绝不删留档")
+        self.assertIn("history_usage", st)

@@ -37,6 +37,21 @@ class FakePool:
 
     nodes_kwargs = {}
 
+    # /api/v1/config 的历史版本列表与目录用量：路由必须整份交给 Pool，
+    # 不许在 server.py 里再 listdir 算一遍（两个地方算就会各说各的）。
+    history_limit_seen = None
+
+    def history_payload(self, limit=50):
+        FakePool.history_limit_seen = limit
+        return {
+            "files": [{"file": "20240101-000000-sub.yaml", "size": 12}],
+            "usage": {"path": "configs/history", "count": 1, "bytes": 12,
+                      "bytes_text": "12 B", "oldest_ts": None, "oldest_age_s": None,
+                      "oldest_age_text": "", "oldest_file": None,
+                      "max_files": 50, "max_bytes": 0, "max_bytes_text": "",
+                      "list_limit": limit, "last_prune": None, "error": ""},
+        }
+
     def nodes_view(self, keywords="", dedupe=True):
         FakePool.nodes_kwargs = {"keywords": keywords, "dedupe": dedupe}
         return [{"name": n, "type": "ss", "delay_ms": 100, "match": True} for n in self.node_list]
@@ -918,6 +933,19 @@ class TestApi(unittest.TestCase):
     def test_history_restore_missing(self):
         code, _ = self.req("/api/v1/history/restore", "POST", json.dumps({"file": "../evil.yaml"}))
         self.assertEqual(code, 400)
+
+    def test_config_endpoint_reports_history_usage(self):
+        # 这个目录占多少、上限多少、上次清理删了什么：/api/v1/config 与 /status
+        # 必须给同一份服务端视图；这里钉住路由确实把它带出来了。
+        FakePool.history_limit_seen = None
+        code, data = self.req("/api/v1/config")
+        self.assertEqual(code, 200)
+        usage = data["history_usage"]
+        self.assertEqual(1, usage["count"])
+        self.assertEqual(50, usage["max_files"])
+        self.assertIsNone(usage["last_prune"], "没有清理记录时是 null，不是 0")
+        self.assertEqual([{"file": "20240101-000000-sub.yaml", "size": 12}], data["history"])
+        self.assertEqual(50, FakePool.history_limit_seen)
 
     def test_export_returns_config_and_filename(self):
         code, data = self.req("/api/v1/nodes/export", "POST",
