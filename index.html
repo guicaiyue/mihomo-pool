@@ -1662,6 +1662,9 @@ function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号
 // listener_state（服务端真去那个口上做一次 SOCKS5 握手）：ok=我们、foreign=别人的
 // 服务占着、none=没人听（listener 没建成）、null/unknown=没查清。foreign 与 none
 // 都是证据确凿的故障，这时绝不能说「运行中」。
+// unknown / null 是第三种：「判不了 / 没查」——不是故障，不许挂红报警；也不是
+// 「运行中」，那是对「本池 listener 在应答」的确认。给中性短徽标「未核清」，
+// 依据与原因进 title。unknown 不报警 ≠ unknown 说在跑。
 function entryState(e){
   if(!e.enabled)return '<span class="badge off">已停用</span>';
   if(e.skip_reason)return '<span class="badge warn clip" title="'+esc(e.skip_reason)+'">'+esc(e.skip_reason)+'</span>';
@@ -1674,8 +1677,15 @@ function entryState(e){
     const txt=(e.state_label?e.state_label+' · ':'')+(e.warn_reason||e.state_label||'');
     return '<span class="badge '+(e.state==='dead'?'off':'warn')+' clip" title="'+esc(txt)+'">'+esc(txt)+'</span>';
   }
-  const tip=e.listener_state==='ok'?'这个口由本池内核的 listener 应答（SOCKS5 握手有回应）'
-    :(e.bind_note||'这条的监听状态没查：内核没应答（看 status 的 core_alive），或这次查询超了预算');
+  if(e.listener_state==='unknown'||e.listener_state==null){
+    const why=e.listener_state==='unknown'
+      ?'连上了却没回话 / 超时，或回话不是本池的 SOCKS5 握手'
+      :'这一轮没轮到查这个口（内核没应答，或逐口核对的预算用完）';
+    const tip='内核收下了配置（listener_ok），但口上是谁在应答没核清：'+why
+      +'。不是故障，也不等于本池 listener 在跑。'+(e.bind_note?('（'+e.bind_note+'）'):'');
+    return '<span class="badge plain" title="'+esc(tip)+'">未核清</span>';
+  }
+  const tip='这个口由本池内核的 listener 应答（SOCKS5 握手有回应）';
   return '<span class="badge on" title="'+esc(tip)+'">运行中</span>';
 }
 // 链式推荐下方的提示：中转是从「有延迟的节点」里挑的、排序也按那批延迟，
@@ -2134,6 +2144,15 @@ function credsText(e,host){
   const warn=credsWarn(e);
   // 写成注释行：这段话跟着这段地址一起被复制出去，粘进客户端也还看得见。
   if(warn)lines.push('# ⚠ '+warn);
+  // 判不了 / 没查：地址照给（不是故障，别用 ⚠ 报警），但复制出去的这一段不能读起来
+  // 像已经确认过「这个口上就是本池在应答」。普通注释，与 apiSampleIntro 同一口径。
+  // 没生成 listener（skip_reason）另有原因，不套这句「没查到」。
+  if(e.enabled!==false&&!e.skip_reason&&(e.listener_state==='unknown'||e.listener_state==null)){
+    const why=e.listener_state==='unknown'
+      ?'连上了没回话 / 超时，没核清是谁在应答'
+      :'内核没应答，或逐口核对的预算用完，这次没查到';
+    lines.push(`# 注意：端口 ${e.port} ${why}——地址照给，但连之前别当成已经确认。`);
+  }
   if(e.credentials&&e.credentials.length){
     e.credentials.forEach(c=>{lines.push(`http://${c.user}:${c.password}@${host}:${e.port}  # ${c.node||''}`)});
   }else{
