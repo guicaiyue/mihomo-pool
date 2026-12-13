@@ -14,6 +14,32 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mihomo_mgr as m
 
+# 用例里那个假池子会被写一次 local.json（`save_local` 落在 `local_path` 上）。以前它写在
+# `/tmp/mpool-test-local-<pid>.json`、从不删——跑一次门禁就在 /tmp 留一个文件，2026-12-13
+# 数了一下已经攒了 195 个。现在给它一个自己的临时目录，进程退出时整目录收掉。
+LOCAL_TMPDIR = tempfile.mkdtemp(prefix="mpool-test-local-")
+
+
+def tearDownModule():
+    shutil.rmtree(LOCAL_TMPDIR, ignore_errors=True)
+
+
+class TestNoTmpLitter(unittest.TestCase):
+    """假池子写的 local.json 不许再散落在 /tmp 根上。
+
+    它是每个用例都会碰一次的写入路径（`learn_cf_base` / `save_local`）。写进一个自己的
+    临时目录、模块结束整目录删掉；退回去写 `/tmp/mpool-test-local-<pid>.json` 的话，
+    跑一次门禁留一个文件，而且 pid 复用那天还可能读到上一次的残留。
+    """
+
+    def test_local_json_lives_in_the_temp_dir_that_gets_removed(self):
+        p = TestInject._fake_pool(TestInject("test_local_listeners_pinned_direct"))
+        self.assertEqual(os.path.dirname(p.local_path), LOCAL_TMPDIR)
+        # 真的写一次（learn_cf_base 就会落一次盘）：文件必须落在那个目录里
+        self.assertTrue(p.learn_cf_base("8443-deadbeef12345678.monkeycode-ai.live"))
+        self.assertTrue(os.path.exists(os.path.join(LOCAL_TMPDIR, "local.json")),
+                        "假池子把 local.json 写到别处去了")
+
 
 class TestKeywords(unittest.TestCase):
     def test_split_supports_chinese_comma(self):
@@ -86,7 +112,7 @@ class TestInject(unittest.TestCase):
         p.cache = m.DelayCache()
         p.node_quality = {}
         p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893, "vless_port": 17990, "cfws_port": 8443, "cf_base": "example.live"}
-        p.local_path = os.path.join(tempfile.gettempdir(), "mpool-test-local-%d.json" % os.getpid())
+        p.local_path = os.path.join(LOCAL_TMPDIR, "local.json")
         p.log = lambda s: None
         return p
 
