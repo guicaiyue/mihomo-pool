@@ -104,6 +104,42 @@ _CONVERT_HINTS = {
 }
 
 
+# 转换器常和面板同机（README 里就是 `MPOOL_SUBCONVERTER=http://127.0.0.1:25500`）。
+# 对 loopback 地址发请求时不能再读 `http_proxy`：开发者导出了代理的话，默认 opener
+# 会把「连本地一个关着的口」发给代理，拿回 `HTTP 502`，把真实原因（本机服务没起来
+# = `Connection refused`）盖掉。远端转换器照旧走环境代理——它可能在墙外。
+_LOCAL_CONVERT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _converter_is_local(base):
+    """`MPOOL_SUBCONVERTER` 指向的是不是本机（127.0.0.0/8、`localhost`、`::1`）。
+
+    用 `urlsplit().hostname` 而不是字符串包含：`http://user:pass@127.0.0.1:25500/sub?x=1`
+    里带凭据与路径，主机只看 `127.0.0.1`；`127.0.0.1.example.test` 这种域名也不能被
+    当成 loopback。解析不了（比如写得不像 URL）就按远端处理，让原来的错误照旧冒出来。
+    """
+    try:
+        host = urllib.parse.urlsplit(base).hostname
+    except ValueError:
+        return False
+    text = (host or "").strip().lower()
+    if text.endswith("."):
+        text = text[:-1]
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _open_converter(req, timeout):
+    """按转换器地址挑 opener：本机地址不读环境代理，远端照旧走。"""
+    if _converter_is_local(SUBCONVERTER):
+        return _LOCAL_CONVERT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _clean_detail(text):
     """把异常文本压成一行、限长：它要进 toast/日志，不能带换行也不能无限长。"""
     return " ".join(str(text or "").split())[:160]
@@ -192,7 +228,7 @@ def _convert_or_explain(data, url):
         query = urllib.parse.urlencode({"target": "clash", "url": url})
         req = urllib.request.Request(
             "%s/sub?%s" % (SUBCONVERTER, query), headers=FETCH_HEADERS)
-        with urllib.request.urlopen(req, timeout=CONVERT_TIMEOUT) as resp:
+        with _open_converter(req, CONVERT_TIMEOUT) as resp:
             out = resp.read(MAX_IMPORT_BYTES + 1)
     except urllib.error.HTTPError as exc:
         # 4xx/5xx 一律算「转换器这条路不通」；不要把响应体当配置往下走。

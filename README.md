@@ -116,6 +116,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **URL 抓取固定带 Clash UA**。订阅站常挂 WAF：同一个地址用 `curl` 拿 403/HTML 挑战页，带 Clash UA 才返回配置。
 - **内容不是 Clash 配置时不硬解析**：HTML 挑战页、base64 订阅、v2ray/ss 分享链接会返回「这个文件不是 Clash 配置…」并且不写进合并结果。
 - **可选接 subconverter**：把二进制放到 `bin/subconverter/subconverter/subconverter`（`./start.sh` 会自动起它，监听 127.0.0.1:25500），在 `.env` 填 `MPOOL_SUBCONVERTER=http://127.0.0.1:25500`。之后 base64 订阅与分享链接会自动转成 Clash 配置再导入。
+- **本机转换器不走环境代理**：`MPOOL_SUBCONVERTER` 指向 `127.0.0.1` / `localhost` / `::1` 时，转换请求不读环境里的 `http_proxy`——本机服务没起来就该报 `Connection refused`，不该被代理改写成 `HTTP 502`；指向远端转换器时照旧走环境代理。
 - **转换失败时回执会说是哪一步**：没配转换器 / 转换器连不上 / 回来的内容不是 Clash / 转出来超过 10MB，四种情况各给一句下一步（只有「没配」才让你去配 `MPOOL_SUBCONVERTER`）；失败回执带 `convert.reason` 与 `convert.detail`，`runtime/service.log` 也留一行（只写目标主机、原因与耗时，不写整条订阅 URL）。成功回执固定带 `"convert": null`。
 - **「刷新」走同一个转换助手**：`/api/v1/sources/refresh` 拉到非 Clash 内容时也会先交给 subconverter，每条来源回执带 `convert`；导入时靠转换进来的 base64 订阅，刷新不会再报「配置根节点必须是映射」这种 YAML 错。
 - **来源 id 按身份派生**：同名但地址不同的订阅各占一条；同一地址改名字重导仍是更新，id 不变。
