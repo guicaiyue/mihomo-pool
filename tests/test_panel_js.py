@@ -885,7 +885,7 @@ check(!/重载成功/.test(badText), '有条目没生成时不许说「重载成
 check(/1 条没生成/.test(badText), '要说几条没生成（停用的不算）→ ' + badText);
 check(/22003/.test(badText) && /成员都被禁用或不可用/.test(badText),
       '要带上端口与原因 → ' + badText);
-check(reloadSkipped(bad).length === 1, 'reloadSkipped 只数真失败 → ' + JSON.stringify(reloadSkipped(bad)));
+check(changeSkipped(bad).length === 1, 'changeSkipped 只数真失败 → ' + JSON.stringify(changeSkipped(bad)));
 
 // 多条时说明还有别的（toast 一行放不下），且不报错式地吞掉。
 const many = {nodes: 10, port_entries: 0, skipped_entries: [
@@ -949,8 +949,10 @@ class TestReloadToastText(unittest.TestCase):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
         funcs = "\n".join(panel_function(html, name)
-                           for name in ("reloadSkipped", "reloadListenerProblems",
-                                        "reloadToastText", "reloadToastBad"))
+                           for name in ("changeSkipped", "changeListenerProblems",
+                                        "changeNotApplied", "changeToastText",
+                                        "changeToastBad", "reloadToastText",
+                                        "reloadToastBad"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + RELOAD_TOAST_DRIVER)
             path = fh.name
@@ -1045,6 +1047,166 @@ if (problems.length) {
 }
 console.log('overview entry card: all checks passed');
 """
+
+
+# 2026-12-13（item 90）：回执都在，只是没人读。
+#
+# 每一次「改一下」都会把全部 listener 拆了重建（导入订阅、恢复历史、启停来源、启停节点、
+# 存/启停/删条目、分区同步、保存设置、重载），服务端每条回执里都带着重建结果：
+#   reload()            → skipped_entries + listeners（每个口上是谁在应答）
+#   apply_port_entries() → skipped_entries + applied/reason（这一轮到底下发没下发）
+# 可只有「重载」按钮那一句话用了它们，其余 10 处 toast 只说「已启用 / 已保存」。
+# 线上会怎么踩：停掉一个来源 → 某条条目的成员全没了 → 这条 listener 不生成 →
+# 客户端连那个口直接连不上，而面板只留下「已停用来源」四个字。
+# 这组用例真跑渲染器（不是读源码），并按函数逐个断言接线。
+CHANGE_RECEIPT_DRIVER = DRIVER_HEAD + """
+// ── 这一轮干净：动作那句话原样，不标红 ──────────────────────────────────
+const clean = {nodes: 301, port_entries: 3, skipped_entries: [],
+               listeners: [{port: 22001, state: 'ok'}, {port: 22002, state: 'ok'}]};
+check(changeToastText('已启用来源：301 节点', clean) === '已启用来源：301 节点',
+      '干净的回执只留动作自己那句话 → ' + changeToastText('已启用来源：301 节点', clean));
+check(changeToastBad(clean) === false, '干净的回执不许标红');
+
+// ── 停用条目是用户的选择，不是失败 ─────────────────────────────────────
+const off = {nodes: 301, skipped_entries: [{port: 22001, reason: '已停用'}]};
+check(changeToastText('已停用端口 22001', off) === '已停用端口 22001',
+      '「已停用」不算失败，不许挂理由 → ' + changeToastText('已停用端口 22001', off));
+check(changeToastBad(off) === false, '停用不许标红');
+
+// ── 来源停用 → 成员全没了 → 这一轮根本没生成 listener ────────────────
+const gone = {nodes: 0, port_entries: 2,
+              skipped_entries: [{port: 22003, reason: '成员都不在节点名单里'}],
+              listeners: []};
+const gt = changeToastText('已停用来源：0 节点', gone);
+check(/没生成/.test(gt), '条目没生成要说出来 → ' + gt);
+check(/22003/.test(gt) && /成员都不在节点名单里/.test(gt), '要带端口与服务端给的原因 → ' + gt);
+check(changeToastBad(gone) === true, '有条目没生成要标红');
+
+// ── apply_port_entries 回 {applied:false, reason}：条目存下了，但这一轮没下发 ──
+const na = {applied: false, reason: '运行时未就绪'};
+const nt = changeToastText('已启用端口 22001', na);
+check(/没有下发/.test(nt), '没下发不许说成已启用 → ' + nt);
+check(/运行时未就绪/.test(nt), '要带服务端给的原因 → ' + nt);
+check(/没有 listener/.test(nt), '要说清后果：这个口上没有 listener → ' + nt);
+check(changeToastBad(na) === true, '没下发要标红');
+// 下发成功但回执里没有 listeners 证据：不许替它下结论（这份回执本来就没有这一项）
+check(changeToastBad({applied: true, port_entries: 3, skipped_entries: []}) === false,
+      'apply 回执里没有 listeners 时不许瞎报警');
+
+// ── 口上是别人 / 没人听：两句话分开说 ───────────────────────────────
+const foreign = {nodes: 301, skipped_entries: [], listeners: [
+  {port: 22001, state: 'ok'}, {port: 22002, state: 'foreign'}]};
+const ft = changeToastText('已保存端口 22002', foreign);
+check(/不是本池在应答/.test(ft) && /别人的服务占着/.test(ft) && /22002/.test(ft),
+      'foreign 要说清是别人的服务占着哪个口 → ' + ft);
+check(changeToastBad(foreign) === true, 'foreign 要标红');
+const none = {nodes: 301, skipped_entries: [], listeners: [{port: 22003, state: 'none'}]};
+const net = changeToastText('已启用端口 22003', none);
+check(/没人在听/.test(net) && !/别人的服务/.test(net), 'none 与 foreign 分开说 → ' + net);
+
+// ── unknown 与没查（null）不报警：那是「判不了」，不是证据 ─────────────
+const unsure = {nodes: 301, skipped_entries: [], listeners: [
+  {port: 22001, state: 'unknown'}, {port: 22002, state: null}]};
+check(changeToastText('已启用端口 22001', unsure) === '已启用端口 22001',
+      'unknown / 没查不许报警 → ' + changeToastText('已启用端口 22001', unsure));
+check(changeToastBad(unsure) === false, '拿不准的不标红');
+
+// ── 三件事一起来：各自说各自的，别糊成一句 ───────────────────────────
+const mixed = {nodes: 10, skipped_entries: [{port: 22001, reason: '端口超出范围'}],
+               listeners: [{port: 22002, state: 'foreign'}], applied: true};
+const mt = changeToastText('已保存', mixed);
+check(/没生成/.test(mt) && /不是本池在应答/.test(mt), '两件事都要说 → ' + mt);
+
+// ── 重载那一句仍保留自己的口径（节点数 / 条目数）────────────────────
+check(reloadToastText({nodes: 301, port_entries: 3, skipped_entries: [],
+                       listeners: [{port: 22001, state: 'ok'}]}) === '重载成功：301 节点 / 3 个端口条目',
+      '重载全绿时是原话 → ' + reloadToastText({nodes: 301, port_entries: 3, skipped_entries: [],
+                                              listeners: [{port: 22001, state: 'ok'}]}));
+const rbad = reloadToastText({nodes: 301, port_entries: 2,
+                              skipped_entries: [{port: 22003, reason: '成员都被禁用或不可用'}],
+                              listeners: []});
+check(!/重载成功/.test(rbad) && /没生成/.test(rbad), '重载不干净时不许说「重载成功」→ ' + rbad);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('change receipts: all checks passed');
+"""
+
+
+class TestChangeReceipts(unittest.TestCase):
+    """每一次「改一下」的回执都要说这一轮重建 listener 的结果。
+
+    item 90：证据在服务端回执里（skipped_entries / listeners / applied），面板只有
+    「重载」那一句读了它——其余十处「已启用 / 已保存」把「有个口现在没有 listener」藏起来。
+    第一部分真跑渲染器（`changeToastText` 等）；第二部分按函数逐个断言接线，改回旧的
+    一句话 toast 就红。
+    """
+
+    FUNCS = ("changeSkipped", "changeListenerProblems", "changeNotApplied",
+             "changeToastText", "changeToastBad", "reloadToastText", "reloadToastBad")
+
+    def test_change_receipts_are_rendered_from_the_server_fields(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过改动回执文案断言")
+        html = self._html()
+        funcs = "\n".join(panel_function(html, name) for name in self.FUNCS)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + CHANGE_RECEIPT_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "改动回执断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_every_mutation_toast_passes_its_receipt(self):
+        """每个会重建 listener 的动作都要把回执交给渲染器，而不是各说一句成功。"""
+        html = self._html()
+        # 这些动作各自拿到 reload 回执或 apply_port_entries 回执，一个都不许漏。
+        for name in ("impUrl", "impPath", "restore", "toggleSource",
+                     "removeSource", "bulkToggle", "toggleNode", "syncZones",
+                     "savePortEntry", "toggleEntry", "removeEntry", "saveSettings"):
+            body = panel_function(html, name)
+            self.assertIn("changeToastText(", body,
+                          "%s 的 toast 要把这一轮重建 listener 的结果一起说出来" % name)
+            self.assertIn("changeToastBad(", body,
+                          "%s 要在有故障时标红（toast 的第二个参数）" % name)
+        # 重载自己那一句仍在，而且仍是同一份证据（reloadToastText 内部转给 changeToastText）
+        self.assertIn("reloadToastText(d)", panel_function(html, "doReload"))
+        self.assertIn("changeToastText(",
+                      panel_function(html, "reloadToastText"))
+        # 订阅刷新与分区同步的回执会带 ok:false（HTTP 仍是 200）：不许渲染成「完成」。
+        for name in ("refreshSources", "syncZones"):
+            self.assertIn("ok===false", panel_function(html, name),
+                          "%s 要看服务端说的 ok:false，不能只读结果数组" % name)
+        # 保存设置会当场重算自动条目，回执里带着这件事的结果。
+        self.assertIn("zone_sync", panel_function(html, "saveSettings"),
+                      "保存设置的 toast 要说分区同步做了什么")
+        # 测速：数「成功」的是 measured/usable 两个口径，不是 count（含超时）。
+        test_all = panel_function(html, "testAll")
+        self.assertIn("measured", test_all)
+        self.assertIn("usable", test_all)
+        self.assertNotIn("成功", test_all,
+                         "「成功 N 个」数的是有键的节点数（超时也算），别再说成功")
+
+    def test_no_mutation_toast_still_claims_success_alone(self):
+        """旧写法（只说一句「已保存 / 已启用」）不许留在这些动作里。"""
+        html = self._html()
+        for stale in ("toast('已启用来源'", "toast('已停用来源'", "toast('已删除来源'",
+                      "toast('已删除端口 '", "toast('已保存端口 '", "toast('已恢复："):
+            self.assertNotIn(stale, html,
+                             "这处 toast 只剩一句成功，回执里的证据又被丢掉了：%s" % stale)
+        self.assertNotIn("toast('已保存');refresh()", html, "保存设置只剩一句「已保存」")
+
+    @staticmethod
+    def _html():
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
 
 
 class TestOverviewEntryCard(unittest.TestCase):

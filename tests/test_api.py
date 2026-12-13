@@ -148,8 +148,24 @@ class FakePool:
     def refresh_delays(self):
         return {"a": 100}
 
+    # 测速回执的两个口径由服务端给：count 是「有键的节点数」（含超时），measured/usable
+    # 才是面板能拿来说话的两个数。假池子照真实现的样子给，路由把哪些字段转出去才验得出来。
+    counts = {"total": 2, "measured": 1, "usable": 1, "max_ms": 500,
+              "delays_ts": None, "delays_age_s": None}
+
+    def last_test_counts(self):
+        return dict(FakePool.counts)
+
     def update_settings(self, patch):
         raise m.PoolError("max_ms 需在 50-10000 之间")
+
+    report = {"settings": dict(m.DEFAULT_SETTINGS), "zone_sync": None}
+
+    def update_settings_with_report(self, patch):
+        if "max_ms" in patch:
+            raise m.PoolError("max_ms 需在 50-10000 之间")
+        return {"settings": dict(FakePool.report["settings"]),
+                "zone_sync": FakePool.report.get("zone_sync")}
 
     def reload(self):
         return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
@@ -834,6 +850,40 @@ class TestApi(unittest.TestCase):
     def test_settings_error_maps_409(self):
         code, _ = self.req("/api/v1/settings", "POST", json.dumps({"max_ms": 1}))
         self.assertEqual(code, 409)
+
+    def test_settings_save_carries_the_zone_sync_receipt(self):
+        # 改分区设置会当场重算自动条目（建/删 listener）。它的结果以前被 update_settings
+        # 直接丢掉，于是面板只能说一句「已保存」——打开了 country_zones 却一个分区都没
+        # 建起来，长得和成功一模一样。回执必须带上它，没动分区设置时是 null 而不是 0。
+        self.addCleanup(setattr, FakePool, "report", FakePool.report)
+        FakePool.report = {"settings": dict(m.DEFAULT_SETTINGS), "zone_sync": None}
+        code, data = self.req("/api/v1/settings", "POST", json.dumps({"keywords": "香港"}))
+        self.assertEqual(code, 200)
+        self.assertIn("zone_sync", data)
+        self.assertIsNone(data["zone_sync"])
+
+        FakePool.report = {"settings": dict(m.DEFAULT_SETTINGS),
+                           "zone_sync": {"ok": True, "zones": 2, "removed": [],
+                                         "applied": {"applied": True, "port_entries": 2,
+                                                     "skipped_entries": []}}}
+        code, data = self.req("/api/v1/settings", "POST",
+                              json.dumps({"country_zones": 1}))
+        self.assertEqual(code, 200)
+        self.assertEqual(data["zone_sync"]["zones"], 2)
+        self.assertTrue(data["zone_sync"]["applied"]["applied"])
+
+    def test_nodes_test_receipt_splits_measured_and_usable(self):
+        # 「测速完成，成功 N 个」以前读的是 count = len(delays)：测速超时也算在里面。
+        # 线上 301 个节点只有 64 个测出数值时，它也照样说「成功 301 个」。
+        FakePool.counts = {"total": 301, "measured": 64, "usable": 2, "max_ms": 500,
+                           "delays_ts": None, "delays_age_s": None}
+        code, data = self.req("/api/v1/nodes/test", "POST", json.dumps({}))
+        self.assertEqual(code, 200)
+        self.assertEqual(data["count"], 1, "count 仍是有键的节点数（这里假池子只给了一个）")
+        self.assertEqual(data["total"], 301)
+        self.assertEqual(data["measured"], 64)
+        self.assertEqual(data["usable"], 2)
+        self.assertEqual(data["max_ms"], 500)
 
     def test_paste_endpoint_is_gone(self):
         # 来源只留 URL 与文件路径；粘贴/上传两条入口已删，请求应是 404 而不是还能写进来。

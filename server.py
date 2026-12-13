@@ -594,7 +594,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/nodes/test":
             body = self._json_body()
             res = POOL.refresh_delays()
-            return self._json(200, {"ok": True, "delays": res, "count": len(res)})
+            # count 是「有键的节点数」，测速超时也在里面（值记成 "x"）——面板以前把它写成
+            # 「成功 N 个」，301 个节点里只有 64 个测出数值时也照样说「成功 301 个」。
+            # measured / usable 与概览卡共用 auto_test_counts，随回执一起给。
+            counts = POOL.last_test_counts()
+            return self._json(200, {"ok": True, "delays": res, "count": len(res),
+                                    **counts})
         if path == "/api/v1/nodes/disable":
             body = self._json_body()
             node = str(body.get("node") or "").strip()
@@ -613,8 +618,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "reload": reload_res})
         if path == "/api/v1/settings":
             body = self._json_body()
-            settings = POOL.update_settings(body)
-            return self._json(200, {"ok": True, "settings": settings})
+            report = POOL.update_settings_with_report(body)
+            # zone_sync：改分区设置会当场重算自动条目（会建/删 listener），它的结果必须
+            # 随回执一起出去，否则面板只能说一句「已保存」。没动分区设置时它是 None
+            # ——别在面板上写成「同步了 0 个国家」。
+            return self._json(200, {"ok": True, "settings": report["settings"],
+                                    "zone_sync": report.get("zone_sync")})
         if path == "/api/v1/portentries/save":
             body = self._json_body()
             res = POOL.save_port_entry(body)
