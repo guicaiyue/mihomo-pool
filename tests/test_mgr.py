@@ -3001,8 +3001,12 @@ class TestChainSuggest(unittest.TestCase):
         self.assertEqual(res["needing"], 30, "needing 是截断前的条数")
         self.assertEqual(res["shown"], 12, "shown 是这次目标列表实际几条")
         self.assertEqual(len(res["targets"]), 12)
-        self.assertEqual(res["candidates_per_target"], 3)
-        self.assertEqual(res["candidates_per_target"], m.CANDIDATES_PER_TARGET)
+        self.assertEqual(res["candidates_min"], 3, "这个池子里每行都该给满 3 个")
+        self.assertEqual(res["candidates_max"], 3)
+        self.assertNotIn("candidates_per_target", res,
+                         "上限不再单独报一份：候选数只有 candidates_min/max 这条真相")
+        self.assertEqual(res["no_candidates"], 0, "这个池子每行都排得出候选")
+        self.assertEqual(res["not_improved"], 0, "超时节点不按「链式更慢」筛掉")
         self.assertEqual(res["skipped_no_geo"], 0)
         for t in res["targets"]:
             self.assertEqual(len(t["candidates"]), 3, "这个池子里每条都该给满 3 个候选")
@@ -3059,6 +3063,96 @@ class TestChainSuggest(unittest.TestCase):
         self.assertEqual(res["shown"], 0)
         self.assertEqual(res["targets"], [])
         self.assertEqual(res["skipped_no_geo"], 3, "这三个都猜不出位置")
+        self.assertEqual(res["no_candidates"], 0, "猜不出位置的不算「排不出候选」")
+        self.assertEqual(res["not_improved"], 0)
+        self.assertIsNone(res["candidates_min"], "没有列出任何行时不许拿上限顶替")
+        self.assertIsNone(res["candidates_max"], "没有列出任何行时不许拿上限顶替")
+
+    def test_candidates_are_actual_counts_not_the_per_target_cap(self):
+        """池子里只有 2 个可用中转时，每行只能有 2 个候选——回执要报 2，不许报上限 3。"""
+        p = self._pool()
+        p.node_list = ["T1-fast", "T2-fast", "G1-timeout", "G2-timeout"]
+        p.last_delays = {"T1-fast": 100, "T2-fast": 200,
+                         "G1-timeout": "x", "G2-timeout": "x"}
+        p.node_quality = {"T1-fast": {"lat": 22.3, "lon": 114.2},
+                          "T2-fast": {"lat": 23.7, "lon": 121.0},
+                          "G1-timeout": {"lat": 39.0, "lon": -98.0},
+                          "G2-timeout": {"lat": 51.5, "lon": -0.1}}
+        res = p.suggest_chains(limit=10)
+        self.assertEqual([t["target"] for t in res["targets"]],
+                         ["G1-timeout", "G2-timeout"])
+        for t in res["targets"]:
+            self.assertEqual(len(t["candidates"]), 2,
+                             "两个可用中转 → 每行只能排 2 个候选")
+        self.assertEqual(res["candidates_min"], 2)
+        self.assertEqual(res["candidates_max"], 2)
+        self.assertNotIn("candidates_per_target", res,
+                         "候选数只报实际值，旧的上限字段不许留")
+
+    def test_candidates_min_and_max_follow_the_listed_rows(self):
+        """各行候选数不同时，顶层 min/max 要是这次列出各行的实际汇总。"""
+        p = self._pool()
+        # T1 自己也是待救目标：排候选时会跳过自己，所以它那行只有 2 个；
+        # US-timeout 不在中转池里，能拿到 3 个。min=2、max=3。
+        p.node_list = ["T1-slow", "T2-fast", "T3-fast", "US-timeout"]
+        p.last_delays = {"T1-slow": 900, "T2-fast": 100, "T3-fast": 200,
+                         "US-timeout": "x"}
+        p.node_quality = {"T1-slow": {"lat": 22.3, "lon": 114.2},
+                          "T2-fast": {"lat": 22.3, "lon": 114.2},
+                          "T3-fast": {"lat": 22.3, "lon": 114.2},
+                          "US-timeout": {"lat": 39.0, "lon": -98.0}}
+        res = p.suggest_chains(limit=10)
+        rows = {t["target"]: len(t["candidates"]) for t in res["targets"]}
+        self.assertEqual(rows.get("T1-slow"), 2, "自己不能给自己当中转")
+        self.assertEqual(rows.get("US-timeout"), 3)
+        self.assertEqual(res["candidates_min"], 2)
+        self.assertEqual(res["candidates_max"], 3)
+
+    def test_no_candidates_is_counted_apart_from_not_improved(self):
+        """「排不出候选」是另一批节点：不能混进「链式只会更慢」或 needing-shown。"""
+        p = self._pool()
+        # 唯一有位置的中转就是 HK-fast 自己；它超门限需要救，排候选时又会跳过自己。
+        # 另一个中转 NoGeo-transit 有延迟但猜不出位置，任何目标都拿不到它当候选。
+        p.node_list = ["HK-fast", "NoGeo-transit"]
+        p.last_delays = {"HK-fast": 900, "NoGeo-transit": 50}
+        p.node_quality = {"HK-fast": {"lat": 22.3, "lon": 114.2}}
+        res = p.suggest_chains(limit=10)
+        self.assertEqual(res["needing"], 1)
+        self.assertEqual(res["no_candidates"], 1, "HK-fast 排不出候选（另一个中转没位置）")
+        self.assertEqual(res["not_improved"], 0, "没排出的不是「链式更慢」")
+        self.assertEqual(res["skipped_no_geo"], 0, "HK-fast 自己的位置猜得出")
+        self.assertEqual(res["shown"], 0)
+        self.assertEqual(res["targets"], [])
+        self.assertIsNone(res["candidates_min"])
+        self.assertIsNone(res["candidates_max"])
+
+    def test_not_improved_is_counted_apart_from_no_candidates(self):
+        """慢节点链式只会更慢：要单独计数，不能当成「排不出候选」或 limit 截断。"""
+        p = self._pool()
+        # HK-fast 在门限内（500ms，不用救）；US-far 650ms 需要救。
+        # 经 500ms 的 HK 中转估算 500+~120+60≈680ms，比 650ms 还慢 → 不推荐。
+        p.node_list = ["HK-fast", "US-far"]
+        p.last_delays = {"HK-fast": 500, "US-far": 650}
+        p.node_quality = {"HK-fast": {"lat": 22.3, "lon": 114.2},
+                          "US-far": {"lat": 39.0, "lon": -98.0}}
+        res = p.suggest_chains(limit=10)
+        self.assertEqual(res["needing"], 1)
+        self.assertEqual(res["not_improved"], 1, "US-far 经 HK 中转只会更慢")
+        self.assertEqual(res["no_candidates"], 0, "候选排得出来，只是不划算")
+        self.assertEqual(res["skipped_no_geo"], 0)
+        self.assertEqual(res["shown"], 0)
+        self.assertEqual(res["targets"], [])
+
+    def test_limit_truncation_does_not_mix_with_other_reasons(self):
+        """没有排不出候选 / 链式更慢 / 没位置时，needing-shown 的差只来自 limit 截断。"""
+        p = self._chain_fixture()
+        res = p.suggest_chains(limit=12)
+        truncated = (res["needing"] - res["no_candidates"] - res["not_improved"]
+                     - res["skipped_no_geo"] - res["shown"])
+        self.assertEqual(res["no_candidates"], 0)
+        self.assertEqual(res["not_improved"], 0)
+        self.assertEqual(res["skipped_no_geo"], 0)
+        self.assertEqual(truncated, 18, "30 个待救只列出 12 个，差只能是 limit 截断")
 
     def test_create_chain_entries_uses_free_ports_in_range(self):
         p = self._pool()
