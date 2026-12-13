@@ -2902,6 +2902,25 @@ check(!/0 个口都/.test(onlyUnjudged), '「0 个口都…」是一句假结论
 check(!/0 个口确认是/.test(onlyUnjudged), '一个都没确认就别写「0 个口确认」 → ' + onlyUnjudged);
 check(/一个口都没核到/.test(onlyUnjudged), '一个口都没确认要说清楚 → ' + onlyUnjudged);
 check(/2 个口判不了/.test(onlyUnjudged), '判不了的口数也要一起说出来 → ' + onlyUnjudged);
+// item 139：这句以前写成「这一轮一个口都没核到（2 个口判不了（连上不回话 / 超时））」——
+// 同一句里两层括号，读起来拗口。现在后面直接接一句平铺的话，只留判不了那层括号。
+check(/一个口都没核到：2 个口判不了（连上不回话 \\/ 超时）/.test(onlyUnjudged),
+      '「一个口都没核到」后面直接接着说判不了几个，别再套一层括号（item 139） → ' + onlyUnjudged);
+check(!/（[^）]*（/.test(onlyUnjudged),
+      '同一句话里不许出现两层括号（item 139） → ' + onlyUnjudged);
+
+// ── 一个口都没确认，既没查到又判不了：两类各说各的，谁也不并进确认，也不套两层括号 ──
+const zeroBoth = runCardTitle({ core_health: {
+  checked: true, check_kind: 'core-restart', listeners_count: 3, listeners_ok: 0,
+  listeners_age_s: 120, listener_problems: [], listener_unchecked: [22001],
+  listener_unknown: [22002, 22003]
+}});
+check(/一个口都没核到：1 个口没查到、2 个口判不了（连上不回话 \\/ 超时）/.test(zeroBoth),
+      '没查到与判不了分开数着说，接在同一个冒号后面（item 139） → ' + zeroBoth);
+check(!/（[^）]*（/.test(zeroBoth), '两层括号不许再出现（item 139） → ' + zeroBoth);
+check(!/0 个口都/.test(zeroBoth) && !/0 个口确认是/.test(zeroBoth),
+      '一个都没确认，不许写「0 个口都…」/「0 个口确认」 → ' + zeroBoth);
+check(!/3 个口确认/.test(zeroBoth), '不许把三个口都算进确认 → ' + zeroBoth);
 
 // ── 老服务端（没有 listener_unknown）：只说这一类「这个服务端没给」，不印 undefined ──
 const noUnknownField = runCardTitle({ core_health: {
