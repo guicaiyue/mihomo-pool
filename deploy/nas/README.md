@@ -138,6 +138,171 @@ curl -fsS http://127.0.0.1:8006/health
 面板在 <http://192.168.1.4:8006/>。首次 `up` 之后进面板确认三件事：端口条目还在、订阅来源都在、
 设置（门限/关键词/自动测速）没丢——这三样正是 bind 挂载要保住的东西。
 
+## 从尾网访问面板：`tailscale serve` 8007 + Homepage 入口
+
+面板自己只绑 `0.0.0.0:8006`（局域网/内网直连）。**尾网（tailnet）上的 https 入口是 tailscale
+在 NAS 上另开的 8007**，两条并存；Homepage 的「网络与代理」一组里那两张卡就是这两个地址。
+
+| 入口 | 地址 | 谁在听 | 谁用 |
+|---|---|---|---|
+| 尾网（https） | <https://xrznas.tail1eeff.ts.net:8007/> | tailscaled（8007）→ 反代到 `127.0.0.1:8006` | 不在同一网段、装了 tailscale 的机器 |
+| 局域网 | <http://192.168.1.4:8006/> | 面板自己（`0.0.0.0:8006`） | 同网段直连，不需要 tailscale |
+
+两条入口都**只是面板的入口**，登录仍是面板自己的 token（`.env` 的 `MPOOL_TOKEN`）。链接里不放
+token：放进去等于把它抄进 Homepage 的配置、浏览器历史和每一张截图。
+
+### 开、关、查
+
+```sh
+# NAS 上（--bg 是后台常驻，不加的话当前会话一断就没了）
+tailscale serve --bg --https=8007 http://127.0.0.1:8006
+tailscale serve status          # 现在有哪些 serve 规则
+tailscale serve --https=8007 off
+```
+
+serve 配置存在 tailscaled 的状态里，**重启机器后仍然生效**，不用再跑一次。要确认还在就跑
+`tailscale serve status`，里面该有这一段：
+
+```
+https://xrznas.tail1eeff.ts.net:8007 (tailnet only)
+|-- / proxy http://127.0.0.1:8006
+```
+
+### 为什么是 8007，不是给 8006 做 serve
+
+对 8006 做 serve 会把**原本能用的明文入口弄坏**：tailscaled 会把尾网侧发往 8006 的流量截走，
+`http://100.110.164.8:8006` 从 200 变成 **400**——面板自己还好好地在 `0.0.0.0:8006` 上听，
+只是尾网来的包到不了它。所以 8006 原样留给面板（局域网和尾网明文都走它），8007 单独给
+tailscale。8007 上 tailscaled 绑的是 `100.110.164.8:8007`（IPv4）和
+`[fd7a:115c:a1e0::c02e:a409]:8007`（IPv6）：
+
+```
+$ ss -ltn | grep -E ':800[67]'
+LISTEN 0 5                        0.0.0.0:8006          0.0.0.0:*
+LISTEN 0 4096               100.110.164.8:8007          0.0.0.0:*
+LISTEN 0 4096 [fd7a:115c:a1e0::c02e:a409]:8007             [::]:*
+```
+
+但这个口**只讲 HTTPS**：明文打过去是 `400 Client sent an HTTP request to an HTTPS server`，
+按 IP 走 TLS 又会因证书名对不上握手失败。所以尾网入口一律用 MagicDNS 名字
+`https://xrznas.tail1eeff.ts.net:8007/`，别写成 IP；要明文就走 8006
+（`http://100.110.164.8:8006`，这条一直是通的）。
+
+一句话：8006 留给面板自己（明文，局域网和尾网都能用），8007 是 tailscale 的 https 门，两个端口
+都别改。
+
+### Homepage 入口（NAS 上的 Homepage）
+
+Homepage 的配置在 `/vol1/1000/docker/homepage/config/`。面板的两张卡在 `services.yaml` 的
+`网络与代理` 一组里：
+
+```yaml
+- 网络与代理:
+  - mihomo-pool 面板（tailnet）:
+      icon: mdi-lan-connect
+      href: https://xrznas.tail1eeff.ts.net:8007/
+      description: 端口池面板（tailnet only，需装 tailscale；登录用面板 token）
+      siteMonitor: https://xrznas.tail1eeff.ts.net:8007/health
+  - mihomo-pool 面板（局域网）:
+      icon: mdi-lan
+      href: http://192.168.1.4:8006/
+      description: 局域网直连（同网段，不需要 tailscale）
+      siteMonitor: http://192.168.1.4:8006/health
+```
+
+三件事：
+
+1. **`siteMonitor` 指 `/health`，不是首页 `/`**：首页是登录页，没登录也回 200，拿它当探活等于
+   永远绿；`/health` 才带 `ok` / `runtime_ok`（内核死没死看 `runtime_ok`，见下面「host 网络下的
+   注意点」）。
+2. **链接里不放 token**：面板自己有登录层，token 混进 URL 只会到处漏。
+3. **分组还得在 `settings.yaml` 的 `layout:` 里有同名一项**，否则 `services.yaml` 里有组也不显示：
+
+```yaml
+layout:
+  网络与代理:
+    header: true
+    style: column
+    columns: 1
+```
+
+`services.yaml` 头两行写着 `Managed by homepage_repository_generator.py`，但**这个组是手工加的，
+可以留**：生成器只替换 `Code Repositories` 那一组，并断言其余节点一个没变
+（`systemctl start homepage-repository-refresh.service` 实测 `ExecMainStatus=0`，新分组仍在）。
+
+改完首屏还是旧的，先别怀疑配置：
+
+```sh
+# NAS 上：改了 yaml 不会自动生效，要让容器重读
+docker compose -f /vol1/1000/docker/homepage/docker-compose.yaml up -d --force-recreate
+
+# 「配置到底读到了没」的判据是 Homepage 自己的 API，不是浏览器里那一页
+curl -s http://192.168.1.4:9030/api/services | grep -o 'mihomo-pool' | wc -l   # 2 张卡
+```
+
+浏览器端渲染读的是 `/api/services`；那里已经有了、页面上还是旧的，是浏览器缓存，硬刷新即可。
+
+### 代理口（22000-22999）对尾网只开三条
+
+尾网能连到面板，不等于整个条目段都能用。实测（2026-12-13）条目段里只有这三条在听，且都绑 `*`
+（所有地址，含尾网与局域网）：
+
+| 端口 | 模式 | 要不要账号 |
+|---|---|---|
+| 22001 | random（轮询组） | **不要**：条目没有 users，等于一个无鉴权出口，谁连上都能用 |
+| 22002 | sticky（按账号粘节点） | 要，SOCKS5 不带账号会被拒 |
+| 22003 | specify（用户名指定节点） | 要，同上 |
+
+`22000-22999` 其余端口**没有 listener**（尾网客户端实测 22500 TCP 不通）——不是防火墙挡的，
+是本来就没有条目在用。要新开就进面板「端口」页新建一条，别指望整段都能连。
+
+### 公网暴露：这次没有新增
+
+从外部 VPS 探 `120.231.244.216` 的 8006 / 8007 / 22001 / 22002 / 22003 / 22500，**全部 closed**：
+8007 是 tailnet only 的 serve（不是公网监听），条目段按「只在内网」的口径放行。这次没有加任何
+公网入口。
+
+### 恢复 / 回滚
+
+只撤尾网入口（面板照常用局域网 8006）：
+
+```sh
+# NAS 上
+tailscale serve --https=8007 off
+tailscale serve status | grep 8007 || echo "8007 已经不 serve 了"
+```
+
+只撤 Homepage 那两张卡：
+
+```sh
+# NAS 上
+cd /vol1/1000/docker/homepage/config
+cp -a services.yaml.bak.20261213-173608 services.yaml   # 加组之前的备份
+# 再把 settings.yaml 的 layout: 里「网络与代理」那一段删掉
+docker compose -f /vol1/1000/docker/homepage/docker-compose.yaml up -d --force-recreate
+curl -s http://192.168.1.4:9030/api/services | grep -o 'mihomo-pool' | wc -l   # 期望 0
+```
+
+**面板本身没改**：compose、`.env`、端口绑定、token 全没动，所以撤这两样不影响面板和条目，
+只是尾网与 Homepage 上少一条入口。
+
+### 核法（照抄可跑）
+
+```sh
+# 尾网内：面板活着
+curl -sS https://xrznas.tail1eeff.ts.net:8007/health
+
+# 没带 token 要 401（不是 200，也不是连不上）
+curl -sS -o /dev/null -w '%{http_code}\n' https://xrznas.tail1eeff.ts.net:8007/api/v1/status
+# 401
+
+# 带 token：版本对不对 + 每个口是不是都由本池在应答
+tools/listeners-watch.py --base-url http://192.168.1.4:8006 --token "$MPOOL_TOKEN" \
+    --expect-commit <刚上线的完整 40 位提交号>
+```
+
+`--base-url` 换成 `https://xrznas.tail1eeff.ts.net:8007` 就是从尾网核。
+
 ## 打 v* tag 才上线
 
 合并 master **不会**上线——它只构建镜像 + 跑冒烟（`deploy/docker-smoke.sh`），验完就扔，不推。
@@ -267,7 +432,8 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
   看不见——两个容器抢同一个口不会在 `docker compose up` 时报错，只会有一个在运行时 bind 失败。
   所以别靠 `ports:` 记端口，启动前用 `ss -ltn` 自己查一遍（见下面「还要占的宿主端口」）。
 - **host 网络容器不在 `traefik-public` 网里**：它拿不到 traefik 的 label 路由，面板要域名 + TLS
-  得另配（traefik 的 file provider 指到 NAS 的 8006，或者把面板绑到 Tailscale 地址上直连），
+  得另配——这台机器用的是 `tailscale serve` 在 8007 上反代 `127.0.0.1:8006`（见上面「从尾网访问
+  面板」），面板自己不用改绑定；traefik 的 file provider 指向 8006 也行，只是没走那条路。
   别指望挂个 label 就能出 HTTPS。反过来说，host 网络也不进任何 bridge 网络，容器之间要互访只能
   走宿主端口。
 - **内核控制口 9095 只绑 127.0.0.1，但那是宿主机的 127.0.0.1**：NAS 上任何能登进来的进程/用户都能

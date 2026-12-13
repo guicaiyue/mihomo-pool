@@ -608,6 +608,8 @@ docker build -t mihomo-pool:local . && ./deploy/docker-smoke.sh mihomo-pool:loca
 [`deploy/nas/`](deploy/nas/)：`docker-compose.yml` 是给 NAS 的那份，`sync.sh` 把它同步到 NAS
 （默认只打印 diff，`--apply` 才写），`README.md` 写全了首次部署（建目录、写 `.env`、从旧机搬
 `runtime/`+`configs/`、改端口段、挪已有条目的端口）、手动上线与回滚。
+尾网入口（`tailscale serve` 8007）与 Homepage「网络与代理」两张卡怎么开、怎么关、怎么回滚，
+见同一份 README 的「从尾网访问面板」一节。
 NAS 的部署目录 `/vol1/1000/docker/mihomo-pool/` 只放 `docker-compose.yaml`、`.env` 与 `runtime/`、
 `configs/` 两个持久目录，没有源码；镜像 tag 就是 `.env` 里的 `MPOOL_TAG`。
 
