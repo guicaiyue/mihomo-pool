@@ -3294,3 +3294,102 @@ class TestStateWriteTruth(unittest.TestCase):
             css = fh.read()
         self.assertIn("#state-errors,#state-write{", css,
                       "写侧横幅要有样式；不加会显示成裸文本")
+
+
+# ── item 117：来源那行的时间只来自记录或文件 mtime，不写「刚刚」冒充 ──────────
+# status.source 现在带 imported_ts / imported_age_s / ts_source（record = 导入时落盘
+# 的记录，file = 文件 mtime）。面板以前直接把 imported_at 拼进那一行；现在要能说
+# 「导入于 …（3 小时前）」、说清时间是从哪种证据来的，**给不出时刻时写「不明」**——
+# 「刚刚」是这一族里最坏的一句假话（它读起来正是「此刻」）。
+SOURCE_META_DRIVER = DRIVER_HEAD + """
+// ── 旧记录：只有 imported_at 字符串（老数据 / 老服务端）──
+const old = sourceMetaText({name: 's.yaml', size: 3, sha256: 'x',
+  imported_at: '2026-12-12 23:40:11'});
+check(old.includes('s.yaml') && old.includes('3B') && old.includes('sha:x'),
+      '旧记录仍渲染名字/size/sha → ' + old);
+check(old.includes('导入于 2026-12-12 23:40:11'), '旧记录照抄记录里的时刻 → ' + old);
+check(!/\\d+ (秒|分钟|小时|天)前/.test(old), '旧记录没有 age 时不许编一个年龄 → ' + old);
+check(!old.includes('刚刚'), '旧记录不许写「刚刚」 → ' + old);
+
+// ── 新记录：带 epoch 与 age ──
+const fresh = sourceMetaText({name: '合并 3 个来源', size: 407000, sha256: '1a2b3c4d',
+  imported_ts: 1797140411, imported_at: '2026-12-12 23:40:11',
+  imported_age_s: 3 * 3600, ts_source: 'record'});
+check(fresh.includes('合并 3 个来源'), '新记录保留「合并 N 个来源」 → ' + fresh);
+check(fresh.includes('导入于 2026-12-12 23:40:11'), '新记录仍给出精确时刻 → ' + fresh);
+check(fresh.includes('3 小时前'), '新记录写明多久以前 → ' + fresh);
+check(fresh.includes('按导入记录'), '新记录标明时间来自落盘记录 → ' + fresh);
+check(!fresh.includes('刚刚'), '3 小时前不许写成「刚刚」 → ' + fresh);
+
+// ── 没有记录、退回文件 mtime：名字照实是文件名，时间标明「按文件时间」──
+const byFile = sourceMetaText({name: 'source.yaml', size: 407000, sha256: 'x',
+  imported_ts: 1797140411, imported_at: '2026-12-12 23:40:11',
+  imported_age_s: 10800, ts_source: 'file'});
+check(byFile.includes('按文件时间'), 'mtime 兜底时标明是文件时间 → ' + byFile);
+check(byFile.includes('3 小时前'), 'mtime 兜底也给「多久以前」 → ' + byFile);
+check(byFile.includes('source.yaml'), '没有记录时名字照实是文件名 → ' + byFile);
+
+// ── 刚导入（age 0）：这一句「刚刚」是有据的，可以说 ──
+const justNow = sourceWhenText({imported_ts: 1797140411, imported_at: '2026-12-12 23:40:11',
+  imported_age_s: 0, ts_source: 'record'});
+check(justNow.includes('刚刚'), '刚导入时说「刚刚」是可以的（时间是有据的） → ' + justNow);
+
+// ── 时刻给不出来：写「不明」，绝不给一个看起来精确的时刻 ──
+const unknown = sourceMetaText({name: 'source.yaml', size: 1, sha256: 'x',
+  imported_ts: null, imported_at: null, imported_age_s: null, ts_source: null});
+check(unknown.includes('source.yaml') && unknown.includes('sha:x'),
+      '不知道时间也照样渲染内容 → ' + unknown);
+check(unknown.includes('导入时间不明'), '给不出时刻时写「导入时间不明」 → ' + unknown);
+check(!unknown.includes('刚刚'), '未知时间不许写「刚刚」 → ' + unknown);
+check(!/\\d+ (秒|分钟|小时|天)前/.test(unknown), '未知时间不许出现「N 秒前」 → ' + unknown);
+check(!unknown.includes('导入于'), '未知时间不许给一个看起来精确的时刻 → ' + unknown);
+
+const mtimeDead = sourceMetaText({name: 'source.yaml', size: 1, sha256: 'x',
+  imported_ts: null, imported_at: null, imported_age_s: null, ts_source: 'file'});
+check(mtimeDead.includes('文件时间也读不出来'), 'mtime 也读不出来时要说明 → ' + mtimeDead);
+check(!mtimeDead.includes('刚刚'), 'mtime 读不出来时不许写「刚刚」 → ' + mtimeDead);
+
+// ── 没有来源：整行就是空的（调用方据此不显示那块）──
+check(sourceMetaText(null) === '', '没有来源时返回空串');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('panel source meta line: all checks passed');
+"""
+
+
+class TestSourceMetaLine(unittest.TestCase):
+    """「来源」那行：真跑 index.html 里的渲染函数，喂新旧两种记录与未知时间。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_old_and_new_records_render_and_unknown_time_is_not_just_now(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源那行文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "clockText",
+                                       "sourceWhenText", "sourceMetaText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + SOURCE_META_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "来源那行的文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_refresh_renders_the_line_through_the_function(self):
+        # 函数写对了但没人调用是这类改动最容易漏的一步（以前的整行拼在 refresh 里）。
+        body = panel_function(self._index(), "refresh")
+        self.assertIn("sourceMetaText(s.source)", body,
+                      "来源那行要调 sourceMetaText（status.source 里的证据都在它里面）")
+        self.assertNotIn("导入于 ${s.source.imported_at}", body,
+                         "别再在 refresh 里自己拼一句「导入于 …」：时间来源与年龄要说清")

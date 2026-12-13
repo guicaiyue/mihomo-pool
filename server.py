@@ -708,8 +708,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "local": local_view(self.headers)})
         if path == "/api/v1/config":
             # 列表与用量出自同一次扫描（Pool 是唯一实现）：路由这层不再 listdir 各算一遍。
+            # 来源那行的时间走同一份视图（status.source 也是它）：同一个数不在两处各算一遍。
             payload = POOL.history_payload()
-            return self._json(200, {"ok": True, "source": POOL.source_meta,
+            return self._json(200, {"ok": True, "source": POOL.source_meta_view(),
                                     "runtime_ok": POOL.runtime_ok,
                                     "last_error": POOL.last_error,
                                     "history": payload["files"],
