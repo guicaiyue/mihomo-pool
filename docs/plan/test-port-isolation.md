@@ -295,6 +295,12 @@ OK
 那句人话（「端口 X 在 free_port() 之后被别的进程抢走了……重跑一次」），要么失败信息
 里直接是窗口里的口号；判据是「同一个口在探空之后、真正使用之前被别人占了」。
 
+这一族里**最坏的长相不是红，是假绿**：口被抢之后 `save_port_entry()` 先抛「已被别的
+进程占用」，那也是 `PoolError`，裸 `assertRaises(m.PoolError)` 照样通过——字段校验
+一次没跑，用例却绿了。现在「预期 PoolError」的调用走 `_expect_pool_error()`：认出
+「被占」就改抛 `AssertionError` 并带上「重跑一次」那句人话，假绿因此变红；预期成功的
+保存走 `_save_entry()`，被抢时失败信息里同样带那句人话（item 107，见文末）。
+
 1. `free_port()` 到断言之间被抢，断言 `LISTENER_NONE`：
    - `TestPickAsksWhoAnswers.test_refuses_a_port_where_nothing_listens`
    - `TestPortOccupancy.test_view_flags_a_listener_that_was_never_created`
@@ -492,3 +498,143 @@ $ bwrap ... --unshare-pid ... portpool._scan_start()   → ns pid=2 _scan_start(
 - `tests/test_api.py`：`import uuid`；`test_static_rejects_symlink_escape` 的文件名加
   8 位随机后缀，注释写清「pid 只在同一命名空间内唯一」；
 - `docs/plan/test-port-isolation.md`：本节。
+
+## item 107：同一族最后一处是「假绿」
+
+> 分支 `test/gate-false-green`（从 `origin/master` a9ff97d 切出）。只改
+> `tests/test_mgr.py` 与本文；生产判据、用例条数都没动（657 → 657）。
+
+### 假绿是怎么长出来的
+
+item 103 把「会真查宿主占用」的数据口换成了 `portpool.free_port()`，但 `free_port()`
+只保证**探的那一刻**口是空的。`save_port_entry()` 对新条目的顺序是**先查宿主占用、
+再跑字段校验**（`mihomo_mgr.py` 里 `host_port_busy()` → mode → members → via → users），
+于是口被抢走时生产代码先抛的是：
+
+```
+mihomo_mgr.PoolError: 端口 20200 已被别的进程占用（本池没有这个端口上的条目）：
+换个端口，或先停掉占着它的服务
+```
+
+它也是 `PoolError`，`with self.assertRaises(m.PoolError)` 照样通过——**字段校验一次
+没跑，用例却绿了**。这一族里最坏的长相不是红：红至少有人来看，假绿会把「这一轮验过
+了」写进记录。
+
+**反证（修前，本机实测）**：另起进程 monkeypatch `portpool.free_port()`，让它交回一个
+本进程已经 `bind+listen` 住的口（等价于「探空之后被抢」，只是确定性地造出来）：
+
+```
+HOLDING 20200
+host_port_busy(20200) = True
+
+test_save_rejects_bad_mode_empty_members_and_unknown_nodes     ok=True
+test_save_rejects_account_pointing_outside_members             ok=True
+```
+
+同一次占口下，预期**成功**的那几条倒是红的，但红的信息是产品口径，读起来像产品坏了：
+
+```
+test_save_in_range_persists_and_survives_restart   ok=False
+    mihomo_mgr.PoolError: 端口 20200 已被别的进程占用（本池没有这个端口上的条目）…
+test_update_toggle_and_remove                      ok=False   同上
+test_chain_requires_a_different_via                ok=False   停在最后一步要建的那个口上
+test_save_rolls_back_when_runtime_apply_fails      ok=False   还没走到 apply 就 409
+```
+
+### 现在靠什么把假绿变成红
+
+`tests/test_mgr.py` 里加三个模块级小助手——**只加助手，不加用例、不放宽任何判据**：
+
+- `_expect_pool_error(pool, payload, why)`：替掉「预期 `PoolError`」的裸 `assertRaises`。
+  捕获后先看消息里有没有「已被别的进程占用」：有就改抛 `AssertionError`，信息带
+  `_port_was_stolen_note(port)` 那句「…重跑一次这条用例即可」；没有就照旧放行；调用
+  根本没抛错时同样失败（与 `assertRaises` 等价，另加一句 `why` 说明在验哪条判据）。
+- `_save_entry(pool, payload)`：预期成功的保存走它。存下来什么、落不落盘全照旧；只在
+  被抢时把同一句「重跑一次」附进失败信息，其它异常原样抛。
+- `_stolen_port_assertion(port, exc, what)`：上面两条共用的一句话工厂。
+
+替换的点（判据：**新建条目 + `portpool.free_port()` 拿口**的调用点）：
+
+| 用例 | 走哪个助手 |
+|---|---|
+| `test_save_rejects_bad_mode_empty_members_and_unknown_nodes` | `_expect_pool_error` ×3 |
+| `test_save_rejects_account_pointing_outside_members` | `_expect_pool_error` ×2 |
+| `test_chain_requires_a_different_via` | `_expect_pool_error` ×3 + `_save_entry` ×1 |
+| `test_update_toggle_and_remove` | `_save_entry` ×2 |
+| `test_save_in_range_persists_and_survives_restart` | `_save_entry` ×1 |
+| `test_save_rolls_back_when_runtime_apply_fails` | `_save_entry` ×1（外面仍是 `assertRaises(ControllerError)`） |
+| `TestPortOccupancy.test_save_new_entry_on_an_occupied_port_is_a_409_and_writes_nothing` | `_save_entry` ×2（`busy` 那一步仍是被测行为，不动） |
+| `TestPortOccupancy.test_existing_entry_is_exempt_from_the_occupancy_check` | `_save_entry` ×1 |
+| `TestPortOccupancy` 的 `test_view_flags_a_listener_that_was_never_created` / `test_probe_says_nobody_listens_instead_of_a_url_error` / `test_probe_still_runs_when_the_answer_is_unclear` / `test_probe_budget_keeps_the_view_fast` / `test_listener_state_is_null_when_the_core_does_not_answer` / `test_disabled_entry_is_not_probed` / `test_skipped_entry_is_not_probed_even_if_the_port_is_free` | `_save_entry` ×1 或 ×n |
+
+**故意没换的** `assertRaises(m.PoolError)`：「被占」本身就是被测行为的那几处
+（`p.save_port_entry({"port": busy, ...})`、`host_port_busy` 被 mock 成 `True` 时新建
+别人的口、国家分区条目的「不能手改」、`p.pick()` 的几处）。它们要的不是字段校验，套
+助手反而是把判据放宽。
+
+### 反证：修后（同一个占口进程还在）
+
+```
+HOLDING 20200
+host_port_busy(20200) = True
+
+test_save_rejects_bad_mode_empty_members_and_unknown_nodes     ok=False
+    AssertionError: 端口 20200 在 portpool.free_port() 之后被别的进程抢走了：
+    这不是 listener 判据坏了，重跑一次这条用例即可（这一条要验的是字段口径，
+    不是宿主占用；原始报错：端口 20200 已被别的进程占用（本池没有这个端口上的条目）…）
+test_save_rejects_account_pointing_outside_members             ok=False   同上
+```
+
+预期成功的四条也换成了同一句人话：
+
+```
+test_save_in_range_persists_and_survives_restart   ok=False  …重跑一次这条用例即可（这一条要验的是能存下来；…）
+test_update_toggle_and_remove                      ok=False  同上
+test_chain_requires_a_different_via                ok=False  停在 _expect_pool_error
+test_save_rolls_back_when_runtime_apply_fails      ok=False  停在 _save_entry
+```
+
+### 变异反证
+
+把这两条字段校验用例改回裸 `assertRaises(m.PoolError)`（助手原样留着），同一个占口
+进程下再跑一遍：
+
+```
+test_save_rejects_bad_mode_empty_members_and_unknown_nodes     ok=True
+test_save_rejects_account_pointing_outside_members             ok=True
+
+反证不成立：…test_save_rejects_bad_mode_empty_members_and_unknown_nodes：口被占着却通过了——假绿还在
+反证不成立：…test_save_rejects_account_pointing_outside_members：口被占着却通过了——假绿还在
+--expect red 下 exit=1
+```
+
+即「修后必须红」这条判据本身有效：改回裸 `assertRaises` 它立刻红。清 `__pycache__`、
+恢复助手（md5 与改前一致）后重跑：`ok=False`，带「重跑一次」，exit=0。
+
+### 门禁（本轮实测）
+
+```
+$ ./.venv/bin/python tests/run_all.py
+Ran 657 tests in 38.633s
+
+OK
+mihomo-pool tests: 657/657 passed          # 0 skipped；条数与改动前一致
+exit=0
+
+$ node tools/ui-audit.mjs
+52 pass / 0 warn / 0 fail  ·  14 项检查域
+ui-audit: OK
+exit=0
+
+$ node tools/contrast-check.mjs
+42/42 过 4.5:1
+exit=0
+```
+
+### 改了哪些文件
+
+- `tests/test_mgr.py`：三个助手 + 上表那些调用点；用例条数不变（657 → 657）。
+- `docs/plan/test-port-isolation.md`：本文（并在「还剩哪些只能靠重跑」补了「最坏的长相
+  是假绿 / 现在靠什么变成红」）。
+- `tests/portpool.py` 的注释没动：`free_port()` 的「不保证」本来就是对的，这一轮补的
+  是消费端的判据，不是它的保证。
