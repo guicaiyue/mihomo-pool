@@ -2760,7 +2760,10 @@ class TestStateErrorBanner(unittest.TestCase):
             self.skipTest("没有 node，跳过状态文件横幅断言")
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
-        funcs = "\n".join(panel_function(html, name) for name in ("stateErrorLines",))
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "clockText", "nowSec", "processStart",
+                                       "processStartPhrase", "processStartClockBrief",
+                                       "stateErrorRows", "stateErrorLines"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             # 收尾由这里统一加：驱动自己忘了 `if (problems.length) process.exit(1)`
             # 时，整组断言会「永远全绿」——这个坑本轮和前面几轮都踩过。
@@ -2982,7 +2985,9 @@ class TestCoreStateCard(unittest.TestCase):
             html = fh.read()
         funcs = "\n".join(
             panel_function(html, name)
-            for name in ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText"))
+            for name in ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText",
+                         "clockText", "nowSec", "processStart", "processStartPhrase",
+                         "processSincePhrase"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(DRIVER_HEAD + funcs + driver + DRIVER_TAIL)
             path = fh.name
@@ -3008,6 +3013,204 @@ class TestCoreStateCard(unittest.TestCase):
         # 那句老话只许留在 runCardText 里：refresh() 里再写一份，两处就又开始各说各的。
         self.assertNotIn("内核已退出·自动重启中", refresh,
                          "卡片文案只许有一个来源（runCardText），不许在 refresh() 里再写一遍")
+
+
+# ── item 140：进程内计数要有起点 ──────────────────────────────────────────
+# `status.core_health.restarts` 是「这次进程里自动拉起成功的次数」，但服务端从来没给过
+# 「这次进程是什么时候起的」：3 次/10 分钟（崩溃循环）与 3 次/5 天（偶发）在卡上一模一样，
+# 而且 restarts==0 时那句话整个消失——重启面板后的「这次还没坏过」与「从来没坏过」分不开。
+# 现在 `status.process = {started_ts, started_age_s}` 是唯一起点，面板四处「本进程 /
+# 这一次启动」都指向它；起点缺失 / 为 null / 有值必须三句不同的话，一律不编时间。
+PROCESS_START_DRIVER = DRIVER_HEAD + r"""
+const now = nowSec();
+const started = now - 7200;   // 2 小时前：年龄断言不受同一天 / 跨天影响
+
+// ── 三种回执形状必须三句不同的话，且都不编时间 ──
+const ok = {process: {started_ts: started, started_age_s: 7200}};
+const unknown = {process: {started_ts: null, started_age_s: null}};
+const missing = {};
+
+const okPhrase = processStartPhrase(ok, now);
+check(okPhrase.includes('这次启动于'), '有起点就说这次启动于哪一刻 → ' + okPhrase);
+check(okPhrase.includes('2 小时前'), '年龄按服务端那把尺、用当前时刻现算 → ' + okPhrase);
+check(processStartPhrase(unknown, now) === '服务端不知道这次进程是哪一刻起的',
+      '起点是 null 时说「服务端不知道」 → ' + processStartPhrase(unknown, now));
+check(processStartPhrase(missing, now) === '这个服务端没给进程起点',
+      '整个字段缺失时说「这个服务端没给」 → ' + processStartPhrase(missing, now));
+check(processStartPhrase(unknown, now) !== processStartPhrase(missing, now),
+      'null 与缺字段必须是两句不同的话');
+[unknown, missing].forEach((st, i) => {
+  const p = processStartPhrase(st, now);
+  check(!/刚启动|刚刚|0 秒前|\d\d:\d\d/.test(p),
+        '第 ' + i + ' 种缺起点时不许编时间 → ' + p);
+});
+
+// ── 年龄随浏览器开着的时间变长（复用 paintFreshness 的 10 秒 tick，不另起定时器）──
+const fixed = {process: {started_ts: 1000000}};
+const p1 = processStartPhrase(fixed, 1000000 + 3600);
+const p2 = processStartPhrase(fixed, 1000000 + 7200);
+check(p1.includes('1 小时前'), '1 小时后写 1 小时前 → ' + p1);
+check(p2.includes('2 小时前'), '2 小时后写 2 小时前 → ' + p2);
+check(p1 !== p2, '同一份 STATUS 重画两次，年龄要变长（不是照抄 started_age_s 快照）');
+
+// ── 运行状态卡：重启那句必须带起点；restarts==0 也要有「自那次启动以来」──
+const restarted = runCardTitle({process: {started_ts: started}, core_health: {
+  restarts: 3, last_restart_age_s: 40, checked: false}});
+check(restarted.includes('这次启动于'), '重启那句带起点 → ' + restarted);
+check(restarted.includes('2 小时前'), '重启那句带起点的年龄 → ' + restarted);
+check(restarted.includes('自那以来面板自动拉起过内核 3 次'), '次数挂在起点之后 → ' + restarted);
+check(restarted.includes('最近一次在 40 秒前'), '最近一次照旧 → ' + restarted);
+
+const clean = runCardTitle({process: {started_ts: started}, core_health: {
+  restarts: 0, checked: false}});
+check(clean.includes('这次启动以来'), 'restarts==0 且起点可用时要说「自那次启动以来」 → ' + clean);
+check(clean.includes('没自动重启过内核'), 'restarts==0 时明确说没自动重启过 → ' + clean);
+check(clean.includes('自 ' + clockText(started) + ' 这次启动以来'),
+      '那句要给出起点的时刻（不能只说「这次启动」） → ' + clean);
+
+const zeroUnknown = runCardTitle({process: {started_ts: null}, core_health: {restarts: 0}});
+check(!/这次启动以来/.test(zeroUnknown) && !/刚启动|刚刚|0 秒前/.test(zeroUnknown),
+      'restarts==0 但起点未知时不许编一句「自那以来」 → ' + zeroUnknown);
+
+const noStart = runCardTitle({core_health: {restarts: 2, last_restart_age_s: null}});
+check(noStart.includes('这个服务端没给进程起点'), '缺起点时重启那句照实说不知道 → ' + noStart);
+check(!noStart.includes('这次启动于'), '缺起点时不许编一个「这次启动于」 → ' + noStart);
+check(!/刚启动|刚刚|0 秒前/.test(noStart), '缺起点时不许编时间 → ' + noStart);
+
+// ── 日志那行：本进程轮转次数指向同一起点 ──
+const logBase = {mihomo: {exists: true, size_bytes: 1024, size_text: '1.0 KB',
+  cap_bytes: 8388608, cap_text: '8.0 MB', rotations: 2, truncated_bytes: 0,
+  truncated_text: '0 B', last_rotate_ts: 1, last_rotate_age_s: 120,
+  last_rotate_source: 'process', rotated_file: null, error: ''}};
+const logOk = logCardText(logBase, ok);
+check(logOk.text.includes('本进程轮转过 2 次'), '日志行仍说轮转次数 → ' + logOk.text);
+// 可见行只给时刻：这句话后面紧跟着「最近 2 分钟前」，再塞一个「2 小时前」就是两个年龄挨着。
+const logText = '内核日志 1.0 KB / 上限 8.0 MB（本进程轮转过 2 次（自 '
+  + clockText(started) + ' 这次启动起），最近 2 分钟前，从日志文件上截掉 0 B）';
+check(logOk.text === logText,
+      '日志可见行按「次数（自时刻这次启动起）→ 最近一次 → 截掉字节」排 → ' + logOk.text);
+check(!/，\d+ (秒|分钟|小时|天)前[）)]?，最近/.test(logOk.text),
+      '日志可见行不许两个年龄挨着（「，X 前[）]，最近」） → ' + logOk.text);
+check(!logOk.text.includes(ageText(7200) + '前'),
+      '起点年龄不进日志可见行（它在 title 里） → ' + logOk.text);
+check(logOk.title.includes('起点 ') && logOk.title.includes('2 小时前'),
+      '日志 title 也指向同一个起点 → ' + logOk.title);
+const logUnknown = logCardText(logBase, unknown);
+check(logUnknown.title.includes('服务端不知道这次进程是哪一刻起的'),
+      '起点 null 时日志 title 说不知道 → ' + logUnknown.title);
+const logMissing = logCardText(logBase, missing);
+check(logMissing.title.includes('这个服务端没给进程起点'),
+      '缺字段时日志 title 说没给起点 → ' + logMissing.title);
+[logUnknown, logMissing].forEach((l, i) => {
+  check(!/刚启动|0 秒前|\d\d:\d\d/.test(l.text + l.title),
+        '第 ' + i + ' 种缺起点时日志行不许编时间 → ' + l.text + ' / ' + l.title);
+});
+
+// ── 写盘失败横幅：本进程累计次数指向同一起点 ──
+const write = {state_write: {failures: 3, last: {file: 'settings.json', reason: 'x',
+  age_s: 60, consequence: 'y'}}};
+const writeOk = stateWriteLine(Object.assign({process: ok.process}, write));
+check(writeOk.includes('本进程已累计 3 次'), '写盘横幅仍说累计次数 → ' + writeOk);
+check(writeOk.includes('起点是 ' + clockText(started)),
+      '写盘可见行只给起点时刻 → ' + writeOk);
+check(!writeOk.includes('2 小时前'), '写盘可见行不许带起点年龄 → ' + writeOk);
+const writeOkTitle = stateWriteTitle(Object.assign({process: ok.process}, write));
+check(writeOkTitle.includes('起点 ' + clockText(started)) && writeOkTitle.includes('2 小时前'),
+      '写盘 title 里给完整起点（时刻 + 年龄） → ' + writeOkTitle);
+const writeUnknown = stateWriteLine(Object.assign({process: unknown.process}, write));
+check(writeUnknown.includes('服务端不知道这次进程是哪一刻起的'),
+      '起点 null 时写盘横幅说不知道 → ' + writeUnknown);
+const writeMissing = stateWriteLine(write);
+check(writeMissing.includes('这个服务端没给进程起点'),
+      '缺字段时写盘横幅说没给起点 → ' + writeMissing);
+
+// ── 状态文件横幅：「这一次启动」指向同一个起点 ──
+const errs = {state_errors: [{file: 'port_entries.json', reason: 'JSONDecodeError',
+  consequence: '全按空处理', kept: 'port_entries.json.broken-1', kept_moved: true}]};
+const errOk = stateErrorLines(Object.assign({process: ok.process}, errs));
+check(errOk.length === 1 && errOk[0].includes('这次按空的状态启动'),
+      '状态文件横幅仍是「这一次启动」 → ' + JSON.stringify(errOk));
+check(errOk[0].includes('起点是 ' + clockText(started)),
+      '状态横幅可见行只给起点时刻 → ' + errOk[0]);
+check(!errOk[0].includes('2 小时前'), '状态横幅可见行不许带起点年龄 → ' + errOk[0]);
+const errOkTitles = stateErrorTitles(Object.assign({process: ok.process}, errs));
+check(errOkTitles.length === 1 && errOkTitles[0].includes('这次启动于 ' + clockText(started))
+      && errOkTitles[0].includes('2 小时前'),
+      '状态横幅 title 里给完整起点（时刻 + 年龄） → ' + JSON.stringify(errOkTitles));
+const errUnknown = stateErrorLines(Object.assign({process: unknown.process}, errs));
+check(errUnknown[0].includes('服务端不知道这次进程是哪一刻起的'),
+      '起点 null 时状态横幅说不知道 → ' + errUnknown[0]);
+const errMissing = stateErrorLines(errs);
+check(errMissing[0].includes('这个服务端没给进程起点'),
+      '缺字段时状态横幅说没给起点 → ' + errMissing[0]);
+[errUnknown, errMissing].forEach((e, i) => {
+  check(!/刚启动|0 秒前|\d\d:\d\d/.test(e.join(' ')),
+        '第 ' + i + ' 种缺起点时状态横幅不许编时间 → ' + e.join(' '));
+});
+
+// ── 四处指向同一个起点：同一份 STATUS 喂进去，时刻文字必须一致 ──
+const stamp = clockText(started);
+[restarted, logOk.text, writeOk, errOk[0]].forEach((t, i) => {
+  check(t.includes(stamp), '第 ' + i + ' 处没用同一个起点（' + stamp + '） → ' + t);
+});
+"""
+
+
+class TestProcessOriginText(unittest.TestCase):
+    """item 140：进程内计数的起点，真跑 index.html 里的四处渲染函数断言。"""
+
+    FUNCS = ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText", "clockText",
+             "nowSec", "processStart", "processStartPhrase", "processStartBrief",
+             "processStartClockPhrase", "processStartClockBrief", "processSincePhrase",
+             "processScopeText", "logCardText", "stateWriteParts", "stateWriteLine",
+             "stateWriteTitle", "stateErrorRows", "stateErrorLines", "stateErrorTitles")
+
+    def test_process_origin_text(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，进程起点的面板断言没法验（没验不算通过）。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in self.FUNCS)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + PROCESS_START_DRIVER + DRIVER_TAIL)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "进程起点文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-2000:]))
+        self.assertNotIn("FAIL ", proc.stdout)
+
+    def test_age_repaint_reuses_the_freshness_tick(self):
+        # 函数写对了但没人重画，年龄就停在服务端那次快照上（一小时后还写「2 小时前」）。
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        paint = panel_function(html, "paintFreshness")
+        self.assertIn("paintProcessOrigins()", paint,
+                      "起点的年龄要复用 paintFreshness 的 10 秒 tick 重画")
+        repaint = panel_function(html, "paintProcessOrigins")
+        self.assertIn("runCardTitle(s)", repaint, "运行状态卡的 title 要重画")
+        self.assertIn("logCardText(s.logs,s)", repaint, "日志那行要重画")
+        self.assertIn("renderStateBanner(s)", repaint, "状态文件横幅要重画")
+        self.assertIn("renderStateWriteBanner(s)", repaint, "写盘失败横幅要重画")
+        self.assertNotIn("setInterval(paintProcessOrigins", html,
+                         "不许再起一个定时器：tick 只有一个（item 93）")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("logCardText(s.logs,s)", refresh,
+                      "refresh 要把整份 status 交给日志那行，它才能读到同一起点")
+        # 年龄放在 title 里就必须真的接到 DOM 上：只写函数不设 title 等于年龄丢了。
+        write_banner = panel_function(html, "renderStateWriteBanner")
+        self.assertIn("stateWriteTitle(st)", write_banner,
+                      "写盘横幅的 title 要带起点年龄")
+        self.assertIn("row.title", write_banner)
+        err_banner = panel_function(html, "renderStateBanner")
+        self.assertIn("stateErrorTitles(st)", err_banner,
+                      "状态文件横幅的 title 要带起点年龄")
+        self.assertIn("row.title", err_banner)
 
 
 FRESHNESS_DRIVER = DRIVER_HEAD + """
@@ -3365,7 +3568,11 @@ class TestLogCardText(unittest.TestCase):
             self.skipTest("没有 node，跳过面板文案断言")
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
-        funcs = "\n".join(panel_function(html, name) for name in ("ageText", "logCardText"))
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "clockText", "nowSec", "processStart",
+                                       "processStartPhrase", "processStartClockPhrase",
+                                       "processScopeText",
+                                       "logCardText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
                                          encoding="utf-8") as fh:
             fh.write(funcs + LOG_CARD_DRIVER)
@@ -3393,8 +3600,9 @@ class TestLogCardWiring(unittest.TestCase):
 
     def test_refresh_hands_status_logs_to_the_card(self):
         refresh = panel_function(self.html, "refresh")
-        self.assertIn("logCardText(s.logs)", refresh,
-                      "内核日志那行只读 status.logs（服务端 logs_view 是唯一事实源）")
+        self.assertIn("logCardText(s.logs,s)", refresh,
+                      "内核日志那行只读 status.logs，并拿同一份 status 取进程起点"
+                      "（服务端 logs_view 是唯一事实源；起点也只在 status.process 一处）")
         self.assertIn("'<span class=\"sub'+(logs.bad?' err':'')", refresh,
                       "副行标红由 logCardText 的 bad 决定")
         self.assertIn("esc(logs.text)", refresh)
@@ -3628,7 +3836,9 @@ class TestStateWriteTruth(unittest.TestCase):
     第一部分真跑 index.html 里的渲染函数；第二部分钉接线与「写侧不混读侧」。
     """
 
-    FUNCS = ("ageText", "stateWriteLine", "writeReceiptProblems", "writeReceiptText",
+    FUNCS = ("ageText", "clockText", "nowSec", "processStart", "processStartPhrase",
+             "processStartClockBrief", "processScopeText", "stateWriteParts",
+             "stateWriteLine", "writeReceiptProblems", "writeReceiptText",
              "writeReceiptBad", "actionToastText", "actionToastBad")
 
     @staticmethod

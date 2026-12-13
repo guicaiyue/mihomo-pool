@@ -227,7 +227,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / auth：required·weak·reason；source：name/size/sha256 + imported_ts/imported_at/imported_age_s/ts_source；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / process：started_ts·started_age_s / auth：required·weak·reason；source：name/size/sha256 + imported_ts/imported_at/imported_age_s/ts_source；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -253,6 +253,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
 - **这条路上的四件事都在 `status.core_health` 里**（面板「运行状态」卡读它）：`failures` / `last_fail` / `last_fail_age_s` / `retry_in_s` 说「已经连续失败几次、为什么、多久后再试」——以前它们只进 `runtime/service.log`，面板永远只写一句「内核已退出·自动重启中」，「正在好转」和「一直在失败」在卡上长得一模一样；`restarts` / `last_restart_age_s` 说面板自己拉起过几次。
 - **拉起成功 ≠ 端口都回来了**：重启会把全部 listener 拆了重建，口在这几秒里被别人抢走时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`。所以拉起来之后跟 `reload` 一样逐口问「这个口上是谁在应答」，结果记进 `core_health`（`checked` / `listeners_count` / `listeners_ok` / `listener_unknown` / `listener_problems` / `listener_unchecked` / `listeners_age_s`）。`listeners_ok` 是「确认是本池在应答」的口数，口径**只数 `state == "ok"`**；另外两类单独给、不算确认：`listener_unchecked`（`state=None`，没查到）与 `listener_unknown`（`LISTENER_UNKNOWN`：连上不回话 / 超时 / 回的字节不认识——服务端不据此报警，口号列表）。`checked: false` 时 `listeners_ok` / `listener_unknown` 都是 `null`；面板那句「N 个口确认是本池在应答」只照抄 `listeners_ok`，并把「另有 M 个口没查到」「另有 K 个口判不了」分开说，不自己拿 `listeners_count` 去减。同样的核对也接到了**开机那次 `reload`** 上（`check_kind: startup`）——它是每次上线都会发生的那次重建，回执以前拿到就扔。`checked: false` 是「没核对成」（探测自己出错），与「核对过、都没问题」（`checked: true` + `listener_problems: []`）必须分开读；`status` 里给不出时点时一律 `null`，绝不写 0。
+- **「本进程」的起点**：`status.process` 给 `started_ts`（`Pool` 构造时取一次 `time.time()`）与 `started_age_s`（`_age_since`，与 `core_health` / `logs` / `state_write` 同一把尺）。`core_health.restarts` / `logs.rotations` / `state_write.failures` / 这次启动读不出来的状态文件都是**进程内**计数；没有起点时 3 次/10 分钟（内核在崩溃循环里）与 3 次/5 天（偶发）在面板上一模一样。面板四处「本进程 / 这一次启动」都指向同一个起点：重启那句写「这次启动于 14:32（3 小时前），自那以来面板自动拉起过内核 3 次」，`restarts == 0` 时写「自 14:32 这次启动以来，面板没自动重启过内核」。`process` 缺失 / `started_ts` 为 `null` 时分别说「这个服务端没给进程起点」/「服务端不知道这次进程是哪一刻起的」，**绝不写 0 秒前 / 刚启动**；年龄由面板按 `started_ts` 现算，跟着整页那个 10 秒 tick 变长（不另起定时器）。
 
 ## 内核日志（有上限、会轮转）
 
@@ -287,7 +288,11 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
   mtime——**证据不因重启消失**，面板不会因此说「还没轮转过」。给不出的时点一律 `null`，
   绝不写 0。
 - **面板**：「运行状态」卡下面一行小字（`logCardText(logs)`，纯函数、门禁真跑），例如
-  `内核日志 3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，从日志文件上截掉 8.0 MB）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（2 小时前）`；
+  `内核日志 3.2 MB / 上限 8.0 MB（本进程轮转过 1 次（自 14:32 这次启动起），最近 3 分钟前，从日志文件上截掉 8.0 MB）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（2 小时前）`；
+  可见行里起点只给时刻（「（自 14:32 这次启动起）」），不带年龄——这句话后面紧跟着
+  「最近 3 分钟前」，两个年龄挨在一起既像重复又读不出哪个修饰哪个；起点的年龄
+  （「起点 14:32，2 小时前」）放在同一行的 title 里。状态文件横幅 / 写盘失败横幅同理：
+  可见文字只给起点时刻，年龄进 title。
   `.1` 那句两个分支都有（本进程没转过、只有上一轮留下的 `.1` 时说「进程重启前轮转过」）；
   旧服务端没有 `logs` 字段时说「不知道内核日志多大」（不写 0 MB），轮转失败时标红+
   写原因。
