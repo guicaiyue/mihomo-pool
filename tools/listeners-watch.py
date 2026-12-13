@@ -228,6 +228,23 @@ def fetch_listeners(base, token, budget, timeout):
         if not isinstance(data.get(field, []), list):
             raise WatchError("/api/v1/listeners 的 %s 不是列表：形状不对就别猜，"
                              "读错一个字段的监控比没有监控更坏" % field)
+    # item 138 之后服务端还会自报 `listener_ok`（确认口数）与 `listener_unknown`
+    # （判不了的口）。老服务端没有这两个键——那是正常情况，照旧跑；但**给了就必须是
+    # 那个形状**：一个把 `null` 读成 0、或者把字符串读成数字的监控，比没有监控更坏。
+    if "listener_ok" in data:
+        ok = data["listener_ok"]
+        if ok is not None and (isinstance(ok, bool) or not isinstance(ok, int)):
+            raise WatchError("/api/v1/listeners 的 listener_ok 既不是整数也不是 null：%r"
+                             "——形状不对就别猜" % (ok,))
+    if "listener_unknown" in data:
+        unknown = data["listener_unknown"]
+        if not isinstance(unknown, list):
+            raise WatchError("/api/v1/listeners 的 listener_unknown 不是列表：%r"
+                             "——形状不对就别猜" % (unknown,))
+        for port in unknown:
+            if isinstance(port, bool) or not str(port).strip().isdigit():
+                raise WatchError("/api/v1/listeners 的 listener_unknown 里有不是端口号的项："
+                                 "%r" % (port,))
     for item in data["listeners"]:
         if not isinstance(item, dict) or not str(item.get("port") or "").strip().isdigit():
             raise WatchError("/api/v1/listeners 里有一条没有 port：%r" % (item,))
@@ -250,12 +267,50 @@ def fetch_version(base, token, timeout):
     }
 
 
+def ok_mismatch(folded):
+    """服务端自报的「确认口数」与这个脚本重算的数对不上时，说出差在哪。
+
+    服务端的 `listener_ok` 只数 `state == ok` 的口；脚本是拿 `listeners` 逐口自己数的。
+    两边该相等。不相等只有两种可能：回执里有一个口被算错了（最常见的是把 `unknown`
+    ——连上不回话、判不了——也算成「本池在应答」），或者这份回执在中途被人改过。
+    判据仍以脚本自己算的为准（见 `fold`），但**不许沉默**：看的人要能知道两个数各是
+    多少、差在哪个口上，否则「两边不一致」就会被谁也没说而糊过去。
+    """
+    server = folded.get("server_ok")
+    mine = folded.get("ok_ports") or []
+    if server is None or not folded.get("core_up"):
+        # 老服务端没这个字段 / 内核不在时服务端给 null：那都不是「0 个确认」，
+        # 没有可对账的数，照旧不报警。
+        return None
+    if server == len(mine):
+        return None
+    parts = ["核对不一致：服务端自报确认口数 %d，脚本按 listeners 逐口重算是 %d"
+             % (server, len(mine))]
+    if server > len(mine):
+        suspects = [(p, s) for p, s in sorted(folded["states"].items()) if s != OK]
+        if suspects:
+            parts.append("服务端多算的 %d 个只可能是脚本没判成 ok 的口：%s"
+                         % (server - len(mine),
+                            "、".join("%d（%s）" % (p, LABELS.get(s, s))
+                                     for p, s in suspects)))
+    else:
+        parts.append("脚本判为确认的口：%s"
+                     % ("、".join(str(p) for p in mine) or "无"))
+    parts.append("两个数各是多少以上面两句为准，别拿服务端的数替脚本的判据")
+    return "；".join(parts) + "。"
+
+
 def fold(payload):
     """把 `/api/v1/listeners` 折成「这台机器现在能说的全部真话」。
 
     `problems` / `unchecked` **自己从 listeners 列表重算**，不直接信回执里那两个
     现成数组：它们是服务器顺手算的，而这个脚本的职责就是独立判一次——两边不一致时
     宁可自己算错，也不要跟着别人的口径走。
+
+    服务端自报的 `listener_ok`（item 138）同样**只当对账用**：脚本的确认口数是自己
+    从 `listeners` 数出来的（`ok_ports`），不拿服务端那个数去下结论；两边对不上时由
+    `ok_mismatch` 说清差在哪，好让人知道该看哪几个口。老服务端没这个字段就当没有
+    可对账的数（`server_ok` 是 `None`），不报警。
     """
     states = {}
     notes = {}
@@ -269,6 +324,12 @@ def fold(payload):
     problems = [{"port": p, "state": s, "note": notes.get(p, "")}
                 for p, s in sorted(states.items()) if s in (FOREIGN, NONE_STATE)]
     unchecked = [p for p, s in sorted(states.items()) if s in (UNKNOWN, None, "")]
+    ok_ports = [p for p, s in sorted(states.items()) if s == OK]
+    # 服务端的 `listener_ok`：**只收整数**。`null`（内核不在时）与缺字段（老服务端）
+    # 都是「没有可对账的数」，绝不能折成 0——那会把「没判」读成「一个都不对」。
+    server_ok = payload.get("listener_ok")
+    if isinstance(server_ok, bool) or not isinstance(server_ok, int):
+        server_ok = None
     skipped = []
     for item in payload.get("skipped") or []:
         kind = str(item.get("kind") or "")
@@ -280,10 +341,12 @@ def fold(payload):
     skipped.sort(key=lambda x: x["port"])
     disabled = sum(1 for item in payload.get("skipped") or []
                    if str(item.get("kind") or "") in SKIP_KINDS_OK)
-    return {
+    folded = {
         "states": states,
         "problems": problems,
         "unchecked": unchecked,
+        "ok_ports": ok_ports,
+        "server_ok": server_ok,
         "skipped": skipped,
         "disabled": disabled,
         "core_up": bool(payload.get("core_up")),
@@ -291,6 +354,8 @@ def fold(payload):
         "budget_s": payload.get("budget_s"),
         "checked_at": payload.get("checked_at"),
     }
+    folded["ok_mismatch"] = ok_mismatch(folded)
+    return folded
 
 
 def merge_view(states, skipped=()):
@@ -465,6 +530,10 @@ def render(folded, base, version=None, expect_commit=None, code=None, conclusion
     lines.append("  端口 %d 个：本池在应答 %d · 别人的服务 %d · 没人听 %d · 没问清 %d"
                  "（预算 %ss）" % (len(folded["states"]), counts[OK], counts[FOREIGN],
                                    counts[NONE_STATE], counts[UNKNOWN], folded["budget_s"]))
+    # 服务端也自报了「确认口数」（item 138）：两边不一致就摆出来，别让看的人以为
+    # 上面那行是服务端说的、或者以为服务端说的才对。脚本的判据仍是自己重算的那个。
+    if folded.get("ok_mismatch"):
+        lines.append("  " + folded["ok_mismatch"])
     if not folded["core_up"]:
         lines.append("  内核不在：一条口都没探——下面的「端口」行不代表健康与否")
     # 每个口一行，好的也写出来：核对要的正是「这 3 个口都在、都由本池应答」这份证据，

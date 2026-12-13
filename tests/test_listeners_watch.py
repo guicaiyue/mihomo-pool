@@ -846,6 +846,11 @@ class TestServerContract(unittest.TestCase):
 
     上面那些用例用的是手写的 payload，形状是我以为的样子；这条用真服务器算出来的那份，
     两边一对，谁改了字段名都会红——脚本读错一个键最坏的结果是「静默说全绿」。
+
+    item 138 之后回执多了两个聚合字段（`listener_ok` / `listener_unknown`）：判不了的口
+    既不在 `problems` 也不在 `unchecked` 里，只看那两个数会把 unknown 算成确认。这里钉住
+    三件事：带 unknown 的真回执退 2（不是退 0）；服务端自报的确认口数与脚本重算的不一致
+    时脚本要说话（不照抄、也不沉默）；老服务端没这两个字段时照旧不报警。
     """
 
     def _real_route(self, states, runtime_ok=True, core_alive=True):
@@ -868,16 +873,39 @@ class TestServerContract(unittest.TestCase):
             {"port": p, "state": states.get(p, "ok"), "note": ""} for p in ports]
         return pool, m, srv
 
+    def _serve(self, pool, srv):
+        """把真的 server.Handler 起在 127.0.0.1 上，返回 base_url（用例结束自动收）。"""
+        old_pool, old_token = srv.POOL, srv.TOKEN
+        srv.POOL, srv.TOKEN = pool, ""
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            srv.POOL, srv.TOKEN = old_pool, old_token
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        return "http://%s:%d" % httpd.server_address[:2]
+
     def test_the_real_payload_is_read_the_same_way(self):
         pool, _m, _srv = self._real_route({22002: "foreign"})
         payload = pool.listeners_view("5")
         self.assertEqual(sorted(payload.keys()),
-                         ["budget_s", "checked_at", "core_up", "count", "listeners",
-                          "problems", "range", "skipped", "unchecked"])
+                         ["budget_s", "checked_at", "core_up", "count", "listener_ok",
+                          "listener_unknown", "listeners", "problems", "range", "skipped",
+                          "unchecked"])
+        # 一个 ok、一个 foreign：确认口数只数 ok，判不了的列表是空的。
+        self.assertEqual(payload["listener_ok"], 1)
+        self.assertEqual(payload["listener_unknown"], [])
         folded = lw.fold(payload)
         self.assertEqual([item["port"] for item in folded["problems"]], [22002])
         self.assertEqual(folded["skipped"], [])
         self.assertEqual(folded["disabled"], 1)
+        self.assertEqual(folded["server_ok"], 1, "服务端自报的确认口数要能对账")
+        self.assertIsNone(folded["ok_mismatch"], "两边一致时不许报警")
         code, _ = lw.verdict(folded)
         self.assertEqual(code, lw.EXIT_PROBLEM)
 
@@ -885,8 +913,66 @@ class TestServerContract(unittest.TestCase):
         pool, _m, _srv = self._real_route({}, runtime_ok=False, core_alive=False)
         folded = lw.fold(pool.listeners_view("5"))
         self.assertFalse(folded["core_up"])
+        self.assertIsNone(folded["server_ok"], "内核不在时服务端给 null：没有可对账的数")
         code, _ = lw.verdict(folded)
         self.assertEqual(code, lw.EXIT_CORE_DOWN)
+
+    def test_a_real_receipt_with_unknown_is_not_green(self):
+        # 真回执里一条 ok + 一条 unknown：unknown 不在 problems、也不在 unchecked，
+        # 只读那两个聚合数会算出「2 个口都由本池应答」。脚本必须退 2 并说「没查完」。
+        pool, _m, srv = self._real_route({22002: "unknown"})
+        payload = pool.listeners_view("5")
+        self.assertEqual(payload["listener_ok"], 1, "unknown 不许算进确认口数")
+        self.assertEqual(payload["listener_unknown"], [22002])
+        self.assertEqual([row["port"] for row in payload["problems"]], [],
+                         "problems 语义不动：unknown 仍不在里面")
+        self.assertEqual(payload["unchecked"], [],
+                         "unchecked 语义不动：unknown 仍不在里面")
+        folded = lw.fold(payload)
+        self.assertEqual(folded["unchecked"], [22002], "脚本自己把 unknown 折进「没查完」")
+        self.assertIsNone(folded["ok_mismatch"], "两边一致时不许报警")
+        code, conclusion = lw.verdict(folded)
+        self.assertEqual(code, lw.EXIT_UNCHECKED)
+        self.assertIn("没查完", conclusion)
+
+        res = run_tool(["--base-url", self._serve(pool, srv)])
+        self.assertEqual(res.returncode, lw.EXIT_UNCHECKED, res.stdout + res.stderr)
+        self.assertIn("没查完", res.stdout)
+        self.assertIn("端口 22002：没问清", res.stdout)
+        self.assertNotIn("全绿", res.stdout)
+
+    def test_a_server_that_counts_unknown_as_confirmed_is_called_out(self):
+        # 变异②的靶子：服务端自报 listener_ok=2——把那条 unknown 也算进了「确认」。
+        # 按 listeners 逐口重算只有 1 个 ok。脚本不许照抄那个 2（照抄就会说「全绿」、退 0），
+        # 也不许沉默：要说清是哪个口、两边各是多少。
+        payload = listeners_payload([(22001, "ok"), (22002, "unknown")])
+        payload["listener_ok"] = 2
+        payload["listener_unknown"] = []
+        panel = Panel(lambda path, full: (200, payload))
+        self.addCleanup(panel.close)
+        res = run_tool(["--base-url", panel.base_url])
+        out = res.stdout
+        self.assertEqual(res.returncode, lw.EXIT_UNCHECKED, out + res.stderr)
+        self.assertIn("本池在应答 1", out, "摘要要按脚本自己重算的数写")
+        self.assertIn("没查完", out)
+        self.assertIn("核对不一致", out)
+        self.assertIn("服务端自报确认口数 2", out)
+        self.assertIn("重算是 1", out)
+        self.assertIn("22002", out, "要指出来是哪个口对不上")
+        self.assertNotIn("全绿", out)
+
+    def test_an_old_server_without_the_new_fields_does_not_alarm(self):
+        # 老服务端没有 listener_ok / listener_unknown：那是正常情况，不许据此报警。
+        payload = listeners_payload([(22001, "ok"), (22002, "ok")])
+        self.assertNotIn("listener_ok", payload)
+        folded = lw.fold(payload)
+        self.assertIsNone(folded["server_ok"], "缺字段是「没有可对账的数」，不是 0")
+        self.assertIsNone(folded["ok_mismatch"])
+        panel = Panel(lambda path, full: (200, payload))
+        self.addCleanup(panel.close)
+        res = run_tool(["--base-url", panel.base_url])
+        self.assertEqual(res.returncode, lw.EXIT_OK, res.stdout + res.stderr)
+        self.assertNotIn("核对不一致", res.stdout)
 
     def test_end_to_end_through_the_real_http_server(self):
         pool, _m, srv = self._real_route({22002: "foreign"})

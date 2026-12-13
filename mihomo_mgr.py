@@ -4941,12 +4941,25 @@ class Pool:
             listeners = [{"port": port, "state": None, "note": ""} for port in ports]
         problems = [item for item in listeners
                     if item["state"] in (LISTENER_FOREIGN, LISTENER_NONE)]
+        # 「确认」与「判不了」各自单独给一个数：以前只有 problems / unchecked 两个
+        # 聚合，而 unknown（连上不回话 / 超时 / 应答字节不认识）两头都不在——调用方拿
+        # count - problems - unchecked 去算「确认口数」，会把一个根本没判出来的口算成
+        # 「本池在应答」。这两个字段就是那条算式的替代品：
+        #   · listener_ok 只数 state == ok（内核不在时一个口都没问 → None，不是 0）；
+        #   · listener_unknown 是判不了的口的端口号，没有就是 []。
+        # problems / unchecked 的语义不动：老调用方照旧能读。
+        listener_ok = None if not core_up else sum(
+            1 for item in listeners if item["state"] == LISTENER_OK)
+        listener_unknown = [item["port"] for item in listeners
+                            if item["state"] == LISTENER_UNKNOWN]
         return {
             "checked_at": int(time.time()),
             "budget_s": budget_s,
             "range": {"first": first, "last": last, "source": source},
             "count": len(listeners),
             "listeners": listeners,
+            "listener_ok": listener_ok,
+            "listener_unknown": listener_unknown,
             "problems": problems,
             "unchecked": [item["port"] for item in listeners if item["state"] is None],
             "skipped": skipped,
