@@ -191,7 +191,21 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
   - `listeners`：**重载之后逐个端口问一句「这个口上到底是谁在应答」**（与 `GET /api/v1/portentries` / `pick` / 测通同一个 SOCKS5 握手判据），每条是 `{port, state, note}`。`state` 取 `ok` / `foreign` / `none` / `unknown` / `null`（预算用完，这一轮没查——**别读成健康**）。`listener_problems` 只圈 `foreign` 与 `none` 这两类确凿故障。为什么要这一步：reload 是唯一拆掉重建全部 listener 的操作，而「配置被内核收下了」不等于「这个口由本池应答」（端口被占时内核照样回 204，只写一行 `listen err`），重载这一刻恰恰是最可能 bind 失败的时刻。探测在**锁外**做（握手是网络 I/O，占着 `_lock` 会挡住 reload / 测速 / 建条目），失败不抛（加证不是前置条件），第一次问不准时隔 `0.2s` 再问、最多 3 次（重载窗口里 listener 还没起来是正常的，不许报成故障）。面板 toast 因此会写「重载完成：… 但 1 条端口上不是本池在应答（22003：别人的服务占着）」并标红。
   - `entry_reasons` 与 `delays_ts` / `delays_age_s`：前者是「这条为什么不是纯绿」（`via_slow` / `landing_slow` 这类**测量结论**），后者说明那批延迟是**哪一轮测速**的。原因文字里自带时刻（「…测速 timeout，门限 500ms；按 10 分钟前那次测速」，给不出时点是「；不知道是哪次测的」），回执再带一次整批的时刻：程序读回执时才不必把这句 timeout 当成此刻的事实——换订阅、重启、几小时不测速之后，同一句话可能早就不成立。同一份回执里的提示与时刻出自**同一次读取**（`_visible_delays_with_ts`），与 `portentries` / 节点页那一批数是同一份。
 
-鉴权三选一：`Authorization: Bearer <token>` / `X-Token: <token>` / `?token=`。面板打开时先要求输入 Token，`GET /api/v1/auth` 校验通过才进入；输错当场提示，不再出现「进去了但满屏报错」的情况。
+鉴权三选一：`Authorization: Bearer <token>` / `X-Token: <token>` / `?token=`。设了 `MPOOL_TOKEN` 时面板打开先要求输入 Token，`GET /api/v1/auth` 校验通过才进入；没设时直接进面板（见下）。输错当场提示，不再出现「进去了但满屏报错」的情况。
+
+**鉴权现在到底算不算数，面板会说出来。** `GET /api/v1/status` 的 `auth` 段与 `GET /api/v1/auth`
+回执带同一份结论（服务端 `auth_state()` 一处判据，面板不重判）：
+
+| `.env` 里的 `MPOOL_TOKEN` | `required` | `weak` | 含义 / 面板表现 |
+|---|---|---|---|
+| 留空 | `false` | `true` | **不鉴权**：同网段内任何人都能改端口条目、设置、重载、导入订阅。面板不再先要 token，直接进面板，并在所有页上方挂一条红色横幅 |
+| `changeme`（`.env.example` 的示例值，大小写不敏感） | `true` | `true` | 这个值写死在公开仓库里，**等于没有 token**；输进去能进，但红色横幅会说明 |
+| 自己设的强 token | `true` | `false` | 正常鉴权；没有任何横幅（空态不放假警报） |
+
+没设 token 时面板不再弹登录层：`boot()` 先**不带 token**调一次 `/api/v1/auth`，200 且
+`auth_required:false` 就直接进面板；401 才显示登录层。`weak` 只负责「说清楚」——`_authed`
+的强制行为没改（留空仍然放行）。「没 token 就拒绝启动 / 拒绝请求」是行为变更，会打断现有部署，
+不在这一轮里。
 
 ```
 GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url；不接受 keywords/max_ms，传了 400；那个口上不是本池内核时 409，不给地址）
@@ -209,12 +223,12 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / auth：required·weak·reason；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
-GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / 节点数（面板进门用）
+GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / required / weak / reason / 节点数（面板进门用；鉴权结论与 status.auth 同一处）
 GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
 GET  /api/v1/sources                         来源列表（节点数/测出延迟/门限内可用/启用状态 + delays_ts/age：这批数字是哪次测速的）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源

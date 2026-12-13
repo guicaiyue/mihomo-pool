@@ -94,6 +94,9 @@
       <div id="state-errors" role="status"></div>
       <!-- 写盘失败是另一件事：这次没写进去（读侧那条是启动时读不出来）。两条横幅分开，别混成一句 -->
       <div id="state-write" role="status"></div>
+      <!-- 鉴权横幅：没设 MPOOL_TOKEN / 还在用 .env.example 的示例值时一直挂着。
+           它说的是「谁能改这台机器上的配置」，不是一闪而过的 toast。 -->
+      <div id="auth-banner" role="status"></div>
       <div class="page act" id="p-home">
         <div class="page-head">
           <h1>概览</h1>
@@ -431,7 +434,9 @@ async function doLogin(){
     const r=await fetch('/api/v1/auth',{headers:{'X-Token':val}});
     if(r.status===401){msg.className='err';msg.textContent='Token 错误，请检查 .env 里的 MPOOL_TOKEN';return}
     if(!r.ok){msg.className='err';msg.textContent='服务异常（HTTP '+r.status+'）';return}
+    const d=await r.json().catch(()=>({}));
     localStorage.setItem('mpool_token',val);
+    applyAuth(d);
     msg.className='ok'; msg.textContent='验证通过，正在进入…';
     await enterPanel();
   }catch(e){
@@ -474,9 +479,11 @@ async function refreshAll(){
     try{
       const r=await fetch('/api/v1/auth',{headers:{'X-Token':urlToken}});
       if(r.ok){
+        const d=await r.json().catch(()=>({}));
         localStorage.setItem('mpool_token',urlToken);
         try{history.replaceState(null,'',location.pathname+location.hash)}
         catch(e){}
+        applyAuth(d);
         await enterPanel();return
       }
       if(r.status===401){
@@ -486,11 +493,24 @@ async function refreshAll(){
   }
   const saved=localStorage.getItem('mpool_token')||'';
   if(localStorage.getItem('mpool_fold')==='1')$('#shell').classList.add('collapsed');
+  // 服务端不要求鉴权时，面板不该先要一个 token：没有 URL token、本机也没存 token 时，
+  // 先不带 token 问一次 /api/v1/auth。200 且 auth_required 不为真 = 这里本来就不用
+  // token（没设 MPOOL_TOKEN），直接进面板；401 才落到登录层。
+  if(!urlToken&&!saved){
+    try{
+      const r=await fetch('/api/v1/auth');
+      if(r.ok){
+        const d=await r.json().catch(()=>({}));
+        // 老服务端没 auth_required 字段时也按「已通过」进：它只在通过时才回 200。
+        if(d.auth_required!==true){applyAuth(d);await enterPanel();return}
+      }
+    }catch(e){}
+  }
   if(saved){
     $('#login-token').value=saved;
     try{
       const r=await fetch('/api/v1/auth',{headers:{'X-Token':saved}});
-      if(r.ok){await enterPanel();return}
+      if(r.ok){const d=await r.json().catch(()=>({}));applyAuth(d);await enterPanel();return}
       if(r.status===401){localStorage.removeItem('mpool_token');
         $('#login-msg').textContent='已保存的 Token 已失效，请重新输入';}
     }catch(e){}
@@ -1055,6 +1075,26 @@ function renderStateBanner(st){
     box.appendChild(row);
   });
 }
+// 鉴权横幅（item 112）：服务端说「没设 MPOOL_TOKEN」或「还在用示例值」时，进去之后
+// 必须一直看得见——它说的是「同网段谁都能改端口条目 / 设置 / 重载 / 导入订阅」，
+// 不是 3 秒就消失的 toast。weak 由服务端判（auth_state 一处判据），面板不重判，
+// 只把 reason 摆出来；没有 auth 段（老服务端）时一个字都不画。
+function authBannerText(auth){
+  if(!auth||auth.weak!==true)return '';
+  return String(auth.reason||'').trim()
+    ||'面板的鉴权等于没有：同网段内任何人都能改端口条目、设置、重载配置、导入订阅。';
+}
+function renderAuthBanner(auth){
+  const box=$('#auth-banner');
+  if(!box)return;
+  const text=authBannerText(auth);
+  box.textContent=text?'⚠ '+text:'';
+  box.style.display=text?'block':'none';
+}
+// 登录/启动时拿到的 auth 回执先画一次，别等 refresh：refresh 失败时也不至于一条不剩。
+function applyAuth(auth){
+  renderAuthBanner(auth||null);
+}
 async function refresh(opts){
   // 先只取 /status：它是整页的锚点，成败都记进那本账（顶栏那行与绿点只读它）。
   // 以前整段在一个 try 里，设置一失败，后面的 buildApi / loadPortEntries 全不跑了，
@@ -1072,6 +1112,8 @@ async function refresh(opts){
   paintFreshness();
   renderStateBanner(s);
   renderStateWriteBanner(s);
+  // 每次 refresh 都按服务端结论重画：横幅是这件事的结论，不是一次性的提示。
+  renderAuthBanner(s.auth);
   $('#ver').textContent=s.mihomo_version?('mihomo '+s.mihomo_version):'';
   const pv=s.panel_version;
   $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';

@@ -1678,7 +1678,8 @@ class TestChainSuggestText(unittest.TestCase):
         self.assertIn("列出", label, "按钮默认文案要写清范围（列出的条目）")
 
 
-SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs", "panel-freshness-smoke.mjs")
+SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs", "panel-freshness-smoke.mjs",
+               "panel-auth-smoke.mjs")
 
 
 class TestPanelSmokeScripts(unittest.TestCase):
@@ -1722,6 +1723,16 @@ class TestPanelSmokeScripts(unittest.TestCase):
         self.assertIn("panel-freshness-smoke: OK", out)
         # 输出里带上它**真画出来**的那行字：脚本被掏空成一句 OK 就露馅。
         self.assertIn("数据取于", out)
+
+    def test_auth_banner_smoke_passes(self):
+        """面板鉴权：没 token 不弹登录层、横幅持久；示例值要说；强 token 无横幅；401 回登录层。"""
+        out = self._run("panel-auth-smoke.mjs")
+        self.assertIn("panel-auth-smoke: OK", out)
+        # 输出里带上四条路各自**真跑出来**的结论：脚本被掏空成一句 OK 就露馅。
+        self.assertIn("no-token", out)
+        self.assertIn("example-token", out)
+        self.assertIn("strong-token", out)
+        self.assertIn("auth-required", out)
 
     def test_the_smokes_render_the_real_page(self):
         """防「脚本被掏空」：它必须真读 index.html、真跑页面里的内联脚本。
@@ -2699,6 +2710,148 @@ class TestPageFreshness(unittest.TestCase):
         self.assertIn("removeItem", te, "失效的 token 要从本机清掉")
         self.assertIn("#login", te, "Token 失效要回登录层，别让旧数冒充现况")
         self.assertIn("Token 已失效", te)
+
+
+# ── item 112：面板鉴权说真话 ──────────────────────────────────────────────
+# 服务端一直在 /api/v1/auth 回 auth_required，面板却只看 200/401：没设 MPOOL_TOKEN
+# 时照样弹登录层；`.env.example` 的 changeme 和真 token 一模一样。下面钉三件事：
+# 横幅正文就是服务端的 reason（面板不重判）、强 token / 没有 auth 段时一个字都不画、
+# 这条横幅由 refresh() 每次重画（不是画一次就被下一次抹掉的那种）。
+AUTH_BANNER_DRIVER = r"""
+const empty = __EMPTY__;
+const example = __EXAMPLE__;
+const strong = __STRONG__;
+
+// 1. 空 token：服务端的 reason 已经被盘成可见文字，且点名后果（不是一句「不安全」）。
+const t1 = authBannerText(empty);
+check(t1.includes('同网段'), '空 token 的横幅要写到「同网段」 → ' + t1);
+check(t1.includes('端口条目') && t1.includes('设置') && t1.includes('重载') && t1.includes('导入订阅'),
+      '空 token 的横幅要点名四类可写操作 → ' + t1);
+check(t1 === empty.reason, '横幅正文就是服务端 reason（面板不另写一份判据）');
+
+// 2. 示例值：说清是公开仓库里的示例值、等于没有 token。
+const t2 = authBannerText(example);
+check(t2.includes('示例') && t2.includes('等于没有 token'),
+      '示例值的横幅要说清是公开示例值、等于没有 token → ' + t2);
+check(t2 === example.reason, '示例值的横幅同样只照抄服务端 reason');
+
+// 3. 强 token：一条横幅都不许有（空态不许假警报）。
+const t3 = authBannerText(strong);
+check(t3 === '', '强 token 不许有横幅 → ' + t3);
+
+// 4. 没有鉴权结论 / 字段缺失 / 类型不对：一律静默，不许自己假设。
+check(authBannerText(null) === '', 'auth 是 null 时静默');
+check(authBannerText(undefined) === '', '没有 auth 段（老服务端）时静默');
+check(authBannerText({}) === '', '空对象时静默');
+check(authBannerText({required: false}) === '', '缺 weak 字段时不许假设 weak');
+check(authBannerText({weak: false}) === '', 'weak:false 时一条都不画');
+check(authBannerText({weak: 'true'}) === '', 'weak 不是布尔 true 时不许报警');
+
+// 5. 服务端 weak 但没给 reason：兜底也要点名后果，不许写 undefined。
+const t4 = authBannerText({weak: true, reason: ''});
+check(t4.includes('端口条目') && t4.includes('导入订阅'), '没有 reason 时兜底也要点名后果 → ' + t4);
+check(!/undefined|null|NaN/.test(t4), '兜底句里不许出现 undefined/null/NaN → ' + t4);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('auth banner text: all checks passed');
+"""
+
+
+class TestPanelAuthBanner(unittest.TestCase):
+    """item 112：面板读服务端的鉴权结论，把它摆成一条持久的横幅。
+
+    喂给面板的是 `server.py::auth_state()` **真产出的** reason（跨语言），所以服务端
+    只回一句「不安全」、或面板自己另写一份判据，这组用例都会红。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, ROOT)
+        import server as srv
+        cls.srv = srv
+
+    def _run_driver(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，鉴权横幅没法验（没验不算通过）。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        body = (AUTH_BANNER_DRIVER
+                .replace("__EMPTY__", json.dumps(self.srv.auth_state(""), ensure_ascii=False))
+                .replace("__EXAMPLE__", json.dumps(self.srv.auth_state("changeme"), ensure_ascii=False))
+                .replace("__STRONG__", json.dumps(self.srv.auth_state("s3cret-abc-123"), ensure_ascii=False)))
+        script = panel_function(html, "authBannerText") + DRIVER_HEAD + body
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "鉴权横幅断言失败：\n%s\n%s" % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        self.assertNotIn("FAIL ", proc.stdout + proc.stderr,
+                         "驱动里出了 FAIL 行却仍退出 0：尾巴没盯住")
+        return proc.stdout
+
+    def test_banner_text_is_the_server_reason(self):
+        out = self._run_driver()
+        self.assertIn("auth banner text: all checks passed", out)
+
+    def test_banner_is_wired_persistent_and_red(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        # 横幅元素是静态的（不是每次 refresh 由整块 innerHTML 重建出来的）。
+        # 用 assertTrue 而不是 assertIn：后者失败时会把整页 HTML 打出来。
+        self.assertTrue('<div id="auth-banner" role="status"></div>' in html,
+                        "缺 #auth-banner：鉴权结论没有地方一直摆着")
+        rule = re.search(r"(#[^{}]*#auth-banner[^{}]*)\{([^}]*)\}", css)
+        self.assertIsNotNone(rule, "#auth-banner 没有样式：红横幅得由 --danger 令牌画")
+        state_rule = re.search(r"#state-errors,#state-write\{([^}]*)\}", css)
+        self.assertIsNotNone(state_rule, "状态横幅的样式没了")
+        # 同一套红：三种颜色令牌必须与状态横幅逐字一致，不另造颜色。
+        for token in ("var(--danger)", "var(--danger-soft)", "var(--danger-text)"):
+            self.assertIn(token, rule.group(2), "#auth-banner 要用 %s 画" % token)
+            self.assertIn(token, state_rule.group(1),
+                          "状态横幅与鉴权横幅必须同色（%s）" % token)
+        self.assertIn("display:none", rule.group(2), "没有 weak 时不许占位")
+
+        # refresh 每次都重画：这正是「下次 refresh 也不抹掉」的接线。
+        refresh = panel_function(html, "refresh")
+        self.assertIn("renderAuthBanner(s.auth)", refresh,
+                      "refresh() 每次都要按 status.auth 重画，否则下一次重画就把它抹掉")
+
+        render = panel_function(html, "renderAuthBanner")
+        self.assertIn("authBannerText(auth)", render, "显示文字必须走那个纯函数")
+        self.assertIn("'#auth-banner'", render)
+        self.assertIn("style.display", render)
+
+        # 横幅的显示只由 renderAuthBanner 决定：别处不许把它藏起来。
+        for name in ("enterPanel", "paintFreshness", "toast", "renderStateBanner",
+                     "renderStateWriteBanner", "tokenExpired", "logout"):
+            self.assertNotIn("#auth-banner", panel_function(html, name),
+                             "%s 不该去动鉴权横幅：显示只由 renderAuthBanner 决定" % name)
+
+        # 登录/启动拿到的 auth 回执也要先画一次，别等 refresh（失败时也不至于一条不剩）。
+        for name in ("boot", "doLogin"):
+            self.assertIn("applyAuth(", panel_function(html, name),
+                          "%s 拿到 /api/v1/auth 的回执要交给 applyAuth" % name)
+        self.assertIn("renderAuthBanner", panel_function(html, "applyAuth"))
+
+        # boot 必须真的读 auth_required：不带 token 问一次，200 且不要求才直接进面板。
+        boot = panel_function(html, "boot")
+        self.assertIn("fetch('/api/v1/auth')", boot,
+                      "没有 URL token / 本机 token 时，要先不带 token 问一次服务端")
+        self.assertIn("auth_required", boot,
+                      "boot 要读服务端的 auth_required，不能只看 HTTP 200/401")
+        self.assertLess(boot.index("fetch('/api/v1/auth')"),
+                        boot.index("$('#login').style.display='flex'"),
+                        "不带 token 的那一问必须在「显示登录层」之前")
 
 
 # ── item 97：内核日志那一行 ────────────────────────────────────────────────
