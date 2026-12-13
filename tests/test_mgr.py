@@ -39,6 +39,52 @@ def _port_was_stolen_note(port):
             "这不是 listener 判据坏了，重跑一次这条用例即可" % port)
 
 
+# 生产代码对**新条目**先查宿主占用（`mihomo_mgr.host_port_busy`），再跑字段口径校验。
+# 端口要是正好被抢走，它抛的第一条错也是 `PoolError`——裸 `assertRaises(m.PoolError)`
+# 照样通过，字段校验一次没跑。这一族里最坏的长相不是红，是**假绿**：绿得看起来
+# 这一轮验过了。下面两个助手把它挑出来改报断言失败。
+_PORT_TAKEN_WORDS = "已被别的进程占用"
+
+
+def _stolen_port_assertion(port, exc, what="这一条要验的是字段口径，不是宿主占用"):
+    """把「口被抢」这条 PoolError 改报成断言失败（带「重跑一次」那句人话）。"""
+    return AssertionError(
+        "%s（%s；原始报错：%s）" % (_port_was_stolen_note(port), what, exc))
+
+
+def _expect_pool_error(pool, payload, why):
+    """调用 ``save_port_entry``，断言它按 ``why`` 说的那条判据抛 ``PoolError``。
+
+    与 ``assertRaises(m.PoolError)`` 只差一处：端口被抢时生产代码先抛的是「已被别的
+    进程占用」，那也是 ``PoolError``，裸 ``assertRaises`` 会把它算成通过——字段校验
+    一次没跑，用例却绿了。这里把「被抢」单独挑出来改报 ``AssertionError``：假绿变红，
+    红的信息指向重跑。
+    """
+    try:
+        pool.save_port_entry(payload)
+    except m.PoolError as exc:
+        if _PORT_TAKEN_WORDS in str(exc):
+            raise _stolen_port_assertion(payload.get("port"), exc)
+        return exc
+    raise AssertionError("预期 PoolError（%s），实际存下来了：%r" % (why, payload))
+
+
+def _save_entry(pool, payload):
+    """预期成功的 ``save_port_entry``：口被抢时失败信息里直接说「重跑一次」。
+
+    存下来什么、落不落盘全照旧，只把「被抢」这种环境窗口从产品口径的「已被别的进程
+    占用……换个端口，或先停掉占着它的服务」改成人话，省下「这次改动是不是把产品弄
+    坏了」那趟排查。
+    """
+    try:
+        return pool.save_port_entry(payload)
+    except m.PoolError as exc:
+        if _PORT_TAKEN_WORDS in str(exc):
+            raise _stolen_port_assertion(payload.get("port"), exc,
+                                         "这一条要验的是能存下来")
+        raise
+
+
 class TestNoTmpLitter(unittest.TestCase):
     """假池子写的 local.json 不许再散落在 /tmp 根上。
 
@@ -1154,7 +1200,7 @@ class TestPortModel(unittest.TestCase):
             # 端口是数据，但 save_port_entry 对新条目会真的查宿主占用：
             # 写死 20001 时，本机另一个 mihomo 占着 20000-20031 就会红成环境故障。
             port = portpool.free_port()
-            res = p.save_port_entry({
+            res = _save_entry(p, {
                 "port": port, "name": "香港池", "mode": "random",
                 "members": ["a", "b"], "note": "测试",
             })
@@ -1179,15 +1225,15 @@ class TestPortModel(unittest.TestCase):
     def test_save_rejects_bad_mode_empty_members_and_unknown_nodes(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
-            # 这几条要验的是字段校验，不是「这个口空着」：口先挑空着的，
-            # 免得「已被别的进程占用」抢先抛错，把字段校验的断言变成一条假绿。
+            # 这几条要验的是字段校验，不是「这个口空着」：口先挑空着的；真被抢走时
+            # 生产代码会先抛「已被别的进程占用」，走 _expect_pool_error 让它变成红。
             port = portpool.free_port()
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "magic", "members": ["a"]})
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "random", "members": []})
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "random", "members": ["nope"]})
+            _expect_pool_error(p, {"port": port, "mode": "magic", "members": ["a"]},
+                               "mode 不在允许集合里")
+            _expect_pool_error(p, {"port": port, "mode": "random", "members": []},
+                               "成员是空表")
+            _expect_pool_error(p, {"port": port, "mode": "random", "members": ["nope"]},
+                               "成员节点不在池子里")
             with self.assertRaises((m.PoolError, ValueError)):
                 p.save_port_entry({"port": "abc", "members": ["a"]})
 
@@ -1195,24 +1241,26 @@ class TestPortModel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b", "c"))
             port = portpool.free_port()   # 同上：口径是 via，不是宿主占用
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"]})
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"], "via": "a"})
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"], "via": "nope"})
+            _expect_pool_error(p, {"port": port, "mode": "chain", "members": ["a"]},
+                               "chain 没给 via")
+            _expect_pool_error(
+                p, {"port": port, "mode": "chain", "members": ["a"], "via": "a"},
+                "via 和落点节点相同")
+            _expect_pool_error(
+                p, {"port": port, "mode": "chain", "members": ["a"], "via": "nope"},
+                "via 节点不存在")
             # members[1] 当默认 via
-            res = p.save_port_entry({"port": port, "mode": "chain", "members": ["a", "b"]})
+            res = _save_entry(p, {"port": port, "mode": "chain", "members": ["a", "b"]})
             self.assertEqual(res["entry"]["via"], "b")
 
     def test_update_toggle_and_remove(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
             port, other = portpool.free_ports(2)   # 新建条目要查宿主占用；两个口也不能重复
-            p.save_port_entry({"port": port, "mode": "random", "members": ["a"],
-                               "name": "first"})
-            p.save_port_entry({"port": port, "mode": "random", "members": ["a", "b"],
-                               "name": "renamed"})
+            _save_entry(p, {"port": port, "mode": "random", "members": ["a"],
+                            "name": "first"})
+            _save_entry(p, {"port": port, "mode": "random", "members": ["a", "b"],
+                            "name": "renamed"})
             self.assertEqual(len(p.port_entries), 1)
             self.assertEqual(p.port_entries[0]["name"], "renamed")
             self.assertEqual(p.port_entries[0]["members"], ["a", "b"])
@@ -1685,12 +1733,14 @@ class TestPortModel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b", "c"))
             port = portpool.free_port()   # 验的是账号/成员校验，不是宿主占用
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "sticky", "members": ["a"],
-                                   "users": {"acct-1": "c"}})
-            with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": port, "mode": "sticky", "members": ["a"],
-                                   "users": {"a,b": "a"}})
+            _expect_pool_error(
+                p, {"port": port, "mode": "sticky", "members": ["a"],
+                    "users": {"acct-1": "c"}},
+                "账号指的节点不在成员里")
+            _expect_pool_error(
+                p, {"port": port, "mode": "sticky", "members": ["a"],
+                    "users": {"a,b": "a"}},
+                "账号名里有逗号")
 
     def test_entries_file_sorts_and_dedupes_by_port(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1797,7 +1847,7 @@ class TestPortModel(unittest.TestCase):
             # 新建条目会先查宿主占用：口是数据，挑一个此刻真空着的。
             port = portpool.free_port()
             with self.assertRaises(m.ControllerError):
-                p.save_port_entry({"port": port, "members": ["a"]})
+                _save_entry(p, {"port": port, "members": ["a"]})
             self.assertEqual(p.port_entries, [])
             q = self._pool(d, nodes=("a", "b"))
             q.port_entries = q._load_port_entries()
@@ -3835,7 +3885,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a",))
             old_port, free_port, busy = portpool.free_ports(3)
-            p.save_port_entry({"port": old_port, "name": "老条目", "members": ["a"]})
+            _save_entry(p, {"port": old_port, "name": "老条目", "members": ["a"]})
             before_entries = [dict(e) for e in p.port_entries]
             with open(p._entries_path, "r", encoding="utf-8") as fh:
                 before_file = fh.read()
@@ -3847,7 +3897,7 @@ class TestPortOccupancy(unittest.TestCase):
                 with open(p._entries_path, "r", encoding="utf-8") as fh:
                     self.assertEqual(fh.read(), before_file, "被占的端口不该写盘")
                 # 同一个进程、同一时刻：没被占的口照建（检查是按端口做的，不是一刀切）
-                res = p.save_port_entry({"port": free_port, "name": "空口", "members": ["a"]})
+                res = _save_entry(p, {"port": free_port, "name": "空口", "members": ["a"]})
                 self.assertEqual(res["entry"]["port"], free_port)
             self.assertEqual([e["port"] for e in p.port_entries], [old_port, free_port])
 
@@ -3857,7 +3907,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
             port, other = portpool.free_ports(2)
-            p.save_port_entry({"port": port, "name": "原名", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "原名", "members": ["a"]})
             with unittest.mock.patch.object(m, "host_port_busy", return_value=True) as busy:
                 res = p.save_port_entry({"port": port, "name": "改名", "members": ["a", "b"]})
                 self.assertEqual(res["entry"]["name"], "改名")
@@ -3958,7 +4008,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "空口", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "空口", "members": ["a"]})
             self._view_with_ctrl(
                 p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
             view = p.port_entries_view()["entries"][0]
@@ -4006,7 +4056,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "空口", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "空口", "members": ["a"]})
             res = p.probe_port_entry(port)   # 这个口上真没人听
             self.assertFalse(res["ok"])
             self.assertEqual(res["listener_state"], m.LISTENER_NONE,
@@ -4021,7 +4071,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "x", "members": ["a"]})
             sink = {}
 
             class _Resp:
@@ -4074,7 +4124,7 @@ class TestPortOccupancy(unittest.TestCase):
             p = self._pool(d, nodes=("a",))
             ports = portpool.free_ports(5)
             for port in ports:
-                p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+                _save_entry(p, {"port": port, "name": "x", "members": ["a"]})
             self._view_with_ctrl(p)
             probed = []
 
@@ -4097,7 +4147,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "x", "members": ["a"]})
             self._view_with_ctrl(p, core_up=False)
             view = p.port_entries_view()["entries"][0]
             self.assertIsNone(view["listener_state"])
@@ -4109,7 +4159,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "x", "members": ["a"]})
             p.toggle_port_entry(port, False)
             self._view_with_ctrl(p)
             view = p.port_entries_view()["entries"][0]
@@ -4122,7 +4172,7 @@ class TestPortOccupancy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             port = portpool.free_port()
             p = self._pool(d, nodes=("a",))
-            p.save_port_entry({"port": port, "name": "x", "members": ["a"]})
+            _save_entry(p, {"port": port, "name": "x", "members": ["a"]})
             p.node_list = ["b"]       # 成员节点被删掉了（不在名单里）
             p.disabled_nodes = set()
             self._view_with_ctrl(p)
