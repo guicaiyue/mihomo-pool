@@ -27,6 +27,18 @@ def tearDownModule():
     shutil.rmtree(LOCAL_TMPDIR, ignore_errors=True)
 
 
+def _port_was_stolen_note(port):
+    """「free_port() 之后这个口被别的进程抢走」的人话说明，给断言当 msg 用。
+
+    ``portpool.free_port()`` 只保证探的那一刻口是空的：返回口号到用例真去连/真去
+    查之间还有几微秒，同机别的进程（另一套门禁、临时服务）可以正好占走。这时断言
+    看到的是 foreign / ok，看起来像 listener 判据坏了，其实重跑一次这条用例就好。
+    把这句写进失败信息，省下「这次改动是不是把测试弄坏了」那趟排查。
+    """
+    return ("端口 %d 在 portpool.free_port() 之后被别的进程抢走了："
+            "这不是 listener 判据坏了，重跑一次这条用例即可" % port)
+
+
 class TestNoTmpLitter(unittest.TestCase):
     """假池子写的 local.json 不许再散落在 /tmp 根上。
 
@@ -1139,15 +1151,19 @@ class TestPortModel(unittest.TestCase):
     def test_save_in_range_persists_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
+            # 端口是数据，但 save_port_entry 对新条目会真的查宿主占用：
+            # 写死 20001 时，本机另一个 mihomo 占着 20000-20031 就会红成环境故障。
+            port = portpool.free_port()
             res = p.save_port_entry({
-                "port": 20001, "name": "香港池", "mode": "random",
+                "port": port, "name": "香港池", "mode": "random",
                 "members": ["a", "b"], "note": "测试",
             })
-            self.assertEqual(res["entry"]["port"], 20001)
+            self.assertEqual(res["entry"]["port"], port)
             self.assertTrue(res["entry"]["enabled"])
             q = self._pool(d, nodes=("a", "b"))
             q.port_entries = q._load_port_entries()
             self.assertEqual(len(q.port_entries), 1)
+            self.assertEqual(q.port_entries[0]["port"], port)
             self.assertEqual(q.port_entries[0]["name"], "香港池")
             self.assertEqual(q.port_entries[0]["members"], ["a", "b"])
 
@@ -1163,48 +1179,53 @@ class TestPortModel(unittest.TestCase):
     def test_save_rejects_bad_mode_empty_members_and_unknown_nodes(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
+            # 这几条要验的是字段校验，不是「这个口空着」：口先挑空着的，
+            # 免得「已被别的进程占用」抢先抛错，把字段校验的断言变成一条假绿。
+            port = portpool.free_port()
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "magic", "members": ["a"]})
+                p.save_port_entry({"port": port, "mode": "magic", "members": ["a"]})
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "random", "members": []})
+                p.save_port_entry({"port": port, "mode": "random", "members": []})
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "random", "members": ["nope"]})
+                p.save_port_entry({"port": port, "mode": "random", "members": ["nope"]})
             with self.assertRaises((m.PoolError, ValueError)):
                 p.save_port_entry({"port": "abc", "members": ["a"]})
 
     def test_chain_requires_a_different_via(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b", "c"))
+            port = portpool.free_port()   # 同上：口径是 via，不是宿主占用
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"]})
+                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"]})
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"], "via": "a"})
+                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"], "via": "a"})
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a"], "via": "nope"})
+                p.save_port_entry({"port": port, "mode": "chain", "members": ["a"], "via": "nope"})
             # members[1] 当默认 via
-            res = p.save_port_entry({"port": 20001, "mode": "chain", "members": ["a", "b"]})
+            res = p.save_port_entry({"port": port, "mode": "chain", "members": ["a", "b"]})
             self.assertEqual(res["entry"]["via"], "b")
 
     def test_update_toggle_and_remove(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b"))
-            p.save_port_entry({"port": 20001, "mode": "random", "members": ["a"],
+            port, other = portpool.free_ports(2)   # 新建条目要查宿主占用；两个口也不能重复
+            p.save_port_entry({"port": port, "mode": "random", "members": ["a"],
                                "name": "first"})
-            p.save_port_entry({"port": 20001, "mode": "random", "members": ["a", "b"],
+            p.save_port_entry({"port": port, "mode": "random", "members": ["a", "b"],
                                "name": "renamed"})
             self.assertEqual(len(p.port_entries), 1)
             self.assertEqual(p.port_entries[0]["name"], "renamed")
             self.assertEqual(p.port_entries[0]["members"], ["a", "b"])
-            res = p.toggle_port_entry(20001, False)
+            res = p.toggle_port_entry(port, False)
             self.assertFalse(res["enabled"])
             self.assertFalse(p.port_entries[0]["enabled"])
             with self.assertRaises(m.PoolError):
-                p.toggle_port_entry(20002, False)
-            res = p.remove_port_entry(20001)
-            self.assertEqual(res["removed"], 20001)
+                p.toggle_port_entry(other, False)
+            res = p.remove_port_entry(port)
+            self.assertEqual(res["removed"], port)
             self.assertEqual(p.port_entries, [])
             with self.assertRaises(m.PoolError):
-                p.remove_port_entry(20001)
+                p.remove_port_entry(port)
 
     # ---- 生成 ----
 
@@ -1663,11 +1684,12 @@ class TestPortModel(unittest.TestCase):
     def test_save_rejects_account_pointing_outside_members(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, nodes=("a", "b", "c"))
+            port = portpool.free_port()   # 验的是账号/成员校验，不是宿主占用
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20002, "mode": "sticky", "members": ["a"],
+                p.save_port_entry({"port": port, "mode": "sticky", "members": ["a"],
                                    "users": {"acct-1": "c"}})
             with self.assertRaises(m.PoolError):
-                p.save_port_entry({"port": 20002, "mode": "sticky", "members": ["a"],
+                p.save_port_entry({"port": port, "mode": "sticky", "members": ["a"],
                                    "users": {"a,b": "a"}})
 
     def test_entries_file_sorts_and_dedupes_by_port(self):
@@ -1772,8 +1794,10 @@ class TestPortModel(unittest.TestCase):
                     raise m.ControllerError("boom")
 
             p.ctrl = Ctrl()
+            # 新建条目会先查宿主占用：口是数据，挑一个此刻真空着的。
+            port = portpool.free_port()
             with self.assertRaises(m.ControllerError):
-                p.save_port_entry({"port": 20001, "members": ["a"]})
+                p.save_port_entry({"port": port, "members": ["a"]})
             self.assertEqual(p.port_entries, [])
             q = self._pool(d, nodes=("a", "b"))
             q.port_entries = q._load_port_entries()
@@ -2011,9 +2035,10 @@ class TestPickAsksWhoAnswers(unittest.TestCase):
     def test_refuses_a_port_where_nothing_listens(self):
         port = portpool.free_port()
         p = self._pool([TestPortModel._entry(port, "random", ["a"])])
-        with self.assertRaises(m.PoolError) as ctx:
+        with self.assertRaises(m.PoolError, msg=_port_was_stolen_note(port)) as ctx:
             p.pick(port=port)
-        self.assertIn("没有任何进程在监听", str(ctx.exception))
+        self.assertIn("没有任何进程在监听", str(ctx.exception),
+                      msg=_port_was_stolen_note(port))
 
     def test_hands_the_url_out_when_the_answer_is_unreadable(self):
         peer = _FakePeer(None)
@@ -2816,7 +2841,8 @@ class TestCoreSupervision(unittest.TestCase):
         states = {item["port"]: item["state"] for item in h["listener_problems"]}
         self.assertEqual(states, {foreign_port: m.LISTENER_FOREIGN,
                                   none_port: m.LISTENER_NONE},
-                         "别人的服务占着 / 根本没建成，两个都要点名")
+                         "别人的服务占着 / 根本没建成，两个都要点名；"
+                         + _port_was_stolen_note(none_port))
         self.assertNotIn(own_port, states, "本池在应答的口不许报警")
 
     def test_restart_with_no_entries_does_not_claim_a_green_check(self):
@@ -3261,7 +3287,9 @@ class TestCountryZones(unittest.TestCase):
         p = m.Pool.__new__(m.Pool)
         p.secret = "sec"
         p.controller_addr = "127.0.0.1:9090"
-        p.port_range = m.DEFAULT_PORT_RANGE
+        # 分配器从 port_range 低往高找空闲口：窗口按 pid 派生，注入本进程的窗口，
+        # 断言就只依赖「这个窗口里按规则依次分配」，不再写死 20000/20050 此刻空着。
+        p.port_range = portpool.process_range(20)
         p.port_range_source = "default"
         p.node_list = list(nodes)
         p.node_types = {}
@@ -3372,9 +3400,10 @@ class TestCountryZones(unittest.TestCase):
     def test_members_follow_the_threshold_when_delays_cross_it(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a", "JP-b"], {"JP-a": 300, "JP-b": 1500})
+            first = p.port_range[0]
             res = p.sync_country_zones()
             self.assertTrue(res["ok"])
-            self.assertEqual(res["ports"], {"JP": 20000})
+            self.assertEqual(res["ports"], {"JP": first})
             entry = p.port_entries[0]
             self.assertEqual(entry["members"], ["JP-a"], "1500ms 超阈值不该进分区")
             self.assertEqual(entry["auto_country"], "JP")
@@ -3384,7 +3413,7 @@ class TestCountryZones(unittest.TestCase):
             # 延迟掉进阈值 → 收进同一个条目（端口不变，不新建第二条）
             p.last_delays["JP-b"] = 800
             p.sync_country_zones()
-            self.assertEqual(self._auto_ports(p), {"JP": 20000})
+            self.assertEqual(self._auto_ports(p), {"JP": first})
             self.assertEqual(p.port_entries[0]["members"], ["JP-a", "JP-b"])
 
             # 反过来跨出去 → 又被移出
@@ -3419,32 +3448,35 @@ class TestCountryZones(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["HK-a", "JP-a", "SG-a"],
                            {"HK-a": 100, "JP-a": 200, "SG-a": "x"})
+            first = p.port_range[0]
             p.sync_country_zones()
-            self.assertEqual(self._auto_ports(p), {"HK": 20000, "JP": 20001})
+            self.assertEqual(self._auto_ports(p), {"HK": first, "JP": first + 1},
+                             "窗口里按国家码排序从低往高分配")
 
-            # JP 全超时、SG 出现 → JP 的条目消失，20001 被 SG 拿走（端口真的归还了）
+            # JP 全超时、SG 出现 → JP 的条目消失，first+1 被 SG 拿走（端口真的归还了）
             p.last_delays.update({"JP-a": "x", "SG-a": 120})
             res = p.sync_country_zones()
             self.assertEqual(res["removed"], ["JP"])
-            self.assertEqual(self._auto_ports(p), {"HK": 20000, "SG": 20001})
-            self.assertEqual(p.settings["country_bindings"], {"HK": 20000, "SG": 20001})
+            self.assertEqual(self._auto_ports(p), {"HK": first, "SG": first + 1})
+            self.assertEqual(p.settings["country_bindings"], {"HK": first, "SG": first + 1})
             rows = self._zone_rows(p)
             self.assertEqual(rows["JP"]["members"], 0)
             self.assertEqual(rows["JP"]["port"], 0, "条目没了就不该还挂着一个端口")
             self.assertFalse(rows["JP"]["active"])
 
             # 没有任何自留条目，磁盘上也不该有
-            self.assertEqual([e["port"] for e in p._load_port_entries()], [20000, 20001])
+            self.assertEqual([e["port"] for e in p._load_port_entries()], [first, first + 1])
 
     def test_turning_zones_off_drops_auto_entries_only(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a"], {"JP-a": 100})
-            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            manual = p.port_range[0] + 5   # 窗口里给「手写条目」留一个位置
+            p.save_port_entry({"port": manual, "name": "手写", "members": ["JP-a"]})
             p.sync_country_zones()
             self.assertEqual(len(p.port_entries), 2)
 
             p.update_settings({"country_zones": 0})
-            self.assertEqual([e["port"] for e in p.port_entries], [20005])
+            self.assertEqual([e["port"] for e in p.port_entries], [manual])
             self.assertEqual(p.settings["country_bindings"], {})
             zone = p.zones_view()
             self.assertFalse(zone["enabled"])
@@ -3453,7 +3485,7 @@ class TestCountryZones(unittest.TestCase):
             self.assertEqual([row["port"] for row in zone["zones"]], [0])
             # 关掉之后即使再同步也不会自己长回来
             p.sync_country_zones()
-            self.assertEqual([e["port"] for e in p.port_entries], [20005])
+            self.assertEqual([e["port"] for e in p.port_entries], [manual])
 
     # ---- 预览（item 56）：只读预算，零写入 ----
     #
@@ -3490,7 +3522,8 @@ class TestCountryZones(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a", "JP-b", "HK-a"],
                            {"JP-a": 300, "JP-b": 1500, "HK-a": 200})
-            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            first = p.port_range[0]
+            p.save_port_entry({"port": first + 5, "name": "手写", "members": ["JP-a"]})
             p.settings["country_zones"] = 0
             p.save_settings()  # 两个落盘文件都先存在，「前后逐字节一致」才不是空断言
             before = self._state(p)
@@ -3505,8 +3538,9 @@ class TestCountryZones(unittest.TestCase):
             self.assertEqual([(z["code"], z["members"], z["total"]) for z in res["zones"]],
                              [("HK", 1, 1), ("JP", 1, 2)], "阈值 800ms：JP 只有 300ms 那只进得来")
             self.assertEqual(res["entries"], 2)
-            # 手写条目占了 20005，预览的端口分配从 20000 起，且与 sync 真会用的那批一致
-            self.assertEqual(res["ports"], {"HK": 20000, "JP": 20001})
+            # 手写条目占了窗口里的第 6 个口，预览的端口分配从窗口第一个口起，
+            # 且与 sync 真会用的那批一致。
+            self.assertEqual(res["ports"], {"HK": first, "JP": first + 1})
 
             self.assertEqual(before, self._state(p),
                              "关闭状态 preview 写状态了：条目/设置/绑定/落盘文件必须逐字节不变")
@@ -3516,7 +3550,8 @@ class TestCountryZones(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a", "JP-b", "HK-a"],
                            {"JP-a": 300, "JP-b": 1500, "HK-a": 200})
-            p.save_port_entry({"port": 20005, "name": "手写", "members": ["JP-a"]})
+            p.save_port_entry({"port": p.port_range[0] + 5, "name": "手写",
+                               "members": ["JP-a"]})
             p.sync_country_zones()
             self.assertEqual(p.settings["country_threshold_ms"], 1000)
             before = self._state(p)
@@ -3535,11 +3570,11 @@ class TestCountryZones(unittest.TestCase):
             self.assertEqual(p.settings["country_threshold_ms"], 1000)
 
     def test_preview_ports_are_the_ports_sync_would_use(self):
-        # 「预览说 20001、同步却建在 20002」是这类功能最坏的 bug：两边共用 _zone_plan。
+        # 「预览说 A、同步却建在 B」是这类功能最坏的 bug：两边共用 _zone_plan。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a", "JP-b", "HK-a", "HK-b"],
                            {"JP-a": 300, "JP-b": 1500, "HK-a": 200, "HK-b": 250})
-            p.update_settings({"country_bindings": {"JP": 20050}})
+            p.update_settings({"country_bindings": {"JP": p.port_range[0] + 10}})
             for threshold in (400, 800, 1600):
                 p.settings["country_threshold_ms"] = threshold
                 preview = p.preview_country_zones()
@@ -3572,7 +3607,7 @@ class TestCountryZones(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a"], {"JP-a": 100})
             p.sync_country_zones()
-            self.assertEqual(self._auto_ports(p), {"JP": 20000})
+            self.assertEqual(self._auto_ports(p), {"JP": p.port_range[0]})
             p.update_settings({"country_zones": 0})
             self.assertEqual(self._auto_ports(p), {})
             # 预览照样给预算，但不许把条目/绑定写回来
@@ -3590,31 +3625,35 @@ class TestCountryZones(unittest.TestCase):
     def test_binding_is_reused_and_stays_stable(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a"], {"JP-a": 100})
-            p.update_settings({"country_bindings": {"JP": 20050}})
-            self.assertEqual(self._auto_ports(p), {"JP": 20050})
+            bound = p.port_range[0] + 10   # 绑定口落在本进程窗口里，分配器才可能复用它
+            p.update_settings({"country_bindings": {"JP": bound}})
+            self.assertEqual(self._auto_ports(p), {"JP": bound})
             # 第二轮同步不该换口（换口等于把客户端从正在用的端口上踢下去）
             res = p.sync_country_zones()
-            self.assertEqual(res["ports"], {"JP": 20050})
-            self.assertEqual(p.settings["country_bindings"], {"JP": 20050})
+            self.assertEqual(res["ports"], {"JP": bound})
+            self.assertEqual(p.settings["country_bindings"], {"JP": bound})
 
     def test_bindings_validation(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a"], {"JP-a": 100})
-            for bad in ({"XX": 20010}, {"JP": 19999}, {"JP": "abc"},
-                        {"JP": 20010, "HK": 20010}):
+            port = p.port_range[0] + 10
+            for bad in ({"XX": port}, {"JP": 19999}, {"JP": "abc"},
+                        {"JP": port, "HK": port}):
                 with self.assertRaises(m.PoolError):
                     p.update_settings({"country_bindings": bad})
-            p.update_settings({"country_bindings": {"jp": 20010}})
-            self.assertEqual(p.settings["country_bindings"], {"JP": 20010})
-            self.assertEqual(self._auto_ports(p), {"JP": 20010})
+            p.update_settings({"country_bindings": {"jp": port}})
+            self.assertEqual(p.settings["country_bindings"], {"JP": port})
+            self.assertEqual(self._auto_ports(p), {"JP": port})
 
     def test_zone_allocation_skips_manual_ports(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a", "HK-a"], {"JP-a": 100, "HK-a": 100})
-            p.save_port_entry({"port": 20000, "name": "手写", "members": ["JP-a"]})
+            first = p.port_range[0]
+            p.save_port_entry({"port": first, "name": "手写", "members": ["JP-a"]})
             p.sync_country_zones()
-            self.assertEqual(self._auto_ports(p), {"HK": 20001, "JP": 20002})
-            self.assertEqual([e["port"] for e in p.port_entries], [20000, 20001, 20002])
+            self.assertEqual(self._auto_ports(p), {"HK": first + 1, "JP": first + 2})
+            self.assertEqual([e["port"] for e in p.port_entries],
+                             [first, first + 1, first + 2])
 
     def test_manual_entry_cannot_take_a_zone_port(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3641,7 +3680,8 @@ class TestCountryZones(unittest.TestCase):
             q.port_entries = q._load_port_entries()
             q._load_settings()
             self.assertEqual([e["auto_country"] for e in q.port_entries], ["JP"])
-            self.assertEqual(q.zones_view()["bindings"], {"JP": 20000})
+            # 断言读的是「上次同步写下的绑定」，与 q 这次拿到哪段窗口无关。
+            self.assertEqual(q.zones_view()["bindings"], {"JP": p.port_range[0]})
 
     def test_zone_entry_generates_a_random_listener(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3671,7 +3711,7 @@ class TestCountryZones(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d, ["JP-a"], {"JP-a": 100})
             p.sync_country_zones()
-            self.assertEqual(p.settings["country_bindings"], {"JP": 20000})
+            self.assertEqual(p.settings["country_bindings"], {"JP": p.port_range[0]})
             self.assertIsNot(p.settings["country_bindings"], m.DEFAULT_SETTINGS["country_bindings"],
                               "dict(DEFAULT_SETTINGS) 只复制引用，同步必须整体替换")
             self.assertEqual(m.DEFAULT_SETTINGS["country_bindings"], {})
@@ -3922,8 +3962,10 @@ class TestPortOccupancy(unittest.TestCase):
             self._view_with_ctrl(
                 p, proxies={m.POOL_PREFIX + str(port): {"type": "LoadBalance", "now": ""}})
             view = p.port_entries_view()["entries"][0]
-            self.assertEqual(view["listener_state"], m.LISTENER_NONE)
-            self.assertIn("没有任何进程在监听", view["bind_note"])
+            self.assertEqual(view["listener_state"], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(port))
+            self.assertIn("没有任何进程在监听", view["bind_note"],
+                          msg=_port_was_stolen_note(port))
             self.assertIn("listen err", view["bind_note"], "要指路到日志里的那一行")
             # listener_ok 仍然按「内核收下了配置」算——两个口径故意分开
             self.assertTrue(view["listener_ok"])
@@ -3967,8 +4009,10 @@ class TestPortOccupancy(unittest.TestCase):
             p.save_port_entry({"port": port, "name": "空口", "members": ["a"]})
             res = p.probe_port_entry(port)   # 这个口上真没人听
             self.assertFalse(res["ok"])
-            self.assertEqual(res["listener_state"], m.LISTENER_NONE)
-            self.assertIn("没有任何进程在监听", res["error"])
+            self.assertEqual(res["listener_state"], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(port))
+            self.assertIn("没有任何进程在监听", res["error"],
+                          msg=_port_was_stolen_note(port))
             self.assertIn("listen err", res["error"], "要指路到日志里的那一行")
             self.assertNotIn("URLError", res["error"], "别把「listener 没建成」说成链的问题")
 
@@ -4266,10 +4310,13 @@ class TestPortOccupancy(unittest.TestCase):
             by_port = {item["port"]: item for item in res["listeners"]}
             self.assertEqual(by_port[own_port]["state"], m.LISTENER_OK)
             self.assertEqual(by_port[own_port]["note"], "", "本池应答时没什么好说的")
-            self.assertEqual(by_port[none_port]["state"], m.LISTENER_NONE)
-            self.assertIn("没有任何进程在监听", by_port[none_port]["note"])
+            self.assertEqual(by_port[none_port]["state"], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(none_port))
+            self.assertIn("没有任何进程在监听", by_port[none_port]["note"],
+                          msg=_port_was_stolen_note(none_port))
             # listener_problems 只圈确凿的故障，且是回执里的独立字段（面板直接拿它标红）
-            self.assertEqual([x["port"] for x in res["listener_problems"]], [none_port])
+            self.assertEqual([x["port"] for x in res["listener_problems"]], [none_port],
+                             msg=_port_was_stolen_note(none_port))
             self.assertEqual(res["port_entries"], 2, "配置层面照样两条都生成了")
             self.assertTrue(any(str(none_port) in line for line in p.logs),
                             "日志里要留一行，事后能对上时间线")
@@ -4449,7 +4496,8 @@ class TestListenersSweep(unittest.TestCase):
             states = {row["port"]: row["state"] for row in res["listeners"]}
             self.assertEqual(states[own_port], m.LISTENER_OK)
             self.assertEqual(states[foreign_port], m.LISTENER_FOREIGN)
-            self.assertEqual(states[none_port], m.LISTENER_NONE)
+            self.assertEqual(states[none_port], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(none_port))
             self.assertEqual([row["port"] for row in res["problems"]],
                              [foreign_port, none_port],
                              "problems 只圈确凿故障，ok 不算")
@@ -4460,8 +4508,9 @@ class TestListenersSweep(unittest.TestCase):
     def test_a_port_it_could_not_check_is_unchecked_not_healthy(self):
         # 预算完不成 = 没查。让它冒充「已核对」就是这一族问题最初的样子。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [{"port": 20814, "name": "a", "members": ["a"]},
-                                      {"port": 20815, "name": "b", "members": ["a"]}])
+            checked, unchecked = portpool.free_ports(2)
+            p = self._reload_pool(d, [{"port": checked, "name": "a", "members": ["a"]},
+                                      {"port": unchecked, "name": "b", "members": ["a"]}])
 
             p.runtime_ok = True
 
@@ -4473,31 +4522,33 @@ class TestListenersSweep(unittest.TestCase):
                 res = p.listeners_view(budget=0.5)
             self.assertEqual([row["state"] for row in res["listeners"]],
                              [m.LISTENER_OK, None])
-            self.assertEqual(res["unchecked"], [20815])
+            self.assertEqual(res["unchecked"], [unchecked])
             self.assertEqual(res["problems"], [], "没查不是故障——不许拿它报警")
 
     def test_entries_that_were_never_generated_say_why(self):
         # 没生成的口不该出现在 listeners 里（去了会报 none，等于假故障），
         # 但也不能就这样消失：调用方要能分清「没生成」和「生成坏了」。
         with tempfile.TemporaryDirectory() as d:
+            disabled, not_generated = portpool.free_ports(2)
             p = self._reload_pool(d, [
-                {"port": 20816, "name": "停用", "members": ["a"], "enabled": False},
-                {"port": 20817, "name": "落点没了", "members": ["没这个节点"]},
+                {"port": disabled, "name": "停用", "members": ["a"], "enabled": False},
+                {"port": not_generated, "name": "落点没了", "members": ["没这个节点"]},
             ])
             res = p.listeners_view()
             self.assertEqual(res["listeners"], [], "一条都没生成，就一条都不探")
             self.assertEqual(res["problems"], [], "没生成不是端口故障")
             kinds = {row["port"]: row["kind"] for row in res["skipped"]}
-            self.assertEqual(kinds[20816], "disabled")
-            self.assertEqual(kinds[20817], "not_generated")
+            self.assertEqual(kinds[disabled], "disabled")
+            self.assertEqual(kinds[not_generated], "not_generated")
             reasons = {row["port"]: row["reason"] for row in res["skipped"]}
-            self.assertEqual(reasons[20816], "已停用")
-            self.assertIn("成员都被禁用或不可用", reasons[20817])
+            self.assertEqual(reasons[disabled], "已停用")
+            self.assertIn("成员都被禁用或不可用", reasons[not_generated])
 
     def test_the_sweep_does_not_hold_the_lock(self):
         # 握手是网络 I/O：占着 _lock 会挡住 reload / 测速 / 建条目（与 pick 同一条理由）。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [{"port": 20818, "name": "x", "members": ["a"]}])
+            p = self._reload_pool(d, [{"port": portpool.free_port(), "name": "x",
+                                       "members": ["a"]}])
             real = p._listeners_report
             seen = {}
 
@@ -4523,7 +4574,8 @@ class TestListenersSweep(unittest.TestCase):
     def test_the_sweep_is_read_only(self):
         # 监控会一直调它：它绝对不能落盘、改条目或顺手重载一次。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [{"port": 20819, "name": "x", "members": ["a"]}])
+            p = self._reload_pool(d, [{"port": portpool.free_port(), "name": "x",
+                                       "members": ["a"]}])
             with open(p._entries_path, "r", encoding="utf-8") as fh:
                 before = fh.read()
             entries_before = [dict(e) for e in p.port_entries]
@@ -4539,7 +4591,8 @@ class TestListenersSweep(unittest.TestCase):
         # 而真正的故障是内核没起来（status 的 core_alive / /health 已经在说）。
         # 这条入口只许说「没查」，并且要说清为什么没查。
         with tempfile.TemporaryDirectory() as d:
-            p = self._reload_pool(d, [{"port": 20820, "name": "x", "members": ["a"]}])
+            port = portpool.free_port()
+            p = self._reload_pool(d, [{"port": port, "name": "x", "members": ["a"]}])
             p.runtime_ok = True
 
             class Dead:
@@ -4550,7 +4603,7 @@ class TestListenersSweep(unittest.TestCase):
             res = p.listeners_view()
             self.assertFalse(res["core_up"])
             self.assertEqual([row["state"] for row in res["listeners"]], [None])
-            self.assertEqual(res["unchecked"], [20820])
+            self.assertEqual(res["unchecked"], [port])
             self.assertEqual(res["problems"], [], "内核没起来不该被报成端口故障")
 
     def test_budget_is_clamped_and_echoed(self):

@@ -199,7 +199,136 @@ portpool.PortPoolError: 端口池 20000-20999 里找不到能 bind 的口
 - `TestPortModel` / `TestCountryZones` 里大量**纯数据口**（20001-20010、20000-20050）
   没有逐个改成动态口：它们不 bind，只在「同机真有服务占住该口」时才红；助手已避开
   这段，旧版门禁仍占着时属于已知残余（见「不保证」）。
+  → **item 103 已处理会真查宿主占用的那一半**（2026-12-13，见下一节）。
 - 没有改生产代码、`deploy/`、compose、版本号；没有合并 master。
 - CI：`gate` 已过（PR checks）；`docker.yml` 的 PR `paths` 不含 `tests/`、`docs/`，
   build 不会自动触发，本轮手动 `workflow_dispatch` 跑过 build + 冒烟并通过
   （`publish=false`，deploy 跳过）。本机证据如上。
+
+## item 103：数据口不再依赖 20000-20099 此刻空闲
+
+> 分支 `test/gate-data-ports`（从 `origin/master` 611fdf1 切出）。只改
+> `tests/test_mgr.py`、`tests/portpool.py` 与本文；生产代码、面板、部署一律没动。
+
+### 为什么上一轮不够
+
+上一轮把「用例自己 bind 的口」搬进了 `portpool`，但同一族还有两半没搬：
+
+1. **数据口写死**：`TestPortModel` 里 `save_port_entry({"port": 20001, ...})` 这类
+   用例不自己 bind，可生产代码对**新条目**会调 `host_port_busy(port)`。本机另一个
+   mihomo 真实监听 **20000-20031**（`ports.conf` 的注释与 NAS 部署都记着这段要避开），
+   那个 mihomo 一起，这些用例就红——红法与 diff 无关。
+   `TestCountryZones` 的分配断言同样写死在这段里：分配器按 `port_range` 从低往高找
+   空闲口，20001 被占，结果就从 `{JP: 20001}` 变成 `{JP: 20002}`。
+   `TestListenersSweep` 的 20814-20820 是同类数据口（不 bind、探测多为 mock，影响小）。
+2. **窗口型**：`free_port()` 只保证「探的那一刻」口是空的；返回到用例真去连/真去查
+   之间被别的进程抢走，断言 `LISTENER_NONE` 的用例会看到 `foreign`/`ok`。
+
+### 判据：这三类现在依赖什么
+
+- `TestPortModel` 里**会触发 `host_port_busy()` 的调用点**（新建条目 / 启用条目）一律
+  先用 `portpool.free_port()` / `free_ports(n)` 拿口，再拿这个口号去断言；
+- `TestCountryZones` 给被测池子注入 `p.port_range = portpool.process_range(20)`，
+  断言改成「这个进程窗口里的第 1/2/3 个口」，不再出现 20000/20001/20050；
+- `TestListenersSweep` 的 20814-20820 → `free_ports(2)` / `free_port()`，断言跟实际口号；
+- 字面量没有清零（`_entry(20001)` 这类「纯生成/pick」图层仍用它，它们既不 bind 也不查
+  宿主占用）。**判据不是 grep 出没有 2000x，而是「跑的时候会不会去碰宿主端口」**。
+
+`portpool` 只加了一个小助手 `free_block(count)`（复用 `_candidates()` 与
+`_bind_one()`，不另写一套扫描）：从 pid 派生起点向上找一段**连续**、此刻整段都能
+bind 的口，边扫边 bind 住、扫完一起放掉。`process_range(width)` 改为返回
+`free_block(width)`——把「窗口里某个口正好被占、分配结果跳格」这种巧合压掉。
+
+### 反证：修前（本机真实复现）
+
+另起进程真 `bind+listen` 20001 与 20050（20000-20031 是那个 mihomo 的段；20050 用来
+验「绑定口被别人占着」这条），测试进程之外：
+
+```
+READY 20001,20050
+host_port_busy(20001)=True host_port_busy(20050)=True
+```
+
+再跑受影响的三个类（`cd tests && ../.venv/bin/python -m unittest
+test_mgr.TestPortModel test_mgr.TestCountryZones test_mgr.TestListenersSweep`）：
+
+```
+Ran 89 tests in 4.660s
+
+FAILED (failures=4, errors=4)
+```
+
+8 条红，逐条：
+
+| 类 | 用例 | 红的原因 |
+|---|---|---|
+| `TestPortModel` | `test_save_in_range_persists_and_survives_restart` | 新建 20001 → 409 |
+| | `test_chain_requires_a_different_via` | 最后一步真要建 20001 → 409 |
+| | `test_update_toggle_and_remove` | 新建 20001 → 409 |
+| | `test_save_rolls_back_when_runtime_apply_fails` | 还没走到 apply 就 409 |
+| `TestCountryZones` | `test_zero_node_country_drops_the_entry_and_returns_its_port` | 期望 `JP: 20001`，实得 20002 |
+| | `test_preview_is_read_only_when_zones_are_off` | 期望 `JP: 20001`，实得 20002 |
+| | `test_zone_allocation_skips_manual_ports` | 期望 `HK: 20001`，实得 20002/20003 |
+| | `test_binding_is_reused_and_stays_stable` | 绑定口 20050 被外人占 → 分配器换口 |
+| `TestListenersSweep` | — | 20814-20820 不在 20000-20031 段，探测又多被 mock，故未红 |
+
+所以「本机 20000-20031 被真实监听时」修前会红的是前 7 条（4 + 3）；
+`test_binding_is_reused_and_stays_stable` 只在 20050 被占时红，单独算。
+
+### 反证：修后（同一占口进程还在）
+
+```
+host_port_busy(20001)=True host_port_busy(20050)=True
+........................................................................................
+----------------------------------------------------------------------
+Ran 89 tests in 4.687s
+
+OK
+```
+
+退出码 0。也就是说这三个类不再问「20000-20099 此刻空不空」；本机那个 mihomo
+开着也照跑。
+
+### 还剩哪些只能靠重跑（逐条点名）
+
+这些是**窗口型**残余，不是「已全部解决」。失败时要么带 `_port_was_stolen_note()`
+那句人话（「端口 X 在 free_port() 之后被别的进程抢走了……重跑一次」），要么失败信息
+里直接是窗口里的口号；判据是「同一个口在探空之后、真正使用之前被别人占了」。
+
+1. `free_port()` 到断言之间被抢，断言 `LISTENER_NONE`：
+   - `TestPickAsksWhoAnswers.test_refuses_a_port_where_nothing_listens`
+   - `TestPortOccupancy.test_view_flags_a_listener_that_was_never_created`
+   - `TestPortOccupancy.test_probe_says_nobody_listens_instead_of_a_url_error`
+   - `TestPortOccupancy.test_reload_reports_who_answers_each_generated_port`
+   - `TestCoreSupervision.test_restart_checks_who_answers_on_every_port`
+   - `TestListenersSweep.test_our_own_listener_is_ok_and_someone_elses_is_a_problem`
+2. `TestPortModel` 的「新建条目」用例：`free_port()` 后、`save_port_entry()` 前被抢 →
+   409。点名的有 `test_save_in_range_persists_and_survives_restart`、
+   `test_save_rejects_bad_mode_empty_members_and_unknown_nodes`、
+   `test_chain_requires_a_different_via`、`test_update_toggle_and_remove`、
+   `test_save_rejects_account_pointing_outside_members`、
+   `test_save_rolls_back_when_runtime_apply_fails`。
+3. `TestCountryZones` 的进程窗口：`free_block()` 只保证注入那一刻整段为空；窗口里
+   任何一个口在 `sync_country_zones()` 之前被占，分配就会跳格，精确断言会红：
+   `test_members_follow_the_threshold_when_delays_cross_it`、
+   `test_zero_node_country_drops_the_entry_and_returns_its_port`、
+   `test_turning_zones_off_drops_auto_entries_only`、
+   `test_preview_is_read_only_when_zones_are_off`、
+   `test_preview_is_read_only_when_zones_are_on`、
+   `test_sync_still_clears_auto_entries_after_a_preview`、
+   `test_binding_is_reused_and_stays_stable`、`test_bindings_validation`、
+   `test_zone_allocation_skips_manual_ports`、
+   `test_zone_entries_are_flagged_after_restart`、
+   `test_default_settings_bindings_are_replaced_never_mutated`。
+   `test_preview_ports_are_the_ports_sync_would_use` 只在「占用在预览与同步之间变化」时
+   红（两边共用 `_zone_plan`，同一时刻的占有一致就相等）。
+4. 并行两套门禁：两个进程的 `process_range` 窗口按 pid 派生、都从自己起点找第一段
+   连续空闲；窗口宽 20、相邻 pid 起点差 37，正常情况下不重叠。只有 pid 差恰好让
+   起点回卷撞上、或一端窗口整段被另一端短暂占住时才需要重跑。
+
+### 本轮没动的同族数据口（不是依赖，别误读为遗漏）
+
+`TestPortOccupancy` / `TestCoreSupervision` 里还有 `20006`-`20010`、`20999` 这样的
+字面量，但它们**不调 `save_port_entry` 建新条目、也不真探测**（`listener_answer` 被
+mock，或探针预算为 0，或那条口是停用/越界条目）。本机 20000-20031 有真实监听时它们
+不会红——判据仍见上：运行时碰不碰宿主端口。真改成动态口只会扩大 diff，不值得。
