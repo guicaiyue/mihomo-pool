@@ -4652,6 +4652,40 @@ class TestListenersSweep(unittest.TestCase):
             self.assertEqual(res["unchecked"], [unchecked])
             self.assertEqual(res["problems"], [], "没查不是故障——不许拿它报警")
 
+    def test_unknown_is_neither_confirmed_nor_unchecked(self):
+        # item 138：unknown（连上不回话）既不在 problems 里、也不在 unchecked 里，
+        # 于是 `count - problems - unchecked` 把一个根本没判出来的口算成了
+        # 「本池在应答」——机器读这条回执，读出来是「全绿」。
+        # 回执现在自己给两个口径：listener_ok 只数 ok，listener_unknown 是判不了的口。
+        with tempfile.TemporaryDirectory() as d:
+            own = self._answering(b"\x05\x00")          # 真 SOCKS5 应答：本池在应答
+            mute = self._answering(b"")                 # 连上不回话：判不了
+            with own as ok_port, mute as unknown_port:
+                none_port = portpool.free_port()
+                p = self._reload_pool(d, [
+                    {"port": ok_port, "name": "确认", "members": ["a"]},
+                    {"port": unknown_port, "name": "判不了", "members": ["a"]},
+                    {"port": none_port, "name": "没人听", "members": ["a"]},
+                ])
+                p.runtime_ok = True
+                res = p.listeners_view()
+            states = {row["port"]: row["state"] for row in res["listeners"]}
+            self.assertEqual(states[ok_port], m.LISTENER_OK)
+            self.assertEqual(states[unknown_port], m.LISTENER_UNKNOWN)
+            self.assertEqual(states[none_port], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(none_port))
+            self.assertEqual(res["listener_ok"], 1, "只数 state == ok 的口")
+            self.assertEqual(res["listener_unknown"], [unknown_port],
+                             "判不了的口要自己列出来，没有就是 []")
+            self.assertEqual([row["port"] for row in res["problems"]], [none_port],
+                             "problems 只圈确凿故障：unknown 不在里面")
+            self.assertEqual(res["unchecked"], [], "unknown 不是「这一轮没查」")
+            # 这条正是调用方会踩的算式：三个聚合数之间不许互相顶替。
+            self.assertNotEqual(
+                res["count"] - len(res["problems"]) - len(res["unchecked"]),
+                res["listener_ok"],
+                "count - problems - unchecked 里混着 unknown，不许当确认口数")
+
     def test_entries_that_were_never_generated_say_why(self):
         # 没生成的口不该出现在 listeners 里（去了会报 none，等于假故障），
         # 但也不能就这样消失：调用方要能分清「没生成」和「生成坏了」。
@@ -4731,6 +4765,10 @@ class TestListenersSweep(unittest.TestCase):
             self.assertFalse(res["core_up"])
             self.assertEqual([row["state"] for row in res["listeners"]], [None])
             self.assertEqual(res["unchecked"], [port])
+            # 一个口都没问，就没有「确认口数」可言：None，不是 0（0 读起来是
+            # 「问过了，一个都不是本池在应答」——那是另一句话）。
+            self.assertIsNone(res["listener_ok"])
+            self.assertEqual(res["listener_unknown"], [])
             self.assertEqual(res["problems"], [], "内核没起来不该被报成端口故障")
 
     def test_budget_is_clamped_and_echoed(self):
