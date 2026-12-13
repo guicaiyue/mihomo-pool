@@ -182,7 +182,7 @@ GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标�
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
 POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
-GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
+GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本
 POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为来源，同源更新不新增）
@@ -208,6 +208,45 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 - 自动测速连不上内核时同样退避（30s 起，上限 5 分钟一次）。
 - **这条路上的四件事都在 `status.core_health` 里**（面板「运行状态」卡读它）：`failures` / `last_fail` / `last_fail_age_s` / `retry_in_s` 说「已经连续失败几次、为什么、多久后再试」——以前它们只进 `runtime/service.log`，面板永远只写一句「内核已退出·自动重启中」，「正在好转」和「一直在失败」在卡上长得一模一样；`restarts` / `last_restart_age_s` 说面板自己拉起过几次。
 - **拉起成功 ≠ 端口都回来了**：重启会把全部 listener 拆了重建，口在这几秒里被别人抢走时内核照样回 204、只在 `runtime/mihomo.log` 打一行 `listen err`。所以拉起来之后跟 `reload` 一样逐口问「这个口上是谁在应答」，结果记进 `core_health`（`checked` / `listener_problems` / `listener_unchecked` / `listeners_age_s`）。同样的核对也接到了**开机那次 `reload`** 上（`check_kind: startup`）——它是每次上线都会发生的那次重建，回执以前拿到就扔。`checked: false` 是「没核对成」（探测自己出错），与「核对过、都没问题」（`checked: true` + `listener_problems: []`）必须分开读；`status` 里给不出时点时一律 `null`，绝不写 0。
+
+## 内核日志（有上限、会轮转）
+
+`runtime/mihomo.log` 是内核的 stdout/stderr，面板在 `ensure_running()` 里把它交给子进程
+后就不管了。以前它是**只增不减**的：全仓库没有轮转 / 截断 / 上限，而 `runtime/` 是持久
+卷——没人按按钮删它。盘写满之后**第一件坏的事是所有状态写盘**（端口条目、设置、订阅
+索引的 `.tmp` 写不进去），日志本身反而还在。现在：
+
+- **上限**：`CORE_LOG_MAX_BYTES = 8 MiB`（常量在 `mihomo_mgr.py`），超过就轮转；没超时
+  一个字节都不动。
+- **轮转 = copytruncate**：从文件尾只读最后 `CORE_LOG_KEEP_BYTES = 1 MiB`，只留完整行
+  （截断点上那半行丢掉），按 `.tmp` + `fsync` + `os.replace` 写成 `mihomo.log.1`，
+  **replace 成功之后**才把 `mihomo.log` 截成 0。内核不需要重开 fd（`O_APPEND` 从 0 继续写）。
+- **copytruncate 的诚实**：「读尾部」到「截断」之间内核新写进来的字节会被一起截掉，那些
+  字节真的丢了，所以 `dropped_bytes` 记的是**截断那一刻的文件大小**，不是「超过上限的
+  字节数」，更不假装字节守恒。
+- **失败不静默**：`.1` 写不进去（权限 / 盘满）时**原文件保持完整**，原因进
+  `status.logs.mihomo.error`，面板那一行标红写出来；轮转失败不会让看护线程退出。
+- **什么时候查**：`ensure_running()` 真 `open` 之前一次（那一刻没有写者，最安全）；
+  `_supervise()` 里 ≤ 60 秒一次（平时只 `os.stat`），并且放在 `core_alive()` 那几个
+  early return **之前**——内核好好跑着、日志一直涨才是最需要限流的场景。**`status()`
+  绝不轮转**：GET 只读。
+- **证据**：`status.logs.mihomo` 给 `path` / `exists` / `size_bytes`（读不出来是 `null`
+  并带 `error`）/ `size_text` / `cap_bytes` / `keep_bytes` / `rotations`（本进程）/
+  `dropped_bytes`（本进程）/ `last_rotate_age_s` + `last_rotate_source`（`process` /
+  `file` / `""`）/ `rotated_file` / `error`。本进程没轮转过但盘上有 `.1` 时
+  `last_rotate_source: file`、时点取 `.1` 的 mtime——**证据不因重启消失**，面板不会因此
+  说「还没轮转过」。给不出的时点一律 `null`，绝不写 0。
+- **面板**：「运行状态」卡下面一行小字（`logCardText(logs)`，纯函数、门禁真跑），例如
+  `内核日志 3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，共丢 8.0 MB）`；
+  旧服务端没有 `logs` 字段时说「不知道内核日志多大」（不写 0 MB），轮转失败时标红+
+  写原因。
+- **容器日志**：两份示例 compose（仓库根与 `deploy/nas/`）都对面板 stdout/stderr 封了
+  `json-file` 的 `max-size: 20m` / `max-file: 3`——面板日志按天写满磁盘是部署机经典事故。
+  内核日志不在这条路上，它在 `runtime/mihomo.log`，由面板自己轮转。
+- **`runtime/service.log` 不轮转**：那是 `start.sh` 的 shell 重定向 fd（`nohup ... >>`），
+  面板改名/截断只会让 shell 继续写旧 inode；生产用 docker / systemd 时根本不写它
+  （容器日志走上面的 `logging`，systemd 走 journald）。因此 `start.sh` 与
+  `deploy/mihomo-pool.service` 这一轮一个字都没动。
 
 ## 门限与关键词
 - **门限 `max_ms`（默认 500ms）只管一个判据：「可用」= 未停用且延迟 ≤ 门限。** 它真正影响三处：
@@ -529,5 +568,5 @@ tools/listeners-watch.py --base-url http://192.168.1.4:8006 \
 停用过的条目要单独查一次：停用期间那条 listener 不在内核里、端口是空着的，宿主上别的进程可以在这段时间把它占走；
 已经是启用态的条目不用查——那个口正是自己的 mihomo 在听，查了必然误报成「被外人占用」。
 - **「测通」也要先问这个口上是谁应答**：`POST /api/v1/portentries/probe` 打之前先做同一句 SOCKS5 问候（`listener_answer`），`foreign` / `none` 直接按「这条端口不存在」回并带上原因，不再往别人的服务上发 `CONNECT`——否则对方的 `400` 会被记成这条链的失败依据（`chain` 条目第三态说的也是「端口上是谁在应答」，不是 `URLError`）。判不了（`unknown`）时照旧真打，不误伤一次正常测通。这和「新建前查」「停用→启用查」「列表里问谁在应答」是同一族的三道门，缺一条就会留下一句误导人的话。
-- 日志：内核 `runtime/mihomo.log`；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了）。
+- 日志：内核 `runtime/mihomo.log`，**有上限**（8 MiB，超了由面板自己 copytruncate 成 `mihomo.log.1`，见上面「内核日志」一节；多大、轮转过没有看 `GET /api/v1/status` 的 `logs`）；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了，面板也不轮转它）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准；**SKIP 会让它退出 1**）；节点页与端口页的渲染冒烟由门禁自己跑（`tools/panel-*-smoke.mjs`，无浏览器时用最小 DOM 验列头、合并行与真实节点名勾选）。

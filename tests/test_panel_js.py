@@ -2502,3 +2502,145 @@ class TestPageFreshness(unittest.TestCase):
         self.assertIn("removeItem", te, "失效的 token 要从本机清掉")
         self.assertIn("#login", te, "Token 失效要回登录层，别让旧数冒充现况")
         self.assertIn("Token 已失效", te)
+
+
+# ── item 97：内核日志那一行 ────────────────────────────────────────────────
+# runtime/mihomo.log 以前只增不减：ensure_running() 只 open(..., "ab")，全仓库没有
+# 轮转/截断/上限，而 runtime/ 是持久卷。盘写满之后第一件坏的事是所有状态写盘。
+# 服务端现在自己轮转（copytruncate），面板这一行只说三件事：多大 / 上限多少 /
+# 轮转过没有——而且只照抄 status.logs，不在前端重算一遍。
+LOG_CARD_DRIVER = DRIVER_HEAD + r"""
+const base=(over)=>Object.assign({exists:true,size_bytes:3355443,size_text:'3.2 MB',
+  cap_bytes:8388608,cap_text:'8.0 MB',keep_bytes:1048576,keep_text:'1.0 MB',
+  rotations:0,dropped_bytes:0,dropped_text:'0 B',
+  last_rotate_ts:null,last_rotate_age_s:null,last_rotate_source:'',
+  rotated_file:null,error:''}, over||{});
+const sizeRe=/(^|[^0-9.])0(\.0)?\s*(B|KB|MB)/;
+
+// 1. 旧服务端没有 logs 字段：不许显示 0 MB（「不知道」与「0」是两句话）。
+const none=logCardText(undefined);
+check(none.text.includes('不知道内核日志多大'), '没有 logs 字段时说「不知道多大」 → '+none.text);
+check(!sizeRe.test(none.text), '没有 logs 字段时不许显示 0 B/0 MB → '+none.text);
+check(!none.text.includes('还没轮转过'), '不知道轮转过没有时就别说「还没轮转过」 → '+none.text);
+check(none.bad===false, '旧服务端不算故障，不标红');
+check(logCardText({}).text===none.text, 'logs 是空对象时同样按「不知道」处理');
+check(logCardText(null).text===none.text, 'logs 是 null 时同样按「不知道」处理');
+
+// 2. 本进程轮转过：次数 + 最近一次多久前 + 丢了多少。
+const rp=logCardText({mihomo:base({rotations:1,dropped_bytes:8388608,dropped_text:'8.0 MB',
+  last_rotate_ts:1,last_rotate_age_s:7200,last_rotate_source:'process',
+  rotated_file:{name:'mihomo.log.1',bytes:1048576,bytes_text:'1.0 MB',age_s:7200}})});
+check(rp.text.includes('3.2 MB'), '能读出来时写大小 → '+rp.text);
+check(rp.text.includes('8.0 MB'), '同时写上限（大小与上限不能只给一个） → '+rp.text);
+check(rp.text.includes('本进程轮转过 1 次'), '写轮转次数 → '+rp.text);
+check(rp.text.includes('2 小时前'), '写最近一次多久以前 → '+rp.text);
+check(rp.text.includes('共丢 8.0 MB'), '写丢了多少字节 → '+rp.text);
+check(rp.bad===false, '正常的轮转不标红');
+
+// 3. 从没轮转过（也没 .1）。
+const never=logCardText({mihomo:base()});
+check(never.text.includes('还没轮转过'), '从没轮转过就说「还没轮转过」 → '+never.text);
+check(!never.text.includes('本进程轮转过'), '没轮转过不许写次数 → '+never.text);
+
+// 4. 本进程没转过、但盘上有 .1（上一次进程 = 上一次上线轮转过）。
+const prev=logCardText({mihomo:base({last_rotate_age_s:1800,last_rotate_source:'file',
+  rotated_file:{name:'mihomo.log.1',bytes:1048576,bytes_text:'1.0 MB',age_s:1800}})});
+check(prev.text.includes('进程重启前轮转过'), '.1 在就写「进程重启前轮转过」 → '+prev.text);
+check(!prev.text.includes('还没轮转过'), '.1 在时绝不许说「还没轮转过」 → '+prev.text);
+check(prev.text.includes('mihomo.log.1')&&prev.text.includes('30 分钟前'),
+      '点名 .1 并给多久以前 → '+prev.text);
+
+// 5. 大小读不出来：说读不出来 + 原因，不写 0 B。
+const bad=logCardText({mihomo:base({exists:null,size_bytes:null,size_text:'',
+  error:'内核日志大小读不出来：[Errno 13] Permission denied'})});
+check(bad.text.includes('读不出来'), '读不出来要说读不出来 → '+bad.text);
+check(bad.text.includes('Permission denied'), '原因要照抄 → '+bad.text);
+check(!sizeRe.test(bad.text), '读不出来时不许显示 0 B → '+bad.text);
+check(bad.bad===true, '读不出来要标红');
+
+// 6. 轮转失败：标红 + 原因（原文件没动）。
+const fail=logCardText({mihomo:base({size_bytes:9000000,size_text:'8.6 MB',
+  error:'内核日志轮转失败（mihomo.log.1 写不进去：[Errno 28] No space left on device）：原文件没动'})});
+check(fail.bad===true, '轮转失败必须标红');
+check(fail.text.includes('No space left on device'), '轮转失败要写原因 → '+fail.text);
+check(fail.text.includes('原文件没动'), '轮转失败要写清原文件没动 → '+fail.text);
+
+// 7. 刚过上限、还没轮到检查：照实说超了，不冒充已处理，也不标红。
+const over=logCardText({mihomo:base({size_bytes:9000000,size_text:'8.6 MB'})});
+check(over.text.includes('已超过上限'), '超过上限时要说 → '+over.text);
+check(!over.text.includes('本进程轮转过'), '没轮转过不许说轮转过 → '+over.text);
+check(over.bad===false, '还没轮到检查时不算故障');
+
+// 8. 文件还没有（内核没起过）。
+const cold=logCardText({mihomo:base({exists:false,size_bytes:0,size_text:'0 B'})});
+check(cold.text.includes('还没有'), '内核没起过时说「还没有」 → '+cold.text);
+check(cold.bad===false, '没有日志不是故障');
+
+// 9. 风格：全角括号、没有 undefined。
+[rp,never,prev,bad,fail,none,cold,over].forEach((t,i)=>{
+  check(!/undefined|null|NaN/.test(t.text), '第 '+i+' 句里不许出现 undefined/null/NaN → '+t.text);
+  check(!/[()]/.test(t.text), '整句不许混进半角括号 → '+t.text);
+});
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('log card text: all checks passed');
+"""
+
+
+class TestLogCardText(unittest.TestCase):
+    """「运行状态」卡里内核日志那行：真跑 index.html 里的 logCardText 断言。"""
+
+    def test_log_card_text_says_the_right_thing(self):
+        # 方法名必须以 test_ 开头：叫 _run 的话 unittest 一条都不会跑——
+        # 本仓库已经有过「驱动漏尾巴、变异全绿」的事故，这条自己也别再踩。
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过面板文案断言")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in ("ageText", "logCardText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + LOG_CARD_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "内核日志文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
+class TestLogCardWiring(unittest.TestCase):
+    """日志那行的三根线：status.logs → logCardText → 「运行状态」卡，以及红色规则。
+
+    文案在 `TestLogCardText` 里真跑函数验；服务端轮转/失败/证据在
+    `tests/test_mgr.py::TestCoreLogRotation` 里真造临时目录验。这里只钉接线，
+    防「函数写对了但没人调用」「加了类名却没有对应 CSS」「面板自己又算一遍」。
+    """
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            self.html = fh.read()
+
+    def test_refresh_hands_status_logs_to_the_card(self):
+        refresh = panel_function(self.html, "refresh")
+        self.assertIn("logCardText(s.logs)", refresh,
+                      "内核日志那行只读 status.logs（服务端 logs_view 是唯一事实源）")
+        self.assertIn("'<span class=\"sub'+(logs.bad?' err':'')", refresh,
+                      "副行标红由 logCardText 的 bad 决定")
+        self.assertIn("esc(logs.text)", refresh)
+        self.assertIn("logs.title", refresh, "机制与来源要写进 title")
+        self.assertNotIn("size_bytes", refresh,
+                         "面板不许自己再算一遍大小：那正是两处各说各话的开头")
+
+    def test_the_red_sub_line_has_its_own_css_rule(self):
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertIn(".card .v .sub.err{color:var(--danger-text)}", css,
+                      "`.card .v .sub` 的选择器比 `.err` 重：光加类名那句话还是灰的，"
+                      "轮转失败标不出来")

@@ -5132,3 +5132,453 @@ class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):
             p._save_port_entries()
         self.assertTrue(any(str(c.args[0]).endswith(".tmp") for c in rep.call_args_list),
                         "写盘必须经过 <path>.tmp + os.replace：%r" % (rep.call_args_list,))
+
+
+# ── item 97：内核日志只增不减 ───────────────────────────────────────────────
+# runtime/mihomo.log 是内核 stdout/stderr，ensure_running() 只 open(..., "ab")，
+# 全仓库没有轮转/截断/上限，而 runtime/ 是持久卷。写满之后**第一件坏的事是所有
+# 状态写盘**（端口条目、设置、订阅索引都存不进去），而 _mihomo_log_tail() 为了最后
+# 800 字节把整份文件读进内存、读不出来时返回 ""（=「日志是空的」）。
+class TestCoreLogRotation(unittest.TestCase):
+    """内核日志：有上限、轮转是 copytruncate、失败不静默、尾读只读尾部。"""
+
+    def _root(self):
+        d = tempfile.mkdtemp(prefix="mpool-log-")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def _pool(self, root):
+        p = m.Pool(root, os.path.join(root, "mihomo"), "127.0.0.1:9090")
+        p.log = lambda msg: None
+        return p
+
+    @staticmethod
+    def _fill(path, at_least, line=b"kernel-log-line-0000\n"):
+        """按整行写满至少 at_least 字节：行首对齐，方便断言 .1 从行首开始。"""
+        width = len(line)
+        repeats = int(at_least) // width + 1
+        with open(path, "wb") as fh:
+            fh.write(line * repeats)
+        return os.path.getsize(path)
+
+    def test_the_caps_are_module_level_constants(self):
+        # 「有上限」是这一条的全部意义：数字写死在别处、或者没有常量，下一个人就不知道
+        # 上限是多少，也没法一眼看出 KEEP < MAX。
+        self.assertEqual(8 * 1024 * 1024, m.CORE_LOG_MAX_BYTES)
+        self.assertEqual(1 * 1024 * 1024, m.CORE_LOG_KEEP_BYTES)
+        self.assertEqual(16 * 1024, m.CORE_LOG_TAIL_BYTES)
+        self.assertLess(m.CORE_LOG_KEEP_BYTES, m.CORE_LOG_MAX_BYTES)
+
+    def test_a_log_at_or_below_the_cap_is_not_touched_at_all(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        size = self._fill(path, m.CORE_LOG_MAX_BYTES - 100)   # 没超上限
+        with open(path, "rb") as fh:
+            before = fh.read()
+        res = p.rotate_core_log()
+        self.assertFalse(res["rotated"])
+        with open(path, "rb") as fh:
+            self.assertEqual(before, fh.read(), "没超上限时一个字节都不许动")
+        self.assertEqual(size, os.path.getsize(path))
+        self.assertFalse(os.path.exists(p._core_log_prev_path()), "没超上限不许生成 .1")
+        self.assertEqual(0, p.logs_view()["mihomo"]["rotations"])
+
+    def test_over_the_cap_rotates_by_copytruncate_keeping_whole_lines(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        prev = p._core_log_prev_path()
+        size = self._fill(path, m.CORE_LOG_MAX_BYTES + 3000)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        # 用例自己算一遍「最后 1 MB、丢掉截断点上那半行」，与服务端逐字节对齐。
+        start = len(raw) - m.CORE_LOG_KEEP_BYTES
+        cut = raw.index(b"\n", start)
+        expect = raw[cut + 1:]
+        self.assertGreater(len(expect), 0)
+
+        res = p.rotate_core_log()
+
+        self.assertTrue(res["rotated"])
+        with open(prev, "rb") as fh:
+            kept = fh.read()
+        self.assertEqual(expect, kept, ".1 里只留最后 1 MB 的完整行")
+        self.assertTrue(kept.startswith(b"kernel-log-line-0000\n"),
+                        "截断点上那半行必须丢掉，.1 要从行首开始")
+        # 保留段的第一个字节前一字节是换行：证明这是行边界。
+        self.assertEqual(b"\n", raw[len(raw) - len(kept) - 1:len(raw) - len(kept)])
+        self.assertLessEqual(len(kept), m.CORE_LOG_KEEP_BYTES)
+        self.assertGreater(len(kept), m.CORE_LOG_KEEP_BYTES // 2)
+        self.assertEqual(0, os.path.getsize(path), "os.replace 成功之后才截断原文件")
+        self.assertFalse(os.path.exists(prev + ".tmp"), "tmp 不许留在盘上")
+
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(1, h["rotations"])
+        self.assertEqual(size, h["dropped_bytes"], "丢弃字节 = 被截掉的字节")
+        self.assertIsNotNone(h["last_rotate_ts"])
+        self.assertEqual("process", h["last_rotate_source"])
+        self.assertEqual(len(kept), h["rotated_file"]["bytes"])
+        self.assertEqual("mihomo.log.1", h["rotated_file"]["name"])
+        self.assertEqual("", h["error"])
+        self.assertLess(abs(h["last_rotate_age_s"]), 5)
+
+    def test_dropped_bytes_is_the_size_at_truncate_not_the_excess(self):
+        # copytruncate 的诚实账：读尾部之后、截断之前内核又写进来的字节会被截掉。
+        # 那些字节真的丢了，所以 dropped_bytes 记的是**截断那一刻的大小**。
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        size = self._fill(path, m.CORE_LOG_MAX_BYTES + 1000)
+        late = b"LATE-BYTES-FROM-KERNEL\n"
+        orig = p._core_log_keep_tail
+
+        def racing(limit=m.CORE_LOG_KEEP_BYTES):
+            data = orig(limit)
+            with open(path, "ab") as fh:     # 内核在轮转中途又写了一行
+                fh.write(late)
+            return data
+
+        p._core_log_keep_tail = racing
+        res = p.rotate_core_log()
+        self.assertTrue(res["rotated"])
+        self.assertEqual(size + len(late), res["size"],
+                         "记的是截断那一刻的真实大小，不假装字节守恒")
+        self.assertEqual(size + len(late), p.logs_view()["mihomo"]["dropped_bytes"])
+
+    def test_a_tail_starting_at_a_line_boundary_does_not_drop_a_whole_line(self):
+        # 截断点正好落在行首时没有「半行」可丢：把第一整行也丢掉就是白丢一行。
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        line = b"0123456789abcde\n"
+        count = (m.CORE_LOG_MAX_BYTES + len(line)) // len(line)
+        with open(path, "wb") as fh:
+            fh.write(line * count)
+        raw = line * count
+        start = len(raw) - m.CORE_LOG_KEEP_BYTES
+        self.assertEqual(0, start % len(line), "用例要正好造出「截断点在行首」")
+        p.rotate_core_log()
+        with open(p._core_log_prev_path(), "rb") as fh:
+            kept = fh.read()
+        self.assertEqual(raw[start:], kept, "行首开始就整段保留，不许丢第一行")
+        self.assertEqual(m.CORE_LOG_KEEP_BYTES, len(kept))
+
+    def test_the_keep_tail_read_is_capped_when_the_writer_races(self):
+        # 写者可能在「取完 size」与「read」之间继续写：不封顶就会把窗口读大，
+        # 甚至（写者很快时）一路读到当时的 EOF。.1 的大小必须始终 ≤ KEEP。
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+        wanted = os.path.abspath(path)
+        real_open = open
+
+        class Racing:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                self._fh.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._fh.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+            def read(self, n=-1):
+                with real_open(wanted, "ab") as w:   # 读之前写者又写了 40 KB
+                    w.write(b"RACE-APPEND\n" * 4000)
+                return self._fh.read(n)
+
+        def spy_open(file, mode="r", *a, **kw):
+            fh = real_open(file, mode, *a, **kw)
+            if "b" in str(mode) and os.path.abspath(str(file)) == wanted:
+                return Racing(fh)
+            return fh
+
+        with unittest.mock.patch("builtins.open", spy_open):
+            kept = p._core_log_keep_tail()
+        self.assertLessEqual(len(kept), m.CORE_LOG_KEEP_BYTES,
+                             "写者边写边轮转时，保留量也不许超过 KEEP")
+        self.assertGreater(len(kept), 0)
+
+    def test_size_text_promotes_units(self):
+        self.assertEqual("0 B", m.size_text(0))
+        self.assertEqual("1023 B", m.size_text(1023))
+        self.assertEqual("1.0 KB", m.size_text(1024))
+        self.assertEqual("8.0 MB", m.size_text(m.CORE_LOG_MAX_BYTES))
+        self.assertEqual("1.0 MB", m.size_text(m.CORE_LOG_KEEP_BYTES - 1),
+                         "差一个字节也不许印成 1024.0 KB")
+        self.assertEqual("1.0 MB", m.size_text(m.CORE_LOG_KEEP_BYTES))
+        self.assertEqual("1.0 GB", m.size_text(1024 ** 3))
+
+    def test_a_failed_rotation_leaves_the_original_alone_and_is_reported(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        prev = p._core_log_prev_path()
+        size = self._fill(path, m.CORE_LOG_MAX_BYTES + 2000)
+        with open(path, "rb") as fh:
+            before = fh.read()
+        os.makedirs(prev + ".tmp")          # .1 的 tmp 写不进去（权限/盘满的形状）
+
+        res = p.rotate_core_log()           # 不许抛异常
+
+        self.assertFalse(res["rotated"])
+        with open(path, "rb") as fh:
+            self.assertEqual(before, fh.read(), "轮转失败时原文件一个字节都不许动")
+        self.assertFalse(os.path.exists(prev), "失败的轮转不许留下半个 .1")
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(0, h["rotations"])
+        self.assertEqual(size, h["size_bytes"], "原文件还在，大小照实报")
+        self.assertEqual(1, h["rotate_failures"])
+        self.assertTrue(h["error"], "轮转失败必须说出来，不许静默")
+        self.assertIn("原文件没动", h["error"])
+        self.assertNotIn("0 B", h["error"])
+
+    def test_a_later_success_is_not_reported_as_still_failing(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        prev = p._core_log_prev_path()
+        self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+        os.makedirs(prev + ".tmp")
+        p.rotate_core_log()
+        self.assertTrue(p.logs_view()["mihomo"]["error"])
+        shutil.rmtree(prev + ".tmp")
+        p.rotate_core_log()
+        h = p.logs_view()["mihomo"]
+        self.assertEqual("", h["error"], "失败之后又成功轮转过，就不该继续标红")
+        self.assertEqual(1, h["rotate_failures"], "但「失败过一次」这件事还留在记录里")
+        self.assertEqual(1, h["rotations"])
+
+    def test_log_tail_reads_only_the_tail(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        with open(path, "wb") as fh:
+            fh.write(b"OLDEST-MARKER\n")
+            fh.write(b"x" * (4 * 1024 * 1024))
+            fh.write(b"\nTAIL-MARKER\n")
+        seen = []
+        real_open = open
+        wanted = os.path.abspath(path)
+
+        class Spy:
+            """记录 read() 实际取回多少字节：只读尾部才可能 ≤ CORE_LOG_TAIL_BYTES。"""
+
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                self._fh.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._fh.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+            def read(self, n=-1):
+                data = self._fh.read(n)
+                seen.append(len(data))
+                return data
+
+        def spy_open(file, mode="r", *a, **kw):
+            fh = real_open(file, mode, *a, **kw)
+            if "b" in str(mode) and os.path.abspath(str(file)) == wanted:
+                return Spy(fh)
+            return fh
+
+        with unittest.mock.patch("builtins.open", spy_open):
+            tail = p._mihomo_log_tail()
+        self.assertLessEqual(sum(seen), m.CORE_LOG_TAIL_BYTES,
+                             "尾读必须从文件尾 seek，不许把整份日志读进内存")
+        self.assertIn("TAIL-MARKER", tail, "最后 800 字节要真的拿到")
+        self.assertNotIn("OLDEST-MARKER", tail)
+        self.assertNotIn("\n", tail, "换行仍按既有语义变成「 | 」")
+
+    def test_log_tail_says_missing_empty_and_unreadable_differently(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        # 1. 文件不存在：内核没起过 / 还没写
+        missing = p._mihomo_log_tail()
+        self.assertIn("不存在", missing)
+        self.assertIn(path, missing, "说清是哪份文件不存在")
+        # 2. 文件在、0 字节：起来了但一个字都没写
+        open(path, "wb").close()
+        empty = p._mihomo_log_tail()
+        self.assertIn("空的", empty)
+        self.assertNotIn("不存在", empty)
+        # 3. 读不出来：原因要写出来，而且不许抛异常（调用方正在拼异常信息）
+        with unittest.mock.patch("builtins.open",
+                                 side_effect=PermissionError(13, "Permission denied")):
+            bad = p._mihomo_log_tail()
+        self.assertIn("读不出来", bad)
+        self.assertIn("Permission denied", bad)
+        self.assertTrue(missing and empty and bad, "三句话都必须非空：空串读起来就是「日志是空的」")
+        self.assertEqual(3, len({missing, empty, bad}), "「不存在 / 空的 / 读不出来」必须是三句不同的话")
+
+    def test_a_previous_process_rotation_is_still_evidence(self):
+        # 「证据不因重启消失」：本进程 rotations=0，但盘上有 .1 —— 上一次进程轮转过，
+        # 面板不许说「还没轮转过」。时点取 .1 的 mtime，并标明来源是 file。
+        root = self._root()
+        p = self._pool(root)
+        self._fill(p._core_log_path(), 4096)
+        prev = p._core_log_prev_path()
+        with open(prev, "wb") as fh:
+            fh.write(b"old line\n" * 50)
+        old = time.time() - 1800
+        os.utime(prev, (old, old))
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(0, h["rotations"], "本进程确实没轮转过")
+        self.assertEqual(0, h["dropped_bytes"], "本进程确实没丢过字节")
+        self.assertEqual("file", h["last_rotate_source"])
+        self.assertAlmostEqual(1800, h["last_rotate_age_s"], delta=5)
+        self.assertEqual("mihomo.log.1", h["rotated_file"]["name"])
+        self.assertEqual(450, h["rotated_file"]["bytes"])
+
+    def test_a_fresh_pool_gives_null_not_zero_for_unknown_times(self):
+        h = self._pool(self._root()).logs_view()["mihomo"]
+        self.assertFalse(h["exists"])
+        self.assertEqual(0, h["size_bytes"], "没有文件就是 0 字节，不是「读不出来」")
+        self.assertIsNone(h["last_rotate_ts"])
+        self.assertIsNone(h["last_rotate_age_s"], "没轮转过不许写 0 秒（=「刚刚」）")
+        self.assertEqual("", h["last_rotate_source"])
+        self.assertIsNone(h["rotated_file"])
+        self.assertEqual("", h["error"])
+        self.assertEqual(m.CORE_LOG_MAX_BYTES, h["cap_bytes"])
+        self.assertEqual(m.CORE_LOG_KEEP_BYTES, h["keep_bytes"])
+
+    def test_a_pool_without_the_bookkeeping_dict_still_answers(self):
+        # 用例里的 `Pool.__new__` 池子没有 log_health，也没有 runtime 目录：不许
+        # AttributeError（status 500 会让整页连别的数都看不到），按「没有记录」答。
+        p = m.Pool.__new__(m.Pool)
+        p.log = lambda msg: None
+        p.runtime_dir = self._root()
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(0, h["rotations"])
+        self.assertEqual(0, h["dropped_bytes"])
+        self.assertIsNone(h["last_rotate_age_s"])
+        self.assertEqual("", h["last_rotate_source"])
+        bare = m.Pool.__new__(m.Pool)
+        h = bare.logs_view()["mihomo"]
+        self.assertFalse(h["exists"], "没有 runtime 目录就是「还没有」，不许去 stat 当前目录")
+        self.assertEqual("", h["path"])
+
+    def test_status_reports_logs_and_never_rotates(self):
+        # GET 只读：status 取一次数就把超上限的日志轮转掉，等于「打开面板」就改盘。
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        size = self._fill(path, m.CORE_LOG_MAX_BYTES + 1000)
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        for _ in range(3):
+            st = p.status()
+            self.assertIn("logs", st, "status 必须给出日志这条路的证据")
+            self.assertEqual(size, st["logs"]["mihomo"]["size_bytes"])
+        self.assertEqual(size, os.path.getsize(path))
+        self.assertFalse(os.path.exists(p._core_log_prev_path()), "status 绝不许轮转")
+        self.assertEqual(0, p.logs_view()["mihomo"]["rotations"])
+
+    def test_supervise_checks_the_log_even_when_the_core_is_alive(self):
+        # 陷阱：_supervise() 在 core_alive() 为真时直接 return，而「内核好好跑着、
+        # 日志一直涨」正是最需要限流的场景。检查必须放在那几个 early return 之前。
+        root = self._root()
+        p = self._pool(root)
+        p._ever_ok = True
+        p.runtime_ok = True
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        p._next_supervise = 0.0
+        path = p._core_log_path()
+        self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+
+        p._supervise()
+
+        self.assertTrue(os.path.exists(p._core_log_prev_path()),
+                        "内核活着时也必须看日志")
+        self.assertEqual(0, os.path.getsize(path))
+        self.assertEqual(1, p.logs_view()["mihomo"]["rotations"])
+
+    def test_supervise_checks_the_log_at_most_once_a_minute(self):
+        root = self._root()
+        p = self._pool(root)
+        p._ever_ok = True
+        p.runtime_ok = True
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        path = p._core_log_path()
+        self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+        p._next_supervise = 0.0
+        p._supervise()
+        self.assertEqual(1, p.logs_view()["mihomo"]["rotations"])
+        again = self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+        p._next_supervise = 0.0          # 绕开 5 秒探活限频
+        p._supervise()
+        self.assertEqual(again, os.path.getsize(path), "60 秒内不许再动文件")
+        self.assertEqual(1, p.logs_view()["mihomo"]["rotations"])
+        p._next_log_check = 0.0          # 限频到期
+        p._next_supervise = 0.0
+        p._supervise()
+        self.assertEqual(2, p.logs_view()["mihomo"]["rotations"])
+
+    def test_a_broken_rotation_cannot_kill_the_supervisor(self):
+        root = self._root()
+        p = self._pool(root)
+        logs = []
+        p.log = logs.append
+        p.ctrl.version = lambda timeout=None: (_ for _ in ()).throw(
+            m.ControllerError("controller GET /version 失败"))
+        p._next_supervise = 0.0
+
+        def boom():
+            raise RuntimeError("rotate exploded")
+
+        p.rotate_core_log = boom
+        p._supervise()                   # 不许抛出来
+        self.assertTrue(any("core log" in str(line) for line in logs),
+                        "看护里的日志检查出错要说一声，别静默吞掉：%r" % (logs,))
+
+    def test_ensure_running_rotates_before_it_opens_the_log(self):
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        self._fill(path, m.CORE_LOG_MAX_BYTES + 500)
+        with open(p.bin_path, "wb") as fh:       # 二进制存在性检查
+            fh.write(b"#!/bin/sh\n")
+        order = []
+        orig = p.rotate_core_log
+
+        def spy_rotate():
+            order.append("rotate")
+            return orig()
+
+        p.rotate_core_log = spy_rotate
+        p._controller_alive = lambda: False
+        real_open = open
+
+        def spy_open(file, mode="r", *a, **kw):
+            if "b" in str(mode) and os.path.abspath(str(file)) == os.path.abspath(path):
+                order.append("open")
+            return real_open(file, mode, *a, **kw)
+
+        class DeadProc:
+            pid = 4242
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        with unittest.mock.patch("builtins.open", spy_open), \
+                unittest.mock.patch.object(m.subprocess, "Popen",
+                                           lambda *a, **kw: DeadProc()):
+            with self.assertRaises(m.ControllerError):
+                p.ensure_running()
+        self.assertEqual(["rotate", "open"], order[:2],
+                         "必须先轮转、再 open(..., \"ab\")：那时没有写者，最安全")
+        self.assertEqual(0, os.path.getsize(path))
+        self.assertTrue(os.path.exists(p._core_log_prev_path()))

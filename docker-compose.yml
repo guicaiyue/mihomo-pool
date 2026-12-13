@@ -28,6 +28,13 @@ services:
       timeout: 5s
       retries: 3
       start_period: 25s
+    logging:
+      # 面板日志按天写满磁盘是部署机经典事故；容器 stdout/stderr 只留 3×20m。
+      # 内核日志不在这里（它在 runtime/mihomo.log，由面板自己轮转，见 README「日志」）。
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
 
 volumes:
   mihomo-runtime:

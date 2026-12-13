@@ -907,6 +907,67 @@ function runCardTitle(s){
   }
   return bits.join('；');
 }
+// ── 内核日志那一行：多大、上限多少、轮转过没有 ──
+// runtime/mihomo.log 是内核 stdout/stderr，面板只管追写、从来不会删——盘写满之后
+// 第一件坏的事是所有状态写盘（条目/设置存不进去）。服务端现在自己轮转（超过上限先
+// 把尾部另存为 mihomo.log.1，再把原文件截成 0），这里只照抄 status.logs 的结论，
+// 不自己再算一遍大小/次数/时点：同一件事在两处各算一次，迟早会互相打脸。
+//
+// 必须分得开的几种话（以前这些在面板上都不存在，旧服务端更是连字段都没有）：
+//   · 没有 logs 字段 → 不知道多大（绝不是「0 MB」）；
+//   · 大小读不出来 → 说读不出来 + 原因；
+//   · 从没轮转过（也没 .1）→ 还没轮转过；
+//   · 本进程轮转过 → 次数 + 最近一次多久前 + 丢了多少；
+//   · 本进程没轮转过但盘上有 .1 → 进程重启前轮转过（不许说「还没轮转过」）；
+//   · 轮转失败 → 标红 + 原因。
+function logCardText(logs){
+  const head='内核 stdout/stderr 都写在 runtime/mihomo.log：超过上限时先把尾部 1 MB 另存为 '
+    +'mihomo.log.1（只留完整行），成功之后才把原文件截成 0——copytruncate，轮转那一瞬间'
+    +'正在写的行可能丢；GET /api/v1/status 只读，取数时从不动这些文件';
+  const t=(logs&&typeof logs==='object')?logs:null;
+  const m=(t&&t.mihomo&&typeof t.mihomo==='object')?t.mihomo:null;
+  if(!m){
+    return {text:'不知道内核日志多大',bad:false,
+      title:head+'；这个服务端没有 logs 字段（服务端与面板版本不一致）：日志多大、轮转过没有，面板都不知道'};
+  }
+  if(m.exists===false){
+    return {text:'内核日志还没有（内核还没启动过）',bad:false,title:head};
+  }
+  if(typeof m.size_bytes!=='number'){
+    const why=m.error?('：'+m.error):'';
+    return {text:'内核日志多大读不出来'+why,bad:true,
+      title:[head,m.error].filter(Boolean).join('；')};
+  }
+  // 轮转这件事：本进程的计数重启会归零，但盘上的 .1 是上一轮的证据——
+  // 那时说「还没轮转过」就是假话（本仓库的规矩：证据不因重启消失）。
+  let rot;
+  if(m.last_rotate_source==='process'){
+    const when=(typeof m.last_rotate_age_s==='number')
+      ?('最近 '+ageText(m.last_rotate_age_s)+'前'):'最近一次时刻不明';
+    rot='本进程轮转过 '+(Number(m.rotations)||0)+' 次，'+when
+      +'，共丢 '+((typeof m.dropped_text==='string'&&m.dropped_text)?m.dropped_text:'不知道多少字节');
+  }else if(m.last_rotate_source==='file'){
+    const rf=(m.rotated_file&&typeof m.rotated_file==='object')?m.rotated_file:{};
+    const name=rf.name||'mihomo.log.1';
+    const when=(typeof rf.age_s==='number')?(ageText(rf.age_s)+'前'):'时刻不明';
+    const howbig=(typeof rf.bytes_text==='string'&&rf.bytes_text)?('，'+rf.bytes_text):'';
+    rot='进程重启前轮转过：'+name+'，'+when+howbig;
+  }else{
+    rot='还没轮转过';
+  }
+  let text='内核日志 '+m.size_text+' / 上限 '+(m.cap_text||'不知道')+'（'+rot+'）';
+  let bad=false;
+  if(m.error){
+    // 轮转失败（权限 / 盘满）：原文件没动，所以这里必须标红并写上原因。
+    text+='；'+m.error;
+    bad=true;
+  }else if(typeof m.cap_bytes==='number'&&m.size_bytes>m.cap_bytes){
+    // 刚过上限、还没轮到 60 秒那次检查：照实说「超了」，但不冒充「已经处理」。
+    text+='；已超过上限，后台检查时会轮转';
+  }
+  return {text:text,bad:bad,title:head+'；这两个计数是本进程的，重启会归零；'
+    +'盘上有 mihomo.log.1 就说明上一次进程轮转过'};
+}
 // ── 状态文件读不出来：坏文件被按「空状态」启动，和「本来就没有」必须分得开 ──
 // 服务端把两件事分开给：state_errors 属于**这一次启动**（读不出来 → 已经按空状态起来了），
 // state_history 是**盘上留着的证据**（*.broken-* 文件）。前者说清丢了什么、代价是什么；
@@ -971,10 +1032,15 @@ async function refresh(opts){
   // 卡上的字与 title 都来自 runCardText / runCardTitle（只读 status.core_health，
   // 不在这里自己推断「重启了几次、为什么失败」）。
   const run=runCardText(s);
-  $('#c-run').innerHTML='<span class="'+(s.runtime_ok?'ok':'err')+'">'+esc(run.text)+'</span>';
+  // 「运行状态」卡下面那行小字是内核日志：只照抄 status.logs（服务端 logs_view 是
+  // 唯一事实源），大小/次数/时点都不在面板重算。轮转失败时标红——`.card .v .sub.err`
+  // 是单独一条规则，光在 span 上加 err 类名颜色不会变（sub 的选择器更重）。
+  const logs=logCardText(s.logs);
+  $('#c-run').innerHTML='<span class="'+(s.runtime_ok?'ok':'err')+'">'+esc(run.text)+'</span>'
+    +'<span class="sub'+(logs.bad?' err':'')+'">'+esc(logs.text)+'</span>';
   // 卡上那行说「此刻为什么没在跑」；title 里再补「自动拉起过几次 / 拉起之后逐口核对
   // 的结果」——后者是历史证据，不冒充此刻（此刻的端口状态看「端口」页）。
-  $('#c-run').title=[run.title,runCardTitle(s)].filter(Boolean).join('；');
+  $('#c-run').title=[run.title,runCardTitle(s),logs.title].filter(Boolean).join('；');
   $('#c-nodes').textContent=s.node_count;
   // 条目数只是兜底：还没拿到 /portentries 之前先显示条数；拿到之后由
   // loadPortEntries 用同一份 listener 证据重画（这里再写一次会把 ⚠ 副行抹掉，

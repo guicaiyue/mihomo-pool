@@ -241,6 +241,21 @@ class TestCompose(unittest.TestCase):
         svc = self.doc["services"]["mihomo-pool"]
         self.assertEqual(svc.get("network_mode"), "host")
 
+    def test_container_logs_are_capped_in_both_sample_compose_files(self):
+        # 「面板日志按天写满磁盘」是部署机的经典事故（NAS 那份 compose 早就封了，
+        # 仓库根这份一直没有）。两份示例的 stdout/stderr 都要有上限，缺一份就红。
+        # 内核日志不在这条路上：它在 runtime/mihomo.log，由面板自己轮转。
+        for path, where in ((COMPOSE, "仓库根 docker-compose.yml"),
+                            (NAS_COMPOSE, "NAS 的 deploy/nas/docker-compose.yml")):
+            svc = yaml.safe_load(read(path))["services"]["mihomo-pool"]
+            log = svc.get("logging")
+            self.assertIsNotNone(log, "%s 缺 logging：容器日志会一直涨到写满盘" % where)
+            self.assertEqual("json-file", log.get("driver"), where)
+            self.assertEqual("20m", str(log["options"]["max-size"]),
+                             "%s 的 max-size 不是 20m" % where)
+            self.assertEqual("3", str(log["options"]["max-file"]),
+                             "%s 的 max-file 不是 3" % where)
+
 
 class TestWorkflows(unittest.TestCase):
     def test_ci_runs_the_gate_and_fetches_the_kernel(self):
