@@ -1729,7 +1729,8 @@ class TestIpqHealthText(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in
                           ("esc", "ageText", "clockText", "nowSec", "processStart",
-                           "infoAgeNote", "qualityCoverageNote", "qcell", "ipqHealthText"))
+                           "statusReceipt", "infoAgeNote", "qualityCoverageNote",
+                           "qcell", "ipqHealthText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IPQ_HEALTH_DRIVER)
             path = fh.name
@@ -3203,6 +3204,44 @@ const stamp = clockText(started);
 """
 
 
+PAINT_ORIGINS_DRIVER = DRIVER_HEAD + r"""
+// 真界面的 STATUS 初值就是 {}，不是 null；一次都没取到 /status 时 paintFreshness
+// 的 10 秒 tick 会照常调到这里。没有回执时什么都不许说，更不许把「服务端没给起点」
+// 写进 title——那一刻整页正写着「还没有取到数据」。
+let STATUS={};
+const els={};
+function makeEl(){
+  return {title:'',textContent:'',className:'',style:{},innerHTML:'',
+          appendChild(){},remove(){}};
+}
+function $(sel){return els[sel]||(els[sel]=makeEl());}
+const document={createElement:()=>makeEl()};
+
+const run=$('#c-run');
+run.title='sentinel-title';
+const sub=$('#c-run .sub');
+sub.textContent='sentinel-sub';
+
+paintProcessOrigins();
+check(run.title==='sentinel-title',
+      'STATUS={} 时不许改写 #c-run 的 title（没有回执就什么都不说） → ' + JSON.stringify(run.title));
+check(sub.textContent==='sentinel-sub',
+      'STATUS={} 时也不许改副行 → ' + JSON.stringify(sub.textContent));
+check(!/这个服务端没给进程起点|服务端不知道这次进程是哪一刻起的|0 秒前/.test(run.title),
+      '没有回执时 title 里不许出现「服务端没给 / 不知道 / 0 秒前」 → ' + run.title);
+
+// 有回执时照旧重画：证明上面那条不是「函数整个不跑」。
+STATUS={process:{started_ts:nowSec()-7200,started_age_s:7200},
+        core_health:{restarts:0}, logs:undefined,
+        state_errors:[], state_history:[], state_write:{failures:0,last:null}};
+paintProcessOrigins();
+check(run.title!=='sentinel-title',
+      '有回执时要重画 title（guard 不是把函数掐死） → ' + JSON.stringify(run.title));
+check(run.title.includes('这次启动以来'),
+      '有回执时 title 写「自 <时刻> 这次启动以来」 → ' + run.title);
+"""
+
+
 class TestProcessOriginText(unittest.TestCase):
     """item 140：进程内计数的起点，真跑 index.html 里的四处渲染函数断言。"""
 
@@ -3229,6 +3268,34 @@ class TestProcessOriginText(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(proc.returncode, 0,
                          "进程起点文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-2000:]))
+        self.assertNotIn("FAIL ", proc.stdout)
+
+    def test_no_receipt_does_not_paint_process_origin(self):
+        # STATUS 的初值是 {}（真值）：没有回执时 paintProcessOrigins 必须直接 return，
+        # 不许把「这个服务端没给进程起点」之类写进 title（此刻整页正写着没取到数据）。
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，paintProcessOrigins 的断言没法验（没验不算通过）。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "statusReceipt", "paintProcessOrigins", "runHealth", "runClip", "runCardText",
+            "runCardTitle", "ageText", "clockText", "nowSec", "processStart",
+            "processStartPhrase", "processSincePhrase", "processStartClockPhrase",
+            "processStartClockBrief", "processScopeText", "logCardText", "stateErrorRows",
+            "stateErrorLines", "stateErrorTitles", "stateWriteParts", "stateWriteLine",
+            "stateWriteTitle", "renderStateBanner", "renderStateWriteBanner"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + PAINT_ORIGINS_DRIVER + DRIVER_TAIL)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "没有回执时的起点重画断言失败：\n%s\n%s"
                          % (proc.stdout[-3000:], proc.stderr[-2000:]))
         self.assertNotIn("FAIL ", proc.stdout)
 
