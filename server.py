@@ -881,6 +881,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "没有带订阅地址的来源")
         results = []
         for src in targets:
+            # 导入与刷新共用同一个转换助手：一条 base64 订阅「导入能进来、刷新报
+            # 配置根节点必须是映射」正是因为刷新这条路以前根本没人转。
+            convert = None
             try:
                 req = urllib.request.Request(
                     src["url"], headers={"User-Agent": "clash.meta/mihomo-pool"})
@@ -888,14 +891,23 @@ class Handler(BaseHTTPRequestHandler):
                     data = resp.read(MAX_IMPORT_BYTES + 1)
                 if len(data) > MAX_IMPORT_BYTES:
                     raise ValueError("配置超过 10MB")
+                if not mgr_mod.Pool.looks_like_clash(data):
+                    data, convert = _convert_or_explain(data, src["url"])
+                    if convert is not None:
+                        results.append({"id": src["id"], "ok": False,
+                                        "error": _convert_hint(convert),
+                                        "convert": convert})
+                        continue
                 res = POOL.add_source(data, src.get("name") or "subscription.yaml",
                                       url=src["url"], source_id=src["id"], merge=False)
                 results.append({"id": src["id"], "ok": True,
                                 "nodes": res["source"].get("nodes"), "action": res["action"],
                                 "saved": res.get("saved", True),
-                                "write": res.get("write")})
+                                "write": res.get("write"),
+                                "convert": None})
             except Exception as exc:
-                results.append({"id": src["id"], "ok": False, "error": str(exc)[:200]})
+                results.append({"id": src["id"], "ok": False, "error": str(exc)[:200],
+                                "convert": convert})
         ok = [r for r in results if r["ok"]]
         reload_res = None
         if ok:

@@ -61,6 +61,26 @@
 `<订阅地址已隐藏>`。用例同时断言 `error`、`convert.detail`、日志里都没有那条 URL
 与 token。
 
+## 刷新也用同一个助手（追加发现）
+
+同一份代码里还有第二处「没人转」：`Handler._refresh_sources()` 把拉到的原始字节
+直接交给 `POOL.add_source()`，从不尝试 subconverter。实测（master `b13b9ea`）：
+
+- `Pool.looks_like_clash(base64 订阅) = False`；
+- `yaml.safe_load(base64 订阅)` 得到 `str` 而不是 dict；
+- 于是 `add_source` 第一步就 `ConfigError: 配置根节点必须是映射`。
+
+结果是一条 base64 订阅**导入能成功、刷新永远失败**，而且每条来源的错误都在说
+YAML，实际是刷新这条路上没人转。修法与导入共用同一份实现：
+`_refresh_sources()` 拉到内容后先 `looks_like_clash()`，不是 Clash 就调用
+`_convert_or_explain()`；失败时这条来源回执用 `_convert_hint(convert)` 作为
+`error`，不再把转换器错误说成 YAML 错误。每条来源回执都带 `convert`：
+
+- 成功 / 拉取失败 / 原文件超 10MB：`"convert": null`；
+- 转换失败：同导入的 `{attempted, reason, detail}` 对象。
+
+`add_source()` 的校验语义没改：它拒非 Clash 是对的，转换是调用方的事。
+
 ## 不做什么
 
 - 不改转换行为：仍然只把 URL 交给 subconverter，不自建转换逻辑。
@@ -76,9 +96,11 @@
   桩服务 200+HTML / 超上限）都是真 socket；超上限把 `server.MAX_IMPORT_BYTES`
   临时 patch 成 64 字节，避免生成 10MB 内容。另有一条「转换器地址写得不像 URL 时
   detail 不漏订阅 token」和一条成功日志用例。
-- 两条端到端：真 `Handler` + `FakePool` + 随机端口，一条打「非 Clash 订阅 + 连不上
+- 四条端到端：真 `Handler` + `FakePool` + 随机端口，一条打「非 Clash 订阅 + 连不上
   的转换器」断言 400 / `convert.reason == "unreachable"` / `error` 不含
   `MPOOL_SUBCONVERTER`，一条打「非 Clash 订阅 + 真能转的桩」断言 200 /
-  `convert: null` / `action` 正常。
+  `convert: null` / `action` 正常；一条「base64 订阅 + 能转的桩」断言导入成功后
+  **刷新也成功**（修前刷新会因 `配置根节点必须是映射` 变红），一条「刷新遇到连不上
+  的转换器」断言每源 `error` 说「连不上」且不含 YAML 错与 `MPOOL_SUBCONVERTER`。
 - `tests/test_panel_js.py::TestImportUrlToast`：断言 `impUrl` 的 catch 仍然显示
   `e.message`。

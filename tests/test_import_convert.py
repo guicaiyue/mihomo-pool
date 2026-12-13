@@ -19,9 +19,13 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import server as srv
+import mihomo_mgr as m
 
 
 SUB_URL = "https://sub.example.test/path?token=SECRET-TOKEN"
+# 一段 base64 订阅（解出来是 ss://example.com:443）：导入/刷新路径都该先交给
+# subconverter，而不是拿它去 yaml.safe_load。
+BASE64_SUB = b"c3M6Ly9leGFtcGxlLmNvbTo0NDM"
 CLASH_YAML = (
     b"mixed-port: 7893\n"
     b"proxies:\n"
@@ -239,11 +243,16 @@ class FakePool:
 
     def __init__(self):
         self.added = []
+        self.sources = []
 
     def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+        # 照抄真实 add_source 的第一步校验：拿非 Clash 内容进来就该报
+        # 「配置根节点必须是映射」。刷新那条用例能变红，靠的就是这条校验。
+        if not m.Pool.looks_like_clash(data):
+            raise m.ConfigError("配置根节点必须是映射")
         self.added.append({"data": data, "name": name, "url": url})
         return {"source": {"name": name, "size": len(data), "sha256": "x",
-                           "imported_at": "t"}, "action": "added"}
+                           "imported_at": "t", "nodes": 2}, "action": "added"}
 
     def reload(self):
         return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
@@ -273,17 +282,19 @@ class TestImportUrlReceipts(unittest.TestCase):
         self.sub.close()
         srv.POOL, srv.TOKEN, srv.SUBCONVERTER = self.saved
 
-    def post_import(self, url):
-        payload = json.dumps({"url": url}).encode("utf-8")
+    def post(self, path, payload):
         req = urllib.request.Request(
-            "http://127.0.0.1:%d/api/v1/config/import_url" % self.port,
-            data=payload, method="POST",
+            "http://127.0.0.1:%d%s" % (self.port, path),
+            data=json.dumps(payload).encode("utf-8"), method="POST",
             headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def post_import(self, url):
+        return self.post("/api/v1/config/import_url", {"url": url})
 
     def test_unreachable_converter_does_not_say_configure_it(self):
         srv.SUBCONVERTER = "http://127.0.0.1:%d" % closed_port()
@@ -315,6 +326,45 @@ class TestImportUrlReceipts(unittest.TestCase):
         self.assertIn("reason=ok", self.logs[0])
         self.assertIn("ok=yes", self.logs[0])
         self.assertNotIn("SECRET-TOKEN", self.logs[0])
+
+    def test_refresh_converts_base64_source_after_import(self):
+        """导入能进来的转换型订阅，刷新也必须能进来（追加发现，修前必红）。"""
+        base64_stub = _Stub(body=BASE64_SUB, ctype="text/plain")
+        self.addCleanup(base64_stub.close)
+        clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
+        self.addCleanup(clash_stub.close)
+        srv.SUBCONVERTER = clash_stub.base
+        src_url = base64_stub.base + "/sub.txt"
+
+        code, data = self.post_import(src_url)
+        self.assertEqual(200, code, data)
+        self.assertEqual("added", data["action"])
+
+        self.pool.sources = [{"id": "s1", "name": "sub.txt", "url": src_url}]
+        code, data = self.post("/api/v1/sources/refresh", {})
+        self.assertEqual(200, code, data)
+        one = data["results"][0]
+        self.assertTrue(one["ok"], one)
+        self.assertIsNone(one["convert"])
+        self.assertEqual("added", one["action"])
+        self.assertEqual(2, len(self.pool.added), "导入与刷新都该把转换结果交给 add_source")
+        self.assertEqual(CLASH_YAML, self.pool.added[1]["data"])
+
+    def test_refresh_reports_unreachable_converter_not_yaml(self):
+        """刷新失败时说「转换器连不上」，不许说成 YAML 错误，也不许提 MPOOL_SUBCONVERTER。"""
+        srv.SUBCONVERTER = "http://127.0.0.1:%d" % closed_port()
+        self.pool.sources = [{"id": "s1", "name": "sub.txt",
+                              "url": self.sub.base + "/sub.txt?token=SECRET-TOKEN"}]
+        code, data = self.post("/api/v1/sources/refresh", {})
+        self.assertEqual(200, code, data)
+        one = data["results"][0]
+        self.assertFalse(one["ok"])
+        self.assertIn("连不上", one["error"])
+        self.assertNotIn("配置根节点必须是映射", one["error"])
+        self.assertNotIn("MPOOL_SUBCONVERTER", one["error"])
+        self.assertEqual("unreachable", one["convert"]["reason"])
+        self.assertNotIn("SECRET-TOKEN", json.dumps(data, ensure_ascii=False))
+        self.assertEqual([], self.pool.added, "转换失败时不该调用 add_source")
 
 
 if __name__ == "__main__":
