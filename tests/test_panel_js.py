@@ -23,6 +23,12 @@
 开关开着但还没同步出条目时阈值内也有节点。第五组用例（`TestZoneRowsWording`）真跑
 `zoneRows` 按状态断言 title/行内标记，改回旧话术就红。
 
+2026-12-13（item 84）：上一组删掉的是「可用性判据的第二实现」，「延迟」那一列的绿/红
+是同一条规则的第三份实现（`delay_ms<=max`），而且它会在同一行上和服务端打脸——合并行里
+最快那个别名已停用时，`delay_ms` 是那个停用别名的旧数、`available` 却要求组里有未停用
+且达标的行。本节新增两件：延迟格只照抄 `availability`（`delayCellHtml`），以及一条
+「拿服务端真产生的行喂面板真在跑的两个渲染函数、断言同一行不自相矛盾」的跨语言用例。
+
 2026-12-13（item 82）：前几组的判据都在本文件里，而两个真正「跑整页渲染」的脚本
 （`tools/panel-*-smoke.mjs`）头注释写着「不属于 gate，交付时手动跑」——手动跑到不了
 每一轮，面板改坏了它们红着也能合进 master。最后那组用例（`TestPanelSmokeScripts`）
@@ -1394,7 +1400,103 @@ console.log('ok availability');
             html = fh.read()
         self.assertIn("rows=rows.filter(n=>n.available===true)", html,
                       "「只看可用」必须只用服务端给的 available")
-        for old in ("n.delay_ms<=max&&!n.disabled", "n.availability||(n.available?"):
+        self.assertIn("${delayCellHtml(n)}", html,
+                      "延迟格要真的走 delayCellHtml（换回内联就不会再有判据同源）")
+        for old in ("n.delay_ms<=max&&!n.disabled", "n.availability||(n.available?",
+                    "n.delay_ms<=max?'d-ok'", "n.delay_ms<=max"):
             # 用 assertFalse 而不是 assertNotIn：后者失败时会把整页 HTML 打出来。
             self.assertFalse(old in html,
                              "面板里不许再有一份可用性判据（%s）：少了字段时会替服务端下结论" % old)
+
+    def test_delay_cell_colour_is_the_servers_verdict(self):
+        """延迟格的绿/红也是可用性判断，只照抄 `availability`；数字照给，判不了就不上色。"""
+        out = self._run_node_script(("delayCellHtml",), """
+// 服务端说超时、而且这一行有数字：数字照给，但颜色必须是红的。
+const slow = delayCellHtml({availability: 'timeout', available: false, delay_ms: 900});
+check(/d-bad/.test(slow), 'availability=timeout → 延迟格不绿 → ' + slow);
+check(slow.includes('900ms'), 'timeout 也照给数字（那是测出来的事实） → ' + slow);
+// 回执少了 availability：老写法按 delay_ms<=max 自己判成绿色，正是这轮删掉的第二份实现。
+const bare = delayCellHtml({delay_ms: 100, available: true, tested: true});
+check(!/d-ok/.test(bare) && !/d-bad/.test(bare), '没有判据时不许上绿/上红 → ' + bare);
+check(bare.includes('100ms'), '没有判据时数字照样给 → ' + bare);
+check(/未判|不代表可用/.test(bare), '没有判据时说明颜色不代表可用 → ' + bare);
+// 四个服务端状态各说各的话。
+check(/d-ok/.test(delayCellHtml({availability: 'ok', available: true, delay_ms: 120})),
+      'availability=ok → 绿');
+check(delayCellHtml({availability: 'timeout', delay_ms: null}).includes('超时'),
+      'timeout 且没有数字 → 超时');
+check(/muted/.test(delayCellHtml({availability: 'untested', tested: false})), 'untested → 灰');
+check(delayCellHtml({availability: 'disabled'}).includes('已禁用'), 'disabled → 已禁用');
+console.log('ok delay cell');
+""")
+        self.assertIn("ok delay cell", out)
+
+    def test_one_row_never_contradicts_itself(self):
+        """同一行里「延迟」与「可用」两个格不许互相打脸。
+
+        喂的是服务端**真会产生的**行（`nodes_view()` 的合并逻辑），渲染的是面板
+        **真正在跑**的 `delayCellHtml` / `availCell`：一条断言同时钉住两个实现。
+        以前合并行会「延迟 100ms 绿着 + 可用列写超时」——组里最快的别名已停用，
+        它的旧延迟被算成了整行的延迟。
+        """
+        sys.path.insert(0, ROOT)
+        import mihomo_mgr as m
+
+        def pool(nodes, delays, disabled=(), quality_ip="1.2.3.4"):
+            p = m.Pool.__new__(m.Pool)
+            p.settings = dict(m.DEFAULT_SETTINGS)
+            p.node_list = list(nodes)
+            p.node_types = {n: "ss" for n in nodes}
+            p.last_delays = {}
+            p.node_quality = {n: {"ip": quality_ip, "score": 80, "country": "NL",
+                                  "city": "Amsterdam", "isp": "ISP", "as": "AS1"}
+                              for n in nodes}
+            p.disabled_nodes = set(disabled)
+            p.sources = []
+            p.cache = m.DelayCache()
+            for name, delay in delays.items():
+                p.cache.put(name, delay)
+            return p
+
+        cases = {
+            # 快的别名停用、启用的那个超门限：整行只能报 900ms + 超时。
+            "merged-disabled-alias": pool(("fast-off", "slow-on"),
+                                          {"fast-off": 100, "slow-on": 900},
+                                          disabled=("fast-off",)),
+            # 整组停用：延迟是一个数，但判断是「已禁用」。
+            "merged-all-disabled": pool(("a", "b"), {"a": 100, "b": 900},
+                                        disabled=("a", "b")),
+            # 普通单行：三个状态各一。
+            "ok": pool(("fast",), {"fast": 120}, quality_ip=""),
+            "untested": pool(("new",), {}),
+        }
+        rows = []
+        for label, p in cases.items():
+            for row in p.nodes_view(dedupe=label.startswith("merged")):
+                rows.append({"case": label, "row": row})
+        out = self._run_node_script(("delayCellHtml", "availCell"), """
+const cases = %s;
+for (const c of cases) {
+  const r = c.row;
+  const cell = delayCellHtml(r);
+  const avail = availCell(r, 500);
+  const colour = /d-ok/.test(cell) ? 'ok' : (/d-bad/.test(cell) ? 'bad' : 'plain');
+  const a = r.availability;
+  const want = {ok: 'ok', timeout: 'bad', untested: 'plain', disabled: 'plain'}[a];
+  check(colour === want, c.case + '：延迟格颜色跟着 availability=' + a + ' → ' + colour);
+  if (a === 'ok') check(avail.includes('可用'), c.case + '：可用列也说可用');
+  if (a === 'timeout') check(avail.includes('超时'), c.case + '：可用列也说超时');
+  if (a === 'disabled') check(avail.includes('已停用'), c.case + '：可用列也说已停用');
+  // 停用那一格写「已禁用」不给数字：那一列说的是现在能不能用，数字在「上次测到多少」里没有意义。
+  if (typeof r.delay_ms === 'number' && a !== 'disabled') check(cell.includes(r.delay_ms + 'ms'),
+                                           c.case + '：有的数字照给');
+  else check(!/\\d+ms/.test(cell) || a === 'ok', c.case + '：没数字就不编一个');
+}
+// 合并行里最快那个别名已停用时，本行延迟必须是**启用别名**的 900ms，不是停用别名的 100ms：
+// 一个数的来源要与判据的来源是同一批别名（停用节点早就不在测速名单里）。
+const merged = cases.find(c => c.case === 'merged-disabled-alias').row;
+check(merged.delay_ms === 900, 'merged-disabled-alias：延迟取启用别名的 900ms → ' + merged.delay_ms);
+check(merged.name !== 'fast-off', 'merged-disabled-alias：代表名不能是停用别名 → ' + merged.name);
+console.log('ok one-row consistency ' + cases.length);
+""" % json.dumps(rows, ensure_ascii=False))
+        self.assertIn("ok one-row consistency 4", out)

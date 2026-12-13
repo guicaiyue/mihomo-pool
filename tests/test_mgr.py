@@ -843,6 +843,56 @@ class TestNodesView(unittest.TestCase):
         row = p.nodes_view()[0]
         self.assertEqual(row["name"], "a")
         self.assertFalse(row["disabled"])
+
+    def test_dedupe_does_not_borrow_a_disabled_alias_delay(self):
+        """合并行的延迟只从**启用的**别名里取。
+
+        停用节点不参与测速（`refresh_delays()` 的名单是 node_list，停用的不在里面），
+        它手里的那个数是**停用之前**测到的，却一直挂在同一个出口 IP 的合并行上：
+        快的别名停用后，整行仍写「100ms」在门限内，而可用性判据要求「组里有未停用
+        且达标的行」——同一行于是「延迟 100ms 很健康 + 可用列说超时」。代表名同理，
+        不能顶着这个停用别名的名字。
+        """
+        p = self._pool(
+            nodes=("fast-off", "slow-on"),
+            delays={"fast-off": 100, "slow-on": 900},
+            quality={"fast-off": self._q("1.2.3.4", score=90),
+                     "slow-on": self._q("1.2.3.4", score=40)},
+            disabled=("fast-off",),
+        )
+        row = p.nodes_view()[0]
+        self.assertEqual(row["aliases"], 2)
+        self.assertEqual(row["delay_ms"], 900,
+                         "停用别名的 100ms 不算这一行的延迟：那个口现在只有 900ms 的别名能用")
+        self.assertFalse(row["available"])
+        self.assertEqual(row["availability"], "timeout")
+        self.assertEqual(row["name"], "slow-on", "代表名取启用的别名，别让整行顶着停用节点的名字")
+
+    def test_dedupe_enabled_alias_untested_does_not_borrow_disabled_delay(self):
+        """启用的别名还没测过时，合并行写「未测」，不能拿停用别名的旧数当本行延迟。"""
+        p = self._pool(
+            nodes=("fast-off", "slow-on"),
+            delays={"fast-off": 100},
+            quality={"fast-off": self._q("1.2.3.4"), "slow-on": self._q("1.2.3.4")},
+            disabled=("fast-off",),
+        )
+        row = p.nodes_view()[0]
+        self.assertIsNone(row["delay_ms"])
+        self.assertFalse(row["tested"])
+        self.assertEqual(row["availability"], "untested")
+
+    def test_dedupe_all_aliases_disabled_keeps_the_delay_it_had(self):
+        """整组都停用时延迟照给（那是它上次测到的数），可用性写 disabled——面板据此写「已禁用」。"""
+        p = self._pool(
+            nodes=("a", "b"),
+            delays={"a": 100, "b": 900},
+            quality={"a": self._q("1.2.3.4"), "b": self._q("1.2.3.4")},
+            disabled=("a", "b"),
+        )
+        row = p.nodes_view()[0]
+        self.assertTrue(row["disabled"])
+        self.assertEqual(row["availability"], "disabled")
+        self.assertEqual(row["delay_ms"], 100)
         self.assertEqual(row["aliases"], 2)
 
 

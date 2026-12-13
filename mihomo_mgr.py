@@ -4157,13 +4157,24 @@ class Pool:
         return (0, delay) if isinstance(delay, int) else (1, 0)
 
     def _merge_rows(self, ip, group):
-        """同一出口 IP 的多行合并成一行：名字取延迟最低的，延迟取组内最优。"""
+        """同一出口 IP 的多行合并成一行：名字、延迟、测没测过都只取**启用的**那些别名。
+
+        停用的节点不参加自动测速（`refresh_delays()` 的名单是 `node_list`，停用的不在
+        里面），它手里那个延迟是**停用之前**测到的，之后再也不会更新。按「组内最优」
+        把它算进合并行，就会出现同一个出口 IP「延迟 100ms、门限内」而可用性判据说
+        超时——因为可用性要求组里有**未停用**且达标的行。一个数的来源必须和判据的来源
+        是同一批别名，否则这一行自己和自己打架（2026-12-13，item 84）。
+
+        整组都停用时没有「启用的」可取，就照旧给组内最优延迟：那时可用性写 disabled，
+        面板上这一格写「已禁用」，数字只是它上次测到的值。
+        """
         ordered = sorted(
             group,
-            key=lambda r: (self._delay_rank(r), r["disabled"], str(r.get("name") or "")),
+            key=lambda r: (bool(r["disabled"]), self._delay_rank(r), str(r.get("name") or "")),
         )
         best = ordered[0]
-        delays = [r["delay_ms"] for r in group if isinstance(r["delay_ms"], int)]
+        live = [r for r in group if not r["disabled"]] or list(group)
+        delays = [r["delay_ms"] for r in live if isinstance(r["delay_ms"], int)]
         sources = []
         for row in ordered:
             for src in row.get("sources") or ([row.get("source")] if row.get("source") else []):
@@ -4186,7 +4197,7 @@ class Pool:
             "aliases": len(names),
             "type": best["type"],
             "delay_ms": min(delays) if delays else None,
-            "tested": any(r["tested"] for r in group),
+            "tested": any(r["tested"] for r in live),
             "quality": best["quality"],
             # 年龄跟着 quality/ip 走（都取自代表行）：合并行显示哪个 IP，就报那个 IP 的年龄。
             "ip_age_s": best["ip_age_s"],
