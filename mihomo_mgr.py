@@ -7,7 +7,6 @@
 import errno
 import hashlib
 import ipaddress
-import traceback
 import json
 import os
 import random
@@ -508,6 +507,10 @@ _IPQ_KW = (
     "digitalocean", "ovh", "hetzner", "linode", "vultr", "leaseweb", "contabo",
 )
 
+# 纯度分的四个数据源。名字同时用于「哪几个源参与了这个分」的标注与运行日志，
+# 所以只在这里写一遍——日志、回执、面板数的是同一份清单。
+IPQ_SOURCES = ("ip-api", "ipapi.is", "proxycheck", "stopforumspam")
+
 
 def ipq_asn_kw(info):
     texts = []
@@ -521,8 +524,15 @@ def ipq_asn_kw(info):
     return sorted({kw for kw in _IPQ_KW if kw in blob})
 
 
-def ipq_score(info):
-    parts = []
+def _ipq_scored_parts(info):
+    """一次算分用到的 parts，**连同来源**一起给出来。
+
+    `ipq_score()` 的算法不在这里改：它原本就是把 1-4 个 part 求平均，这里只是
+    把每个 part 标上是哪一路上报的。为什么必须标（item 115）：四个源里只有 ip-api
+    批量挂了的时候，剩下 1 个源算出来的 100 与 4 个源的 100 在面板上长得一模一样，
+    而「这个 100 有几个源支撑」正是读的人当场要判断的事。
+    """
+    out = []
     s1 = 100
     kw_hit = bool(ipq_asn_kw(info))
     if kw_hit:
@@ -533,20 +543,27 @@ def ipq_score(info):
         s1 -= 25
     if info.get("mobile"):
         s1 = min(100, s1 + 5)
-    parts.append(max(0, min(100, s1)))
+    # 第一个 part 是 ip-api 批量那一行（含 ASN/ISP 关键词扣分）：算法里它恒在，
+    # 哪怕批量接口这次没答上来——所以覆盖度最低也是 1/4，不是 0/4。
+    out.append(("ip-api", max(0, min(100, s1))))
     if isinstance(info.get("risk_score"), int):
         s2 = 100 - int(info["risk_score"])
         if info.get("is_datacenter") or info.get("is_vpn") or info.get("is_proxy") or info.get("is_tor") or info.get("is_abuser"):
             s2 -= 15
-        parts.append(max(0, min(100, s2)))
+        out.append(("ipapi.is", max(0, min(100, s2))))
     if isinstance(info.get("pc_risk"), int):
         s3 = 100 - int(info["pc_risk"])
         if str(info.get("pc_type") or "").lower() in ("vpn", "socks", "proxy", "hosting"):
             s3 -= 15
-        parts.append(max(0, min(100, s3)))
+        out.append(("proxycheck", max(0, min(100, s3))))
     if isinstance(info.get("sfs_appears"), int):
         s4 = 100 - int(info["sfs_appears"]) * 25
-        parts.append(max(0, min(100, s4)))
+        out.append(("stopforumspam", max(0, min(100, s4))))
+    return out
+
+
+def ipq_score(info):
+    parts = [part for _src, part in _ipq_scored_parts(info)]
     score = int(round(sum(parts) / len(parts)))
     if info.get("proxy") or str(info.get("pc_type") or "").lower() in ("vpn", "socks", "proxy"):
         kind = "代理"
@@ -555,6 +572,53 @@ def ipq_score(info):
     else:
         kind = "住宅"
     return score, kind
+
+
+def ipq_score_sources(info):
+    """这个分是哪几个源算出来的（顺序固定，与 :data:`IPQ_SOURCES` 一致）。"""
+    return [src for src, _part in _ipq_scored_parts(info)]
+
+
+def ipq_record_sources(rec):
+    """从一条已落盘的 ``node_quality`` 记录反推来源标注（老缓存补字段用）。
+
+    判据与新记录同一套：ip-api 那一路的 part 恒在；其余看这条记录里有没有
+    那一源才写得出的字段（``risk`` = ipapi.is、``pc_risk`` = proxycheck、
+    ``sfs_appears`` = stopforumspam）。旧 ``ipq.json`` 没有来源标注，但字段
+    本身还在，所以不用编一个数出来。
+    """
+    if not isinstance(rec, dict):
+        return list(IPQ_SOURCES[:1])
+    srcs = ["ip-api"]
+    if isinstance(rec.get("risk"), int):
+        srcs.append("ipapi.is")
+    if isinstance(rec.get("pc_risk"), int):
+        srcs.append("proxycheck")
+    if isinstance(rec.get("sfs_appears"), int):
+        srcs.append("stopforumspam")
+    return srcs
+
+
+def ipq_error_reason(exc):
+    """一次外部请求的失败原因，收敛成三句人话：超时 / HTTP 状态 / 回执不是 JSON。
+
+    以前三个细化源的 ``except Exception`` 只 ``return None``：超时、403、HTML 错误页
+    与「这个 IP 没有数据」在回执里完全一样，于是整轮是「部分成功」还是「全挂」
+    只能靠猜（item 115）。
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP %s" % (exc.code,)
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "超时"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "超时"
+        text = str(reason or "").strip()
+        return "连不上（%s）" % (text[:60] or "没有说明")
+    if isinstance(exc, json.JSONDecodeError):
+        return "回执不是 JSON"
+    return "%s: %s" % (type(exc).__name__, str(exc)[:60])
 
 
 def ipq_risk_label(risk_score):
@@ -784,6 +848,17 @@ class DelayCache:
             self._d.clear()
 
 
+class DelayRefresh(dict):
+    """``refresh_delays()`` 的回执：本体仍是 ``{节点: 延迟}``，ipq 的证据挂在 ``.ipq``。
+
+    ``ipq`` 不能塞进映射当键：``len()``、遍历与 JSON 都会把它当成一个叫 "ipq" 的
+    节点（「测速完成 302 个」、回执的 ``delays`` 里多一个不是节点的键）。属性是唯一
+    不改变既有形状、又能把 ``check_ip_quality()`` 的回执带出去的位置（item 115）。
+    """
+
+    ipq = None
+
+
 class Pool:
     def __init__(self, root, bin_path, controller_addr, log=None, mixed_port=7893, vless_port=17990, cfws_port=8443, singbox_bin=None, ipq_port=7894, port_range=None, history_max_files=None, history_max_bytes=None):
         self.root = os.path.abspath(root)
@@ -845,6 +920,21 @@ class Pool:
         self.disabled_nodes = self._load_disabled()
         self._ipq_cache = {"ips": {}, "node_ip": {}}
         self._load_ipq()
+        # 出口 IP / 纯度这条后台路的证据（``status.ipq_health``）：这条路由
+        # ``refresh_delays()`` 每轮调用一次，以前失败时面板与 status 一个字都不说，
+        # 唯一痕迹是 service.log 里一行 ``ipq error`` 加四行 traceback（item 115）。
+        # 与 core_health / auto_health 一样：只在本进程内存里，重启后「上次运行」
+        # 不知道就是 None（而 ipq.json 里已有的纯度记录由 has_data 说出来）。
+        self.ipq_health = {
+            "last_run_ts": None,     # 最近一次真跑（不是「跳过」）是什么时候
+            "last_ok_ts": None,      # 最近一次四个源全绿是什么时候
+            "failures": 0,           # 连续没全绿的轮数（全绿一轮清零）
+            "last_fail": {"ts": None, "reason": "", "source": ""},
+            "last_status": "none",   # ok / partial / fail / skip / none
+            "last_run": None,        # 这一轮的计数：探到几个 IP、写盘没有、纯度更新没有
+            "last_skip": None,       # 最近一次「根本没跑」：没有可测节点
+            "sources": {},           # 四个源各答了几个 IP、谁挂了 / 为什么
+        }
         self.proc = None
         self.runtime_ok = False
         # 成功加载过一次运行配置，才谈得上「看护」：没导入配置时内核本来就不该在。
@@ -2107,6 +2197,17 @@ class Pool:
             self.node_quality = {}
             return
         self.node_quality = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+        # 老 ipq.json 里的记录没有「这个分用了几个源」：字段本身还在（risk/pc_risk/
+        # sfs_appears 各是一路源才写得出的），所以按同一套判据补标注，而不是留空
+        # 让面板把 1/4 源的 100 当成全量的 100（item 115）。
+        for rec in self.node_quality.values():
+            if not isinstance(rec, dict):
+                continue
+            if isinstance(rec.get("score_parts"), int) and isinstance(rec.get("sources"), list):
+                continue
+            srcs = ipq_record_sources(rec)
+            rec["score_parts"] = len(srcs)
+            rec["sources"] = srcs
         ips = data.get("ips")
         if isinstance(ips, dict):
             self._ipq_cache["ips"] = ips
@@ -2153,27 +2254,44 @@ class Pool:
             return None
 
     def _ipq_query(self, ips):
+        """ip-api 批量（主源）：返回 ``(按 IP 的情报, 失败原因)``。
+
+        这是四个源里唯一一次请求覆盖整批 IP 的源，以前也是唯一**没有** try/except
+        的：它一抛错就把 ``check_ip_quality()`` 整个带走（连这一轮已经探到的出口 IP
+        都不落盘），调用方只留下一行 traceback（item 115）。现在失败只作为一个原因
+        返回，由调用方决定「继续用旧情报」还是「这一轮没有纯度」。
+        """
         if not ips:
-            return {}
+            return {}, None
         fields = "query,proxy,hosting,mobile,isp,as,country,city,lat,lon"
-        req = urllib.request.Request(
-            "http://ip-api.com/batch?fields=%s" % fields,
-            data=json.dumps(ips).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            rows = json.loads(resp.read().decode("utf-8", "replace"))
+        try:
+            req = urllib.request.Request(
+                "http://ip-api.com/batch?fields=%s" % fields,
+                data=json.dumps(ips).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                rows = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001 - 源失败是一种结果，不是本轮的终点
+            return {}, ipq_error_reason(exc)
+        if not isinstance(rows, list):
+            return {}, "回执不是 JSON 数组"
         out = {}
-        for row in rows if isinstance(rows, list) else []:
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             ip = str(row.get("query") or "")
             if ip:
                 out[ip] = row
-        return out
+        return out, None
 
     def _ipq_query_ipapi(self, ip):
+        """ipapi.is：返回 ``(数据, 失败原因)``。
+
+        ``(None, None)`` = 问到了、但这个 IP 没有可用情报（例如 bogon）；那和
+        「请求压根没成」是两件事，回执与面板要分得开。
+        """
         try:
             key = str(self.settings.get("ipq_ipapi_key") or "").strip()
             url = "https://api.ipapi.is/?q=%s" % urllib.parse.quote(ip)
@@ -2183,12 +2301,13 @@ class Pool:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
             if not isinstance(data, dict) or data.get("is_bogon"):
-                return None
-            return data
-        except Exception:
-            return None
+                return None, None
+            return data, None
+        except Exception as exc:  # noqa: BLE001
+            return None, ipq_error_reason(exc)
 
     def _ipq_query_proxycheck(self, ip):
+        """proxycheck.io：返回 ``(三字段, 失败原因)``（形状不变，只是多了原因）。"""
         try:
             req = urllib.request.Request(
                 "https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1" % urllib.parse.quote(ip),
@@ -2196,14 +2315,22 @@ class Pool:
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
-            row = data.get(ip) if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None, "回执不是 JSON 对象"
+            # HTTP 200 也可能是「今天配额用完了」：那种响应没有这个 IP 的行，
+            # 只有一句 status/message——照「没数据」返回会把限额当成「这个 IP 干净」。
+            if str(data.get("status") or "").lower() in ("error", "denied"):
+                return None, "接口回：%s" % (str(data.get("message") or data.get("status") or "")[:60] or "错误")
+            row = data.get(ip)
             if not isinstance(row, dict):
-                return None
-            return {"type": str(row.get("type") or ""), "risk": row.get("risk"), "isp": str(row.get("isp") or "")}
-        except Exception:
-            return None
+                return None, None
+            return {"type": str(row.get("type") or ""), "risk": row.get("risk"),
+                    "isp": str(row.get("isp") or "")}, None
+        except Exception as exc:  # noqa: BLE001
+            return None, ipq_error_reason(exc)
 
     def _ipq_query_sfs(self, ip):
+        """StopForumSpam：返回 ``(出现次数, 失败原因)``。"""
         try:
             req = urllib.request.Request(
                 "https://api.stopforumspam.org/api?ip=%s&json" % urllib.parse.quote(ip),
@@ -2213,11 +2340,11 @@ class Pool:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
             row = data.get("ip") if isinstance(data, dict) else None
             if not isinstance(row, dict):
-                return None
+                return None, None
             appears = row.get("appears")
-            return int(appears) if isinstance(appears, (int, float)) else 0
-        except Exception:
-            return None
+            return (int(appears) if isinstance(appears, (int, float)) else 0), None
+        except Exception as exc:  # noqa: BLE001
+            return None, ipq_error_reason(exc)
 
     def _exit_ip_via_probe(self, node):
         """把 HUB-PROBE 组切到目标节点，经共享探测口（仅 127.0.0.1）量出口 IP——无需独享端口。"""
@@ -2227,6 +2354,147 @@ class Pool:
             return None
         return self._exit_ip_via_port(self.ipq_port)
 
+    # ---------- ipq 健康：这条后台路失败时要有人说话（item 115） ----------
+    def _ipq_health_state(self):
+        """ipq 健康那份字典本体（缺了就补一个：``Pool.__new__`` 摆的用例池没有）。"""
+        h = getattr(self, "ipq_health", None)
+        if not isinstance(h, dict):
+            h = {"last_run_ts": None, "last_ok_ts": None, "failures": 0,
+                 "last_fail": {"ts": None, "reason": "", "source": ""},
+                 "last_status": "none", "last_run": None, "last_skip": None,
+                 "sources": {}}
+            self.ipq_health = h
+        return h
+
+    def _ipq_note_skip(self, reason):
+        """一次「根本没跑」的运行（没有可测节点）：不记失败，只记为什么没跑。"""
+        self._ipq_health_state()["last_skip"] = {"ts": time.time(), "reason": reason}
+
+    def _ipq_save(self):
+        """写 ipq.json，返回值收敛成 ``(saved, write)``（用例池的桩可能什么都不返回）。"""
+        res = self._save_ipq()
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), res[1]
+        return True, None
+
+    def _ipq_note_run(self, rec):
+        """把一轮的结果记进 ``ipq_health``：只有四个源全绿的一轮才清零连续失败。"""
+        h = self._ipq_health_state()
+        ts = rec["ts"]
+        h["last_run_ts"] = ts
+        h["last_run"] = {
+            "ts": ts, "status": rec["status"],
+            "checked": rec["checked"], "candidates": rec["candidates"],
+            "updated": rec["updated"], "probed": rec["probed"], "new": rec["new"],
+            "ips_saved": rec["ips_saved"], "quality_updated": rec["quality_updated"],
+            "skipped_budget": rec["skipped_budget"], "skipped_cap": rec["skipped_cap"],
+            "reason": rec.get("reason") or "", "write": rec.get("write"),
+        }
+        h["sources"] = rec["sources"]
+        h["last_status"] = rec["status"]
+        h["skipped_budget"] = rec["skipped_budget"]
+        h["skipped_cap"] = rec["skipped_cap"]
+        # 真跑过一轮之后，旧的「没有可测节点」不再代表现状。
+        h["last_skip"] = None
+        if rec["status"] == "ok":
+            h["failures"] = 0
+            h["last_ok_ts"] = ts
+        else:
+            h["failures"] = int(h.get("failures") or 0) + 1
+            h["last_fail"] = {"ts": ts, "reason": rec.get("reason") or "",
+                              "source": rec.get("source") or ""}
+
+    def _ipq_log_line(self, rec):
+        """每次运行一行：成功 / 部分成功 / 失败 + 各源计数 + 被预算与上限截掉多少。
+
+        以前这条路只有一句 ``ipq error: …`` 加四行 traceback；现在谁挂了、为什么挂
+        是每个源自己的字段，源全挂也仍然只是一行。
+        """
+        counts = []
+        for name in IPQ_SOURCES:
+            s = rec["sources"].get(name) or {}
+            if not s.get("asked"):
+                continue
+            counts.append("%s %d/%d%s" % (
+                name, s.get("answered", 0), s.get("asked", 0),
+                ("（%s）" % s.get("reason")) if s.get("reason") else ""))
+        head = {"ok": "成功", "partial": "部分成功",
+                "fail": "失败"}.get(rec["status"], rec["status"])
+        msg = ("ipq %s：纯度 %d/%d 节点（这一轮更新 %d）；出口 IP 探到 %d；"
+               "查情报 %d 个 IP；预算截掉 %d 个节点、上限截掉 %d 个 IP"
+               % (head, rec["checked"], rec["candidates"], rec["updated"],
+                  rec["probed"], rec["new"], rec["skipped_budget"], rec["skipped_cap"]))
+        if counts:
+            msg += "；源 " + "、".join(counts)
+        if rec.get("reason"):
+            msg += "；原因：%s" % rec["reason"]
+        return msg
+
+    def ipq_health_view(self):
+        """``status.ipq_health``：出口 IP / 纯度是哪一刻刷的、后来失败了几次、为什么。
+
+        与 ``core_health_view`` / ``auto_health_view`` 同一副骨架，三条约定：
+
+        · 时点/年龄给不出就是 ``None``，绝不写 0（0 读起来是「刚刚」）；
+        · ``enabled=false`` 是「关掉了」，不是「没有数据」；
+        · ``has_data`` 说的是**有没有**纯度记录：重启后 ``last_run_ts`` 会是 None
+          而记录还在（``ipq.json`` 落盘），那时面板该说「不知道是哪次刷的」，
+          不是「还没有刷新过」。
+        """
+        h = self._ipq_health_state()
+        last = h.get("last_run") if isinstance(h.get("last_run"), dict) else None
+        run_ts = h.get("last_run_ts")
+        ok_ts = h.get("last_ok_ts")
+        fail = h.get("last_fail") if isinstance(h.get("last_fail"), dict) else {}
+        fail_ts = fail.get("ts")
+        skip = h.get("last_skip") if isinstance(h.get("last_skip"), dict) else None
+        raw = h.get("sources") if isinstance(h.get("sources"), dict) else {}
+        sources = {}
+        for name in IPQ_SOURCES:
+            rec = raw.get(name) if isinstance(raw.get(name), dict) else {}
+            sources[name] = {
+                # asked=0 = 这一轮没问过它（例如批量源挂了就不再打三个逐 IP 源）：
+                # ok 是 None（不知道），不是「成功」。
+                "ok": rec.get("ok"),
+                "asked": int(rec.get("asked") or 0),
+                "answered": int(rec.get("answered") or 0),
+                "failed": int(rec.get("failed") or 0),
+                "reason": str(rec.get("reason") or ""),
+            }
+        quality = self.node_quality if isinstance(getattr(self, "node_quality", None), dict) else {}
+        return {
+            "enabled": bool(int(self.settings.get("ipq_enabled") or 0)),
+            "last_run_ts": run_ts if isinstance(run_ts, (int, float)) else None,
+            "last_run_age_s": self._age_since(run_ts),
+            "last_ok_ts": ok_ts if isinstance(ok_ts, (int, float)) else None,
+            "last_ok_age_s": self._age_since(ok_ts),
+            "failures": int(h.get("failures") or 0),
+            "last_fail": {
+                "ts": fail_ts if isinstance(fail_ts, (int, float)) else None,
+                "age_s": self._age_since(fail_ts),
+                "reason": str(fail.get("reason") or ""),
+                "source": str(fail.get("source") or ""),
+            },
+            "last_status": str(h.get("last_status") or "none"),
+            "last_run": last,
+            "last_skip": ({"ts": skip.get("ts"),
+                           "age_s": self._age_since(skip.get("ts")),
+                           "reason": str(skip.get("reason") or "")} if skip else None),
+            # 最近一轮被预算 / 上限截掉多少：正常运营里这两个数常常不是 0
+            # （294 个节点 × 8 秒探测 vs 45 秒预算），它们不是失败，但要说出来。
+            "skipped_budget": int((last or {}).get("skipped_budget") or 0),
+            "skipped_cap": int((last or {}).get("skipped_cap") or 0),
+            "sources": sources,
+            "has_data": bool(quality),
+            "quality_records": len(quality),
+            # 面板「还有没有下一次」：auto_test_s=0 时只有手动测速才会重试，
+            # 不许假装有个定时器（item 115 第 6 条）。
+            "auto_test_s": int(self.settings.get("auto_test_s") or 0),
+            "budget_s": IPQ_BUDGET_S,
+            "max_ips": IPQ_MAX_IPS,
+            "ttl_s": IPQ_TTL,
+        }
+
     def check_ip_quality(self):
         """探测出口 IP 与纯度。
 
@@ -2235,10 +2503,52 @@ class Pool:
         启停节点）都在等同一把锁。2026-12-11 在干净实例上就是这样：保存一条端口
         条目 90 秒没有返回，而生产实例秒回（那边探测早已缓存）。
         现在只把「读状态 / 写结果」放在锁里，探测在锁外跑。
+
+        回执（item 115）不再只是 ``checked/probed/new``：四个源各答了几个 IP、
+        哪几个挂了 / 为什么、预算与上限各截掉多少、出口 IP 有没有落盘、纯度有没有
+        更新，都在这里；``refresh_delays()`` 把它挂在回执的 ``ipq`` 上，
+        ``status.ipq_health`` 是同一份证据的视图。
+
+        源失败**不是**本轮的终点：批量源挂了就用 ``ips_cache`` 里 48 小时内的旧情报
+        算分，这一轮探到的出口 IP 照样落盘；连兜底都出错也只记一次失败、留一行，
+        不再把整轮测速带走。
         """
+        try:
+            return self._check_ip_quality()
+        except Exception as exc:  # noqa: BLE001 - 兜底要留证据，不许让调用方的 except 当唯一知情人
+            return self._ipq_internal_failure(exc)
+
+    def _ipq_internal_failure(self, exc):
+        """内部 bug 的兜底：记一次失败、把已经探到的出口 IP 尽力落盘、留一行。"""
+        now = time.time()
+        reason = "%s: %s" % (type(exc).__name__, (str(exc) or "没有说明")[:120])
+        saved, write = False, None
+        try:
+            with self._lock:
+                saved, write = self._ipq_save()
+        except Exception:  # noqa: BLE001 - 兜底里再抛就真的只剩日志了
+            saved = False
+        rec = {
+            "ts": now, "enabled": True, "status": "fail", "candidates": 0,
+            "checked": 0, "updated": 0, "probed": 0, "new": 0,
+            "skipped_budget": 0, "skipped_cap": 0, "sources": {},
+            "ips_saved": saved, "quality_updated": False,
+            "reason": reason, "source": "内部错误", "write": write,
+        }
+        try:
+            with self._lock:
+                self._ipq_note_run(rec)
+        except Exception:  # noqa: BLE001
+            pass
+        self.log("ipq 失败（内部错误，连续 %d 次）：%s"
+                 % (int(self._ipq_health_state().get("failures") or 0), reason))
+        rec.pop("ts", None)
+        return rec
+
+    def _check_ip_quality(self):
         with self._lock:
             if not int(self.settings.get("ipq_enabled") or 0):
-                return {"checked": 0, "skipped": "ipq_enabled=0"}
+                return {"checked": 0, "skipped": "ipq_enabled=0", "enabled": False}
             ips_cache = self._ipq_cache.setdefault("ips", {})
             node_ip_cache = self._ipq_cache.setdefault("node_ip", {})
             now = time.time()
@@ -2251,82 +2561,144 @@ class Pool:
                     node_ip[node] = ent["ip"]
                 else:
                     todo.append(node)
+            quality_before = dict(self.node_quality or {})
+
+        if not candidates:
+            reason = "这一轮没有测出延迟的节点（没有可测的出口 IP）"
+            with self._lock:
+                self._ipq_note_skip(reason)
+            return {"checked": 0, "enabled": True, "status": "skip",
+                    "skipped": "no_nodes", "reason": reason}
 
         # 锁外探测：这段时间其它请求能正常进来。
         probed = 0
         probed_map = {}
+        attempted = 0
         deadline = time.time() + IPQ_BUDGET_S
         for node in todo:
             if time.time() >= deadline:
                 break
+            attempted += 1
             ip = self._exit_ip_via_probe(node)
             if ip:
                 probed += 1
                 probed_map[node] = ip
+        # 被时间预算截掉、这一轮根本没轮到探测的节点数（不是「探了没探到」）。
+        skipped_budget = max(0, len(todo) - attempted)
 
         with self._lock:
             for node, ip in probed_map.items():
                 node_ip[node] = ip
                 node_ip_cache[node] = {"ip": ip, "ts": now}
-            if not node_ip:
-                return {"checked": 0}
             uniq = sorted(set(node_ip.values()))
-            pending = [ip for ip in uniq if not isinstance(ips_cache.get(ip), dict) or now - float(ips_cache[ip].get("ts") or 0) > IPQ_TTL][:IPQ_MAX_IPS]
+            stale = [ip for ip in uniq
+                     if not isinstance(ips_cache.get(ip), dict)
+                     or now - float(ips_cache[ip].get("ts") or 0) > IPQ_TTL]
+            pending = stale[:IPQ_MAX_IPS]
+            # 被 IPQ_MAX_IPS 截掉的 IP 数（截断之后的 len(pending) 读不出这件事）。
+            skipped_cap = max(0, len(stale) - len(pending))
             known_ips = {ip: dict(ips_cache[ip]) for ip in uniq if isinstance(ips_cache.get(ip), dict)}
 
         # 锁外查 IP 情报：每个 IP 要打 3 个外部接口（各 8-10 秒超时），
         # 放在锁里就等于把整个面板的写接口按秒计地堵住。
-        infos = self._ipq_query(pending) if pending else {}
+        # 四个源分开记账：任何一个挂了都只进这一次的回执，不许把整轮带走。
+        sources = {name: {"ok": None, "asked": 0, "answered": 0, "failed": 0, "reason": ""}
+                   for name in IPQ_SOURCES}
+
+        def note_source(name, answered, reason):
+            rec = sources[name]
+            rec["asked"] += 1
+            if reason:
+                rec["failed"] += 1
+                if not rec["reason"]:
+                    rec["reason"] = reason
+            elif answered:
+                rec["answered"] += 1
+
+        infos, batch_err = self._ipq_query(pending) if pending else ({}, None)
+        if pending:
+            sources["ip-api"].update({
+                "asked": len(pending),
+                "answered": len(infos),
+                "failed": 0 if batch_err is None else len(pending),
+                "reason": batch_err or "",
+                "ok": batch_err is None,
+            })
         fetched = {}
-        for ip in pending:
-            info = dict(infos.get(ip) or {})
-            extra = self._ipq_query_ipapi(ip)
-            if extra:
-                info["risk_score"] = int(extra["risk_score"]) if isinstance(extra.get("risk_score"), (int, float)) else None
-                if info.get("risk_score") is None:
-                    info.pop("risk_score")
-                for src_key, dst in (
-                    ("is_datacenter", "is_datacenter"),
-                    ("is_vpn", "is_vpn"),
-                    ("is_proxy", "is_proxy_ipapi"),
-                    ("is_tor", "is_tor"),
-                    ("is_abuser", "is_abuser"),
-                ):
-                    if extra.get(src_key):
-                        info[dst] = True
-                if isinstance(extra.get("company"), dict):
-                    info["company"] = str(extra["company"].get("name") or "")[:60]
-                elif isinstance(extra.get("company"), str) and extra["company"]:
-                    info["company"] = extra["company"][:60]
-                if isinstance(extra.get("asn"), dict):
-                    info["asn_org"] = str(extra["asn"].get("org") or "")[:60]
-                elif isinstance(extra.get("asn"), str) and extra["asn"]:
-                    info["asn_org"] = extra["asn"][:60]
-            pc = self._ipq_query_proxycheck(ip)
-            if pc:
-                info["pc_risk"] = int(pc["risk"]) if isinstance(pc.get("risk"), (int, float)) else None
-                if info.get("pc_risk") is None:
-                    info.pop("pc_risk")
-                if pc.get("type"):
-                    info["pc_type"] = str(pc["type"])[:20]
-                if pc.get("isp") and not info.get("isp"):
-                    info["isp"] = str(pc["isp"])[:60]
-            sfs = self._ipq_query_sfs(ip)
-            if sfs is not None:
-                info["sfs_appears"] = int(sfs)
-            if info.get("query") or info:
-                info["query"] = ip
-                info["ts"] = now
-                fetched[ip] = info
+        reused = []
+        if batch_err is not None:
+            # 批量源是整轮的主源：它挂了就不再拿三个逐 IP 源硬撞（只会再拿回一串
+            # 超时），改用 ips_cache 里 48 小时内的旧情报算分——出口 IP 这一轮照样
+            # 落盘，只是纯度沿用旧情报（item 115 第 2、4 条）。
+            known_ips = {}
+            for ip in uniq:
+                ent = ips_cache.get(ip)
+                if isinstance(ent, dict) and now - float(ent.get("ts") or 0) <= IPQ_TTL:
+                    known_ips[ip] = dict(ent)
+                    reused.append(ip)
+        else:
+            for ip in pending:
+                info = dict(infos.get(ip) or {})
+                extra, err = self._ipq_query_ipapi(ip)
+                note_source("ipapi.is", bool(extra), err)
+                if extra:
+                    info["risk_score"] = int(extra["risk_score"]) if isinstance(extra.get("risk_score"), (int, float)) else None
+                    if info.get("risk_score") is None:
+                        info.pop("risk_score")
+                    for src_key, dst in (
+                        ("is_datacenter", "is_datacenter"),
+                        ("is_vpn", "is_vpn"),
+                        ("is_proxy", "is_proxy_ipapi"),
+                        ("is_tor", "is_tor"),
+                        ("is_abuser", "is_abuser"),
+                    ):
+                        if extra.get(src_key):
+                            info[dst] = True
+                    if isinstance(extra.get("company"), dict):
+                        info["company"] = str(extra["company"].get("name") or "")[:60]
+                    elif isinstance(extra.get("company"), str) and extra["company"]:
+                        info["company"] = extra["company"][:60]
+                    if isinstance(extra.get("asn"), dict):
+                        info["asn_org"] = str(extra["asn"].get("org") or "")[:60]
+                    elif isinstance(extra.get("asn"), str) and extra["asn"]:
+                        info["asn_org"] = extra["asn"][:60]
+                pc, err = self._ipq_query_proxycheck(ip)
+                note_source("proxycheck", bool(pc), err)
+                if pc:
+                    info["pc_risk"] = int(pc["risk"]) if isinstance(pc.get("risk"), (int, float)) else None
+                    if info.get("pc_risk") is None:
+                        info.pop("pc_risk")
+                    if pc.get("type"):
+                        info["pc_type"] = str(pc["type"])[:20]
+                    if pc.get("isp") and not info.get("isp"):
+                        info["isp"] = str(pc["isp"])[:60]
+                sfs, err = self._ipq_query_sfs(ip)
+                note_source("stopforumspam", sfs is not None, err)
+                if sfs is not None:
+                    info["sfs_appears"] = int(sfs)
+                if info.get("query") or info:
+                    info["query"] = ip
+                    info["ts"] = now
+                    fetched[ip] = info
+        for name, rec in sources.items():
+            # 一轮里没被问过的源是「不知道」，不是「成功」。
+            rec["ok"] = (rec["failed"] == 0) if rec["asked"] else None
 
         with self._lock:
             for ip, info in fetched.items():
                 ips_cache[ip] = info
             known_ips.update(fetched)
             fresh = {}
-            for node, ip in node_ip.items():
-                info = known_ips.get(ip)
+            updated = 0
+            for node in candidates:
+                ip = node_ip.get(node)
+                info = known_ips.get(ip) if ip else None
                 if not isinstance(info, dict) or not info.get("query"):
+                    # 这一轮拿不到情报：同一条出口 IP 上有上一次的记录就沿用，不清空
+                    # ——「纯度没更新」要能从上一次的 info_ts 看出来，而不是变成「没有」。
+                    old = quality_before.get(node)
+                    if isinstance(old, dict) and ip and old.get("ip") == ip:
+                        fresh[node] = dict(old)
                     continue
                 score, kind = ipq_score(info)
                 # 三个时刻别混成一个（2026-12-13）：出口 IP 是这一轮探到的、还是
@@ -2339,9 +2711,15 @@ class Pool:
                 ip_ent = node_ip_cache.get(node) or {}
                 ip_ts = ip_ent.get("ts") if ip_ent.get("ip") == ip else None
                 info_ts = info.get("ts")
+                # 这个分用了几个源：与 ipq_score() 同一次 parts 计算，算法不动
+                # （item 115 第 3 条）——1 个源算出的 100 从此带着「1/4 源」出行。
+                score_sources = ipq_score_sources(info)
+                updated += 1
                 fresh[node] = {
                     "ip": ip,
                     "score": score,
+                    "score_parts": len(score_sources),
+                    "sources": score_sources,
                     "kind": kind,
                     "isp": str(info.get("isp") or info.get("company") or info.get("asn_org") or "")[:60],
                     "as": str(info.get("as") or "")[:40],
@@ -2364,16 +2742,53 @@ class Pool:
                 }
             if fresh:
                 self.node_quality = fresh
+            saved, write = False, None
+            # 批量源挂了、纯度一个都没更新时，这一轮探到的出口 IP 也必须落盘
+            # （以前 _save_ipq() 在函数末尾，异常一抛就永远走不到，item 115 第 4 条）。
+            if fresh or probed_map:
                 self._ipq_cache["ips"] = {k: v for k, v in ips_cache.items() if now - float(v.get("ts") or 0) <= IPQ_TTL * 7}
                 self._ipq_cache["node_ip"] = {k: v for k, v in node_ip_cache.items() if now - float(v.get("ts") or 0) <= NODE_IP_TTL * 4}
-                self._save_ipq()
-            good = sum(1 for q in fresh.values() if q["score"] >= 80)
-            avg = (sum(q["score"] for q in fresh.values()) // len(fresh)) if fresh else 0
-            self.log(
-                "ipq: checked %d/%d nodes (probed %d, new %d), >=80: %d, avg %d"
-                % (len(fresh), len(candidates), probed, len(pending), good, avg)
-            )
-            return {"checked": len(fresh), "probed": probed, "new": len(pending)}
+                saved, write = self._ipq_save()
+            failed = [(name, sources[name]["reason"] or "失败")
+                      for name in IPQ_SOURCES if sources[name]["failed"]]
+            if updated == 0:
+                status = "fail"
+                bits = []
+                if batch_err is not None:
+                    bits.append("ip-api 批量失败：%s" % batch_err)
+                    bits.append("没有 48 小时内的旧情报可复用")
+                elif not node_ip:
+                    bits.append("这一轮没有探到任何节点的出口 IP")
+                for name, why in failed:
+                    if name != "ip-api":
+                        bits.append("%s %s" % (name, why))
+                reason = "；".join(bits) or "这一轮没有拿到任何 IP 情报"
+                source = "ip-api" if batch_err is not None else (failed[0][0] if failed else "探测")
+            elif batch_err is not None:
+                status = "partial"
+                reason = ("ip-api 批量失败：%s；沿用 %d 个 IP 的 48 小时内旧情报"
+                          % (batch_err, len(reused)))
+                source = "ip-api"
+            elif failed:
+                status = "partial"
+                reason = "、".join("%s %s" % (name, why) for name, why in failed)
+                source = failed[0][0]
+            else:
+                status, reason, source = "ok", "", ""
+            rec = {
+                "ts": now, "enabled": True, "status": status,
+                "candidates": len(candidates),
+                "checked": len(fresh), "updated": updated,
+                "probed": probed, "new": len(pending),
+                "skipped_budget": skipped_budget, "skipped_cap": skipped_cap,
+                "sources": sources,
+                "ips_saved": bool(saved and probed_map),
+                "quality_updated": updated > 0,
+                "reason": reason, "source": source, "write": write,
+            }
+            self._ipq_note_run(rec)
+            self.log(self._ipq_log_line(rec))
+            return rec
 
     def _eff_score(self, name):
         """综合分 = 纯度 − min(50, 延迟ms/20) − 代理类型 8：快而干净的节点优先拿端口/固定出口。"""
@@ -5227,13 +5642,22 @@ class Pool:
             # 写盘失败只是「重启后会退回上一份」，不影响这批数字的年龄。
             self.last_delays_ts = time.time()
             self._save_last_delays(snapshot)
+            # 这一轮 ipq 的回执（见 check_ip_quality）：以前它唯一的调用方把它整个丢掉，
+            # 于是「这一轮出口 IP / 纯度有没有更新、哪个源挂了」只有 service.log 知道。
+            # 挂在 DelayRefresh 的 .ipq 上，{节点: 延迟} 的形状不变（item 115）。
+            ipq = None
             if int(self.settings.get("ipq_enabled") or 0):
                 try:
-                    self.check_ip_quality()
+                    ipq = self.check_ip_quality()
                 except Exception as exc:
-                    tb = traceback.format_exc().strip().splitlines()
-                    self.log("ipq error: %s | %s" % (exc, " § ".join(tb[-4:])))
-            return {n: res[n] for n in self.node_list if n in res}
+                    # check_ip_quality() 自己已经兜底（源失败进回执、内部错误进
+                    # ipq_health 并返回回执）。走到这里说明兜底也坏了：留一行，
+                    # **不再把 traceback 折进日志行**（item 115 第 5 条）。
+                    self.log("ipq 失败（兜底也出错）：%s: %s"
+                             % (type(exc).__name__, str(exc)[:120]))
+            out = DelayRefresh((n, res[n]) for n in self.node_list if n in res)
+            out.ipq = ipq
+            return out
 
     def last_test_counts(self):
         """刚测完那一轮的两个口径：``measured``（拿到延迟数值）与 ``usable``（未停用且达标）。
@@ -5513,6 +5937,11 @@ class Pool:
                 "sources": [source] if source else [],
                 "match": keywords_match(name, kw),
                 "ip": str((q or {}).get("ip") or ""),
+                # 这个纯度是哪几个源算出来的（记录里的来源标注）：1/4 源的 100
+                # 与 4/4 的 100 在格子里从此长得不一样（item 115）。别和上面的
+                # "sources"（订阅来源）混为一谈，所以这里叫 quality_sources。
+                "score_parts": (q or {}).get("score_parts"),
+                "quality_sources": list((q or {}).get("sources") or []),
                 "country": str((q or {}).get("country") or ""),
                 "city": str((q or {}).get("city") or ""),
                 "isp": str((q or {}).get("isp") or ""),
@@ -5582,6 +6011,9 @@ class Pool:
             # 年龄跟着 quality/ip 走（都取自代表行）：合并行显示哪个 IP，就报那个 IP 的年龄。
             "ip_age_s": best["ip_age_s"],
             "quality_age_s": best["quality_age_s"],
+            # 覆盖度同理：合并行显示的是代表节点的那个纯度分，就报它来自几个源。
+            "score_parts": best.get("score_parts"),
+            "quality_sources": list(best.get("quality_sources") or []),
             "disabled": all_disabled,
             "source": best["source"],
             "sources": sources,
@@ -5774,6 +6206,9 @@ class Pool:
         # last_auto_test 永远是上一次**成功**的那轮（失败不再覆盖它），这张卡的两句话
         # 于是各说各的事：上面那批数是什么时候测的、此后有没有一直在失败。
         st["auto_health"] = self.auto_health_view()
+        # 出口 IP / 纯度这条路：这一栏是哪一刻刷的、此后失败了几次 / 为什么 / 哪个源挂的、
+        # 被预算与上限截掉多少。ipq_health 与 panel 同一份判据（不再靠面板自己减时间）。
+        st["ipq_health"] = self.ipq_health_view()
         # 内核日志这条路：多大、上限多少、轮转过没有、轮转失败的原因。**只读**——
         # status 是 GET，这里绝不轮转（真动手的是 ensure_running 之前与 _supervise 的
         # 60 秒检查）；唯一事实源是 logs_view，面板不自己再算一遍。

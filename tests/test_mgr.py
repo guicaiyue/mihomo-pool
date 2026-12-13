@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -286,10 +287,11 @@ class TestInject(unittest.TestCase):
             # 没有逐节点端口了，所有节点都经探测口量出口 IP。
             pips = {"7894": "2.2.2.2"}
             p._exit_ip_via_port = lambda port: pips.get(str(port))
-            p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "Residential ISP %s" % ip[-1]} for ip in ips}
-            p._ipq_query_ipapi = lambda ip: None
-            p._ipq_query_proxycheck = lambda ip: None
-            p._ipq_query_sfs = lambda ip: None
+            # 四个源都返回 (数据, 失败原因)：None 原因是「没重问/没数据」，不是挂。
+            p._ipq_query = lambda ips: ({ip: {"query": ip, "isp": "Residential ISP %s" % ip[-1]} for ip in ips}, None)
+            p._ipq_query_ipapi = lambda ip: (None, None)
+            p._ipq_query_proxycheck = lambda ip: (None, None)
+            p._ipq_query_sfs = lambda ip: (None, None)
             res = p.check_ip_quality()
             self.assertEqual(res["checked"], 2)
             self.assertEqual(res["probed"], 2)
@@ -5088,10 +5090,11 @@ class TestQualityFreshness(unittest.TestCase):
         p._ipq_path = os.path.join(tempfile.mkdtemp(), "ipq.json")
         p._ipq_cache = {"ips": {}, "node_ip": {}}
         p._exit_ip_via_port = lambda port: {str(port): "9.9.9.9"}.get(str(port))
-        p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "ISP %s" % ip} for ip in ips}
-        p._ipq_query_ipapi = lambda ip: None
-        p._ipq_query_proxycheck = lambda ip: None
-        p._ipq_query_sfs = lambda ip: None
+        # 四个源都返回 (数据, 失败原因)，与真实签同一副形状。
+        p._ipq_query = lambda ips: ({ip: {"query": ip, "isp": "ISP %s" % ip} for ip in ips}, None)
+        p._ipq_query_ipapi = lambda ip: (None, None)
+        p._ipq_query_proxycheck = lambda ip: (None, None)
+        p._ipq_query_sfs = lambda ip: (None, None)
         return p
 
     def test_reused_ip_and_intel_keep_their_own_timestamps(self):
@@ -5129,7 +5132,7 @@ class TestQualityFreshness(unittest.TestCase):
         p.last_delays = {"odd": 50}
         p._ipq_cache["node_ip"]["odd"] = {"ip": "3.3.3.3", "ts": None}
         p.ctrl = unittest.mock.Mock()
-        p._ipq_query = lambda ips: {ip: {"query": ip, "isp": "ISP"} for ip in ips}
+        p._ipq_query = lambda ips: ({ip: {"query": ip, "isp": "ISP"} for ip in ips}, None)
         asked = []
         p._exit_ip_via_port = lambda port: asked.append(port) or "3.3.3.3"
         before = time.time()
@@ -5217,6 +5220,430 @@ class TestQualityFreshness(unittest.TestCase):
         p.last_delays_ts = None
         self.assertEqual({"delays_ts": None, "delays_age_s": None}, p.delays_stamp(),
                          "不知道时间就是 None：0 = 「刚测的」")
+
+
+class TestIpqHealth(unittest.TestCase):
+    """出口 IP / 纯度这条路失败时要说得出话（item 115）。
+
+    真 ``urllib.request.urlopen`` 桩按 URL 分流（ip-api 批量 / ipapi.is / proxycheck /
+    stopforumspam 各走各的），跑的是线上同一份 ``check_ip_quality()``。这一族以前最坏的
+    形态是「一个源挂了，整轮都没了」：批量源是四个源里唯一没有 try/except 的，它抛出的
+    ``URLError`` 一路穿出 ``check_ip_quality()``，被 ``refresh_delays()`` 的
+    ``except Exception`` 吞成一行 traceback——这一轮已经探到的出口 IP 只在内存里，
+    ``node_quality`` 一个字节都没更新，面板与 ``status`` 也一个字都不说。
+    """
+
+    def _pool(self, nodes=("n1", "n2"), ips=None):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["ipq_enabled"] = 1
+        p.settings["auto_test_s"] = 1800
+        p._lock = threading.RLock()
+        p.node_list = list(nodes)
+        p.node_types = {n: "ss" for n in nodes}
+        p.last_delays = {n: 100 for n in nodes}
+        p.last_delays_ts = time.time()
+        p._ipq_cache = {"ips": {}, "node_ip": {}}
+        p.node_quality = {}
+        p.disabled_nodes = set()
+        p.ipq_port = 65534
+        p.runtime_ok = True
+        p.proc = None
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.sources = []
+        p.state_errors = []
+        p.runtime_dir = tempfile.mkdtemp(prefix="mpool-ipq-")
+        p.cfg_dir = p.runtime_dir
+        p._ipq_path = os.path.join(p.runtime_dir, "ipq.json")
+        p.cache = m.DelayCache()
+        for name in nodes:
+            p.cache.put(name, 100)
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.return_value = {"version": "vX"}
+        p.ctrl.select.return_value = None
+        p._core_lost = lambda: None
+        p.logs = []
+        p.log = p.logs.append
+        p._exit_ip_via_probe = lambda node: (ips or {"n1": "1.2.3.4",
+                                                     "n2": "1.2.3.5"}).get(node)
+        return p
+
+    def _http(self, batch="ok", ipapi="ok", proxycheck="ok", sfs="ok",
+              rows=None, calls=None):
+        """按 URL 给四个源换桩；每个源可以是 ok / raise / badjson。"""
+        calls = calls if calls is not None else []
+
+        class Resp:
+            def __init__(self, text):
+                self._t = text
+
+            def read(self, *a):
+                return self._t.encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, *a, **k):
+            url = getattr(req, "full_url", str(req))
+            calls.append(url)
+            if "ip-api.com" in url:
+                if batch == "raise":
+                    raise urllib.error.URLError("ip-api 连不上")
+                if batch == "badjson":
+                    return Resp("<html>502 Bad Gateway</html>")
+                wanted = json.loads((getattr(req, "data", b"") or b"null").decode() or "null")
+                out = rows if rows is not None else [
+                    {"query": ip, "country": "US", "isp": "A", "as": "AS1"}
+                    for ip in (wanted or [])]
+                return Resp(json.dumps(out))
+            if "ipapi.is" in url:
+                if ipapi == "raise":
+                    raise urllib.error.URLError("down")
+                if ipapi == "badjson":
+                    return Resp("not json")
+                return Resp(json.dumps({"risk_score": 0, "is_vpn": False,
+                                        "company": {"name": "Home ISP"},
+                                        "asn": {"org": "AS1"}}))
+            if "proxycheck.io" in url:
+                if proxycheck == "raise":
+                    raise urllib.error.URLError("down")
+                ip = url.split("/v2/")[1].split("?")[0]
+                return Resp(json.dumps({ip: {"type": "residential", "risk": 0,
+                                             "isp": "A"}}))
+            if "stopforumspam" in url:
+                if sfs == "raise":
+                    raise urllib.error.URLError("down")
+                return Resp(json.dumps({"ip": {"appears": 0}}))
+            raise AssertionError("unexpected url " + url)
+
+        patcher = unittest.mock.patch.object(m.urllib.request, "urlopen", fake_urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    # ---- ① 批量源挂了不许带走整轮 ----
+
+    def test_batch_failure_does_not_take_the_round_down(self):
+        p = self._pool()
+        calls = self._http(batch="raise")
+        res = p.check_ip_quality()
+        self.assertEqual("fail", res["status"])
+        self.assertEqual(0, res["updated"])
+        self.assertEqual(2, res["probed"], "这一轮探到的出口 IP 不许丢")
+        self.assertTrue(res["ips_saved"], "批量源失败也要把这一轮探到的出口 IP 写盘")
+        self.assertFalse(res["quality_updated"])
+        self.assertEqual(2, res["sources"]["ip-api"]["failed"])
+        self.assertIn("连不上", res["sources"]["ip-api"]["reason"])
+        self.assertEqual("ip-api", res["source"])
+        self.assertEqual({"1.2.3.4", "1.2.3.5"},
+                         {v["ip"] for v in p._ipq_cache["node_ip"].values()})
+        # 真落盘（不是只在内存里）：盘上的 ipq.json 里要有这一轮的出口 IP。
+        with open(p._ipq_path, encoding="utf-8") as fh:
+            written = json.load(fh)
+        self.assertEqual(2, len(written["node_ip"]))
+        # 批量源一挂就不再拿三个逐 IP 源硬撞（只会再拿回一串超时）。
+        self.assertFalse([u for u in calls if "ipapi.is" in u or "proxycheck.io" in u],
+                         "批量源失败后不该继续打三个逐 IP 源：%s" % calls)
+        health = p.ipq_health_view()
+        self.assertEqual(1, health["failures"])
+        self.assertEqual("fail", health["last_status"])
+        self.assertEqual("ip-api", health["last_fail"]["source"])
+        self.assertIn("ip-api", health["last_fail"]["reason"])
+        self.assertTrue(health["last_run"]["ips_saved"])
+        self.assertFalse(health["last_run"]["quality_updated"])
+        # 每次运行一行，不带 traceback（以前整轮只有这一行加四行 traceback）。
+        self.assertEqual(1, len(p.logs), "一次运行只留一行日志：%s" % p.logs)
+        self.assertNotIn("Traceback", p.logs[0])
+        self.assertNotIn("\n", p.logs[0])
+        self.assertIn("失败", p.logs[0])
+        self.assertIn("ip-api 0/2", p.logs[0])
+
+    def test_source_failure_reasons_say_timeout_http_or_not_json(self):
+        # 失败原因要能分清「超时 / HTTP 状态 / 非 JSON」：以前三个细化源一律只
+        # return None，这四种情况在回执里完全一样（item 115 第 2 条）。
+        class Resp:
+            def __init__(self, text):
+                self._t = text
+
+            def read(self, *a):
+                return self._t.encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, *a, **k):
+            url = getattr(req, "full_url", str(req))
+            if "ip-api.com" in url:
+                wanted = json.loads((getattr(req, "data", b"") or b"null").decode() or "null")
+                return Resp(json.dumps([{"query": ip, "isp": "A"} for ip in (wanted or [])]))
+            if "ipapi.is" in url:
+                raise urllib.error.URLError(socket.timeout("timed out"))
+            if "proxycheck.io" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", None, None)
+            if "stopforumspam" in url:
+                raise urllib.error.URLError("connection refused")
+            raise AssertionError("unexpected url " + url)
+
+        patcher = unittest.mock.patch.object(m.urllib.request, "urlopen", fake_urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        p = self._pool()
+        res = p.check_ip_quality()
+        self.assertEqual("超时", res["sources"]["ipapi.is"]["reason"])
+        self.assertEqual("HTTP 403", res["sources"]["proxycheck"]["reason"])
+        self.assertIn("连不上", res["sources"]["stopforumspam"]["reason"])
+        # 批量源回了东西但只有 ip-api 这一个 part：分数照算、覆盖度照写。
+        self.assertEqual(1, p.node_quality["n1"]["score_parts"])
+        # 批量源回的不是 JSON 也只是「一次失败」：出口 IP 照样落盘、整轮不抛。
+        def bad_batch(req, *a, **k):
+            if "ip-api.com" in getattr(req, "full_url", str(req)):
+                return Resp("<html>502 Bad Gateway</html>")
+            return Resp(json.dumps({}))
+
+        p2 = self._pool()
+        patcher2 = unittest.mock.patch.object(m.urllib.request, "urlopen", bad_batch)
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
+        res2 = p2.check_ip_quality()
+        self.assertEqual("回执不是 JSON", res2["sources"]["ip-api"]["reason"])
+        self.assertEqual("fail", res2["status"])
+        self.assertTrue(res2["ips_saved"])
+        # 出口 IP 照样落盘、整轮不抛。
+        self.assertTrue(res["ips_saved"])
+        self.assertEqual(2, res["updated"])
+        self.assertEqual("partial", res["status"])
+
+    def test_batch_failure_reuses_cached_intel_within_48h(self):
+        # 批量源挂了，但 ips_cache 里有 48 小时内的旧情报：继续用它算分，只把这一次
+        # 失败记进 ipq_health；超过 48 小时的旧情报不再当依据（这一轮就没分）。
+        p = self._pool()
+        now = time.time()
+        p._ipq_cache["ips"]["1.2.3.4"] = {
+            "query": "1.2.3.4", "isp": "Home ISP", "risk_score": 10,
+            "ts": now - 3600}
+        p._ipq_cache["ips"]["1.2.3.5"] = {
+            "query": "1.2.3.5", "isp": "Old", "ts": now - 3 * 86400}
+        self._http(batch="raise")
+        res = p.check_ip_quality()
+        self.assertEqual("partial", res["status"])
+        self.assertTrue(res["quality_updated"])
+        self.assertIn("沿用 1 个 IP 的 48 小时内旧情报", res["reason"])
+        self.assertIn("n1", p.node_quality)
+        self.assertNotIn("n2", p.node_quality, "超过 48 小时的旧情报不许当这一轮的依据")
+        self.assertAlmostEqual(now - 3600, p.node_quality["n1"]["info_ts"], delta=30,
+                               msg="沿用旧情报时，info_ts 要报它真正的查询时刻")
+        self.assertEqual(2, p.node_quality["n1"]["score_parts"])
+        self.assertEqual(["ip-api", "ipapi.is"], p.node_quality["n1"]["sources"])
+        self.assertTrue(p.ipq_health_view()["last_run"]["ips_saved"])
+        self.assertEqual(1, p.ipq_health_view()["failures"])
+
+    # ---- ② 三个细化源全挂：分数照算，但带覆盖度 ----
+
+    def test_per_ip_sources_failing_still_scores_with_coverage(self):
+        p = self._pool()
+        self._http(ipapi="raise", proxycheck="raise", sfs="raise")
+        res = p.check_ip_quality()
+        self.assertEqual("partial", res["status"])
+        self.assertEqual(2, res["updated"])
+        self.assertEqual(2, res["sources"]["ip-api"]["answered"])
+        self.assertEqual(2, res["sources"]["ipapi.is"]["failed"])
+        self.assertIn("连不上", res["sources"]["ipapi.is"]["reason"])
+        for name in ("proxycheck", "stopforumspam"):
+            self.assertEqual(2, res["sources"][name]["failed"])
+        for node in ("n1", "n2"):
+            rec = p.node_quality[node]
+            self.assertEqual(100, rec["score"], "1 个源的分数照算，算法不动")
+            self.assertEqual(1, rec["score_parts"], "1/4 源算出来的 100 要带覆盖度")
+            self.assertEqual(["ip-api"], rec["sources"])
+        # 面板行里也要给出去（与记录同源，不另算一遍）。
+        row = {r["name"]: r for r in p.nodes_view()}["n1"]
+        self.assertEqual(1, row["score_parts"])
+        self.assertEqual(["ip-api"], row["quality_sources"])
+        # 失败源与原因都在回执与健康视图里，各源分开记。
+        health = p.ipq_health_view()
+        self.assertEqual(2, health["sources"]["ipapi.is"]["failed"])
+        self.assertEqual(2, health["sources"]["proxycheck"]["failed"])
+        self.assertEqual(2, health["sources"]["stopforumspam"]["failed"])
+        self.assertEqual(0, health["sources"]["ip-api"]["failed"])
+        self.assertEqual("partial", health["last_status"])
+        self.assertEqual(1, health["failures"])
+        self.assertIsNone(health["last_ok_ts"], "这一轮没全绿，不许推进 last_ok_ts")
+
+    # ---- ③ 预算截断 ----
+
+    def test_budget_truncation_is_counted_in_receipt(self):
+        p = self._pool(nodes=("n1", "n2"))
+        self._http()
+        with unittest.mock.patch.object(m, "IPQ_BUDGET_S", 0):
+            res = p.check_ip_quality()
+        self.assertEqual(2, res["skipped_budget"], "预算到点没轮到探测的节点数要报出来")
+        self.assertEqual(0, res["probed"])
+        self.assertEqual(2, p.ipq_health_view()["skipped_budget"])
+        self.assertIn("预算截掉 2 个节点", p.logs[0])
+
+    # ---- ④ IPQ_MAX_IPS 截断 ----
+
+    def test_cap_truncation_is_counted_in_receipt(self):
+        p = self._pool(nodes=("n1", "n2", "n3"),
+                       ips={"n1": "1.1.1.1", "n2": "2.2.2.2", "n3": "3.3.3.3"})
+        asked = []
+
+        def fake_batch(ips):
+            asked.extend(ips)
+            return ({ip: {"query": ip, "isp": "A"} for ip in ips}, None)
+
+        p._ipq_query = fake_batch
+        p._ipq_query_ipapi = lambda ip: (None, None)
+        p._ipq_query_proxycheck = lambda ip: (None, None)
+        p._ipq_query_sfs = lambda ip: (None, None)
+        with unittest.mock.patch.object(m, "IPQ_MAX_IPS", 1):
+            res = p.check_ip_quality()
+        self.assertEqual(2, res["skipped_cap"], "IPQ_MAX_IPS 截掉的 IP 数要报出来")
+        self.assertEqual(1, len(asked), "截断之后只查上限内的 IP")
+        self.assertEqual(1, res["new"])
+        self.assertEqual(2, p.ipq_health_view()["skipped_cap"])
+        self.assertIn("上限截掉 2 个 IP", p.logs[0])
+
+    # ---- ⑤ 关掉了：enabled=false，不是「没有数据」 ----
+
+    def test_disabled_is_off_not_missing(self):
+        p = self._pool()
+        p.settings["ipq_enabled"] = 0
+        res = p.check_ip_quality()
+        self.assertEqual({"checked": 0, "skipped": "ipq_enabled=0", "enabled": False},
+                         res)
+        health = p.ipq_health_view()
+        self.assertFalse(health["enabled"])
+        self.assertIsNone(health["last_run_ts"], "没跑过就是 null，绝不写 0")
+        self.assertIsNone(health["last_run_age_s"])
+        self.assertEqual(0, health["failures"])
+        st = p.status()
+        self.assertFalse(st["ipq_health"]["enabled"])
+        self.assertIsNone(st["ipq_health"]["last_run_ts"])
+
+    # ---- ⑥ 全成功：score_parts=4、last_ok_ts 前进 ----
+
+    def test_all_sources_ok_records_full_coverage(self):
+        p = self._pool()
+        self._http()
+        res = p.check_ip_quality()
+        self.assertEqual("ok", res["status"])
+        self.assertEqual(2, res["updated"], "updated 数的是更新了几条节点记录")
+        for node in ("n1", "n2"):
+            rec = p.node_quality[node]
+            self.assertEqual(4, rec["score_parts"])
+            self.assertEqual(list(m.IPQ_SOURCES), rec["sources"])
+        health = p.ipq_health_view()
+        self.assertEqual(0, health["failures"])
+        self.assertIsNotNone(health["last_ok_ts"])
+        self.assertIsNotNone(health["last_ok_age_s"])
+        self.assertLessEqual(health["last_ok_age_s"], 5)
+        self.assertIsNotNone(health["last_run_age_s"])
+        self.assertEqual("ok", health["last_status"])
+        # 一次全绿之后失败一次：last_ok_ts 留在那一刻，连续失败从 0 变 1。
+        ok_ts = health["last_ok_ts"]
+        p._ipq_cache["node_ip"] = {}
+        p._ipq_cache["ips"] = {}
+        self._http(batch="raise")
+        p.check_ip_quality()
+        health = p.ipq_health_view()
+        self.assertEqual(1, health["failures"])
+        self.assertEqual(ok_ts, health["last_ok_ts"], "失败不许抹掉上一次全绿的时刻")
+
+    def test_status_exposes_every_ipq_health_field(self):
+        p = self._pool()
+        # 从没跑过：时点全是 None（不是 0），计数是 0。
+        st = p.status()["ipq_health"]
+        for key in ("last_run_ts", "last_run_age_s", "last_ok_ts", "last_ok_age_s"):
+            self.assertIn(key, st)
+            self.assertIsNone(st[key], "%s 给不出时点要写 null，不许写 0" % key)
+        self.assertEqual(0, st["failures"])
+        self.assertEqual({"ts": None, "age_s": None, "reason": "", "source": ""},
+                         {k: st["last_fail"][k] for k in ("ts", "age_s", "reason", "source")})
+        self.assertEqual(0, st["skipped_budget"])
+        self.assertEqual(0, st["skipped_cap"])
+        self.assertTrue(st["enabled"])
+        self.assertFalse(st["has_data"])
+        self.assertEqual(set(m.IPQ_SOURCES), set(st["sources"]))
+        self._http(batch="raise")
+        p.check_ip_quality()
+        st = p.status()["ipq_health"]
+        self.assertEqual(1, st["failures"])
+        self.assertIsNotNone(st["last_run_ts"])
+        self.assertIsNotNone(st["last_run_age_s"])
+        self.assertEqual("fail", st["last_status"])
+        self.assertEqual("ip-api", st["last_fail"]["source"])
+        self.assertTrue(st["last_run"]["ips_saved"])
+        self.assertFalse(st["last_run"]["quality_updated"])
+
+    def test_refresh_delays_keeps_the_ipq_receipt_without_polluting_delays(self):
+        # refresh_delays() 的回执本体仍是 {节点: 延迟}；ipq 挂在 .ipq 上。把它塞进
+        # 映射就会被当成一个叫 "ipq" 的节点（「测速完成 302 个」、delays 多一个键）。
+        p = self._pool()
+        receipt = {"checked": 1, "status": "ok"}
+        p.check_ip_quality = lambda: receipt
+        p.ctrl.group_delay.return_value = {"n1": 100, "n2": "x"}
+        res = p.refresh_delays()
+        self.assertEqual({"n1": 100, "n2": "x"}, dict(res))
+        self.assertEqual(2, len(res))
+        self.assertNotIn("ipq", res)
+        self.assertEqual(receipt, res.ipq)
+        self.assertIn('"n1"', json.dumps(res), "回执仍然是一份可以直接 JSON 的映射")
+        # 关掉 ipq 时 .ipq 是 None（这轮没跑），不是空字典冒充「跑过」。
+        p.settings["ipq_enabled"] = 0
+        self.assertIsNone(p.refresh_delays().ipq)
+
+    def test_old_cache_records_get_their_coverage_backfilled(self):
+        # 上一版写下的 ipq.json 没有 score_parts/sources：字段本身还在（risk/pc_risk/
+        # sfs_appears 各是一路源才写得出的），所以按同一套判据补标注，而不是留空。
+        p = self._pool()
+        now = time.time()
+        with open(p._ipq_path, "w", encoding="utf-8") as fh:
+            json.dump({"nodes": {
+                "legacy-batch": {"ip": "1.1.1.1", "score": 100, "ts": now},
+                "legacy-full": {"ip": "2.2.2.2", "score": 90, "ts": now,
+                                "risk": 10, "pc_risk": 20, "sfs_appears": 0},
+            }, "ips": {}, "node_ip": {}}, fh)
+        p._load_ipq()
+        self.assertEqual((1, ["ip-api"]),
+                         (p.node_quality["legacy-batch"]["score_parts"],
+                          p.node_quality["legacy-batch"]["sources"]))
+        self.assertEqual((4, list(m.IPQ_SOURCES)),
+                         (p.node_quality["legacy-full"]["score_parts"],
+                          p.node_quality["legacy-full"]["sources"]))
+        # 旧记录没有 info_ts，但来源标注不能因此编成 4。
+        self.assertNotEqual(4, p.node_quality["legacy-batch"]["score_parts"])
+
+    def test_internal_error_is_a_failure_not_a_log_only(self):
+        # 内部 bug 也不许把这轮测速带走、更不许只在 service.log 留一行。
+        p = self._pool()
+
+        def boom(node):
+            raise RuntimeError("探测自己坏了")
+
+        p._exit_ip_via_probe = boom
+        p.check_ip_quality = m.Pool.check_ip_quality.__get__(p, m.Pool)
+        res = p.check_ip_quality()
+        self.assertEqual("fail", res["status"])
+        self.assertIn("内部错误", res["source"])
+        self.assertIn("探测自己坏了", res["reason"])
+        health = p.ipq_health_view()
+        self.assertEqual(1, health["failures"])
+        self.assertIn("内部错误", health["last_fail"]["source"])
+        self.assertEqual(1, len(p.logs))
+        self.assertNotIn("Traceback", p.logs[0])
 
 
 class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):

@@ -365,7 +365,35 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 | StopForumSpam | 滥用出现次数 ×25 扣分 |
 | **ASN/ISP 关键词** | ISP/ORG/ASN 文本命中托管/VPN 关键词（hosting/vps/vpn/cloud/机房/云…）-15 |
 
-纯度 = 可用源的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认按「可用 → 纯度降序 → 延迟升序」排，同出口 IP 合并成一行并标「别名 N」；标签列由探测结果推出来（家宽/机房互斥，另有移动/代理/Tor）。悬浮 ISP 可看命中关键词。
+纯度 = 拿到的那几路 part 的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认按「可用 → 纯度降序 → 延迟升序」排，同出口 IP 合并成一行并标「别名 N」；标签列由探测结果推出来（家宽/机房互斥，另有移动/代理/Tor）。悬浮 ISP 可看命中关键词。
+
+**一个源的 100 不是全量判据。** 均值只除**拿到的那几路**，所以 1 个源答上来时也能算出 100——以前它与 4 个源的 100 在面板上长得一模一样。现在每条 `node_quality` 记录带 `score_parts`（算分用了几个 part）与 `sources`（哪几个源：`ip-api` / `ipapi.is` / `proxycheck` / `stopforumspam`），
+`GET /api/v1/nodes` 的行里分别以 `score_parts` / `quality_sources` 给出去；面板「纯度」格写 `92（2/4 源）`，`title` 写明是哪几个源、`N/4` 不是全量判据。
+**分数算法没有改**（`ipq_score()` 一字未动）：这只是把原本就分开算的 1–4 个 part 标上来源。
+
+### 这条路失败时会说（`ipq_health`）
+
+`check_ip_quality()` 跑在测速那一轮里（`refresh_delays()` 调用），**四个源分开记**：每个源回答了几个 IP、挂了的原因（`超时` / `HTTP 503` / `回执不是 JSON` / `连不上（…）`）。
+**批量源（ip-api）挂了不再把整轮带走**：继续用 `ips_cache` 里 48 小时内的旧情报算分；这一轮探到的出口 IP 照样写盘（`node_ip` 与 `ipq.json`）。连兜底都出错时也只记一次失败、留一行，不再让调用方只剩 `service.log` 里一行 traceback。
+
+`GET /api/v1/status` 的 `status.ipq_health`（`/api/v1/nodes` 也带同一份）：
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 设置里的 `ipq_enabled`；`false` = **关掉了**，不是「没有数据」 |
+| `last_run_ts` / `last_run_age_s` | 最近一次**真跑**的时刻 / 多久前；没跑过是 `null` |
+| `last_ok_ts` / `last_ok_age_s` | 最近一次**四个源全绿**的时刻 / 多久前；没全绿过是 `null` |
+| `failures` | 连续没全绿的轮数（partial 与 fail 都算；全绿一轮清零） |
+| `last_fail{ts, age_s, reason, source}` | 最近一次失败：什么时候、为什么、哪个源 |
+| `skipped_budget` / `skipped_cap` | 最近一轮被时间预算（`IPQ_BUDGET_S`）截掉的节点数 / 被数量上限（`IPQ_MAX_IPS`）截掉的 IP 数 |
+| `sources` | 四个源各自 `{ok, asked, answered, failed, reason}`；`asked=0` 的源是**没问过**，`ok` 为 `null`（不知道，不是成功） |
+| `last_run` | 这一轮的计数：`checked` / `updated` / `probed` / `new` / `ips_saved` / `quality_updated` / `status` / `reason` |
+| `last_status` | `ok`（全绿）/ `partial`（有源失败但纯度更新了）/ `fail`（纯度没更新）/ `skip`（没有可测节点）/ `none`（还没跑） |
+| `has_data` / `quality_records` | 有没有纯度记录 / 几条；重启后 `last_run_ts` 是 `null` 而记录还在，面板据此说「不知道是哪次刷的」 |
+| `auto_test_s` | 重试方式：`0` 时面板明说「只有手动测速才会重试」，不假装有定时器 |
+
+**时点给不出就是 `null`，绝不写 `0`**（0 读起来是「刚刚」）。每次运行在 `runtime/service.log` 留**一行**（成功 / 部分成功 / 失败 + 各源计数 + 预算与上限截掉多少），不再把 traceback 折进日志行。
+面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。
 
 **这些数各自是什么时候量的**（两套缓存各有窗口：出口 IP 6h、IP 情报 48h）——复用是省外部请求的设计，
 但复用来的和刚探的在格子里长得一样，而这一页正是拿来挑节点、勾进端口条目、判断「这条链出口落在哪」的。
@@ -374,6 +402,9 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 `delays_ts`/`delays_age_s` 是**表里这批延迟**的时刻（与列表同源：ttl 内的结果缓存，不是 `last_delays_ts`），
 行里的 `ip_age_s`/`quality_age_s` 是那条出口 IP / 那份情报的年龄，`ip_ttl_s`/`ipq_ttl_s` 是两套窗口本身。
 **给不出时点就是 `null`，面板说「不知道是哪次测的」，绝不写 `0`（=「刚测的」）。**
+同一份回执还带 `ipq_health`（下面「这条路失败时会说」），节点页 `#nodes-ipq` 那行与行里的
+`score_parts` / `quality_sources` 都出自它：这一栏是哪一刻刷的、后来失败了几次、每个源答了几个，
+与单元格里的数同一时刻、同一批源，面板不自己再数一遍。
 一条记录内部保留三个时刻：`ts`（这一轮什么时候刷的）、`ip_ts`（这个节点的出口 IP 什么时候测的）、
 `info_ts`（这条 IP 的情报什么时候查的）——纯度分的新鲜度按 `info_ts` 判（超过 48h 退回中性 60），
 因为「这一轮刷新过」不代表「这份分数是新的」：重探失败时记录会沿用旧情报。

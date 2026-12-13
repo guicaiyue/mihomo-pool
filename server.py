@@ -707,6 +707,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True,
                                     "nodes": POOL.nodes_view(keywords, dedupe=dedupe),
                                     **POOL.delays_stamp(),
+                                    # 纯度的健康证据跟着这张表一起走：节点页页头那句
+                                    # 「哪一刻刷的 / 后来失败了几次」与行里的覆盖度
+                                    # 必须出自同一份回执（item 115）。
+                                    "ipq_health": POOL.ipq_health_view(),
                                     "ip_ttl_s": mgr_mod.NODE_IP_TTL,
                                     "ipq_ttl_s": mgr_mod.IPQ_TTL})
         if path == "/api/v1/portentries":
@@ -771,6 +775,9 @@ class Handler(BaseHTTPRequestHandler):
             # measured / usable 与概览卡共用 auto_test_counts，随回执一起给。
             counts = POOL.last_test_counts()
             return self._json(200, {"ok": True, "delays": res, "count": len(res),
+                                    # 手动测速那一轮的 ipq 回执（源计数 / 截断 / 出口 IP
+                                    # 有没有落盘）：以前它被 refresh_delays() 整个丢掉。
+                                    "ipq": getattr(res, "ipq", None),
                                     **counts})
         if path == "/api/v1/nodes/disable":
             body = self._json_body()

@@ -1413,9 +1413,11 @@ class TestNodesPageNumbers(unittest.TestCase):
         if not node:
             self.skipTest("没有 node，跳过节点页时间断言")
         html = self._index()
+        # qcell 里现在还会说「这个分用了几个源」（item 115），所以它依赖的
+        # qualityCoverageNote 也要一起抽出来——这段用例抽的是面板真在跑的源码。
         funcs = "\n".join(panel_function(html, name) for name in
-                          ("esc", "ageText", "infoAgeNote", "qcell", "ipCellHtml",
-                           "geoCellHtml", "nodesAgeText"))
+                          ("esc", "ageText", "infoAgeNote", "qualityCoverageNote",
+                           "qcell", "ipCellHtml", "geoCellHtml", "nodesAgeText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODES_AGE_DRIVER)
             path = fh.name
@@ -1440,6 +1442,187 @@ class TestNodesPageNumbers(unittest.TestCase):
                       "出口 IP 的复用窗口来自服务端，别在面板里写死")
         self.assertIn("IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;", html,
                       "情报的复用窗口来自服务端，别在面板里写死")
+
+
+# ── 出口 IP / 纯度这条路：失败 / 部分源 / 关掉 / 全绿 四种话术 ──
+# item 115 的实况：四个源里 ip-api 批量是唯一没有 try/except 的，它一抛错整轮就没了；
+# 而 1 个源算出的「纯度 100」与 4 个源的 100 在节点页格子里长得一模一样。服务端现在
+# 给 status.ipq_health（时点 / 失败次数 / 每个源答了几个 / 预算与上限截掉多少），
+# 面板只照抄：这里真跑 index.html 里的 ipqHealthText 与 qcell，改回「裸分数」或
+# 「未知年龄写 0」就红。
+IPQ_HEALTH_DRIVER = r"""
+IPQ_SRC_TOTAL = 4;
+const FULL_SRC = {
+  'ip-api': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'ipapi.is': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'proxycheck': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'stopforumspam': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+};
+const BASE = {
+  enabled: true, has_data: true, failures: 0, last_status: 'ok',
+  last_run_ts: 100, last_run_age_s: 300, last_ok_ts: 100, last_ok_age_s: 300,
+  last_fail: {ts: null, age_s: null, reason: '', source: ''},
+  skipped_budget: 0, skipped_cap: 0, sources: FULL_SRC, auto_test_s: 1800,
+  budget_s: 45, max_ips: 40, last_run: {probed: 2, quality_updated: true},
+  last_skip: null,
+};
+
+// ① 全绿：说清是哪一刻刷的，不许出现「失败」。
+let t = ipqHealthText(BASE);
+check(t.includes('按 5 分钟前那次刷新'), '全绿：说清这一栏是哪一刻刷的 → ' + t);
+check(t.includes('4/4 个源都答上来了'), '全绿：说清四个源都答上来了 → ' + t);
+check(!t.includes('失败'), '全绿：不许出现「失败」 → ' + t);
+check(!t.includes('只有手动测速'), '全绿：没在失败就不谈重试 → ' + t);
+
+// ② 部分源：1/4 源答上来，分数照算但不是全量判据。
+const PART_SRC = Object.assign({}, FULL_SRC, {
+  'ipapi.is': {ok: false, asked: 2, answered: 0, failed: 2, reason: '超时'},
+  'proxycheck': {ok: false, asked: 2, answered: 0, failed: 2, reason: 'HTTP 503'},
+  'stopforumspam': {ok: false, asked: 2, answered: 0, failed: 2, reason: '回执不是 JSON'},
+});
+const PARTIAL = Object.assign({}, BASE, {
+  last_status: 'partial', failures: 2, sources: PART_SRC,
+  last_ok_ts: null, last_ok_age_s: null,
+  last_fail: {ts: 1, age_s: 60, reason: 'ipapi.is 超时、proxycheck HTTP 503',
+              source: 'ipapi.is'},
+});
+t = ipqHealthText(PARTIAL);
+check(t.includes('只有 1/4 个源答上来'), '部分源：说清这一轮只有几个源答上来 → ' + t);
+check(t.includes('ipapi.is') && t.includes('超时'), '部分源：说清是哪个源、为什么 → ' + t);
+check(t.includes('不等于全量判据'), '部分源：说明 1/4 源的 100 不是全量判据 → ' + t);
+check(t.includes('此后已连续失败 2 次'), '部分源：说清此后连续失败了几次 → ' + t);
+check(t.includes('约每 30 分钟一轮自动测速'), '部分源：说清下一轮自动测速会重试 → ' + t);
+check(!t.includes('只有手动测速'), '自动测速开着时不许说「只有手动测速」 → ' + t);
+
+// ③ 失败：一次都没成功过、出口 IP 更新了但纯度没更新、自动测速关着。
+const FAILED = Object.assign({}, BASE, {
+  last_status: 'fail', failures: 3, has_data: false, auto_test_s: 0,
+  last_ok_ts: null, last_ok_age_s: null, sources: PART_SRC,
+  last_fail: {ts: 1, age_s: 90, reason: 'ip-api 批量失败：超时', source: 'ip-api'},
+  last_run: {probed: 2, quality_updated: false, ips_saved: true},
+});
+t = ipqHealthText(FAILED);
+check(t.includes('失败') && t.includes('ip-api 批量失败'), '失败：带上原因与源名 → ' + t);
+check(t.includes('已连续失败 3 次'), '失败：说清连续失败了几次 → ' + t);
+check(t.includes('还没有成功刷新过'), '失败：一次没成功过就照实说 → ' + t);
+check(t.includes('出口 IP 已经写盘，但纯度没有更新'),
+      '失败：说清出口 IP 更新了、纯度没更新 → ' + t);
+check(t.includes('只有手动测速才会重试'),
+      'auto_test_s=0 时必须说「只有手动测速才会重试」 → ' + t);
+check(!t.includes('定时'), 'auto_test_s=0 时不许假装有个定时器 → ' + t);
+check(!/\d+ 秒前/.test(t), '失败文案里不许出现「N 秒前」的假时间 → ' + t);
+
+// ④ 关掉了：是「关掉了」，不是「没有数据」；现存的分数要说清是关掉前刷的。
+const OFF = Object.assign({}, BASE, {enabled: false, last_ok_age_s: 600});
+t = ipqHealthText(OFF);
+check(t.includes('已关闭'), '关掉：说清开关是关的 → ' + t);
+check(t.includes('关掉了') && t.includes('不是没有数据'),
+      '关掉：这是「关掉了」，不是「没有数据」 → ' + t);
+check(t.includes('最后一次全绿在 10 分钟前'), '关掉：现存分数说清是关掉前刷的 → ' + t);
+check(!t.includes('只有手动测速'), '关掉：不谈重试（它本来就不会跑） → ' + t);
+
+// 一次都没刷过：写「还没有刷新过」，不是「0 秒前」。
+const NEVER = Object.assign({}, BASE, {
+  last_run_ts: null, last_run_age_s: null, last_ok_ts: null, last_ok_age_s: null,
+  has_data: false, last_status: 'none', last_run: null,
+});
+t = ipqHealthText(NEVER);
+check(t.includes('还没有刷新过'), '从没刷过：写「还没有刷新过」 → ' + t);
+check(!/\d+ 秒前/.test(t) && !/0 秒/.test(t), '从没刷过：绝不写 0 → ' + t);
+
+// 重启后只读回旧记录：知道有数据、但不知道是哪次刷的（绝不写 0）。
+const RESTARTED = Object.assign({}, BASE, {
+  last_run_ts: null, last_run_age_s: null, last_ok_ts: null, last_ok_age_s: null,
+});
+t = ipqHealthText(RESTARTED);
+check(t.includes('不知道是哪次刷的'), '未知年龄：写「不知道是哪次刷的」 → ' + t);
+check(!/\d+ 秒前/.test(t) && !/0 秒/.test(t), '未知年龄：绝不写 0 → ' + t);
+
+// 预算与上限截断：正常运营里常常不是 0，要说出来。
+const CUT = Object.assign({}, BASE, {skipped_budget: 3, skipped_cap: 2});
+t = ipqHealthText(CUT);
+check(t.includes('预算截掉 3 个节点') && t.includes('上限截掉 2 个 IP'),
+      '说清被预算与上限截掉多少 → ' + t);
+
+// 老服务端没有 ipq_health：说没拿到，不许编一段「一切正常」。
+check(ipqHealthText(null).includes('没拿到'), '没有 ipq_health 时说没拿到');
+
+// ── 纯度格：分数 +（几个源算的） ──
+const cell2 = qcell({score: 92, kind: '住宅', isp: 'X', score_parts: 2,
+                     sources: ['ip-api', 'ipapi.is']}, 60, 172800);
+check(cell2.includes('92'), '纯度格照旧显示分数 → ' + cell2);
+check(cell2.includes('2/4 源'), '纯度格读出「几个源算的」 → ' + cell2);
+check(cell2.includes('2/4 个源') && cell2.includes('ip-api') && cell2.includes('ipapi.is'),
+      'title 说清是哪几个源 → ' + cell2);
+const cell1 = qcell({score: 100, kind: '住宅', score_parts: 1, sources: ['ip-api']},
+                    60, 172800);
+check(cell1.includes('1/4 源'), '1/4 源要一眼看出来 → ' + cell1);
+check(cell1.includes('不是全量判据'), 'title 写明 1/4 源不是全量判据 → ' + cell1);
+const bare = qcell({score: 92, kind: '住宅'}, 60, 172800);
+check(!/\d\/4 源/.test(bare), '没有覆盖度字段时不许编一个数 → ' + bare);
+check(bare.includes('不知道这个分用了几个源'), '没有覆盖度字段时说不知道 → ' + bare);
+const noAge = qcell({score: 92, kind: '住宅', score_parts: 2}, null, 172800);
+check(noAge.includes('不知道是什么时候查的') && !/\d+ 秒前/.test(noAge),
+      '纯度不知道时间时不许写「N 秒前」 → ' + noAge);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('ipq health text: all checks passed');
+"""
+
+
+class TestIpqHealthText(unittest.TestCase):
+    """出口 IP / 纯度这条路的四种话术 + 纯度格覆盖度（真跑面板函数，item 115）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_health_text_and_coverage(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过 ipq 健康文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in
+                          ("esc", "ageText", "infoAgeNote", "qualityCoverageNote",
+                           "qcell", "ipqHealthText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + IPQ_HEALTH_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "ipq 健康文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_refresh_hands_ipq_health_to_the_overview_hint(self):
+        # 函数写对了但没人调用，是这类改动最容易漏的一步。
+        html = self._index()
+        self.assertIn('id="home-ipq-hint"', html, "概览要有放这句话的位置")
+        self.assertIn("ipqHint.textContent=ipqHealthText(s.ipq_health)", html,
+                      "refresh() 要把 status.ipq_health 递给概览提示")
+
+    def test_nodes_page_renders_the_purity_health_line(self):
+        html = self._index()
+        self.assertIn('<div id="nodes-ipq"', html, "节点页要有放这句话的位置")
+        self.assertIn("const t=ipqHealthText(d.ipq_health);", html,
+                      "loadNodes 要把 /api/v1/nodes 的 ipq_health 画出来")
+        self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
+                      "纯度单元格要照旧带上这一行的情报年龄")
+        self.assertIn("IPQ_SRC_TOTAL=hSources", html,
+                      "几个源要来自服务端 ipq_health.sources，别在面板里写死")
+
+    def test_routes_expose_the_ipq_receipt(self):
+        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
+            server = fh.read()
+        self.assertIn('"ipq_health": POOL.ipq_health_view()', server,
+                      "/api/v1/nodes 要带 ipq_health（节点页那句话与行同源）")
+        self.assertIn('"ipq": getattr(res, "ipq", None)', server,
+                      "手动测速的回执要带这一轮 ipq 的结果，不许再丢掉")
 
 
 # ── 「偏慢 / timeout」是某一轮测速的结论：徽标自带时刻，页面那行提示说清去哪看 ──
