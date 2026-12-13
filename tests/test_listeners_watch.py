@@ -15,9 +15,11 @@
 分支就永远测不到。
 """
 
+import contextlib
 import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -116,9 +118,109 @@ def status_payload(commit="", source="mtime", dirty=False):
     }}
 
 
-def run_tool(args, timeout=60):
+def run_tool_with_env(env, args, timeout=60):
+    """按给定的环境起一次工具（显式 env，不继承本进程的）。"""
     return subprocess.run([sys.executable, TOOL] + list(args),
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def run_tool(args, timeout=60):
+    return run_tool_with_env(hermetic_env(), args, timeout=timeout)
+
+
+# ---------------------------------------------------------------- 环境里的代理
+#
+# 父进程可能导出着 http_proxy（这台机器上连 git fetch 都走 127.0.0.1:7897）。门禁里的
+# 服务器全在本地，而 urllib 的默认 opener 会读代理变量：不把代理从子进程环境里删掉，
+# 「连一个刚关掉的口」就会先发给代理、由它回一个 HTTP 502——`连不上` 这条真实契约被
+# 开发者 shell 的环境改写，门禁多一条红（item 110）。
+#
+# 选「删掉变量」而不是「设 no_proxy=127.0.0.1,localhost」：删掉之后子进程里根本没有
+# 代理配置，输出与开发者环境完全无关；no_proxy 只覆盖它列出的地址，漏一个（这里还有
+# 绑定 0.0.0.0 的真实 HTTP 服务、以及以后可能加的本机集合）就重新会被骗。
+_PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def hermetic_env(extra=None):
+    """一份不带代理变量的环境；`extra` 用来给「必须走代理」的用例显式加回变量。"""
+    env = {k: v for k, v in os.environ.items() if k.lower() not in _PROXY_VARS}
+    if extra:
+        env.update(extra)
+    return env
+
+
+@contextlib.contextmanager
+def ambient_proxy_env(**variables):
+    """把代理变量临时塞进本进程环境（子进程会继承它），退出时原样恢复。"""
+    saved = {k: v for k, v in os.environ.items() if k.lower() in _PROXY_VARS}
+    for key in [k for k in os.environ if k.lower() in _PROXY_VARS]:
+        del os.environ[key]
+    os.environ.update(variables)
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k.lower() in _PROXY_VARS]:
+            del os.environ[key]
+        os.environ.update(saved)
+
+
+_STAMP_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ", re.MULTILINE)
+
+
+def without_timestamps(text):
+    """把每行开头的观察时刻换成固定标记：时间本身不是断言对象。"""
+    return _STAMP_RE.sub("[TS] ", text)
+
+
+def closed_port():
+    """一个刚 bind 过、已经关掉的本地端口（此刻连上去会 ECONNREFUSED）。"""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class _ProxyStubHandler(BaseHTTPRequestHandler):
+    """一个假的 HTTP 代理：记下请求，然后回 502——本地代理接走请求时就是这样。"""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        self.server.seen.append(self.path)
+        raw = json.dumps({"ok": False, "error": "proxy says bad gateway"}).encode("utf-8")
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class ProxyStub:
+    """只在 127.0.0.1 上、记录每个请求并回 502 的假代理。"""
+
+    def __init__(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ProxyStubHandler)
+        self.httpd.seen = []
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        host, port = self.httpd.server_address[:2]
+        return "http://%s:%d" % (host, port)
+
+    @property
+    def seen(self):
+        return self.httpd.seen
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------- 自己判
@@ -550,6 +652,89 @@ class TestOneShotAgainstRealHTTP(unittest.TestCase):
                         "--expect-commit", "d4dff7a8e8f9"])
         self.assertEqual(res.returncode, lw.EXIT_VERSION, res.stdout + res.stderr)
         self.assertIn("问不出版本", res.stdout)
+
+
+class TestGateDoesNotReadAmbientProxy(unittest.TestCase):
+    """门禁起工具时不继承父 shell 的代理配置（item 110）。
+
+    真实故障：开发者 shell 里导出着 `http_proxy=http://127.0.0.1:7897`，`run_tool()`
+    起子进程时不传 env；工具用 `urllib` 的默认 opener，连 `127.0.0.1:刚关掉的口` 也被
+    本地代理接走、回 HTTP 502，于是 `test_connection_refused_exits_three` 在环境里红，
+    读起来却像工具坏了。这里用「记请求、回 502」的假代理证明两件事：子进程根本没走代理，
+    并且带不带代理两跑的 stdout 一字不差。
+    """
+
+    def test_same_result_with_and_without_proxy_in_parent(self):
+        stub = ProxyStub()
+        self.addCleanup(stub.close)
+        panel = Panel(lambda path, full: (200, listeners_payload([(22001, "ok")])))
+        self.addCleanup(panel.close)
+        args = ["--base-url", panel.base_url]
+
+        clean = run_tool(args)
+        self.assertEqual(clean.returncode, lw.EXIT_OK, clean.stdout + clean.stderr)
+        self.assertEqual(stub.seen, [], "没带代理的那一跑不该经过代理桩")
+
+        with ambient_proxy_env(http_proxy=stub.url,
+                               https_proxy=stub.url,
+                               ALL_PROXY=stub.url):
+            proxied = run_tool(args)
+        self.assertEqual(proxied.returncode, lw.EXIT_OK, proxied.stdout + proxied.stderr)
+        self.assertEqual(stub.seen, [],
+                         "子进程继承了父进程的代理：门禁结果会随开发者 shell 环境变")
+        self.assertEqual(without_timestamps(proxied.stdout),
+                         without_timestamps(clean.stdout),
+                         "http_proxy 导出与否，工具的 stdout 必须一字不差")
+
+    def test_tool_says_proxy_may_be_the_one_answering(self):
+        # 用真代理（不是 mock urllib）：工具带着 http_proxy 去问一个刚关掉的口，
+        # 代理回 502。输出必须点名是哪个变量、指向哪，并给出 no_proxy 的绕法。
+        stub = ProxyStub()
+        self.addCleanup(stub.close)
+        port = closed_port()
+        for name in ("http_proxy", "HTTP_PROXY"):
+            with self.subTest(variable=name):
+                stub.seen.clear()
+                env = hermetic_env({name: stub.url})
+                res = run_tool_with_env(
+                    env, ["--base-url", "http://127.0.0.1:%d" % port, "--timeout", "2"])
+                # 退出码语义不变：问不到还是 3，代理提示只是多一句话。
+                self.assertEqual(res.returncode, lw.EXIT_UNREACHABLE,
+                                 res.stdout + res.stderr)
+                self.assertIn("回 HTTP 502", res.stdout)
+                self.assertEqual(len(stub.seen), 1,
+                                 "工具没走代理，这条用例就没测到代理那条路径")
+                self.assertIn("127.0.0.1:%d" % port, stub.seen[0],
+                              "代理收到的不是目标地址：%r" % (stub.seen,))
+                self.assertIn(name, res.stdout,
+                              "输出没点名是哪个代理变量：%r" % (res.stdout,))
+                self.assertIn(stub.url, res.stdout,
+                              "输出没说代理指向哪：%r" % (res.stdout,))
+                self.assertIn("no_proxy", res.stdout,
+                              "输出没给本地/内网地址的绕法：%r" % (res.stdout,))
+
+    def test_output_without_proxy_is_verbatim_unchanged(self):
+        # 没有代理变量时这句话一个字都不许变：这是改动前的真实输出（只把时间戳换成标记）。
+        port = closed_port()
+        res = run_tool(["--base-url", "http://127.0.0.1:%d" % port, "--timeout", "2"])
+        self.assertEqual(res.returncode, lw.EXIT_UNREACHABLE, res.stdout + res.stderr)
+        self.assertEqual(
+            without_timestamps(res.stdout),
+            "[TS] 问不到：连不上 http://127.0.0.1:%d/api/v1/listeners?budget=5："
+            "[Errno 111] Connection refused\n" % port,
+            "没有代理环境时输出必须与改动前逐字一致")
+        self.assertNotIn("代理", res.stdout)
+        self.assertNotIn("no_proxy", res.stdout)
+
+    def test_a_plain_502_without_proxy_env_says_nothing_about_proxies(self):
+        # 非 2xx 也要按「环境里有没有代理变量」分开说：真面板回 502 时别把锅甩给代理。
+        panel = Panel(lambda path, full: (502, "bad gateway"))
+        self.addCleanup(panel.close)
+        res = run_tool(["--base-url", panel.base_url])
+        self.assertEqual(res.returncode, lw.EXIT_UNREACHABLE, res.stdout + res.stderr)
+        self.assertIn("回 HTTP 502", res.stdout)
+        self.assertNotIn("代理", res.stdout)
+        self.assertNotIn("no_proxy", res.stdout)
 
 
 class TestWatchModeAgainstRealHTTP(unittest.TestCase):

@@ -105,6 +105,30 @@ DEFAULT_TIMEOUT_S = 10.0
 # 否则「服务器正在扫」会被读成「连不上」——一个凭空的故障，正好是监控最不该说的话。
 LISTEN_SWEEP_GRACE_S = 3.0
 
+# urllib 的默认 opener 会读这些变量（大小写都算）。导出着代理去核对时，请求可能先发给
+# 代理——连 127.0.0.1 / 内网地址也可能被接走，代理回的 502 或登录页看起来就像面板坏了。
+PROXY_ENV_VARS = ("http_proxy", "https_proxy", "all_proxy")
+
+
+def proxy_note(environ=None):
+    """环境里设了代理变量时，给「问不到」补一句人话；没有就返回空串。
+
+    只影响措辞，不参与判定、不改退出码：它回答的是「这个失败有没有可能是代理接走的」，
+    好让人知道该去查代理还是查面板。
+    """
+    env = os.environ if environ is None else environ
+    entries = []
+    for name in sorted(env):
+        value = str(env.get(name) or "").strip()
+        if value and name.lower() in PROXY_ENV_VARS:
+            entries.append("%s=%s" % (name, value))
+    if not entries:
+        return ""
+    return ("（这可能是代理：环境里的 %s 会被 urllib 当成出口，连本地/内网地址也可能先"
+            "发给它，它回的 502 / 登录页看起来就是目标在报错。要直连就给目标设 "
+            "no_proxy，例如 no_proxy=127.0.0.1,localhost,192.168.0.0/16；"
+            "或者临时 unset 掉这些变量再跑）" % "、".join(entries))
+
 
 class WatchError(Exception):
     """问不到——连不上、鉴权失败、没有这条路由，或者回来的不是预期的那份 JSON。"""
@@ -139,6 +163,7 @@ def _url(base, path):
 def _get(base, path, token, timeout):
     """GET 一个 JSON。所有「问不到」都折成 WatchError，别让调用方去猜异常类型。"""
     url = _url(base, path)
+    proxy_hint = proxy_note()
     req = urllib.request.Request(url, method="GET")
     if token:
         # 与面板/脚本一致：Bearer 优先（X-Token 也认，但这里只发一种，少一个歧义）。
@@ -155,20 +180,23 @@ def _get(base, path, token, timeout):
         except Exception:  # noqa: BLE001 - 读错误体失败不该盖住真正的错误
             pass
         if exc.code in (401, 403):
-            raise WatchError("%s 鉴权失败（HTTP %d）：--token 或 MPOOL_TOKEN 给错了？"
-                             % (path, exc.code)) from None
+            raise WatchError("%s 鉴权失败（HTTP %d）：--token 或 MPOOL_TOKEN 给错了？%s"
+                             % (path, exc.code, proxy_hint)) from None
         if exc.code == 404:
             raise WatchError("%s 不存在（HTTP 404）：%s这一版还没有这条路由（PR #55 之后才有），"
-                             "或者地址指到了别的服务上%s"
+                             "或者地址指到了别的服务上%s%s"
                              % (path,
                                 "线上跑的是老版本，",
-                                "：%s" % body[:200] if body else "")) from None
+                                "：%s" % body[:200] if body else "",
+                                proxy_hint)) from None
         raise WatchError("%s 回 HTTP %d%s" % (path, exc.code,
-                                             "：%s" % body[:200] if body else "")) from None
+                                             "：%s" % body[:200] if body else "")
+                         + proxy_hint) from None
     except urllib.error.URLError as exc:
-        raise WatchError("连不上 %s：%s" % (url, getattr(exc, "reason", exc))) from None
+        raise WatchError("连不上 %s：%s%s"
+                         % (url, getattr(exc, "reason", exc), proxy_hint)) from None
     except OSError as exc:
-        raise WatchError("连不上 %s：%s" % (url, exc)) from None
+        raise WatchError("连不上 %s：%s%s" % (url, exc, proxy_hint)) from None
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
     except ValueError:
