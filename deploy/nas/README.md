@@ -245,7 +245,7 @@ curl -s http://192.168.1.4:9030/api/services | grep -o 'mihomo-pool' | wc -l   #
 ### 代理口（22000-22999）对尾网只开三条
 
 尾网能连到面板，不等于整个条目段都能用。实测（2026-12-13）条目段里只有这三条在听，且都绑 `*`
-（所有地址，含尾网与局域网）：
+（所有地址），但**实际可达性由 nftables 限定为尾网与本机**——局域网已被 `pool_guard` 丢掉，见下一节：
 
 | 端口 | 模式 | 要不要账号 |
 |---|---|---|
@@ -253,16 +253,99 @@ curl -s http://192.168.1.4:9030/api/services | grep -o 'mihomo-pool' | wc -l   #
 | 22002 | sticky（按账号粘节点） | 要，SOCKS5 不带账号会被拒 |
 | 22003 | specify（用户名指定节点） | 要，同上 |
 
-`22000-22999` 其余端口**没有 listener**（尾网客户端实测 22500 TCP 不通）——不是防火墙挡的，
-是本来就没有条目在用。要新开就进面板「端口」页新建一条，别指望整段都能连。
+`22000-22999` 其余端口**没有 listener**（尾网客户端实测 22500 TCP 不通），再加上整段只放行
+`tailscale0` 与本机 `lo`（`pool_guard`，见下一节），所以整段里能连的就这三条。要新开就进面板
+「端口」页新建一条，别指望整段都能连。
+
+### 代理口的来源限制：只给尾网与 NAS 本机
+
+绑定是 `*`，入口只留两个：条目段在 NAS 上用一张**独立的** nft 表按**入口接口**限死，只有
+`tailscale0`（真正的尾网入口）与本机 `lo` 能进，其余一律丢。它**不动现有的 `lan_guard`**——
+网段那套照旧管别的口，这里是单独一张，谁出事都只影响自己。
+
+| 落地文件 | 干什么 |
+|---|---|
+| `/etc/nftables.d/pool_guard.nft` | `table ip pool_guard` + `table ip6 pool_guard6`，各自一条 `input` 链 |
+| `/etc/nftables.d/load_pool_guard.sh` | 先删表、再 `nft -f` 重装（幂等，可以反复跑） |
+| `/etc/systemd/system/pool-guard-nft.service` | oneshot、`RemainAfterExit=yes`，已 `enable --now`（开机自起） |
+
+`input` 链里就这四条，顺序有讲究：
+
+1. `ct state established,related accept`——已建立的连接放行，回包不会被自己的 drop 打断；
+2. `iif "lo" accept`——NAS 本机自己连（面板的逐口核验就走 `127.0.0.1`）；
+3. `iif "tailscale0" accept`——从尾网进来的流量；
+4. `tcp dport 22000-22999 counter drop`、`udp dport 22000-22999 counter drop`——其余全丢，带计数。
+
+**判据是入口接口，不是源地址段**：`100.64.0.0/10` 是共享的 CGNAT 空间，别的机器（运营商的、
+别的 tailnet 的）也可能落在里面，只看源地址说明不了「这条流量来自尾网」。接口判据对 IPv4 与 IPv6
+是同一套，`pool_guard` 与 `pool_guard6` 内容对称。
+
+段号不是表里写死就完事：段来自 `/vol1/1000/docker/mihomo-pool/configs/ports.conf` 的
+`range = 22000-22999`。**换段要同时改这张表的两个 `dport`**，否则新段没有保护、旧段白丢包。
+
+服务单元的口径（`systemctl cat pool-guard-nft` 可以核）：`After=` 上带 `network-online.target`、
+`docker.service`、`tailscaled.service`；`ExecStart` 与 `ExecReload` 都是
+`/etc/nftables.d/load_pool_guard.sh`；`WantedBy=multi-user.target`。
+
+#### 2026-12-13 真机逐口验证
+
+| 从哪来 | 走什么地址 | 结果 |
+|---|---|---|
+| NAS 本机 | `127.0.0.1` → 22001 / 22002 / 22003 | 三口都通（22002 / 22003 带上账号） |
+| 尾网客户端（不在本 LAN 的 Windows 机器） | IPv4 `100.110.164.8`、IPv6 `fd7a:115c:a1e0::c02e:a409` | 都通 |
+| 普通局域网 | `192.168.1.x` → `192.168.1.4` 的 22001 | TCP 被丢 |
+| 同网段 IPv6 | `2409:8a55:3c91:d650::3` → `…::2` | 被丢 |
+| 公网 | 外部 VPS → `120.231.244.216` 的条目段 | 全 closed |
+
+面板自己的判据没变：`GET /api/v1/listeners?budget=5` 仍是 `22001/22002/22003 = ok`、`problems: []`
+——面板走 `127.0.0.1`，被 `iif lo` 放行，所以「上了来源限制」不会让面板误报。
+
+**把副作用写在明处**：局域网里的机器以前直连 `192.168.1.4:22001` 就能用，现在会被丢——要么装
+tailscale 从尾网进，要么换成面板给的其它入口。面板 `8006` 本身不受影响，局域网照常打得开。
+
+**反证只看计数器，不要为了证明撤掉线上保护**：drop 规则带 `counter`，局域网客户端往条目段连几次，
+`nft list table ip pool_guard` 里的计数会涨（实测 0 → 7 包，v4 / v6 各自算），尾网的正常流量不涨。
+计数纹丝不动反而说明规则没在拦（表被删、没装上、接口名变了）——先按下面「恢复」重装再查原因。
+
+**账号这条别写反**：22001（random）的条目没有 `users`，是无鉴权出口，谁连上都能用；22002（sticky）/
+22003（specify）的 `users` 不只是认证，还兼任选路（`runtime/config.yaml` 里
+`IN-USER,acct-1,ID-Lenteng-…` 把用户名映射到节点），所以**不能把它当纯认证撤掉**——撤了会退化成
+`IN-PORT` 默认路由，选路跟着变。来源限制管的是「从哪来」，不是「谁来用」，两件事别混。
+
+#### 恢复
+
+面板 `8006` / `8007` 不在这张表里，下面每一步都不影响面板；被放开 / 收紧的只有条目段
+`22000-22999`。
+
+```sh
+# 临时放开条目段（保留文件与 unit，只是先不跑）
+systemctl disable --now pool-guard-nft
+nft delete table ip pool_guard
+nft delete table ip6 pool_guard6
+
+# 重新收紧（enable 会重跑脚本；已经 enable 过的用 reload 走 ExecReload）
+systemctl enable --now pool-guard-nft
+systemctl reload pool-guard-nft
+
+# 彻底不要了：删两个 /etc/nftables.d 文件 + unit，再 daemon-reload
+rm /etc/nftables.d/pool_guard.nft /etc/nftables.d/load_pool_guard.sh \
+   /etc/systemd/system/pool-guard-nft.service
+systemctl daemon-reload
+```
+
+核法：`nft list table ip pool_guard`（空输出 = 表不在；有输出就看 `iif "tailscale0"` 与两条
+`drop` 在不在）。
 
 ### 公网暴露：这次没有新增
 
 从外部 VPS 探 `120.231.244.216` 的 8006 / 8007 / 22001 / 22002 / 22003 / 22500，**全部 closed**：
-8007 是 tailnet only 的 serve（不是公网监听），条目段按「只在内网」的口径放行。这次没有加任何
-公网入口。
+8007 是 tailnet only 的 serve（不是公网监听），条目段由 `pool_guard` 只放行尾网与本机。这次没有
+加任何公网入口。
 
 ### 恢复 / 回滚
+
+只撤条目段的来源限制（面板照常）：见上面「代理口的来源限制」一节的「恢复」，核法
+`nft list table ip pool_guard`。
 
 只撤尾网入口（面板照常用局域网 8006）：
 
@@ -452,9 +535,10 @@ NAS 上 `20000-20031` 被另一个 mihomo 占着。旧的默认段 `20000-20999`
   加上条目段 `22000-22999`。起之前先看一眼：
   `ss -ltnp | grep -E '8006|9095|7893|7894|17990'`（没有 `ss` 就用 `netstat -tlnp`）。
 - **条目段没有容器级隔离**：`22000-22999` 是宿主机的端口段，NAS 上任何容器/进程都能绑，kernel
-  也只按条目分账号，不分「谁来连」。放行口径按「只在内网」写：面板 `8006` 与条目段只对
-  `192.168.0.0/16`（以及 Tailscale 网段）放行，公网别开原始端口——对外的正经入口是面板
-  「本地节点」页给的 CF 节点。要改这个口径，改的是 NAS 防火墙/安全组，不是这份 compose。
+  也只按条目分账号，不分「谁来连」。放行口径由 `pool_guard` 限成「只给尾网与本机」：只有入口接口
+  `tailscale0` 与本机 `lo` 能进条目段，普通局域网也被丢（见上面「代理口的来源限制」）。
+  面板 `8006` 不在这张表里，局域网与尾网都照常能开。公网别开原始端口——对外的正经入口是面板
+  「本地节点」页给的 CF 节点。
 - **容器里没有 sing-box**（镜像只有 mihomo + geo 库），所以 CF-WS 桥接（8443）不会起；要用就在宿主或
   另一个容器里跑，再把地址给面板。
 - **subconverter 也不在容器里**：host 网络下 `.env` 写 `MPOOL_SUBCONVERTER=127.0.0.1:25500` 就能复用
