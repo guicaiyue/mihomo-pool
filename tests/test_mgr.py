@@ -2889,6 +2889,8 @@ class TestCoreSupervision(unittest.TestCase):
         h = p.status()["core_health"]
         self.assertTrue(h["checked"], "自动重启之后要真去问每个口，而不是「重载成功」就算了")
         self.assertEqual(h["listeners_count"], 3)
+        self.assertEqual(h["listeners_ok"], 1,
+                         "3 个口里只有 1 个确认是本池在应答（别人的服务、没人听都不算）")
         self.assertEqual(h["check_kind"], "core-restart")
         states = {item["port"]: item["state"] for item in h["listener_problems"]}
         self.assertEqual(states, {foreign_port: m.LISTENER_FOREIGN,
@@ -2897,6 +2899,41 @@ class TestCoreSupervision(unittest.TestCase):
                          + _port_was_stolen_note(none_port))
         self.assertNotIn(own_port, states, "本池在应答的口不许报警")
 
+    def test_confirmed_port_count_matches_count_when_every_port_answers(self):
+        """全是本池在应答时，确认口数就等于条目口数（面板照抄它说「N 个口确认」）。"""
+        with TestPortOccupancy._our_listener() as first:
+            with TestPortOccupancy._our_listener() as second:
+                p = self._supervised(ports=(first, second))
+                self._dead_then_alive(p)
+                p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["listeners_count"], 2)
+        self.assertEqual(h["listeners_ok"], h["listeners_count"],
+                         "每个口都核到是本池在应答，确认口数要等于口数")
+        self.assertEqual(h["listener_unchecked"], [])
+
+    def test_confirmed_port_count_excludes_ports_it_could_not_check(self):
+        """没查到的口（state=None）不许算成「确认是本池在应答」。
+
+        现场就是这条：3 个口里 1 个没查到，旧面板把 listeners_count 当确认数，
+        写成「3 个口都还是本池在应答」——比证据强的那句话正是这一族在修的东西。
+        用一次只核了一半的探测结果钉住口径，不靠 socket 的时序。
+        """
+        ports = (portpool.free_port(), portpool.free_port())
+        p = self._supervised(ports=ports)
+        self._dead_then_alive(p)
+        p._listeners_report = lambda wanted, budget=None: [
+            {"port": wanted[0], "state": m.LISTENER_OK, "note": ""},
+            {"port": wanted[1], "state": None, "note": ""},
+        ]
+        p._supervise()
+        h = p.status()["core_health"]
+        self.assertEqual(h["listeners_count"], 2)
+        self.assertEqual(h["listeners_ok"], h["listeners_count"] - 1,
+                         "没查到的口不许算进确认口数")
+        self.assertEqual(h["listener_unchecked"], [ports[1]],
+                         "没查到的口要单独列出来（面板据此说「另有 M 个口没查到」）")
+
     def test_restart_with_no_entries_does_not_claim_a_green_check(self):
         p = self._supervised(ports=())
         self._dead_then_alive(p)
@@ -2904,6 +2941,8 @@ class TestCoreSupervision(unittest.TestCase):
         h = p.status()["core_health"]
         self.assertEqual(h["restarts"], 1)
         self.assertFalse(h["checked"], "没有条目就没有核对过任何口，不许说「核对过」")
+        self.assertIsNone(h["listeners_ok"],
+                          "没核对过就没有「确认口数」：给 None，不许给 0")
 
     def test_failed_probe_is_not_reported_as_a_clean_bill(self):
         p = self._supervised(ports=(portpool.free_port(),))
@@ -2917,6 +2956,8 @@ class TestCoreSupervision(unittest.TestCase):
         h = p.status()["core_health"]
         self.assertEqual(h["restarts"], 1, "探测失败不许把内核重启判成失败")
         self.assertFalse(h["checked"])
+        self.assertIsNone(h["listeners_ok"],
+                          "没核对成时确认口数是 None：0 读起来是「一个口都没在应答」")
         self.assertIn("socket", h["check_error"])
         self.assertIsNone(h["listener_problems"])
 
