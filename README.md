@@ -431,11 +431,17 @@ node tools/contrast-check.mjs  # 对比度组数以当次输出为准，要求�
 确知是环境限制（源码包、临时容器）时用 `MPOOL_ALLOW_SKIP=1` 显式豁免，它会在输出里
 写明「这一轮这些用例没有验」。
 
-用例**不再写死端口**：需要真占口的脚手架（`_FakePeer` / `_occupied` / `_socks_listener` /
-`_our_listener` / `_answering` 与内联 holder）都改由 `tests/portpool.py` 在 20200-20998 里
-按 pid 选一个**真空闲**的口，撞了（`EADDRINUSE`）就换下一个候选，失败会报出试过的口。
-于是同一台机器上可以同时跑两套 `tests/run_all.py`（两个进程各自认自己的口），不必再串行
-等窗口。上面那条「SKIP 算失败 / `MPOOL_ALLOW_SKIP=1` 才豁免」的老规矩不变。
+会**真占口**、或会**真查宿主占用**（`save_port_entry` 新建 / 停用→启用那条路）的端口，
+用例里都不再写死：`_FakePeer` / `_occupied` / `_socks_listener` / `_our_listener` /
+`_answering` 与内联 holder 都改由 `tests/portpool.py` 在 20200-20998 里按 pid 选口，
+每个候选都真 bind+listen 一次，撞了（`EADDRINUSE`）就换下一个，失败会报出试过的口；
+分区用例注入的那个窗口也先整段验空（`free_block`）。纯生成 / pick 图层的字面量口
+（`_entry(20001)`、`TestPortOccupancy` / `TestCoreSupervision` 里的 `20006`-`20010`
+之类）只是数据：不 bind、也不查宿主占用，不算依赖。于是同一台机器上可以同时跑两套
+`tests/run_all.py`（两个进程各自认自己的口），不必再串行等窗口。还剩哪些只能靠重跑
+（`free_port()` 返回到断言之间口被抢走、分区窗口内被占等）逐条列在
+[docs/plan/test-port-isolation.md 的「item 103」一节](docs/plan/test-port-isolation.md#item-103数据口不再依赖-20000-20099-此刻空闲)。
+上面那条「SKIP 算失败 / `MPOOL_ALLOW_SKIP=1` 才豁免」的老规矩不变。
 
 约定与禁令（改样式前先看）：
 
