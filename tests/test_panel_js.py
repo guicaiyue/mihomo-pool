@@ -1500,3 +1500,198 @@ check(merged.name !== 'fast-off', 'merged-disabled-alias：代表名不能是停
 console.log('ok one-row consistency ' + cases.length);
 """ % json.dumps(rows, ensure_ascii=False))
         self.assertIn("ok one-row consistency 4", out)
+
+
+class TestApiSamplesUseServerRows(unittest.TestCase):
+    """API 页的示例命令也要问「这个口上是谁在应答」。
+
+    2026-12-13（item 86）的教训：这一族里前面每一处都是「把地址递给别人之前先问一句
+    ——那个口上是谁在应答」：`/api/v1/pick` 口上是别人的服务时回 409 不递地址（#72）、
+    「连接信息」对话框在可粘贴的地址前插一行 `# ⚠` 注释（#69）、条目表 / 分区表 /
+    重载 toast 挂状态。#72 之后的判据是「页面给眼睛看，pick / export / 导出的地址给
+    程序看，两批要分开数」——而 API 页那一段 `curl -x http://host:port` 就是给程序
+    看的（用户会把它粘进终端或代码里），却一直拿「第一个启用的条目」的端口拼出来，
+    不看 `listener_state` / `skip_reason`；没有条目时还退回写死的 20001。
+
+    这一组用例直接吃真 `port_entries_view()` 吐出来的行（不手搓形状——上一轮刚吃过
+    「用例喂了应用从不产生的形状」的亏），再喂面板真在跑的那几个函数。
+    """
+
+    def _pool(self, entries, delays=None):
+        import threading
+        sys.path.insert(0, ROOT)
+        import mihomo_mgr as m
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool.__new__(m.Pool)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = (22000, 22999)
+        p.port_range_source = "default"
+        p.node_list = ["a", "b"]
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 8443, "cf_base": ""}
+        p.disabled_nodes = set()
+        p.port_entries = entries
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = True
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = dict(delays or {})
+        p.node_quality = {}
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.log = lambda s: None
+        p._lock = threading.RLock()
+        p.cache = m.DelayCache()
+        p._auto_stop = threading.Event()
+        p._auto_thread = None
+        p._next_auto = 0.0
+        p.runtime_dir = d
+        p.cfg_dir = os.path.join(d, "configs")
+        os.makedirs(p.cfg_dir, exist_ok=True)
+        p._entries_path = os.path.join(d, "port_entries.json")
+        p.settings_path = os.path.join(d, "settings.json")
+
+        class _Ctrl:
+            def proxies(self):
+                return {}
+        p.ctrl = _Ctrl()
+        return p, m
+
+    @staticmethod
+    def _entry(port, name, members, enabled=True):
+        return {"port": port, "name": name, "mode": "random",
+                "members": list(members), "enabled": enabled, "users": {}}
+
+    def _rows(self):
+        """真跑 `port_entries_view()`：五种口状态各一条，行就是面板真会收到的那些。"""
+        from unittest import mock
+        entries = [self._entry(22001, "好条目", ["a", "b"]),
+                   self._entry(22002, "别人的口", ["a", "b"]),
+                   self._entry(22003, "没人听", ["a", "b"]),
+                   self._entry(22004, "成员没了", ["zzz"]),
+                   self._entry(22005, "停用的", ["a"], enabled=False)]
+        p, m = self._pool(entries, delays={"a": 120, "b": 300})
+        answers = {22001: m.LISTENER_OK, 22002: m.LISTENER_FOREIGN,
+                   22003: m.LISTENER_NONE, 22004: m.LISTENER_OK, 22005: m.LISTENER_OK}
+
+        def answer(port):
+            return answers[int(port)]
+        with mock.patch.object(m, "listener_answer", side_effect=answer):
+            view = p.port_entries_view()
+        self.assertEqual([r["listener_state"] for r in view["entries"]],
+                         ["ok", "foreign", "none", None, None],
+                         "服务端这一轮的口状态不是用例假设的那五种")
+        self.assertEqual(view["entries"][3]["skip_reason"], "成员都被禁用或不可用")
+        self.assertEqual(view["entries"][4]["skip_reason"], "已停用")
+        return view["entries"]
+
+    def test_api_samples_carry_the_port_verdict(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("credsWarn", "apiSampleWarn", "apiSampleEntry",
+                                       "apiSampleIntro", "apiSnippetsText"))
+        rows = self._rows()
+        by_port = {r["port"]: r for r in rows}
+        # 行是服务端真产生的，原样喂进去（别手搓形状）。
+        rows_json = json.dumps({str(r["port"]): r for r in rows}, ensure_ascii=False)
+        driver = DRIVER_HEAD + """
+const byPort = __ROWS__;
+const ctx = (sample) => ({base: 'http://nas:8006', token: 'tk', ip: '10.0.0.9',
+                          host: 'nas', sample: sample});
+const text1 = (rows) => apiSnippetsText(ctx(apiSampleEntry(rows, false)));
+const beforeCurl = (t, word) => t.indexOf(word) >= 0 && t.indexOf('curl -x http://') > t.indexOf(word);
+
+// ── 口上是本池内核：示例照给，不插 ⚠，并说清示例用的是哪一条 ──
+const good = apiSampleEntry([byPort['22001']], false);
+check(good.port === 22001 && good.warn === '', '好条目：示例端口就是它，不用预警 → ' + JSON.stringify(good));
+const goodText = text1([byPort['22001']]);
+check(goodText.includes('示例端口 22001 · 条目「好条目」'), '好条目：示例说清用的是哪条 → ' + goodText.split('\\n').slice(-9).join(' | '));
+check(goodText.includes('这个口由本池内核的 listener 应答'), '好条目：说清这个口由本池应答');
+check(!goodText.includes('# ⚠'), '好条目：不许插 ⚠（假故障）');
+check(goodText.includes('curl -x http://10.0.0.9:22001 https://api.ipify.org'), '好条目：示例地址用的是这条的端口');
+
+// ── 口上是别人的服务：这段话要跟着地址一起被复制出去，所以必须在 curl 之前 ──
+const foreignText = text1([byPort['22002']]);
+check(foreignText.includes('# ⚠'), 'foreign：要插 ⚠ 注释行');
+check(beforeCurl(foreignText, '# ⚠'), 'foreign：⚠ 必须在示例地址之前（复制出去还看得见）');
+check(/别人的服务/.test(foreignText) && /22002/.test(foreignText), 'foreign：说清是这个口上是别人的服务 → ' + foreignText.split('\\n').slice(-10).join(' | '));
+
+// ── 没人听：一条 listener 都没建成 ──
+const noneText = text1([byPort['22003']]);
+check(noneText.includes('# ⚠') && /没有任何进程在监听/.test(noneText), 'none：说清这个口上没人听');
+check(beforeCurl(noneText, '# ⚠'), 'none：⚠ 在地址之前');
+
+// ── 这一轮压根没生成（成员没了）：原因照抄服务端给的 ──
+const skipText = text1([byPort['22004']]);
+check(skipText.includes('# ⚠') && /没生成 listener/.test(skipText), 'skip：说清这条这一轮没生成');
+check(/成员都被禁用或不可用/.test(skipText), 'skip：把服务端给的原因带上 → ' + skipText.split('\\n').slice(-10).join(' | '));
+
+// ── 挑一条能跑通的：先 foreign 后 ok 时，示例要用 ok 的那条 ──
+const picked = apiSampleEntry([byPort['22002'], byPort['22001']], false);
+check(picked.port === 22001 && picked.warn === '', '有能跑通的条目时优先用它 → ' + JSON.stringify(picked));
+check(!text1([byPort['22002'], byPort['22001']]).includes('# ⚠'), '挑到 ok 条目时不插 ⚠');
+check(apiSampleEntry([byPort['22002'], byPort['22004']], false).port === 22002,
+      '全都不可用时退回第一条，并把它的问题说出来');
+
+// ── 没有可用端口时不许编一个端口号（以前是写死的 20001）──
+const noEntry = apiSampleEntry([], false);
+check(noEntry.port === '<port>', '没有条目时端口是占位符 → ' + noEntry.port);
+check(noEntry.warn && /还没有端口条目/.test(noEntry.warn), '没有条目时说清还没有条目 → ' + noEntry.warn);
+const noEntryText = text1([]);
+check(noEntryText.includes('<port>') && !/20001/.test(noEntryText), '没有条目时不许出现写死的 20001');
+check(beforeCurl(noEntryText, '# ⚠'), '没有条目时 ⚠ 也在地址之前');
+
+// ── 都停用了：占位符 + 说明，而不是拿一个停用条目的端口当示例 ──
+const allOff = apiSampleEntry([byPort['22005']], false);
+check(allOff.port === '<port>' && /都停用了/.test(allOff.warn), '全停用：占位符 + 说明 → ' + JSON.stringify(allOff));
+
+// ── 这次没拿到列表：这是「没查到」，不是「没有条目」──
+const failed = apiSampleEntry(null, true);
+check(failed.port === '<port>' && /请求失败/.test(failed.warn), '请求失败：说清没拿到列表 → ' + JSON.stringify(failed));
+
+// ── unknown / 没查不报警：内核重建 listener 的那几秒不制造假故障 ──
+const unk = JSON.parse(JSON.stringify(byPort['22001']));
+unk.listener_state = null;
+check(apiSampleEntry([unk], false).warn === '', '没查到谁在应答时不报警');
+check(/这次没查到谁在应答/.test(text1([unk])), '没查到的时候也要照实说没查到');
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('ok api samples ' + Object.keys(byPort).length);
+""".replace("__ROWS__", rows_json)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + driver)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertNotIn("FAIL ", proc.stdout,
+                         "API 示例断言失败：\n%s\n%s" % (proc.stdout[-2500:], proc.stderr[-2500:]))
+        self.assertIn("ok api samples 5", proc.stdout,
+                      "API 示例断言失败：\n%s\n%s" % (proc.stdout[-2500:], proc.stderr[-2500:]))
+        self.assertEqual(proc.returncode, 0, "API 示例断言失败：\n%s" % proc.stdout[-2500:])
+
+    def test_build_api_asks_the_port_before_handing_an_address(self):
+        """接线：示例端口必须来自 apiSampleEntry（带 listener 证据），不许再退回写死的端口。"""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("apiSampleEntry(entries,failed)", html,
+                      "buildApi 要按 /portentries 的 listener 证据挑示例端口")
+        self.assertIn("apiSnippetsText({base:b,token:t,ip:ip,host:location.hostname,sample:sample})", html,
+                      "示例正文要由 apiSnippetsText 生成（才能带上 ⚠ 与来源说明）")
+        self.assertNotIn("let ip=location.hostname,port=20001", html,
+                         "不许再拿写死的 20001 当示例端口")
+        self.assertNotIn("const first=(p.entries||[]).find(e=>e.enabled)", html,
+                         "挑示例条目要看 listener_state / skip_reason，不能只看 enabled")
