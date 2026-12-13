@@ -1405,6 +1405,10 @@ function ipqHealthText(h,st){
   if(!h||typeof h.enabled!=='boolean'){
     return '出口 IP / 纯度这条后台路的健康信息没拿到（服务端与面板版本不一致）：不知道这一栏是哪一刻刷的';
   }
+  // 面板的 STATUS 初值是 {}（不是 null）：还没取到过 /status 时 loadNodes() 传进来的
+  // 就是空回执。空对象与 null 同义——那是面板自己的缺失，不是服务端没给字段；判据
+  // 必须落在这份回执「有没有取到过」，不能只判 st == null（真界面永远走不到）。
+  const receipt=(st==null||(typeof st==='object'&&Object.keys(st).length===0))?null:st;
   const srcs=(h.sources&&typeof h.sources==='object')?h.sources:{};
   const total=Object.keys(srcs).length||4;
   const runAge=(typeof h.last_run_age_s==='number')?h.last_run_age_s:null;
@@ -1501,15 +1505,15 @@ function ipqHealthText(h,st){
     // 这句话说的是「比这次进程启动更早」，所以必须给出这次启动是哪一刻（item 140 的
     // status.process）。四种形态分开说，都不编时间：
     //   · 起点可用 → 早于 <时刻> 这次启动（<年龄>）刷的；
-    //   · st == null → 面板还没取到 /status 回执（面板自己的缺失，不是服务端的毛病）；
-    //   · process 缺失（st={}）→ 这个服务端没给进程起点；
+    //   · 空回执（{}，面板还没取到过 /status）→ 面板自己的缺失，不是服务端的毛病；
+    //   · 取到过回执但没有 process 字段（老服务端）→ 这个服务端没给进程起点；
     //   · started_ts 为 null → 服务端不知道这次进程是哪一刻起的。
-    const p=processStart(st);
+    const p=processStart(receipt);
     if(p.known){
       const age=Math.max(0,nowSec()-p.ts);
       parts.push('纯度这一栏是早于 '+clockText(p.ts)+' 这次启动（'+ageText(age)
         +'前）刷的，不知道是哪次刷的（重启后只能读回旧记录）');
-    }else if(st==null){
+    }else if(receipt==null){
       parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
         +'；面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）');
     }else{
