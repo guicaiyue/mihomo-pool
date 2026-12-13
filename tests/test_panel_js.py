@@ -2935,3 +2935,127 @@ class TestHistoryPanel(unittest.TestCase):
                          "旧那句「最多展示 50 条」说的是列表、读起来像上限，不许留")
         self.assertIn("这次没取到（不是「没有历史」）", html,
                       "整条请求失败时要与「确实没有历史」分开说")
+
+
+STATE_WRITE_DRIVER = DRIVER_HEAD + """
+// ── 三种话：成功 / 只在内存 / 失败 ──
+const ok = actionToastText('已保存端口 20001', {saved: true, write: null});
+check(ok === '已保存端口 20001', '成功回执只说动作本身 → ' + ok);
+check(!/没写进盘|失败/.test(ok), '成功回执不许出现写盘失败的字样 → ' + ok);
+check(writeReceiptBad({saved: true, write: null}) === false, '成功回执不标红');
+
+const mem = actionToastText('端口 20001 已生效', {
+  saved: false,
+  write: {file: 'port_entries.json',
+          reason: 'OSError: [Errno 28] No space left on device',
+          consequence: '只在内存里生效：重启后会退回上一份', age_s: 0}});
+check(mem.includes('没写进盘'), '只在内存要说「没写进盘」 → ' + mem);
+check(mem.includes('No space left'), '只在内存要带原因 → ' + mem);
+check(mem.includes('重启后会退回上一份'), '只在内存要带后果 → ' + mem);
+check(mem !== ok, '「只在内存」与「成功」必须是两种话');
+check(writeReceiptBad({saved: false}) === true, '只在内存要标红');
+
+const failed = actionToastText('保存端口 20001', {error: '端口 20083 已被别的进程占用'});
+check(failed.includes('失败'), '失败回执写「失败」 → ' + failed);
+check(failed.includes('已被别的进程占用'), '失败回执带原因 → ' + failed);
+check(failed.includes('没有确认生效'), '失败回执带后果 → ' + failed);
+check(failed !== ok && failed !== mem, '失败、只在内存、成功三种话必须不同');
+
+const orphan = actionToastText('已删除来源：2 节点', {
+  saved: true, write: null, file_removed: false,
+  file_reason: 'OSError: [Errno 13] Permission denied',
+  file_consequence: '盘上留下一个孤儿文件：来源已从索引里删掉，但文件还在'});
+check(orphan.includes('来源文件没删掉') && orphan.includes('Permission denied'),
+      '删来源时文件没删掉要单独说 → ' + orphan);
+check(writeReceiptBad({file_removed: false}) === true, '孤儿文件要标红');
+
+// ── 写侧横幅：取 status.state_write，年龄照抄服务端 ──
+const line = stateWriteLine({state_write: {failures: 2, last: {
+  file: 'settings.json', reason: 'OSError: [Errno 28] No space left on device',
+  age_s: 180, consequence: '只在内存里生效：重启后会退回上一份'}}});
+check(line.startsWith('上一次写盘没成功：settings.json'), '横幅点名文件 → ' + line);
+check(line.includes('No space left') && line.includes('3 分钟前'),
+      '横幅带原因与服务端算的年龄 → ' + line);
+check(line.includes('后果：只在内存里生效'), '横幅带后果 → ' + line);
+check(line.includes('2 次'), '多次失败要说累计次数 → ' + line);
+check(!line.includes('读不出来'), '写侧横幅不许混进读侧（item 91）的话 → ' + line);
+
+const noAge = stateWriteLine({state_write: {failures: 1, last: {
+  file: 'local.json', reason: 'OSError: x', age_s: null, consequence: '重启后要重新学'}}});
+check(noAge.includes('时刻不明'), '给不出年龄就写「时刻不明」 → ' + noAge);
+check(!/0 秒/.test(noAge), '绝不许把不知道的年龄写成 0 秒 → ' + noAge);
+
+check(stateWriteLine({state_write: {failures: 0, last: null}}) === '',
+      '一次都没失败过时横幅不出现（成功路径不许假警报）');
+const unknown = stateWriteLine({state_write: {failures: null, last: null}});
+check(unknown.includes('不知道'), '「不知道」与「一次都没失败过」要能分开说 → ' + unknown);
+check(stateWriteLine({}) === '', '没有 state_write 字段的老服务端不硬编一句话');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('state write panel: all checks passed');
+"""
+
+
+class TestStateWriteTruth(unittest.TestCase):
+    """写盘失败要有真话（item 101）：回执三态 + 写侧横幅。
+
+    第一部分真跑 index.html 里的渲染函数；第二部分钉接线与「写侧不混读侧」。
+    """
+
+    FUNCS = ("ageText", "stateWriteLine", "writeReceiptProblems", "writeReceiptText",
+             "writeReceiptBad", "actionToastText", "actionToastBad")
+
+    @staticmethod
+    def _html():
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_receipts_and_banner_speak_truthfully(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过写盘回执断言")
+        html = self._html()
+        funcs = "\n".join(panel_function(html, name) for name in self.FUNCS)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + STATE_WRITE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "写盘回执断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_every_write_action_passes_its_receipt(self):
+        html = self._html()
+        for name in ("toggleNode", "savePortEntry", "toggleEntry", "removeEntry",
+                     "impUrl", "impPath", "toggleSource", "removeSource",
+                     "refreshSources", "bulkToggle", "restore", "saveSettings",
+                     "saveNodeName", "syncZones"):
+            body = panel_function(html, name)
+            self.assertIn("actionToastText(", body,
+                          "%s 的 toast 要用写盘回执（成功/只在内存/失败三种话）" % name)
+        # 回执里的 saved=false 必须标红：不标红的「只在内存」和成功看起来一样。
+        for name in ("toggleNode", "savePortEntry", "toggleEntry", "removeEntry",
+                     "removeSource", "saveSettings"):
+            self.assertIn("actionToastBad(", panel_function(html, name),
+                          "%s 写盘失败时要标红" % name)
+
+    def test_write_banner_is_separate_from_the_read_side(self):
+        html = self._html()
+        self.assertIn('<div id="state-errors" role="status"></div>', html)
+        self.assertIn('<div id="state-write" role="status"></div>', html,
+                      "写侧横幅要有自己的元素，不能塞进 item 91 的读侧横幅")
+        self.assertIn("renderStateWriteBanner(s)", panel_function(html, "refresh"),
+                      "刷新时要真的画写侧横幅")
+        self.assertIn("renderStateBanner(s)", panel_function(html, "refresh"),
+                      "读侧横幅仍在；两条分开画")
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertIn("#state-errors,#state-write{", css,
+                      "写侧横幅要有样式；不加会显示成裸文本")

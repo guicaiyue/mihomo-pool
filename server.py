@@ -610,16 +610,30 @@ class Handler(BaseHTTPRequestHandler):
             if not node:
                 return self._error(400, "缺少 node")
             disabled = bool(body.get("disabled", True))
-            POOL.set_node_disabled(node, disabled)
+            # 回执要能区分「已保存」与「已生效但没写进盘」：enable/disable 的语义不变，
+            # 内存里的改动算数、照常 reload；只是写盘失败时 saved=false 并带原因/后果。
+            report = None
+            report_fn = getattr(POOL, "set_node_disabled_with_report", None)
+            if callable(report_fn):
+                report = report_fn(node, disabled)
+            else:
+                POOL.set_node_disabled(node, disabled)
             # 禁用/启用都要重建运行配置才生效：禁用把它从运行配置里拿掉，
             # 启用把它加回来。重载失败时把状态还原，别让持久化与运行态脱节。
             try:
                 reload_res = POOL.reload()
             except Exception:
-                POOL.set_node_disabled(node, not disabled)
+                if callable(report_fn):
+                    report_fn(node, not disabled)
+                else:
+                    POOL.set_node_disabled(node, not disabled)
                 raise
-            return self._json(200, {"ok": True, "node": node, "disabled": disabled,
-                                    "reload": reload_res})
+            payload = {"ok": True, "node": node, "disabled": disabled,
+                       "reload": reload_res}
+            if report is not None:
+                payload["saved"] = report.get("saved", True)
+                payload["write"] = report.get("write")
+            return self._json(200, payload)
         if path == "/api/v1/settings":
             body = self._json_body()
             report = POOL.update_settings_with_report(body)
@@ -627,7 +641,9 @@ class Handler(BaseHTTPRequestHandler):
             # 随回执一起出去，否则面板只能说一句「已保存」。没动分区设置时它是 None
             # ——别在面板上写成「同步了 0 个国家」。
             return self._json(200, {"ok": True, "settings": report["settings"],
-                                    "zone_sync": report.get("zone_sync")})
+                                    "zone_sync": report.get("zone_sync"),
+                                    "saved": report.get("saved", True),
+                                    "write": report.get("write")})
         if path == "/api/v1/portentries/save":
             body = self._json_body()
             res = POOL.save_port_entry(body)
@@ -776,7 +792,9 @@ class Handler(BaseHTTPRequestHandler):
                 res = POOL.add_source(data, src.get("name") or "subscription.yaml",
                                       url=src["url"], source_id=src["id"], merge=False)
                 results.append({"id": src["id"], "ok": True,
-                                "nodes": res["source"].get("nodes"), "action": res["action"]})
+                                "nodes": res["source"].get("nodes"), "action": res["action"],
+                                "saved": res.get("saved", True),
+                                "write": res.get("write")})
             except Exception as exc:
                 results.append({"id": src["id"], "ok": False, "error": str(exc)[:200]})
         ok = [r for r in results if r["ok"]]
@@ -787,7 +805,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._json(200, {"ok": False, "error": "刷新后重载失败: %s" % exc,
                                         "results": results})
-        return self._json(200, {"ok": True, "results": results, "reload": reload_res})
+        saved = all(r.get("saved", True) for r in results)
+        write = next((r.get("write") for r in results
+                      if r.get("saved") is False), None)
+        return self._json(200, {"ok": True, "results": results, "reload": reload_res,
+                                "saved": saved, "write": write})
 
 
 def main():

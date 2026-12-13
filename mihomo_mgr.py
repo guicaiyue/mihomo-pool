@@ -813,6 +813,10 @@ class Pool:
         # 这次启动时读不出来的状态文件（见 _read_state_json）。必须排在所有 loader
         # 之前建好：它们往里写，而面板要读。
         self.state_errors = []
+        # 写盘失败这本账：本进程的计数与最后一次失败；重启归零（上面读侧的错误是
+        # 「这次启动读不出来」，这两本账必须分开记，面板也分两条横幅）。
+        self.state_write_failures = 0
+        self.state_write_last = None
         self.settings = dict(DEFAULT_SETTINGS)
         self._load_settings()
         self.secret = self._load_secret()
@@ -955,6 +959,24 @@ class Pool:
     def _last_delays_path(self):
         return os.path.join(self.runtime_dir, "last_delays.json")
 
+    # ---------- 写盘失败：只记一处 ----------
+    # 读侧有 state_errors（读不出来）与 logs.truncated（日志轮转）；写侧以前什么都没有：
+    # 吞掉的地方照样回「已保存」，抛出去的地方只回一句 500，而「内存改了、盘没改」
+    # 这件事没有任何一处回答。下面这张表是**后果**的唯一来源：同一个文件在回执、
+    # status.state_write、service.log 里说的是同一句后果，不各写一份。
+    STATE_WRITE_CONSEQUENCE = {
+        "disabled_nodes.json": "重启后会退回上一份：停用/启用只在内存里生效",
+        "last_delays.json": "重启后要重新学：上一批测速结果没写进盘，得等下一轮测速",
+        "local.json": "重启后要重新学：CF 域名基址没写进盘，下次启动会重新推导，可能换一个",
+        "settings.json": "只在内存里生效：重启后会退回上一份设置",
+        "port_entries.json": "只在内存里生效：重启后会退回上一份端口条目，listener 会按旧表重建",
+        "sources.json": "只在内存里生效：重启后来源索引会退回上一份",
+        "ipq.json": "重启后要重新探测：出口 IP 与纯度缓存没写进盘",
+    }
+    # 三个「会抛」的保存点（条目 / 设置 / 来源索引）共用这一句：内存改了、盘没改时
+    # 不滚回内存，而是在回执里明说只活到重启。三处必须是同一个字符串，不是抄三遍。
+    MEMORY_ONLY_CONSEQUENCE = "只在内存里生效：重启后会退回上一份"
+
     # ---------- 状态文件：读不出来 ≠ 没有状态 ----------
     # runtime/ 与 configs/ 下这些 JSON 是这台机器上唯一的记录：端口条目、设置、
     # 订阅索引、本地节点身份、禁用的节点。它们的读法长期是
@@ -1063,6 +1085,66 @@ class Pool:
     def _write_state_json(path, data, **dump_kw):
         Pool._write_state_text(path, json.dumps(data, **dump_kw))
 
+    @staticmethod
+    def _with_age(info):
+        """把一条失败记录补成「多久以前」。给不出时刻就是 None，绝不写 0。"""
+        out = dict(info)
+        ts = out.get("ts")
+        out["age_s"] = int(max(0, time.time() - ts)) if isinstance(ts, (int, float)) else None
+        return out
+
+    def _note_state_write_failure(self, path, exc, consequence):
+        """写盘失败唯一记录点：file / reason / ts / consequence，并打一行 service.log。
+
+        `saved` 为 False 的回执、`status.state_write.last`、日志里那一行，三处都取自
+        这一条记录；不许每个 `_save_*` 各拼一份。
+        """
+        name = os.path.basename(str(path)) or str(path)
+        reason = "%s: %s" % (type(exc).__name__, str(exc).strip()[:160])
+        info = {
+            "file": name,
+            "reason": reason,
+            "ts": time.time(),
+            "consequence": consequence,
+        }
+        self.state_write_failures = int(getattr(self, "state_write_failures", 0) or 0) + 1
+        self.state_write_last = info
+        logger = getattr(self, "log", None)
+        if logger:
+            try:
+                logger("state write failed: %s (%s)；%s" % (name, reason, consequence))
+            except Exception:  # noqa: BLE001 - 记日志失败不该盖住「写盘失败」本身
+                pass
+        return info
+
+    def _persist_state(self, path, writer, consequence):
+        """执行一次状态写盘，失败只记账、不再抛。
+
+        返回 ``(saved, write)``：成功是 ``(True, None)``；失败是 ``(False, 带 age_s 的
+        记录)``。`writer` 里调 ``_write_state_json`` / ``_write_state_text``，门禁在
+        这两个原语上按路径注入 OSError。
+        """
+        try:
+            writer()
+        except OSError as exc:
+            return False, self._with_age(self._note_state_write_failure(path, exc, consequence))
+        return True, None
+
+    def state_write_view(self):
+        """status.state_write：本进程失败了几次、最后一次是什么。
+
+        ``failures`` 是 0 且 ``last`` 是 None = 这个进程一次都没失败过；
+        对象连计数都没有（老对象 / 非真实 Pool）= 不知道，`failures` 给 None。
+        `last.age_s` 给不出时刻时是 None，不是 0（0 会被读成「刚失败的」）。
+        """
+        if not hasattr(self, "state_write_failures"):
+            return {"failures": None, "last": None}
+        last = getattr(self, "state_write_last", None)
+        return {
+            "failures": int(getattr(self, "state_write_failures", 0) or 0),
+            "last": self._with_age(last) if isinstance(last, dict) else None,
+        }
+
     def state_reports(self):
         """(这次启动时读不出来的文件, 盘上留着的历史证据)。
 
@@ -1119,10 +1201,10 @@ class Pool:
         return data, ts
 
     def _save_last_delays(self, mapping):
-        try:
-            self._write_state_json(self._last_delays_path(), mapping)
-        except OSError:
-            pass
+        return self._persist_state(
+            self._last_delays_path(),
+            lambda: self._write_state_json(self._last_delays_path(), mapping),
+            self.STATE_WRITE_CONSEQUENCE["last_delays.json"])
 
     def _port_order(self, names):
         if not self.last_delays:
@@ -1187,8 +1269,12 @@ class Pool:
         return sorted(out, key=lambda e: e["port"])
 
     def _save_port_entries(self):
-        self._write_state_json(self._entries_path,
-                               {"entries": self.port_entries}, ensure_ascii=False, indent=2)
+        return self._persist_state(
+            self._entries_path,
+            lambda: self._write_state_json(
+                self._entries_path, {"entries": self.port_entries},
+                ensure_ascii=False, indent=2),
+            self.MEMORY_ONLY_CONSEQUENCE)
 
     def port_in_range(self, port):
         first, last = self.port_range
@@ -1312,14 +1398,15 @@ class Pool:
             else:
                 self.port_entries[self.port_entries.index(existing)] = entry
             self.port_entries.sort(key=lambda e: e["port"])
-            self._save_port_entries()
+            saved, write = self._save_port_entries()
             try:
                 applied = self.apply_port_entries()
             except Exception:
                 self.port_entries = before
                 self._save_port_entries()
                 raise
-            return {"entry": dict(entry), "applied": applied}
+            return {"entry": dict(entry), "applied": applied,
+                    "saved": saved, "write": write}
 
     def _probe_credentials(self, entry):
         """测通该用哪个账号：random / chain 的 listener 不认证，sticky / specify 认证。
@@ -1639,14 +1726,15 @@ class Pool:
             self._reject_auto_entry(entry, "删除")
             before = [dict(e) for e in self.port_entries]
             self.port_entries.remove(entry)
-            self._save_port_entries()
+            saved, write = self._save_port_entries()
             try:
                 applied = self.apply_port_entries()
             except Exception:
                 self.port_entries = before
                 self._save_port_entries()
                 raise
-            return {"removed": port, "applied": applied}
+            return {"removed": port, "applied": applied,
+                    "saved": saved, "write": write}
 
     def toggle_port_entry(self, port, enabled):
         with self._lock:
@@ -1659,14 +1747,15 @@ class Pool:
             self._check_port_free_on_enable(port, entry.get("enabled", True), enabled)
             before = [dict(e) for e in self.port_entries]
             entry["enabled"] = enabled
-            self._save_port_entries()
+            saved, write = self._save_port_entries()
             try:
                 applied = self.apply_port_entries()
             except Exception:
                 self.port_entries = before
                 self._save_port_entries()
                 raise
-            return {"port": port, "enabled": entry["enabled"], "applied": applied}
+            return {"port": port, "enabled": entry["enabled"], "applied": applied,
+                    "saved": saved, "write": write}
 
     # ---- 国家分区（item 44）：一个国家一条自动端口条目 ----
 
@@ -1891,6 +1980,7 @@ class Pool:
             before_entries = [dict(e) for e in self.port_entries]
             before_bindings = dict(self.settings.get("country_bindings") or {})
             entries = list(manual)
+            saved, write = True, None
             try:
                 # 端口分配与「预览」共用一份（_zone_plan）：绑定表永远整体替换成新 dict
                 # （模块默认值是可变对象，原地改会污染默认值）；只留「这一轮还有条目」
@@ -1915,8 +2005,10 @@ class Pool:
                 self.port_entries = entries
                 self.settings["country_bindings"] = bindings
                 if changed:
-                    self._save_port_entries()
-                    self.save_settings()
+                    saved, write = self._save_port_entries()
+                    settings_saved, settings_write = self.save_settings()
+                    saved = saved and settings_saved
+                    write = write or settings_write
                     try:
                         applied = self.apply_port_entries()
                     except Exception:
@@ -1930,12 +2022,13 @@ class Pool:
             except Exception as exc:  # noqa: BLE001 - 同步失败只报错，不打断自动测速线程
                 self._set_zone_error(exc)
                 return {"ok": False, "error": str(exc), "enabled": enabled,
-                        "zones": 0, "threshold_ms": threshold, "removed": [], "ports": {}}
+                        "zones": 0, "threshold_ms": threshold, "removed": [], "ports": {},
+                        "saved": saved, "write": write}
             self._clear_zone_error()
             removed = sorted(set(old_auto) - set(wanted))
             return {"ok": True, "enabled": enabled, "zones": len(wanted),
                     "threshold_ms": threshold, "removed": removed, "ports": ports,
-                    "applied": applied}
+                    "applied": applied, "saved": saved, "write": write}
 
     def _load_disabled(self):
         """Names of nodes the operator disabled.
@@ -1949,11 +2042,12 @@ class Pool:
         return set(str(x) for x in data) if isinstance(data, list) else set()
 
     def _save_disabled(self):
-        try:
-            self._write_state_json(self._disabled_path, sorted(self.disabled_nodes),
-                                   ensure_ascii=False, indent=1)
-        except OSError:
-            pass
+        return self._persist_state(
+            self._disabled_path,
+            lambda: self._write_state_json(
+                self._disabled_path, sorted(self.disabled_nodes),
+                ensure_ascii=False, indent=1),
+            self.STATE_WRITE_CONSEQUENCE["disabled_nodes.json"])
 
     def set_node_disabled(self, name, disabled):
         """Enable/disable one node and persist it.
@@ -1962,6 +2056,17 @@ class Pool:
         reload (the runtime config must be rebuilt), so the caller decides
         whether to reload; the API layer reloads on change.
         """
+        return self._apply_node_disabled(name, disabled)["disabled"]
+
+    def set_node_disabled_with_report(self, name, disabled):
+        """同 ``set_node_disabled``，但把「内存改了、盘没改成」的回执一起给。
+
+        enable/disable 的既有语义保持不变：内存里的改动算数（用户要的就是它现在
+        生效，调用方随后 reload）；写盘失败只说明它活不过重启，不再是静默的。
+        """
+        return self._apply_node_disabled(name, disabled)
+
+    def _apply_node_disabled(self, name, disabled):
         name = str(name or "").strip()
         if not name:
             raise PoolError("节点名不能为空")
@@ -1975,8 +2080,8 @@ class Pool:
                 self.disabled_nodes.add(name)
             else:
                 self.disabled_nodes.discard(name)
-            self._save_disabled()
-        return bool(disabled)
+            saved, write = self._save_disabled()
+        return {"disabled": bool(disabled), "saved": saved, "write": write}
 
     def _load_ipq(self):
         data, _err = self._read_state_json(self._ipq_path)
@@ -1992,14 +2097,14 @@ class Pool:
             self._ipq_cache["node_ip"] = nip
 
     def _save_ipq(self):
-        try:
-            self._write_state_json(self._ipq_path, {
+        return self._persist_state(
+            self._ipq_path,
+            lambda: self._write_state_json(self._ipq_path, {
                 "nodes": self.node_quality,
                 "ips": self._ipq_cache.get("ips", {}),
                 "node_ip": self._ipq_cache.get("node_ip", {}),
-            }, ensure_ascii=False)
-        except OSError:
-            pass
+            }, ensure_ascii=False),
+            self.STATE_WRITE_CONSEQUENCE["ipq.json"])
 
     def _qscore(self, name):
         q = self.node_quality.get(name)
@@ -2321,11 +2426,13 @@ class Pool:
         if self.local.get("cf_base") == base:
             return False
         self.local["cf_base"] = base
-        try:
-            self._write_state_json(self.local_path, self.local, ensure_ascii=False, indent=2)
-        except OSError:
-            pass
-        self.log("learned cf domain base: %s" % base)
+        saved, _write = self._persist_state(
+            self.local_path,
+            lambda: self._write_state_json(self.local_path, self.local,
+                                           ensure_ascii=False, indent=2),
+            self.STATE_WRITE_CONSEQUENCE["local.json"])
+        self.log("learned cf domain base: %s%s"
+                 % (base, "" if saved else "（没写进盘，重启后会重新学）"))
         return True
 
     def cf_domain(self):
@@ -2632,7 +2739,11 @@ class Pool:
             getattr(self, "port_range", DEFAULT_PORT_RANGE))
 
     def save_settings(self):
-        self._write_state_json(self.settings_path, self.settings, ensure_ascii=False, indent=2)
+        return self._persist_state(
+            self.settings_path,
+            lambda: self._write_state_json(self.settings_path, self.settings,
+                                           ensure_ascii=False, indent=2),
+            self.MEMORY_ONLY_CONSEQUENCE)
 
     def update_settings(self, patch):
         """存设置，回存下来的那份（老契约，调用方只关心值）。"""
@@ -2692,7 +2803,7 @@ class Pool:
                 clean["country_bindings"] = clean_country_bindings(
                     patch["country_bindings"], self.port_range, strict=True)
             self.settings.update(clean)
-            self.save_settings()
+            saved, write = self.save_settings()
             # 三个分区设置任一变，就按新口径重算一次：开关关掉等于清掉自动条目，
             # 改阈值等于当场改成员。同步自己吞异常写 last_error，不连累设置保存。
             zone_sync = None
@@ -2702,7 +2813,8 @@ class Pool:
                 except Exception as exc:  # noqa: BLE001 - 设置已经存下，别让它回滚
                     self.log("country zones sync error: %s" % exc)
                     zone_sync = {"ok": False, "error": str(exc)}
-            return {"settings": dict(self.settings), "zone_sync": zone_sync}
+            return {"settings": dict(self.settings), "zone_sync": zone_sync,
+                    "saved": saved, "write": write}
 
     def _scan_source_meta(self):
         if not os.path.exists(self.source_path):
@@ -2757,8 +2869,11 @@ class Pool:
         return [s for s in data if isinstance(s, dict) and s.get("id")]
 
     def _save_sources(self):
-        self._write_state_json(self.sources_index_path, self.sources,
-                               ensure_ascii=False, indent=2)
+        return self._persist_state(
+            self.sources_index_path,
+            lambda: self._write_state_json(self.sources_index_path, self.sources,
+                                           ensure_ascii=False, indent=2),
+            self.MEMORY_ONLY_CONSEQUENCE)
 
     def _source_file(self, source_id):
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(source_id or "")) or "source"
@@ -3162,33 +3277,47 @@ class Pool:
         # 留档：来源文件每次导入都进 history，可回溯。写完按上限清理（item 98）；
         # 留档写失败不把这次导入判失败，但回执里要说出来。
         history = self._write_history(data, name)
-        self._save_sources()
+        saved, write = self._save_sources()
         self.log("source %s: %s (%d bytes, %d nodes)" % (action, target["id"], len(data), len(proxies or [])))
         if merge:
             self.rebuild_source()
-        return {"source": dict(target), "action": action, "history": history}
+        return {"source": dict(target), "action": action, "history": history,
+                "saved": saved, "write": write}
 
     def remove_source(self, source_id):
         target = self._find_source(source_id)
         if target is None:
             raise PoolError("来源不存在: %s" % source_id)
         self.sources.remove(target)
+        file_removed, file_reason, file_consequence = True, None, None
+        source_file = self._source_file(target["id"])
         try:
-            os.remove(self._source_file(target["id"]))
-        except OSError:
+            os.remove(source_file)
+        except FileNotFoundError:
             pass
-        self._save_sources()
+        except OSError as exc:
+            file_removed = False
+            info = self._note_state_write_failure(
+                source_file, exc,
+                "盘上留下一个孤儿文件：来源已从索引里删掉，但 %s 还在"
+                % os.path.relpath(source_file, getattr(self, "root", "") or os.path.dirname(source_file)))
+            file_reason, file_consequence = info["reason"], info["consequence"]
+        saved, write = self._save_sources()
         self.rebuild_source()
-        return {"removed": source_id, "remaining": len(self.sources)}
+        return {"removed": source_id, "remaining": len(self.sources),
+                "saved": saved, "write": write,
+                "file_removed": file_removed,
+                "file_reason": file_reason,
+                "file_consequence": file_consequence}
 
     def set_source_enabled(self, source_id, enabled):
         target = self._find_source(source_id)
         if target is None:
             raise PoolError("来源不存在: %s" % source_id)
         target["enabled"] = bool(enabled)
-        self._save_sources()
+        saved, write = self._save_sources()
         self.rebuild_source()
-        return {"source": dict(target)}
+        return {"source": dict(target), "saved": saved, "write": write}
 
     def sources_view(self):
         """面板用的来源列表（三个计数口径各不相同，别互相替代）。
@@ -3377,8 +3506,9 @@ class Pool:
             self.disabled_nodes.update(names)
         else:
             self.disabled_nodes.difference_update(names)
-        self._save_disabled()
-        return {"changed": len(names), "disabled": bool(disabled)}
+        saved, write = self._save_disabled()
+        return {"changed": len(names), "disabled": bool(disabled),
+                "saved": saved, "write": write}
 
     def _probe_listener(self):
         return [
@@ -5480,6 +5610,10 @@ class Pool:
         # configs/history 占了多少、上限多少、上次清理删了什么：每次从盘上重算，
         # 不靠内存计数（重启后内存是 0，盘上不是）。GET 只读，绝不在这里删文件。
         st["history_usage"] = self.history_usage()
+        # 写侧：本进程写盘失败了几次、最后一次是哪份文件 / 为什么 / 多久前 / 后果。
+        # 与上面读侧的 state_errors 是两件事（一个是启动时读不出来，一个是这次没写进去），
+        # 面板也分两条横幅；age_s 由这里算，面板不再自己减时间。
+        st["state_write"] = self.state_write_view()
         # 内核看护这条路的证据：自动拉起过几次、起不来时失败了几次 / 为什么 / 多久再试，
         # 以及上一次自动重建 listener 之后逐口核对的结果（见 core_health_view）。
         # 以前这三件事只有 runtime/service.log 知道，面板上只有一句「自动重启中」。
