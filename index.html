@@ -917,13 +917,18 @@ function runCardTitle(s){
 //   · 没有 logs 字段 → 不知道多大（绝不是「0 MB」）；
 //   · 大小读不出来 → 说读不出来 + 原因；
 //   · 从没轮转过（也没 .1）→ 还没轮转过；
-//   · 本进程轮转过 → 次数 + 最近一次多久前 + 丢了多少；
+//   · 本进程轮转过 → 次数 + 最近一次多久前 + 从日志文件上截掉多少；
 //   · 本进程没轮转过但盘上有 .1 → 进程重启前轮转过（不许说「还没轮转过」）；
+//   · 有 .1 → 追加「mihomo.log.1 留着最近一次轮转的尾部 Z（W 前）」；
 //   · 轮转失败 → 标红 + 原因。
+// 注意「截掉」的语义：truncated_bytes 是本进程从 mihomo.log 上截掉的字节，其中最多
+// 1 MiB 就在 .1 里（而 .1 每轮被覆盖，更早的尾部已经不在了）——所以这里不写「丢」，
+// 「截掉」不等于「还能查到」，也不是「从盘上消失了多少」。
 function logCardText(logs){
   const head='内核 stdout/stderr 都写在 runtime/mihomo.log：超过上限时先把尾部 1 MB 另存为 '
     +'mihomo.log.1（只留完整行），成功之后才把原文件截成 0——copytruncate，轮转那一瞬间'
-    +'正在写的行可能丢；GET /api/v1/status 只读，取数时从不动这些文件';
+    +'正在写的那一行可能被截掉；mihomo.log.1 每次轮转都会被覆盖，更早的尾部已经不在了，'
+    +'「截掉」不等于「还能查到」；GET /api/v1/status 只读，取数时从不动这些文件';
   const t=(logs&&typeof logs==='object')?logs:null;
   const m=(t&&t.mihomo&&typeof t.mihomo==='object')?t.mihomo:null;
   if(!m){
@@ -945,17 +950,24 @@ function logCardText(logs){
     const when=(typeof m.last_rotate_age_s==='number')
       ?('最近 '+ageText(m.last_rotate_age_s)+'前'):'最近一次时刻不明';
     rot='本进程轮转过 '+(Number(m.rotations)||0)+' 次，'+when
-      +'，共丢 '+((typeof m.dropped_text==='string'&&m.dropped_text)?m.dropped_text:'不知道多少字节');
+      +'，从日志文件上截掉 '
+      +((typeof m.truncated_text==='string'&&m.truncated_text)?m.truncated_text:'不知道多少字节');
   }else if(m.last_rotate_source==='file'){
-    const rf=(m.rotated_file&&typeof m.rotated_file==='object')?m.rotated_file:{};
-    const name=rf.name||'mihomo.log.1';
-    const when=(typeof rf.age_s==='number')?(ageText(rf.age_s)+'前'):'时刻不明';
-    const howbig=(typeof rf.bytes_text==='string'&&rf.bytes_text)?('，'+rf.bytes_text):'';
-    rot='进程重启前轮转过：'+name+'，'+when+howbig;
+    rot='进程重启前轮转过';
   }else{
     rot='还没轮转过';
   }
-  let text='内核日志 '+m.size_text+' / 上限 '+(m.cap_text||'不知道')+'（'+rot+'）';
+  // .1 的这句两个分支都要有（以前只有 file 分支说）：它才回答「还能查到多少」。
+  let keptNote='';
+  const rf=(m.rotated_file&&typeof m.rotated_file==='object')?m.rotated_file:null;
+  if(rf){
+    const name=rf.name||'mihomo.log.1';
+    const when=(typeof rf.age_s==='number')?(ageText(rf.age_s)+'前'):'时刻不明';
+    const howbig=(typeof rf.bytes_text==='string'&&rf.bytes_text)
+      ?(rf.bytes_text+'（'+when+'）'):('（'+when+'）');
+    keptNote='；'+name+' 留着最近一次轮转的尾部 '+howbig;
+  }
+  let text='内核日志 '+m.size_text+' / 上限 '+(m.cap_text||'不知道')+'（'+rot+'）'+keptNote;
   let bad=false;
   if(m.error){
     // 轮转失败（权限 / 盘满）：原文件没动，所以这里必须标红并写上原因。
@@ -966,7 +978,8 @@ function logCardText(logs){
     text+='；已超过上限，后台检查时会轮转';
   }
   return {text:text,bad:bad,title:head+'；这两个计数是本进程的，重启会归零；'
-    +'盘上有 mihomo.log.1 就说明上一次进程轮转过'};
+    +'从日志文件上截掉的字节包括随后写进 .1 的那段（最多 1 MiB），不是「从盘上消失了'
+    +'多少」，也不是「还能查到多少」；.1 每次轮转都被覆盖，更早的尾部已经不在了'};
 }
 // ── 状态文件读不出来：坏文件被按「空状态」启动，和「本来就没有」必须分得开 ──
 // 服务端把两件事分开给：state_errors 属于**这一次启动**（读不出来 → 已经按空状态起来了），

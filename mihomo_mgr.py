@@ -872,13 +872,16 @@ class Pool:
             "last_fail": "",       # 最近一次失败的原因（人话）
             "last_fail_ts": None,
         }
-        # 内核日志这条路的证据（``status.logs``）：本进程轮转过几次、一共截掉多少字节、
-        # 最近一次轮转/失败是哪一刻。以前 ``runtime/mihomo.log`` 只增不减，盘写满之后
-        # 所有状态写盘都失败，而日志里一个字都不会说「为什么」。
-        # 轮转 = copytruncate（.1 先落稳，再截断原文件），所以「丢了字节」要照实写出来。
+        # 内核日志这条路的证据（``status.logs``）：本进程轮转过几次、一共从 mihomo.log
+        # 上截掉多少字节、最近一次轮转/失败是哪一刻。以前 ``runtime/mihomo.log`` 只增
+        # 不减，盘写满之后所有状态写盘都失败，而日志里一个字都不会说「为什么」。
+        # 轮转 = copytruncate（.1 先落稳，再截断原文件）。
         self.log_health = {
             "rotations": 0,          # 本进程成功轮转的次数
-            "dropped_bytes": 0,      # 本进程累计从 mihomo.log 截掉的字节
+            # 本进程累计从 mihomo.log 上截掉的字节：其中最多 1 MiB 随后被写进
+            # mihomo.log.1（没有从盘上消失）。它既不是「丢了多少」，也不是「还能查到
+            # 多少」——.1 每次轮转被覆盖，更早的保留同样不在了。措辞按这个读。
+            "truncated_bytes": 0,
             "last_rotate_ts": None,  # 本进程最近一次成功轮转的时刻
             "failures": 0,           # 本进程轮转失败次数（连成功一起看才知道是不是一直坏）
             "last_error": "",        # 最近一次检查/轮转失败的原因（人话）
@@ -4380,7 +4383,7 @@ class Pool:
         """内核日志那份证据的字典本体（缺了就补一个：``Pool.__new__`` 摆的用例池没有）。"""
         h = getattr(self, "log_health", None)
         if not isinstance(h, dict):
-            h = {"rotations": 0, "dropped_bytes": 0, "last_rotate_ts": None,
+            h = {"rotations": 0, "truncated_bytes": 0, "last_rotate_ts": None,
                  "failures": 0, "last_error": "", "last_error_ts": None}
             self.log_health = h
         return h
@@ -4420,7 +4423,7 @@ class Pool:
         h["last_error"] = str(reason)
         h["last_error_ts"] = time.time()
         self.log("core log: %s" % reason)
-        return {"rotated": False, "size": None, "kept": None, "error": str(reason)}
+        return {"rotated": False, "truncated": None, "kept": None, "error": str(reason)}
 
     def rotate_core_log(self):
         """内核日志超上限就 copytruncate 一次；返回这次做了什么，**永不抛异常**。
@@ -4428,9 +4431,12 @@ class Pool:
         copytruncate 的诚实：先读尾部写到 ``mihomo.log.1``（``.tmp`` + fsync +
         ``os.replace``，与状态文件同一套规矩），**replace 成功之后**才把
         ``mihomo.log`` 截成 0。内核的写者一直握着 ``open(..., "ab")`` 的 fd，不重开
-        也能继续写；代价是「读尾部」到「截断」之间新写进来的字节会被一起截掉——那部分
-        是真的丢了，所以 ``dropped_bytes`` 记的是**截断那一刻的文件大小**，不是「超过
-        上限的字节数」，更不假装字节守恒。
+        也能继续写；代价是「读尾部」到「截断」之间新写进来的字节会被一起截掉。
+
+        返回的 ``truncated`` 是**截断那一刻 mihomo.log 的真实大小**，也就是这一次从
+        这个文件上截掉的字节数——它包含随后写进 ``.1`` 的那段尾部（最多 1 MiB），所以
+        它**不是**「从盘上消失了多少」、也**不是**「还能查到多少」。``.1`` 每次轮转都
+        被 ``os.replace`` 覆盖，更早那一轮的尾部同样不在了。
 
         失败时（权限 / 盘满 / 目录只读）**不动原文件**：原因记进 ``log_health``，
         ``status.logs`` 与面板照实说。调用方（``_supervise``）还会再包一层 try/except：
@@ -4448,12 +4454,12 @@ class Pool:
             size = os.path.getsize(path)
         except FileNotFoundError:
             # 内核还没起过：没有日志可轮转，这不是错误。
-            return {"rotated": False, "size": None, "kept": None, "error": ""}
+            return {"rotated": False, "truncated": None, "kept": None, "error": ""}
         except OSError as exc:
             return self._record_log_error("读不出内核日志大小（%s）：%s" % (path, exc))
         if size <= CORE_LOG_MAX_BYTES:
             # 没超上限就一个字节都不动（连 .1 都不碰）。
-            return {"rotated": False, "size": size, "kept": None, "error": ""}
+            return {"rotated": False, "truncated": None, "kept": None, "error": ""}
         # 先把 .1 落稳：这一步失败就什么都不动，原文件保持完整（宁可还超着，也不丢证据）。
         try:
             tail = self._core_log_keep_tail(CORE_LOG_KEEP_BYTES)
@@ -4467,7 +4473,9 @@ class Pool:
         try:
             with open(path, "r+b") as fh:
                 fh.seek(0, os.SEEK_END)
-                dropped = fh.tell()   # 截断那一刻的真实大小（含读尾部之后新写进来的字节）
+                # 截断那一刻的真实大小（含读尾部之后新写进来的字节）。这就是这一次
+                # 「从 mihomo.log 上截掉」的字节数——不是「失去」的字节数。
+                truncated = fh.tell()
                 fh.truncate(0)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -4475,15 +4483,15 @@ class Pool:
             # .1 已经留下来了，但原文件还超着：照实说，下一轮 60 秒检查再试。
             return self._record_log_error(
                 "内核日志已另存为 %s，但截断 %s 失败：%s；原文件还在（%s）"
-                % (os.path.basename(prev), os.path.basename(path), exc, size_text(dropped)))
+                % (os.path.basename(prev), os.path.basename(path), exc, size_text(truncated)))
         h = self._log_health_state()
         h["rotations"] = int(h.get("rotations") or 0) + 1
-        h["dropped_bytes"] = int(h.get("dropped_bytes") or 0) + int(dropped)
+        h["truncated_bytes"] = int(h.get("truncated_bytes") or 0) + int(truncated)
         h["last_rotate_ts"] = time.time()
-        self.log("core log rotated: %s %s -> %s（保留 %s，截掉 %s）"
+        self.log("core log rotated: %s %s -> %s（%s 留在 .1，从 mihomo.log 上截掉 %s）"
                  % (os.path.basename(path), size_text(size), os.path.basename(prev),
-                    size_text(len(tail)), size_text(dropped)))
-        return {"rotated": True, "size": int(dropped), "kept": len(tail), "error": ""}
+                    size_text(len(tail)), size_text(truncated)))
+        return {"rotated": True, "truncated": int(truncated), "kept": len(tail), "error": ""}
 
     @staticmethod
     def _drop_tmp(path):
@@ -4501,11 +4509,17 @@ class Pool:
         和 ``_supervise()`` 里 60 秒一次的定期检查（内核好好跑着、日志一直涨，才是常态）。
 
         三条「不因重启而说谎」的约定：
-        · ``rotations`` / ``dropped_bytes`` 是**本进程**的数，重启归零是事实；
+        · ``rotations`` / ``truncated_bytes`` 是**本进程**的数，重启归零是事实；
         · 本进程没轮转过、但盘上有 ``mihomo.log.1`` 时，``last_rotate_source`` 报
           ``file``、时点取 .1 的 mtime——那正是上一次进程（= 上一次上线）轮转过，
           这时面板不许说「还没轮转过」；
         · 给不出的时点一律 ``None``，绝不写 0（0 读起来是「刚刚」）。
+
+        ``truncated_bytes`` / ``truncated_text`` 的语义写死在这里：**本进程累计从
+        ``mihomo.log`` 上截掉的字节**（含随后写进 ``.1`` 的那段，最多 1 MiB），
+        **不是**「丢了多少」、也**不是**「还能查到多少」。``.1`` 每次轮转都会被覆盖，
+        更早那一轮的尾部同样不在了——想要「还能查到多少」只能看 ``rotated_file``，
+        而且只有最近一次。
         """
         h = self._log_health_state()
         # `Pool.__new__` 摆的用例池子没有 runtime 目录：没有日志可看，也不许去 stat
@@ -4570,8 +4584,10 @@ class Pool:
                 "keep_text": size_text(CORE_LOG_KEEP_BYTES),
                 # 本进程的数：重启归零是事实，.1 与它的 mtime 是上一轮留下的证据。
                 "rotations": int(h.get("rotations") or 0),
-                "dropped_bytes": int(h.get("dropped_bytes") or 0),
-                "dropped_text": size_text(h.get("dropped_bytes") or 0),
+                # 「从 mihomo.log 上截掉」≠「丢了多少」≠「还能查到多少」：
+                # 截掉的字节里最多 1 MiB 就在 rotated_file 里，而 .1 每轮被覆盖。
+                "truncated_bytes": int(h.get("truncated_bytes") or 0),
+                "truncated_text": size_text(h.get("truncated_bytes") or 0),
                 "rotate_failures": int(h.get("failures") or 0),
                 "last_rotate_ts": stamp,
                 "last_rotate_age_s": self._age_since(stamp),

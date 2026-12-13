@@ -5310,7 +5310,10 @@ class TestCoreLogRotation(unittest.TestCase):
 
         h = p.logs_view()["mihomo"]
         self.assertEqual(1, h["rotations"])
-        self.assertEqual(size, h["dropped_bytes"], "丢弃字节 = 被截掉的字节")
+        self.assertEqual(size, h["truncated_bytes"],
+                         "truncated_bytes = 截断那一刻 mihomo.log 的大小（这一次从它上面截掉的量）")
+        self.assertGreater(h["truncated_bytes"], len(kept),
+                           "留在 .1 里的那段也算在「截掉」里：截掉的字节数不是从盘上消失的字节数")
         self.assertIsNotNone(h["last_rotate_ts"])
         self.assertEqual("process", h["last_rotate_source"])
         self.assertEqual(len(kept), h["rotated_file"]["bytes"])
@@ -5318,9 +5321,10 @@ class TestCoreLogRotation(unittest.TestCase):
         self.assertEqual("", h["error"])
         self.assertLess(abs(h["last_rotate_age_s"]), 5)
 
-    def test_dropped_bytes_is_the_size_at_truncate_not_the_excess(self):
-        # copytruncate 的诚实账：读尾部之后、截断之前内核又写进来的字节会被截掉。
-        # 那些字节真的丢了，所以 dropped_bytes 记的是**截断那一刻的大小**。
+    def test_truncated_bytes_is_the_size_at_truncate_not_the_excess(self):
+        # copytruncate 的账：读尾部之后、截断之前内核又写进来的字节也会被截掉。
+        # truncated_bytes 记的是**截断那一刻的大小**——它包含留在 .1 里的那段，
+        # 既不是「超过上限多少」，也不是「从盘上消失了多少」。
         root = self._root()
         p = self._pool(root)
         path = p._core_log_path()
@@ -5337,9 +5341,12 @@ class TestCoreLogRotation(unittest.TestCase):
         p._core_log_keep_tail = racing
         res = p.rotate_core_log()
         self.assertTrue(res["rotated"])
-        self.assertEqual(size + len(late), res["size"],
+        self.assertEqual(size + len(late), res["truncated"],
                          "记的是截断那一刻的真实大小，不假装字节守恒")
-        self.assertEqual(size + len(late), p.logs_view()["mihomo"]["dropped_bytes"])
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(size + len(late), h["truncated_bytes"])
+        self.assertGreater(h["truncated_bytes"], h["rotated_file"]["bytes"],
+                           "留下来的那段也在截掉的字节里")
 
     def test_a_tail_starting_at_a_line_boundary_does_not_drop_a_whole_line(self):
         # 截断点正好落在行首时没有「半行」可丢：把第一整行也丢掉就是白丢一行。
@@ -5399,6 +5406,58 @@ class TestCoreLogRotation(unittest.TestCase):
         self.assertLessEqual(len(kept), m.CORE_LOG_KEEP_BYTES,
                              "写者边写边轮转时，保留量也不许超过 KEEP")
         self.assertGreater(len(kept), 0)
+
+    def test_a_second_rotation_replaces_the_first_tail_instead_of_appending(self):
+        # .1 每次轮转都被 os.replace 覆盖：第二轮之后能查到的只有第二次的尾部，
+        # 更早那轮的尾部已经不在了。rotated_file 的大小与年龄跟着第二次走。
+        root = self._root()
+        p = self._pool(root)
+        path = p._core_log_path()
+        prev = p._core_log_prev_path()
+        first_line = b"first-generation-line\n"
+        second_line = b"second-generation-line\n"
+        first_raw = first_line * ((m.CORE_LOG_MAX_BYTES + 1000) // len(first_line) + 3)
+        second_raw = second_line * ((m.CORE_LOG_MAX_BYTES + 2000) // len(second_line) + 3)
+
+        with open(path, "wb") as fh:
+            fh.write(first_raw)
+        r1 = p.rotate_core_log()
+        with open(prev, "rb") as fh:
+            first_kept = fh.read()
+        self.assertTrue(first_kept.startswith(first_line))
+        os.utime(prev, (time.time() - 3600, time.time() - 3600))
+
+        with open(path, "wb") as fh:
+            fh.write(second_raw)
+        r2 = p.rotate_core_log()
+        with open(prev, "rb") as fh:
+            second_kept = fh.read()
+
+        start = len(second_raw) - m.CORE_LOG_KEEP_BYTES
+        expect = second_raw[second_raw.index(b"\n", start) + 1:]
+        self.assertEqual(expect, second_kept, ".1 是第二次轮转的尾部")
+        self.assertTrue(second_kept.startswith(second_line))
+        self.assertNotIn(b"first-generation-line", second_kept,
+                         "不是拼接：第一次轮转的尾部不许还在 .1 里")
+        self.assertNotEqual(first_kept, second_kept)
+        h = p.logs_view()["mihomo"]
+        self.assertEqual(2, h["rotations"])
+        self.assertEqual(r1["truncated"] + r2["truncated"], h["truncated_bytes"])
+        self.assertEqual(len(second_kept), h["rotated_file"]["bytes"])
+        self.assertLess(h["rotated_file"]["age_s"], 5,
+                        "rotated_file 的年龄要跟着第二次轮转，不是第一轮留下的 mtime")
+
+    def test_status_exposes_truncated_bytes_and_no_dropped_alias(self):
+        # 只改一半字段名（status 里还发 dropped_bytes）会让两份数各说各的：
+        # 契约里必须只有新名字，也不许留别名。
+        root = self._root()
+        p = self._pool(root)
+        p.ctrl.version = lambda timeout=None: {"version": "1.19.0"}
+        h = p.status()["logs"]["mihomo"]
+        self.assertIn("truncated_bytes", h)
+        self.assertIn("truncated_text", h)
+        self.assertNotIn("dropped_bytes", h, "旧字段名不许再出现（半改 = 两份不一致的数）")
+        self.assertNotIn("dropped_text", h)
 
     def test_size_text_promotes_units(self):
         self.assertEqual("0 B", m.size_text(0))
@@ -5532,7 +5591,7 @@ class TestCoreLogRotation(unittest.TestCase):
         os.utime(prev, (old, old))
         h = p.logs_view()["mihomo"]
         self.assertEqual(0, h["rotations"], "本进程确实没轮转过")
-        self.assertEqual(0, h["dropped_bytes"], "本进程确实没丢过字节")
+        self.assertEqual(0, h["truncated_bytes"], "本进程确实没从日志文件上截掉过字节")
         self.assertEqual("file", h["last_rotate_source"])
         self.assertAlmostEqual(1800, h["last_rotate_age_s"], delta=5)
         self.assertEqual("mihomo.log.1", h["rotated_file"]["name"])
@@ -5558,7 +5617,7 @@ class TestCoreLogRotation(unittest.TestCase):
         p.runtime_dir = self._root()
         h = p.logs_view()["mihomo"]
         self.assertEqual(0, h["rotations"])
-        self.assertEqual(0, h["dropped_bytes"])
+        self.assertEqual(0, h["truncated_bytes"])
         self.assertIsNone(h["last_rotate_age_s"])
         self.assertEqual("", h["last_rotate_source"])
         bare = m.Pool.__new__(m.Pool)

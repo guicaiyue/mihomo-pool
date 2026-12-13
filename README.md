@@ -221,9 +221,11 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 - **轮转 = copytruncate**：从文件尾只读最后 `CORE_LOG_KEEP_BYTES = 1 MiB`，只留完整行
   （截断点上那半行丢掉），按 `.tmp` + `fsync` + `os.replace` 写成 `mihomo.log.1`，
   **replace 成功之后**才把 `mihomo.log` 截成 0。内核不需要重开 fd（`O_APPEND` 从 0 继续写）。
-- **copytruncate 的诚实**：「读尾部」到「截断」之间内核新写进来的字节会被一起截掉，那些
-  字节真的丢了，所以 `dropped_bytes` 记的是**截断那一刻的文件大小**，不是「超过上限的
-  字节数」，更不假装字节守恒。
+- **copytruncate 的诚实**：「读尾部」到「截断」之间内核新写进来的字节也会被一起截掉，
+  所以 `truncated_bytes` 记的是**截断那一刻的文件大小**——即这一次**从 `mihomo.log` 上
+  截掉多少**。它不是「从盘上消失了多少」：截掉的字节里最多 1 MiB 就在 `.1` 里；也不是
+  「还能查到多少」：`.1` 每次轮转都会被覆盖，更早那一轮的尾部已经不在了。面板措辞里
+  不出现「丢」字。
 - **失败不静默**：`.1` 写不进去（权限 / 盘满）时**原文件保持完整**，原因进
   `status.logs.mihomo.error`，面板那一行标红写出来；轮转失败不会让看护线程退出。
 - **什么时候查**：`ensure_running()` 真 `open` 之前一次（那一刻没有写者，最安全）；
@@ -232,12 +234,16 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
   绝不轮转**：GET 只读。
 - **证据**：`status.logs.mihomo` 给 `path` / `exists` / `size_bytes`（读不出来是 `null`
   并带 `error`）/ `size_text` / `cap_bytes` / `keep_bytes` / `rotations`（本进程）/
-  `dropped_bytes`（本进程）/ `last_rotate_age_s` + `last_rotate_source`（`process` /
-  `file` / `""`）/ `rotated_file` / `error`。本进程没轮转过但盘上有 `.1` 时
-  `last_rotate_source: file`、时点取 `.1` 的 mtime——**证据不因重启消失**，面板不会因此
-  说「还没轮转过」。给不出的时点一律 `null`，绝不写 0。
+  `truncated_bytes` / `truncated_text`（**本进程累计从 `mihomo.log` 上截掉的字节**，
+  含随后写进 `.1` 的那段；不是「丢了多少」也不是「还能查到多少」）/
+  `last_rotate_age_s` + `last_rotate_source`（`process` / `file` / `""`）/
+  `rotated_file`（`name` / `bytes` / `bytes_text` / `age_s`，只有最近一次）/
+  `error`。本进程没轮转过但盘上有 `.1` 时 `last_rotate_source: file`、时点取 `.1` 的
+  mtime——**证据不因重启消失**，面板不会因此说「还没轮转过」。给不出的时点一律 `null`，
+  绝不写 0。
 - **面板**：「运行状态」卡下面一行小字（`logCardText(logs)`，纯函数、门禁真跑），例如
-  `内核日志 3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，共丢 8.0 MB）`；
+  `内核日志 3.2 MB / 上限 8.0 MB（本进程轮转过 1 次，最近 2 小时前，从日志文件上截掉 8.0 MB）；mihomo.log.1 留着最近一次轮转的尾部 1.0 MB（2 小时前）`；
+  `.1` 那句两个分支都有（本进程没转过、只有上一轮留下的 `.1` 时说「进程重启前轮转过」）；
   旧服务端没有 `logs` 字段时说「不知道内核日志多大」（不写 0 MB），轮转失败时标红+
   写原因。
 - **容器日志**：两份示例 compose（仓库根与 `deploy/nas/`）都对面板 stdout/stderr 封了
