@@ -89,8 +89,54 @@ def closed_port():
         sock.close()
 
 
-class ConvertCase(unittest.TestCase):
+# ----------------------------------------------------------- 环境里的代理（item 121）
+#
+# 这组用例里的服务全在 127.0.0.1 上，而 urllib 的默认 opener 会读 http_proxy：门禁
+# 进程若是从导出过代理的 shell 里起来的，「连一个刚关掉的口」会被发给代理、由它回
+# `HTTP 502`，`Connection refused` 这条真实契约就被开发者 shell 的环境改写了。所以
+# 默认把代理变量从本进程环境里删掉；需要证明「谁走代理、谁不走代理」的用例再显式加回。
+# 删掉而不是设 `no_proxy=127.0.0.1,localhost`：no_proxy 只覆盖它列出的地址，漏一个就
+# 重新被骗（item 110 在子进程环境上做过同样的取舍）。
+PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def proxy_free_env(extra=None):
+    """一份不带代理变量的进程环境；`extra` 用来给「必须走代理」的用例显式加回。"""
+    env = {k: v for k, v in os.environ.items() if k.lower() not in PROXY_VARS}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def forget_default_opener():
+    """作废 `urllib.request` 的默认 opener 缓存。
+
+    `urlopen()` 用的是**进程级单例**：进程里第一次调用时按当时的代理环境把 opener
+    建好、缓存进 `urllib.request._opener`，之后改环境变量不再生效。所以每条用例都要
+    从「环境干净 + 缓存为空」开始；否则一条设过代理的用例会把它的代理留在这个缓存
+    里，毒掉后面所有走 `urlopen()` 的用例——实测就是 `TestImportUrlReceipts` 全变成
+    `Connection refused`（请求发给了上一条用例已经关掉的假代理）。
+    """
+    urllib.request._opener = None
+
+
+class EnvCase(unittest.TestCase):
+    """本进程的代理环境由用例自己决定：门禁不该吃开发者 shell 的导出变量（item 121）。"""
+
+    def use_env(self, proxy=None):
+        """把代理变量换成用例要的样子（`proxy` 为空 = 一律清掉），并作废 opener 缓存。"""
+        forget_default_opener()
+        extra = {"http_proxy": proxy, "https_proxy": proxy} if proxy else None
+        patcher = mock.patch.dict(os.environ, proxy_free_env(extra), clear=True)
+        patcher.start()
+        # LIFO：先把环境复原，再作废缓存（留着本用例建的那个 opener，就是留着它的代理）。
+        self.addCleanup(forget_default_opener)
+        self.addCleanup(patcher.stop)
+
+
+class ConvertCase(EnvCase):
     def setUp(self):
+        self.use_env()
         self.logs = []
         self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
         self._patch_log.start()
@@ -215,6 +261,64 @@ class TestConvertOrExplain(ConvertCase):
         self.assert_one_log("ok", ok=True)
 
 
+class TestEnvProxyRouting(ConvertCase):
+    """item 121：本机转换器不读环境代理，远端转换器照旧走代理。
+
+    两条判据分开钉：一条证明「本地地址没被发给代理」，一条证明「远端地址还在走
+    代理」——只钉前者，就会有人靠「一刀切不读代理」把远端 `MPOOL_SUBCONVERTER`
+    弄坏还全绿。
+    """
+
+    def test_loopback_addresses_are_recognized(self):
+        for base in (
+            "http://127.0.0.1:25500",
+            "http://127.0.0.2:25500",
+            "http://localhost:25500/sub?target=clash",
+            "http://LOCALHOST.:25500",
+            "http://[::1]:25500",
+            "http://user:pass@127.0.0.1:25500/sub?target=clash&url=x",
+        ):
+            self.assertTrue(srv._converter_is_local(base), base)
+        for base in (
+            "https://subconverter.example.test",
+            "http://10.0.0.1:25500",
+            "http://127.0.0.1.example.test:25500",
+            "",
+            "not-a-url",
+        ):
+            self.assertFalse(srv._converter_is_local(base), base)
+
+    def test_loopback_converter_does_not_use_env_proxy(self):
+        converter = _Stub(body=CLASH_YAML, ctype="text/yaml")
+        self.addCleanup(converter.close)
+        proxy = _Stub(body=b"proxy was here", ctype="text/plain")
+        self.addCleanup(proxy.close)
+        self.use_env(proxy.base)
+        self.set_subconverter(converter.base)
+        data, convert = self.convert()
+        self.assertEqual([], proxy.paths, "本机转换器的请求被交给了环境代理")
+        self.assertEqual(CLASH_YAML, data)
+        self.assertIsNone(convert)
+        self.assertEqual(1, len(converter.paths))
+        self.assert_one_log("ok", ok=True)
+
+    def test_remote_converter_still_uses_env_proxy(self):
+        # `subconverter.invalid` 永远解析不出来：这条能绿只能是因为请求交给了代理
+        # （代理桩回了 Clash 配置）。哪天「一刀切不读代理」回来，这里会变成解析失败
+        # → unreachable，于是红。
+        proxy = _Stub(body=CLASH_YAML, ctype="text/yaml")
+        self.addCleanup(proxy.close)
+        self.use_env(proxy.base)
+        self.set_subconverter("http://subconverter.invalid:25500")
+        with mock.patch.object(srv, "CONVERT_TIMEOUT", 10):
+            data, convert = self.convert()
+        self.assertIsNone(convert)
+        self.assertEqual(CLASH_YAML, data)
+        self.assertEqual(1, len(proxy.paths), "远端转换器应该走环境代理")
+        self.assertIn("subconverter.invalid", proxy.paths[0])
+        self.assertIn("target=clash", proxy.paths[0])
+
+
 class TestConvertHints(unittest.TestCase):
     def test_four_reasons_have_four_next_steps(self):
         cases = {
@@ -258,12 +362,14 @@ class FakePool:
         return {"nodes": 2, "port_entries": 1, "skipped_entries": []}
 
 
-class TestImportUrlReceipts(unittest.TestCase):
+class TestImportUrlReceipts(EnvCase):
     def setUp(self):
         self.saved = (srv.POOL, srv.TOKEN, srv.SUBCONVERTER)
         self.pool = FakePool()
         srv.POOL = self.pool
         srv.TOKEN = ""
+        # 面板桩也在 127.0.0.1 上；本进程若带着 http_proxy，`post()` 会绕道代理。
+        self.use_env()
         self.logs = []
         self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
         self._patch_log.start()
