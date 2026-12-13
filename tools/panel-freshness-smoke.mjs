@@ -7,7 +7,9 @@
  *   2. 这一次取不到 /status 时那行写「这次没取到数据（上次成功 …）」，绿点**不亮**
  *      （空心 stale）——绿点是「此刻内核在应答」的结论，取不到就不知道；
  *   3. HTTP 401 时回登录层、清掉本机 token，并说清是 token 的事；
- *   4. 那个 10 秒的定时器只重画那行字，不发请求（面板没有定时轮询）。
+ *   4. 那个 10 秒的定时器只重画那行字，不发请求（面板没有定时轮询）；
+ *   5. 一次 refresh 只取一次 /portentries（整页最贵的请求：服务端逐个端口做 SOCKS5 握手）
+ *      ——取不到的那一路也一样，且示例照实说「这次没拿到」，不许再打一遍、不许退回写死的端口。
  *
  *   node tools/panel-freshness-smoke.mjs
  * 退出码 1 = 断言失败。它在 gate 里（tests/test_panel_js.py 以子进程真跑它），
@@ -51,6 +53,7 @@ const document = {
 let statusError = null;   // 设成字符串时 /status 抛这个错（网络层失败）
 let settingsHttp = 200;   // 500 = 设置取不到（不该把已经拿到的状态一起判成失败）
 let authHttp = 200;       // 401 = Token 失效
+let portentriesHttp = 200; // 500 = 条目列表取不到（示例要照实说「这次没拿到」）
 let paths = [];
 const nowS = Math.floor(Date.now() / 1000);
 const okBody = (payload) => ({ ok: true, status: 200, json: async () => payload });
@@ -82,6 +85,7 @@ async function fakeFetch(path) {
       country_zones: 0, country_threshold_ms: 1000, country_bindings: {} } });
   }
   if (path === '/api/v1/portentries') {
+    if (portentriesHttp !== 200) return resp(portentriesHttp, { ok: false, error: 'portentries boom' });
     return okBody({ ok: true, entries: [], range: { first: 22000, last: 22999 },
       zones: [], zone_enabled: false });
   }
@@ -207,6 +211,35 @@ assert(el('#fresh').textContent.startsWith('数据取于 '), '重画之后那行
 await read('enterPanel()');
 await flush();
 assert.strictEqual(intervals.length, 1, '重复进面板不许叠出第二个定时器');
+
+// ── 8. 一次 refresh 只取一次 /portentries ──
+// 这条请求是整页最贵的：服务端 port_entries_view() 会**逐个端口**做一次 SOCKS5 握手
+// （整次 2 秒预算）。以前一次 refresh 取两遍（loadPortEntries + buildApi 自己再 fetch），
+// 每按一次「刷新」就白多打一轮逐口握手——而它唯一的产出只是「示例用哪个端口」。
+const peCount = () => paths.filter(p => p === '/api/v1/portentries').length;
+paths = [];
+portentriesHttp = 200;
+await read('refresh()');
+await flush();
+assert.strictEqual(peCount(), 1,
+  '一次 refresh 只许取一次 /portentries（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
+assert(el('#api-snippets').textContent.includes('<port>'),
+  '示例照样要画出来（这次有条目列表、只是空的）');
+assert(el('#api-snippets').textContent.includes('还没有端口条目'),
+  '真的没有条目时说「还没有端口条目」：' + el('#api-snippets').textContent.split('\n').slice(-3).join(' | '));
+
+// 取不到的那一路：也只许打一次，并且示例要照实说「这次没拿到」——不许为了补一张示例
+// 再打一轮（那轮同样逐口握手），也不许退回一个写死的端口。
+portentriesHttp = 500;
+paths = [];
+await read('refresh()');
+await flush();
+assert.strictEqual(peCount(), 1,
+  '取不到条目时也只许打一次（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
+assert(el('#api-snippets').textContent.includes('这次没拿到端口条目列表'),
+  '取不到条目时示例要照实说这次没拿到：' + el('#api-snippets').textContent.split('\n').slice(-3).join(' | '));
+assert(!/20001/.test(el('#api-snippets').textContent), '取不到条目时不许拿写死的 20001 顶上');
+portentriesHttp = 200;
 
 console.log('panel-freshness-smoke: OK · 数据取于 / 这次没取到 / 还没取到 三种状态都验过');
 console.log('  ' + el('#fresh').textContent + ' · 绿点 ' + el('#dot').className);

@@ -938,8 +938,11 @@ async function refresh(){
   }catch(e){toast('设置没取到：'+e.message,1)}
   const pr=s.port_range||{};
   $('#s-range').value=(pr.first&&pr.last)?(pr.first+'-'+pr.last):'';
-  loadPortEntries().catch(e=>toast('端口条目没取到：'+e.message,1));
-  buildApi();
+  // 一次 refresh 只取一次 /portentries：它是整页最贵的请求（服务端逐个端口做一次 SOCKS5
+  // 握手，整次 2 秒预算），而 buildApi 只是要挑一条示例端口。以前两处各 fetch 一遍，
+  // 每按一次「刷新」就多打一轮握手。现在把 loadPortEntries 拿到的那份原样递过去；
+  // 取不到就给 null —— buildApi 照实写「这次没取到」，既不自己再打一轮，也不退回写死的端口。
+  loadPortEntries().then(d=>buildApi(d)).catch(e=>{toast('端口条目没取到：'+e.message,1);buildApi(null)});
 }
 let NSORT={k:'',dir:1};
 let NODE_ROWS=[];
@@ -1348,6 +1351,9 @@ async function loadPortEntries(){
   // 概览那张卡跟条目表用同一份证据重画：refresh() 先用 /status 的条数兜底，
   // 这里拿到 listener_state 之后才有资格说「有一条口上是别人的服务」。
   renderEntryCard(PORTENTRIES,PORTENTRIES.length);
+  // 把这份 payload 交回去：API 页的示例端口要读同一份 listener 证据，而这条请求
+  // 正是整页最贵的那个（逐口握手）。让调用方转手给 buildApi，就只打一遍。
+  return d;
 }
 // 端口页那行提示：范围、三态各自的判据、以及「这些提示是按哪一轮测速判的」。
 // 以前只写「测速超门限、timeout、没测过」，读起来像此刻的事实；现在徽标里自带时刻
@@ -2005,19 +2011,17 @@ requests.get("https://api.ipify.org", proxies={"http":"http://${ip}:${port}","ht
 # 环境变量（git / pip / npm 等命令行工具通用）
 export http_proxy=http://${ip}:${port} https_proxy=http://${ip}:${port}`;
 }
-async function buildApi(){
+async function buildApi(portentries){
   const b=location.origin,t=token()||'<token>';
   let ip=location.hostname;
   try{const r=await fetch('/api/v1/local',{headers:{'X-Token':token()}});if(r.ok){const l=await r.json();if(l.local&&l.local.public_ip)ip=l.local.public_ip}}catch(e){}
-  // 示例端口要问「这个口上是谁在应答」，所以这里直接读 /portentries 的 listener 证据
-  // （与条目表 / 连接信息 / 测通同一份，服务端一轮只握手一次）；拿不到就是拿不到，
-  // 不再退回一个写死的端口号冒充示例。
-  let entries=null,failed=false;
-  try{
-    const r=await fetch('/api/v1/portentries',{headers:{'X-Token':token()}});
-    if(r.ok){const p=await r.json();entries=p.entries||[]}else{failed=true}
-  }catch(e){failed=true}
-  const sample=apiSampleEntry(entries,failed);
+  // 示例端口要问「这个口上是谁在应答」，读的是 /portentries 的 listener 证据（与条目表 /
+  // 连接信息 / 测通同一份，服务端一轮只握手一次）。那份由 loadPortEntries 取好传进来——
+  // 这里不再自己 fetch：一次 refresh 打两遍等于多打一轮逐口握手。
+  // 没拿到 payload 只可能是那一次失败了：照实说「这次没取到」（注释行跟着示例一起被复制走），
+  // 不为了补一张示例再打一轮，也不退回一个写死的端口号冒充示例。
+  const got=!!(portentries&&Array.isArray(portentries.entries));
+  const sample=apiSampleEntry(got?portentries.entries:null,!got);
   $('#api-snippets').textContent=apiSnippetsText({base:b,token:t,ip:ip,host:location.hostname,sample:sample});
 }
 // 初始加载由 boot() 负责（先验 token 再拉数据）；这里只准备静态内容，

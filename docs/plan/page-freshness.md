@@ -75,3 +75,42 @@
   空态、失败态、成功态必须是三句不同的话，而且失败态要带「上一次是什么时候」。
 - 判据只有一个来源（`dotClass`）：`refresh()` 里再写一次 `className`，
   两份实现迟早有一份先漂移，而漂移的那一份永远是「绿」的那一侧。
+
+## 补（item 94）：一次 refresh 只取一次 `/api/v1/portentries`
+
+上一轮给「整页」配上时刻时，用真服务端把 `refresh()` 的请求序列列了一遍，顺手看见了
+一件事：**一次刷新把整页最贵的那个请求打了两遍**。
+
+- `loadPortEntries()` 取一份：它要画条目表、分区表、概览卡（那份里带着每个口的
+  `listener_state`）；
+- `buildApi()` 自己又 `fetch` 一遍：它唯一的用途是从条目里挑一条「照这段能跑通」的端口
+  拼进示例命令（item 86）。
+
+而 `/api/v1/portentries` 是整页最贵的：`port_entries_view()` 会**逐个端口**做一次 SOCKS5
+握手（整次 2 秒预算）。所以每按一次「刷新」、每次动作后那次 `refresh()`，都白多打一轮
+逐口握手——换来的只是一张示例。
+
+改法：`loadPortEntries()` 把拿到的那份 payload `return` 回去，`refresh()` 转手给
+`buildApi(d)`。`buildApi` 不再自己 fetch，只认这一份。
+
+**「拿不到」这条路没有丢**（这是这条线的老毛病：修一处顺手把失败语义修没了）：
+`buildApi` 收不到 payload（`null`）时说「这次没拿到端口条目列表」，示例端口是占位符
+`<port>`——不为了补一张示例再打一轮握手，也不退回一个写死的端口号（那是 item 86 修掉的）。
+
+门禁两条：
+
+- `tools/panel-freshness-smoke.mjs` 第 8 段：假 fetch 记每一个路径，一次 `refresh()` 之后
+  `/api/v1/portentries` 必须**恰好 1 次**；把条目接口改成 500 再跑一遍，仍然只许 1 次，
+  且示例正文里要出现「这次没拿到端口条目列表」、不许出现 `20001`。
+- `tests/test_panel_js.py::TestApiSamplesUseServerRows::test_a_refresh_fetches_portentries_once`：
+  按 `panel_function()` 抽出的**真实源码**钉接线——`buildApi` 里不许再出现
+  `/api/v1/portentries`，`refresh()` 必须是 `loadPortEntries().then(d=>buildApi(d))` 且不再
+  有独立的一次 `buildApi()`，`loadPortEntries()` 必须 `return d`。
+
+变异（把第二遍 fetch 加回 `refresh()` + `buildApi`）两处一起红：冒烟报
+「实际 2 次：/api/v1/status /api/v1/settings /api/v1/portentries /api/v1/local /api/v1/portentries」，
+接线断言同时红。
+
+**记法**：判「一次刷新打了几遍」不能看代码里写了几处 `fetch`——中间隔着两层 `await`，
+真数只有让假服务端把路径记下来才数得准；而这类重复往往**不是逻辑重复，是职责重复**：
+一个为了画表、另一个只为了挑一个数字，两边都以为自己该去取。
