@@ -114,3 +114,46 @@
 **记法**：判「一次刷新打了几遍」不能看代码里写了几处 `fetch`——中间隔着两层 `await`，
 真数只有让假服务端把路径记下来才数得准；而这类重复往往**不是逻辑重复，是职责重复**：
 一个为了画表、另一个只为了挑一个数字，两边都以为自己该去取。
+
+## 补（item 95）：一次「改条目」的动作也只取一次 `/portentries`
+
+上一节修的是「一次 `refresh()` 打两遍」，同一族往上一层还在：**一次用户动作**也打两遍。
+
+`savePortEntry` / `toggleEntry` / `removeEntry` 三个处理器都写成
+
+```js
+loadPortEntries(); refresh();
+```
+
+而 `refresh()` 自己也会 `loadPortEntries()`——于是一次「保存」/「启用」/「删除」产生两次
+逐口 SOCKS5 握手（每次 2 秒预算），而且第二次是在第一次之后紧接着又一轮。
+
+**那段写法不是没理由的，别一删了事**：`refresh()` 先取 `/status`，失败就整段 `return`。
+只靠 `refresh()` 的话，控制口抖一下端口表就不重画——而用户刚按完「保存」，最想看的恰恰是
+这张表（「我这个口到底建成了没有」）。
+
+改法：`refreshAfterPortsChange()` 把两件事隔开——
+
+1. 自己取一次 `/portentries`（`await`），画表、把 payload 交给 `buildApi`；
+2. `refresh({skipPorts:true})` 负责整页状态，跳过那条请求。
+
+于是：一次动作一次握手；`/status` 成功还是失败，端口表都按**新的** listener 证据画出来。
+
+门禁：
+
+- `tools/panel-freshness-smoke.mjs` 第 9 段：调**真的处理器** `toggleEntry(...)`（不是那个
+  helper——否则「把重复调用加回处理器」会从断言底下穿过去），数 `/portentries` 必须恰好 1 次；
+  再把 `/status` 弄成 `ECONNREFUSED` 跑一遍，仍然只许 1 次，且 `#ports-body` 必须被重画
+  （把上一次的表清空再跑，靠「表里有内容」判它真画了，而不是停在上一次的样子）。
+- `tests/test_panel_js.py::TestApiSamplesUseServerRows::test_a_port_entry_action_fetches_portentries_once`：
+  三个处理器里不许再出现 `loadPortEntries()` / `buildApi(`，必须走 `refreshAfterPortsChange()`；
+  helper 与 `refresh(opts)` 的 `skipPorts` 分支各自钉住。
+
+变异（三个处理器改回 `loadPortEntries(); refresh()`）两处一起红：冒烟报
+「一次动作只许取一次 /portentries（实际 2 次：/api/v1/portentries/toggle /api/v1/portentries
+/api/v1/status /api/v1/settings /api/v1/portentries /api/v1/local）」，接线断言同时红。
+
+**记法**：问「这条请求打了几遍」，量词要挑对——「一次 refresh」「一次动作」「一次进面板」
+是三个不同的量词，修好了其中一个，另外两个还在。而且重复常常是**在别人的设计上补洞**补出来的：
+这里第二次调用是为了「/status 失败也别让表停在旧样子」，所以正确的修法不是删掉它，
+而是把「取数据」和「整页刷新」拆开。

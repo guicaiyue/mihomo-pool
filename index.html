@@ -890,7 +890,7 @@ function renderStateBanner(st){
     box.appendChild(row);
   });
 }
-async function refresh(){
+async function refresh(opts){
   // 先只取 /status：它是整页的锚点，成败都记进那本账（顶栏那行与绿点只读它）。
   // 以前整段在一个 try 里，设置一失败，后面的 buildApi / loadPortEntries 全不跑了，
   // 而 catch 里只有一个 3.2 秒就消失的 toast——页面保持上一次的值，看不出旧。
@@ -942,7 +942,20 @@ async function refresh(){
   // 握手，整次 2 秒预算），而 buildApi 只是要挑一条示例端口。以前两处各 fetch 一遍，
   // 每按一次「刷新」就多打一轮握手。现在把 loadPortEntries 拿到的那份原样递过去；
   // 取不到就给 null —— buildApi 照实写「这次没取到」，既不自己再打一轮，也不退回写死的端口。
+  // 刚改过条目的调用方（refreshAfterPortsChange）已经取过这一份了：那时跳过，别打第二遍。
+  if(opts&&opts.skipPorts)return;
   loadPortEntries().then(d=>buildApi(d)).catch(e=>{toast('端口条目没取到：'+e.message,1);buildApi(null)});
+}
+// 一次「改条目」的动作（存 / 启停 / 删除）会建、删 listener：调用方既要立刻把端口表按
+// **新的** listener 证据重画，又要整页刷新一次。以前写成 `loadPortEntries(); refresh()`，
+// 两处各取一遍 /portentries——一次动作就是两轮逐口 SOCKS5 握手。
+// 这里取一次、两处用：先画表（/status 抖一下也不影响这张表，而那正是用户刚按完「保存」
+// 最想看的东西），再让 refresh 跳过这条请求。
+async function refreshAfterPortsChange(){
+  let d=null;
+  try{d=await loadPortEntries()}catch(e){toast('端口条目没取到：'+e.message,1)}
+  buildApi(d);
+  await refresh({skipPorts:true});
 }
 let NSORT={k:'',dir:1};
 let NODE_ROWS=[];
@@ -1556,21 +1569,21 @@ async function savePortEntry(){
     // 但这一轮没往内核下发——那时候这个口上没有 listener，不能说「已保存」就完事。
     toast(changeToastText('已保存端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
     $('#pe-msg').textContent='';
-    resetPortForm();await loadPortEntries();refresh();
+    resetPortForm();await refreshAfterPortsChange();
   }catch(e){$('#pe-msg').textContent='';toast(e.message,1)}
 }
 async function toggleEntry(port,enable){
   try{const d=await api('/api/v1/portentries/toggle',{method:'POST',body:JSON.stringify({port,enabled:!!enable})});
     toast(changeToastText((enable?'已启用端口 ':'已停用端口 ')+port,d.applied),
           changeToastBad(d.applied)?1:0);
-    loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+    await refreshAfterPortsChange()}catch(e){toast(e.message,1)}
 }
 async function removeEntry(port,name){
   if(!confirm('删除端口 '+port+' 的条目「'+name+'」？\n删除后这条 listener 立即消失，正在连它的客户端会断。'))return;
   try{const d=await api('/api/v1/portentries/remove',{method:'POST',body:JSON.stringify({port})});
     // 删掉一条会重建其余全部 listener：别的条目可能因为这轮重建没生成，得一起说出来。
     toast(changeToastText('已删除端口 '+port,d.applied),changeToastBad(d.applied)?1:0);
-    if(EDIT_PORT===port)resetPortForm();loadPortEntries();refresh()}catch(e){toast(e.message,1)}
+    if(EDIT_PORT===port)resetPortForm();await refreshAfterPortsChange()}catch(e){toast(e.message,1)}
 }
 // 「连接」对话框给出去的是「怎么连」，所以它也必须回答「这个口现在是谁在应答」——
 // 这是同一条线上第四个「用户的动作」：条目表挂了红徽标、测通也会先问一句，但用户真正
