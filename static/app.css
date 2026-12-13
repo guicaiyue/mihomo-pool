@@ -252,10 +252,16 @@ td.d-ok{color:var(--ok-text)} td.d-bad{color:var(--danger-text)}
 .box h3{font-size:14px;font-weight:650;letter-spacing:-.01em;margin-bottom:12px}
 .box .hint{color:var(--ink-3);font-size:12px;margin-top:8px;line-height:1.7}
 
-/* ─── 状态文件横幅 ───
-   有内容才显示（脚本里改 display）；平时不占位。一行一条，红字弱底：
-   这是「有人动过盘 / 写盘被 kill」级别的事，不属于哪一页，所以挂在所有页之上。 */
+/* ─── 状态横幅 ───
+   有内容才显示（脚本里改 display）；平时不占位。红字弱底，不属于哪一页，
+   所以挂在所有页之上：#state-errors / #state-write 是「有人动过盘 / 写盘被 kill」
+   级别的事；#auth-banner 说的是「这台面板的鉴权等于没有」——同一套红，不另造颜色。 */
 #state-errors,#state-write{display:none;margin-bottom:16px;padding:14px 16px;border:1px solid var(--danger);
+  border-radius:10px;background:var(--danger-soft);color:var(--danger-text);
+  font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+/* 鉴权横幅与上面两条同一套红（不新增颜色）：它讲的是「谁能改这台机器上的配置」，
+   不是一闪而过的提示，所以也常驻在所有页之上。 */
+#auth-banner{display:none;margin-bottom:16px;padding:14px 16px;border:1px solid var(--danger);
   border-radius:10px;background:var(--danger-soft);color:var(--danger-text);
   font-size:12px;line-height:1.7;overflow-wrap:anywhere}
 #state-errors>div+div,#state-write>div+div{margin-top:6px}

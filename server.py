@@ -49,6 +49,37 @@ CONTROLLER = ENV.get("MPOOL_CONTROLLER") or "127.0.0.1:9095"
 PORT_RANGE = (ENV.get("MPOOL_PORT_RANGE") or "").strip()
 BIN = os.path.join(ROOT, ENV.get("MPOOL_BIN") or "bin/mihomo")
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
+
+
+# `.env.example` 里的公开示例值（大小写不敏感）：仓库是公开的，照抄它上线
+# 等于把 token 写在了任何人都能看到的地方。
+EXAMPLE_TOKENS = ("changeme",)
+
+
+def auth_state(token=None):
+    """面板鉴权的结论：在「说清楚」这一侧，不改 _authed 的强制行为。
+
+    required：服务端要不要 token（就是「token 非空」）。
+    weak：鉴权等于没有——没设 token（谁来都放行），或用的正是 `.env.example`
+          里的公开示例值（谁读过仓库都能登录）。
+    reason：人话，说清后果；weak 为假时是一句中性说明，面板不据此报警。
+
+    `/api/v1/status` 与 `/api/v1/auth` 都读这一处，别在路由里各判一遍——
+    同一条判据写两份，迟早一份说「弱」另一份说「不弱」。
+    """
+    raw = TOKEN if token is None else str(token or "")
+    if not raw:
+        return {"required": False, "weak": True,
+                "reason": "服务端没有设置 MPOOL_TOKEN：同网段内任何人都能打开面板，"
+                          "改端口条目、改设置、重载配置、导入订阅。"}
+    if raw.strip().lower() in EXAMPLE_TOKENS:
+        return {"required": True, "weak": True,
+                "reason": "还在用 .env.example 里的公开示例 token：它写死在公开仓库里，"
+                          "任何知道这个仓库的人都能登录，等于没有 token。"}
+    return {"required": True, "weak": False,
+            "reason": "已设置 MPOOL_TOKEN：面板与 API 需要 token。"}
+
+
 # 订阅站常挂 WAF：不带 Clash UA 会拿到 403 或 HTML 挑战页（实测这个订阅就是）。
 FETCH_HEADERS = {
     "User-Agent": "clash.meta/mihomo-pool",
@@ -497,8 +528,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth":
                 # 登录校验：能走到这里就说明 token 已通过，返回面板基本信息。
                 # 面板用它做进入前的门禁，避免输错了还进得去、页面到处报错。
-                return self._json(200, {"ok": True, "auth_required": bool(TOKEN),
-                                        "nodes": len(POOL.node_list)})
+                # 同时把「鉴权现在到底算不算数」一并说清：没设 token 时面板不该
+                # 先要一个 token；示例值要说出它等于没有 token。auth_required 是
+                # 旧字段，保留给老客户端。
+                state = auth_state()
+                return self._json(200, {"ok": True, "auth_required": state["required"],
+                                        "nodes": len(POOL.node_list), **state})
             return self._route_get(path, query)
         except mgr_mod.PoolError as exc:
             return self._error(409, exc)
@@ -529,6 +564,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/status":
             st = POOL.status()
             st["panel_version"] = PANEL_VERSION
+            # 鉴权结论跟运行状态一起发：面板每次 refresh 都重画，横幅就不会被
+            # 下一次重画抹掉（与 /api/v1/auth 同一处判据）。
+            st["auth"] = auth_state()
             return self._json(200, {"ok": True, "status": st})
         if path == "/api/v1/nodes":
             keywords = (query.get("keywords") or [""])[0]

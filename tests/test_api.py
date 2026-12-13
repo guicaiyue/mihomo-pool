@@ -1119,6 +1119,116 @@ class TestApi(unittest.TestCase):
                 pass
 
 
+class TestAuthHonesty(unittest.TestCase):
+    """item 112：鉴权结论要有唯一判据，而且两个回执都带出去。
+
+    改前服务端只在 `/api/v1/auth` 回了 `auth_required`，面板一个字没读（`boot()` 只看
+    200/401），所以没设 `MPOOL_TOKEN` 时照样弹登录层、随便输都能进；`.env.example` 里的
+    `changeme` 和真 token 也没有任何区别。判据收进 `auth_state()` 之后，这组用例钉住：
+
+    * 空 token → `required:false, weak:true`，reason 能读到「同网段」与四类可写操作；
+    * `changeme`（大小写变体）→ `required:true, weak:true`，reason 说清是公开示例值；
+    * 真 token → `weak:false`，reason 里没有警告字样（空态不许假警报）；
+    * `/api/v1/status` 的 `auth` 段与 `/api/v1/auth` 走同一处判据；
+    * 端到端：不设 `MPOOL_TOKEN` 时真 Handler + FakePool + 真 HTTP 回
+      `required:false, weak:true`。
+    """
+
+    httpd = None
+    port = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls._old_pool = srv.POOL
+        srv.POOL = FakePool()
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        srv.POOL = cls._old_pool
+
+    def req(self, path, token=None):
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
+        if token is not None:
+            req.add_header("X-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode())
+
+    def test_empty_token_says_who_can_change_things(self):
+        state = srv.auth_state("")
+        self.assertFalse(state["required"])
+        self.assertTrue(state["weak"])
+        self.assertIn("同网段", state["reason"], "空 token 的 reason 必须能读到「同网段」")
+        for word in ("端口条目", "设置", "重载", "导入订阅"):
+            self.assertIn(word, state["reason"],
+                          "空 token 的后果要写清（%s）：%s" % (word, state["reason"]))
+        self.assertNotEqual(state["reason"].strip(), "不安全", "不是一句「不安全」就完了")
+
+    def test_example_token_is_weak_case_insensitive(self):
+        for token in ("changeme", "ChangeMe", "CHANGEME", " changeme "):
+            state = srv.auth_state(token)
+            self.assertTrue(state["required"], "示例值 %r 也是要填 token 的" % token)
+            self.assertTrue(state["weak"], "示例值 %r 必须被判成 weak" % token)
+            self.assertIn(".env.example", state["reason"])
+            self.assertIn("示例", state["reason"])
+            self.assertIn("公开", state["reason"])
+            self.assertIn("等于没有 token", state["reason"])
+
+    def test_real_token_is_not_a_warning(self):
+        state = srv.auth_state("s3cret-abc-123")
+        self.assertTrue(state["required"])
+        self.assertFalse(state["weak"])
+        for word in ("不安全", "等于没有", "示例", "公开", "任何人", "警告", "风险"):
+            self.assertNotIn(word, state["reason"],
+                             "强 token 的 reason 不许带警告字样：%s" % state["reason"])
+
+    def test_auth_endpoint_carries_the_verdict(self):
+        with mock.patch.object(srv, "TOKEN", "changeme"):
+            code, data = self.req("/api/v1/auth", token="changeme")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["auth_required"], "旧字段保持不变，老客户端还能读")
+        self.assertTrue(data["required"])
+        self.assertTrue(data["weak"])
+        self.assertIn("示例", data["reason"])
+
+    def test_status_carries_the_same_verdict(self):
+        with mock.patch.object(srv, "TOKEN", "changeme"):
+            code, data = self.req("/api/v1/status", token="changeme")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["status"]["auth"], srv.auth_state("changeme"),
+                         "/status 的 auth 段与 /api/v1/auth 必须是同一处判据")
+
+    def test_strong_token_status_has_no_warning(self):
+        with mock.patch.object(srv, "TOKEN", "s3cret-abc-123"):
+            code, data = self.req("/api/v1/status", token="s3cret-abc-123")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["status"]["auth"]["required"])
+        self.assertFalse(data["status"]["auth"]["weak"])
+
+    def test_end_to_end_without_token_says_not_required(self):
+        # 真实 Handler + FakePool + 真 HTTP，不设 MPOOL_TOKEN、请求也不带 token：
+        # 服务端必须把「这里根本不要求鉴权」说出来，而不是再回一个 401/200 让人猜。
+        with mock.patch.object(srv, "TOKEN", ""):
+            code_auth, auth = self.req("/api/v1/auth")
+            code_status, status = self.req("/api/v1/status")
+        self.assertEqual(code_auth, 200)
+        self.assertFalse(auth["auth_required"])
+        self.assertFalse(auth["required"])
+        self.assertTrue(auth["weak"])
+        self.assertIn("同网段", auth["reason"])
+        self.assertEqual(code_status, 200)
+        self.assertEqual(status["status"]["auth"],
+                         {k: auth[k] for k in ("required", "weak", "reason")},
+                         "两个回执的鉴权结论必须是同一份")
+
+
 class TestPanelVersionSource(unittest.TestCase):
     """「线上跑的是哪一版」必须问得出来源，而且不能替没查过的树担保。
 
