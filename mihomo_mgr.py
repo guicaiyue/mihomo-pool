@@ -508,6 +508,15 @@ class ConfigError(PoolError):
     pass
 
 
+class LocalNodeUnavailable(PoolError):
+    """「本机当节点」这条路一个能连上的地址都给不出（没有任何人在听）。
+
+    和 ``/api/v1/pick`` 口上是别人的服务时回 409 是同一个道理：地址递出去就再也
+    收不回来——用户把它粘进客户端、粘进订阅，面板上那句「这个口上没人听」他再也
+    看不见了。所以宁可不给文件，也不给一个语法正确、永远连不上的节点。
+    """
+
+
 class ControllerError(PoolError):
     pass
 
@@ -2131,45 +2140,156 @@ class Pool:
             },
         ]
 
-    def _local_client_nodes(self, name, public_ip, domain):
+    # 「本地节点」页是把地址递给别人的地方：可复制的 vmess 链接、下载的订阅、合并
+    # 订阅。这些东西一离开面板，用户就再也看不到「这个口现在有没有人在听」——所以
+    # 每个节点先回答那个问题，答不出就不给地址，把原因写在原地。
+    LOCAL_CF_NO_DOMAIN = ("CF 域名还没学习到：用平台域名访问过面板才会学（用 IP 访问学"
+                          "不到），没有它就没有 CF 通道")
+    LOCAL_CF_BOX_MISSING = "sing-box 没装（镜像里 .dockerignore 把 bin 排除了），%d 上从来没有 listener"
+    LOCAL_CF_BOX_DOWN = "sing-box 没在运行，%d 上没有 listener"
+    LOCAL_CF_PORT_CLOSED = "sing-box 进程在，但 %d 连不上"
+    LOCAL_IP_UNKNOWN = "还没探到本机公网 IP（api.ipify.org 等源都没返回）"
+
+    @staticmethod
+    def port_listening(port, timeout=0.5):
+        """去那个口上问一句「有没有人在听」。
+
+        只做 TCP 连接：连上 = 有人在听，拒绝/超时 = 没有。这一族前面几处用的是
+        SOCKS5 握手（``listener_answer``），因为那里要分清「是本池」还是「是别人」；
+        这里只回答「有没有」，连得上就够了。
+
+        为什么不能只看进程：`ensure_singbox` 在二进制不存在时只打一行日志就返回，
+        容器里那个 8443 从来没有 listener——可 CF 节点照样被标成「推荐」递给用户。
+        「进程对象存在」不等于「口上有人应答」，这条判据在这个仓库已经吃过十几次亏。
+        """
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return False
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout)
+        except OSError:
+            return False
+        sock.close()
+        return True
+
+    def singbox_state(self):
+        """CF WebSocket 隧道（sing-box）现在是什么状态：missing / stopped / exited / running。"""
+        binary = getattr(self, "singbox_bin", "") or ""
+        if not binary or not os.path.exists(binary):
+            return "missing"
+        proc = getattr(self, "singbox_proc", None)
+        if proc is None:
+            return "stopped"
+        return "running" if proc.poll() is None else "exited"
+
+    def local_node_plan(self, public_ip, domain=""):
+        """本机作为节点：每个节点「现在有没有人在听」由证据决定，给不出就说给不出。
+
+        返回的每一项：``kind`` / ``label`` / ``available`` / ``server`` / ``port`` /
+        ``reason``。``available`` 为假时 ``server`` 是 None——**不许退回占位符**
+        （以前写死的 ``<服务器公网IP>``）：占位符会被原样复制进客户端，用户看到的是
+        一个语法正确、永远连不上的节点，而且没有任何一句话告诉他。
+
+        两种节点各有两种「没有」，分开说（合起来说就等于没说）：
+        · CF：域名没学习到 / sing-box 不存在 / sing-box 没起来 / 起来了但口连不上；
+        · 直连：公网 IP 没探到 / 内核没在应答。
+        """
+        domain = str(domain or "").strip()
+        ip = str(public_ip or "").strip()
+        vless_port = int(self.local["vless_port"])
+        cf_up = bool(domain) and self.port_listening(self.local["cfws_port"])
+        if not domain:
+            cf_reason = self.LOCAL_CF_NO_DOMAIN
+        elif self.singbox_state() == "missing":
+            cf_reason = self.LOCAL_CF_BOX_MISSING % int(self.local["cfws_port"])
+        elif not cf_up:
+            cf_reason = (self.LOCAL_CF_PORT_CLOSED if self.singbox_state() == "running"
+                         else self.LOCAL_CF_BOX_DOWN) % int(self.local["cfws_port"])
+        else:
+            cf_reason = ""
+        direct_up = bool(ip) and self.port_listening(vless_port)
+        if not ip:
+            direct_reason = self.LOCAL_IP_UNKNOWN
+        elif not direct_up:
+            direct_reason = "mihomo 内核没在应答，%d 上没有 listener" % vless_port
+        else:
+            direct_reason = ""
+        return [
+            {"kind": "cf", "label": "CF", "available": cf_up,
+             "server": domain if cf_up else None, "port": 443, "reason": cf_reason},
+            {"kind": "direct", "label": "直连IP", "available": direct_up,
+             "server": ip if direct_up else None, "port": vless_port, "reason": direct_reason},
+        ]
+
+    @staticmethod
+    def local_node_header(plan):
+        """订阅文件的开头：这份 yaml 里到底有几个真能连上的节点，没生成的为什么没生成。
+
+        文件一离开面板就没人再解释它，所以「少了哪个节点、为什么」只能写在这里。
+        """
+        missing = [n for n in plan if not n["available"]]
+        lines = [
+            "# mihomo-pool 本地节点（出口 = 服务器本机 DIRECT）",
+            "# 导入本地 clash/mihomo 后，本地 127.0.0.1:7890 即为服务器出口",
+            "# CF 走平台域名 WebSocket（无需公网端口）；直连 IP 需平台放行原始端口",
+        ]
+        if missing:
+            lines.append("# ⚠ 这次只生成了 %d/%d 个节点——" %
+                         (len(plan) - len(missing), len(plan)))
+            for node in missing:
+                lines.append("# ⚠ %s 没生成：%s" % (node["label"], node["reason"]))
+        return "\n".join(lines) + "\n"
+
+    def _local_client_nodes(self, name, plan):
+        """只把 ``available`` 的节点写成客户端配置——没有人在听的不生成。"""
         loc = self.local
-        server = str(public_ip or "").strip() or "<服务器公网IP>"
         nodes = []
-        if domain:
+        for node in plan:
+            if not node["available"]:
+                continue
+            if node["kind"] == "cf":
+                domain = node["server"]
+                nodes.append(
+                    {
+                        "name": "%s-CF(推荐)" % name,
+                        "type": "vmess",
+                        "server": domain,
+                        "port": 443,
+                        "uuid": loc["uuid"],
+                        "alterId": 0,
+                        "cipher": "auto",
+                        "udp": True,
+                        "network": "ws",
+                        "tls": True,
+                        "servername": domain,
+                        "client-fingerprint": "chrome",
+                        "ws-opts": {"path": loc["path"]},
+                    }
+                )
+                continue
             nodes.append(
                 {
-                    "name": "%s-CF(推荐)" % name,
+                    "name": "%s-直连IP" % name,
                     "type": "vmess",
-                    "server": domain,
-                    "port": 443,
+                    "server": node["server"],
+                    "port": int(loc["vless_port"]),
                     "uuid": loc["uuid"],
                     "alterId": 0,
                     "cipher": "auto",
                     "udp": True,
-                    "network": "ws",
-                    "tls": True,
-                    "servername": domain,
-                    "client-fingerprint": "chrome",
-                    "ws-opts": {"path": loc["path"]},
                 }
             )
-        nodes.append(
-            {
-                "name": "%s-直连IP" % name,
-                "type": "vmess",
-                "server": server,
-                "port": int(loc["vless_port"]),
-                "uuid": loc["uuid"],
-                "alterId": 0,
-                "cipher": "auto",
-                "udp": True,
-            }
-        )
         return nodes
 
     def local_node_yaml(self, public_ip, domain=""):
+        plan = self.local_node_plan(public_ip, domain)
+        if not any(n["available"] for n in plan):
+            raise LocalNodeUnavailable(
+                "本机现在没有任何能连上的节点，没有可下载的订阅：" +
+                "；".join("%s（%s）" % (n["label"], n["reason"]) for n in plan))
         name = self.node_display_name(public_ip)
-        proxies = self._local_client_nodes(name, public_ip, domain)
+        proxies = self._local_client_nodes(name, plan)
         doc = {
             "mixed-port": 7890,
             "allow-lan": False,
@@ -2181,12 +2301,7 @@ class Pool:
             ],
             "rules": ["MATCH,PROXY"],
         }
-        header = (
-            "# mihomo-pool 本地节点（出口 = 服务器本机 DIRECT）\n"
-            "# 导入本地 clash/mihomo 后，本地 127.0.0.1:7890 即为服务器出口\n"
-            "# CF 走平台域名 WebSocket（无需公网端口）；直连 IP 需平台放行原始端口\n"
-        )
-        return header + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+        return self.local_node_header(plan) + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 
     SELECT_GROUP_PAT = re.compile(r"proxy|节点|选择|手动|select|专线|力度", re.I)
 
@@ -2198,7 +2313,10 @@ class Pool:
         if not isinstance(doc, dict):
             raise ConfigError("订阅内容不是 clash 配置（可能是 base64 节点列表，暂不支持）")
         name = self.node_display_name(public_ip)
-        nodes = self._local_client_nodes(name, public_ip, domain)
+        # 合并订阅是「你的机场 + 本机」：本机的节点给不出地址也不该把整份订阅废掉
+        # （机场那些节点照样能用），但少加了哪个、为什么，必须在文件里写清楚。
+        plan = self.local_node_plan(public_ip, domain)
+        nodes = self._local_client_nodes(name, plan)
         proxies = doc.get("proxies")
         if not isinstance(proxies, list):
             proxies = []
@@ -2228,7 +2346,7 @@ class Pool:
             doc["proxy-groups"].append(
                 {"name": "本地节点", "type": "select", "proxies": names + ["DIRECT"]}
             )
-        return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+        return self.local_node_header(plan) + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 
     def _load_settings(self):
         try:

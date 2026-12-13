@@ -373,12 +373,12 @@
             </label>
           </div>
           <div class="row">
-            <a class="btn" href="/local-node.yaml" download="local-node.yaml">下载节点 yaml（含 CF + 直连双节点）</a>
+            <a class="btn" id="sub-dl" href="/local-node.yaml" download="local-node.yaml">下载节点 yaml（含 CF + 直连双节点）</a>
             <span class="muted" style="font-size:12px">或订阅（clash → 配置 → 新建 → URL，可自动更新）：</span>
           </div>
-          <div class="row"><input id="sub-url" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#sub-url').value)">复制订阅地址</button></div>
-          <div class="row"><input id="vmess-cf" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#vmess-cf').value)">复制 vmess:// (CF, 推荐)</button></div>
-          <div class="row" style="margin-bottom:0"><input id="vmess-direct" readonly style="flex:1;min-width:260px"><button class="btn gray mini" onclick="copyText($('#vmess-direct').value)">复制 vmess:// (直连IP)</button><span class="muted" style="font-size:12px">Clash Verge / v2rayN 剪贴板导入</span></div>
+          <div class="row"><input id="sub-url" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="sub-url-btn" onclick="copyText($('#sub-url').value)">复制订阅地址</button></div>
+          <div class="row"><input id="vmess-cf" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="vmess-cf-btn" onclick="copyText($('#vmess-cf').value)">复制 vmess:// (CF, 推荐)</button><span class="muted err" id="vmess-cf-note" style="font-size:12px"></span></div>
+          <div class="row" style="margin-bottom:0"><input id="vmess-direct" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="vmess-direct-btn" onclick="copyText($('#vmess-direct').value)">复制 vmess:// (直连IP)</button><span class="muted" style="font-size:12px">Clash Verge / v2rayN 剪贴板导入</span><span class="muted err" id="vmess-direct-note" style="font-size:12px"></span></div>
         </div>
         <div class="box">
           <h3>合并到你的机场订阅</h3>
@@ -1529,16 +1529,56 @@ function parseBindings(text){
 async function saveSettings(){
   try{    await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});toast('已保存');refresh()}catch(e){toast(e.message,1)}
 }
+// 「本地节点」页是把地址递给别人的地方：可复制的 vmess 链接、下载的订阅、合并订阅——
+// 一离开面板就再没人解释它。所以每个节点先回答「这个口上现在有没有人在听」：有就给
+// 地址，没有就写清是**哪一种**没有（域名没学到 / 没装 sing-box / 没起来 / 内核不在），
+// 并把「复制」停掉——照着一个连不上的地址点复制，是这页唯一会骗人的动作。
+// 服务端 `local_node_plan()` 是唯一判据，这里只渲染，不自己再判一次。
+function localNodeText(kind,L){
+  const nodes=(L&&L.nodes)||[];
+  const node=nodes.find(n=>n&&n.kind===kind);
+  if(!node)return {value:'（面板没给这一条）',note:'',ok:false};
+  // 判据只有服务端的 available 一个：不许拿「地址字符串在不在」当第二份实现——
+  // 那样两个信号哪天不一致，面板就会替服务端下结论（方向永远是「给地址」）。
+  if(!node.available)return {value:'（没有：'+node.reason+'）',note:'⚠ '+node.reason,ok:false};
+  const url=((L&&L.vmess_urls)||{})[kind];
+  if(!url)return {value:'（服务端说这个口在听，却没给地址——刷新一次）',note:'⚠ 服务端没给地址',ok:false};
+  return {value:url,note:'',ok:true};
+}
+function localIpText(L){
+  const ip=(L&&L.public_ip)||'';
+  if(!ip)return 'IP: 没探到（公网 IP 探测失败）';
+  const age=(L&&typeof L.public_ip_age_s==='number')?L.public_ip_age_s:null;
+  return 'IP: '+ip+(age===null?'（不知道是哪次探的）':'（'+ageText(age)+'前探的）');
+}
+function localNoteText(L){
+  const base=(L&&L.note)||'';
+  const missing=((L&&L.nodes)||[]).filter(n=>n&&!n.available);
+  if(!missing.length)return base;
+  return base+' 这次没生成：'+missing.map(n=>n.label+'（'+n.reason+'）').join('；')+'。';
+}
+function localRowsOk(L){
+  return ((L&&L.nodes)||[]).some(n=>n&&n.available);
+}
 async function loadLocal(){
   try{
     const d=await api('/api/v1/local');const L=d.local;
     $('#snip-clash').textContent=L.snippets.clash;
     $('#sub-url').value=L.subscription_url;
-    $('#vmess-cf').value=L.vmess_urls.cf||'（CF 域名未学习到，先用面板访问一次即可自动学习）';
-    $('#vmess-direct').value=L.vmess_urls.direct;
+    for(const kind of ['cf','direct']){
+      const t=localNodeText(kind,L);
+      $('#vmess-'+kind).value=t.value;
+      $('#vmess-'+kind+'-btn').disabled=!t.ok;
+      $('#vmess-'+kind+'-note').textContent=t.note;
+    }
+    // 一个能连上的节点都没有时，订阅地址与下载链接也不给——那份文件里没有节点。
+    const anyOk=localRowsOk(L);
+    $('#sub-url-btn').disabled=!anyOk;
+    if(anyOk){$('#sub-dl').setAttribute('href','/local-node.yaml')}
+    else{$('#sub-dl').removeAttribute('href')}
     $('#node-name').value=L.node_name||'';
-    $('#local-ports').textContent=`IP: ${L.public_ip||'<未知>'} · CF端口: ${L.cfws_port} · 直连端口: ${L.vless_port} · mixed: ${L.mixed_port}`;
-    $('#local-note').textContent=L.note;
+    $('#local-ports').textContent=localIpText(L)+` · CF端口: ${L.cfws_port} · 直连端口: ${L.vless_port} · mixed: ${L.mixed_port}`;
+    $('#local-note').textContent=localNoteText(L);
   }catch(e){}
 }
 async function saveNodeName(){

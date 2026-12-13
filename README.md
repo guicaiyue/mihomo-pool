@@ -289,12 +289,19 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本
 
 ## 把本服务器当节点用
 
-面板「本地节点」tab / `GET /api/v1/local` 提供 yaml 下载、订阅地址与 vmess 链接，含**两个节点**：
+面板「本地节点」tab / `GET /api/v1/local` 提供 yaml 下载、订阅地址与 vmess 链接，最多**两个节点**：
 
-| 节点 | 链路 | 出口 |
+| 节点 | 链路 | 什么算「能生成」 |
 |---|---|---|
-| `<名>-CF(推荐)` | CF 域名 443 → sing-box(8443) | 本机 DIRECT |
-| `<名>-直连IP` | 公网 IP:17990（需平台放行原始端口） | 本机 DIRECT |
+| `<名>-CF(推荐)` | CF 域名 443 → sing-box(`MPOOL_CFWS_PORT`，默认 8443) | 学到了 CF 域名 **且** 那个口上真有人在听 |
+| `<名>-直连IP` | 公网 IP:`MPOOL_LOCAL_VLESS_PORT`（默认 17990） | 探到了公网 IP **且** 那个口上真有人在听 |
+
+**没有人在听就不给地址**（`GET /api/v1/local` 的 `nodes[].available=false` + `reason`，`vmess_urls` 里没有这一条；两个都没有时 `/local-node.yaml` 回 409、不生成文件）。原因按种类分开说，别合成一句「异常」：
+
+- CF：域名还没学习到（用 IP 访问学不到） / 没装 sing-box（**镜像里就没有**，见 `.dockerignore`） / sing-box 没在运行 / 进程在但口连不上；
+- 直连：还没探到本机公网 IP（`MPOOL_PUBLIC_IP` 可写死） / mihomo 内核没在应答。
+
+判据是去 `127.0.0.1:<port>` 做一次 TCP 连接（`Pool.port_listening`）——「进程对象在」不等于「口上有人应答」，这一条在端口条目上已经吃过十几次亏，这里补上。合并订阅（`/local-merged.yaml`）在本机节点给不出地址时**保留你机场的节点**，并在文件头写清少了哪个、为什么。
 
 CF 域名自学习：开一次面板即自动记录。共享出口退场后，原先桥接 7890/7891/7892 的 `-CF-固定 / -CF-轮换 / -CF-分配` 三个节点一并删除（它们没有终点了）。
 

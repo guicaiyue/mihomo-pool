@@ -293,10 +293,42 @@ class TestInject(unittest.TestCase):
         s, kind = m.ipq_score({"pc_type": "Hosting"})
         self.assertEqual(kind, "机房")
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _listen(port=0):
+        """在 127.0.0.1 上真起一个 listener（只 listen 不 accept，连接会进 backlog）。
+
+        「这个口上有没有人在听」这条判据只能真去连一次才验得出来——把
+        `port_listening` mock 掉就等于把被测的东西换掉了。yield 的是端口号。
+        """
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(8)
+        try:
+            yield srv.getsockname()[1]
+        finally:
+            srv.close()
+
+    @staticmethod
+    def _closed_port():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.close()
+        return port
+
+    def _pool_on(self, cf_port, direct_port):
+        p = self._fake_pool()
+        p.local["cfws_port"] = cf_port
+        p.local["vless_port"] = direct_port
+        return p
+
     def test_local_node_yaml(self):
         import yaml as _yaml
-        p = self._fake_pool()
-        text = p.local_node_yaml("1.2.3.4", p.cf_domain())
+        with self._listen() as cf_port, self._listen() as direct_port:
+            p = self._pool_on(cf_port, direct_port)
+            text = p.local_node_yaml("1.2.3.4", p.cf_domain())
         doc = _yaml.safe_load(text)
         self.assertEqual(doc["mixed-port"], 7890)
         names = [n["name"] for n in doc["proxies"]]
@@ -308,17 +340,76 @@ class TestInject(unittest.TestCase):
             ],
         )
         cf = doc["proxies"][0]
-        self.assertEqual((cf["server"], cf["port"], cf["network"], cf["tls"]), ("8443-example.live", 443, "ws", True))
+        self.assertEqual((cf["server"], cf["port"], cf["network"], cf["tls"]),
+                         ("%d-example.live" % cf_port, 443, "ws", True))
         self.assertEqual(cf["ws-opts"]["path"], "/ws-x")
         direct = doc["proxies"][1]
-        self.assertEqual((direct["server"], direct["port"]), ("1.2.3.4", 17990))
+        self.assertEqual((direct["server"], direct["port"]), ("1.2.3.4", direct_port))
         self.assertEqual(doc["rules"], ["MATCH,PROXY"])
         self.assertEqual(doc["proxy-groups"][0]["proxies"], names)
-        custom = _yaml.safe_load((lambda: (p.settings.update({"node_name": "家庭宽带"}), p.local_node_yaml("1.2.3.4", ""))[1])())
+        # 两个口都有人在听：文件头不许报警。
+        self.assertNotIn("⚠", text)
+        # 没有 CF 域名时只生成直连那一条（直连口仍然在听）。
+        with contextlib.ExitStack() as stack:
+            direct_only = stack.enter_context(self._listen())
+            p2 = self._pool_on(self._closed_port(), direct_only)
+            p2.settings.update({"node_name": "家庭宽带"})
+            custom = _yaml.safe_load(p2.local_node_yaml("1.2.3.4", ""))
         self.assertEqual([n["name"] for n in custom["proxies"]], ["家庭宽带-直连IP"])
+
+    def test_local_node_yaml_refuses_instead_of_handing_out_a_dead_address(self):
+        """两个口都没人在听：不给文件。给出去的那份订阅里没有节点，用户装上了才发现。"""
+        p = self._pool_on(self._closed_port(), self._closed_port())
+        with self.assertRaises(m.LocalNodeUnavailable) as ctx:
+            p.local_node_yaml("1.2.3.4", p.cf_domain())
+        message = str(ctx.exception)
+        self.assertIn("CF（", message)
+        self.assertIn("直连IP（", message)
+
+    def test_local_node_yaml_never_bakes_in_the_placeholder(self):
+        """公网 IP 没探到：直连那一条不生成，也不许把 `<服务器公网IP>` 写进地址里。
+
+        以前 `server = public_ip or "<服务器公网IP>"`——一个语法正确、永远连不上的
+        节点，旁边就是「复制」。
+        """
+        with self._listen() as cf_port:
+            p = self._pool_on(cf_port, self._closed_port())
+            text = p.local_node_yaml("", p.cf_domain())
+        self.assertNotIn("<服务器公网IP>", text)
+        self.assertIn("还没探到本机公网 IP", text)
+        self.assertIn("只生成了 1/2 个节点", text)
+
+    def test_local_node_cf_reasons_are_distinct(self):
+        """「没有 CF 节点」有四种原因，分开说——合成一句「异常」就等于没说。"""
+        with self._listen() as direct_port:
+            p = self._pool_on(self._closed_port(), direct_port)
+            plan = {n["kind"]: n for n in p.local_node_plan("1.2.3.4", "")}
+            self.assertIn("域名还没学习到", plan["cf"]["reason"])
+            self.assertFalse(plan["cf"]["available"])
+            self.assertIsNone(plan["cf"]["server"])
+            # 装了 sing-box 但没起来
+            box = os.path.join(LOCAL_TMPDIR, "sing-box")
+            with open(box, "w", encoding="utf-8"):
+                pass
+            p.singbox_bin = box
+            p.singbox_proc = None
+            plan = {n["kind"]: n for n in p.local_node_plan("1.2.3.4", p.cf_domain())}
+            self.assertIn("没在运行", plan["cf"]["reason"])
+            # 连二进制都没有（容器里就是这样）
+            p.singbox_bin = os.path.join(LOCAL_TMPDIR, "sing-box-missing")
+            plan = {n["kind"]: n for n in p.local_node_plan("1.2.3.4", p.cf_domain())}
+            self.assertIn("没装", plan["cf"]["reason"])
+
+    def test_local_node_direct_reason_says_the_core_is_down(self):
+        with self._listen() as cf_port:
+            p = self._pool_on(cf_port, self._closed_port())
+            plan = {n["kind"]: n for n in p.local_node_plan("1.2.3.4", p.cf_domain())}
+        self.assertTrue(plan["cf"]["available"])
+        self.assertFalse(plan["direct"]["available"])
+        self.assertIn("内核没在应答", plan["direct"]["reason"])
+
     def test_merged_yaml(self):
         import yaml as _yaml
-        p = self._fake_pool()
         their = """
 proxies:
   - {name: 机场HK, type: ss, server: a.com, port: 1, cipher: aes-128-gcm, password: x}
@@ -329,17 +420,32 @@ proxy-groups:
 rules:
   - MATCH,🚀 节点选择
 """
-        doc = _yaml.safe_load(p.merged_yaml(their, "1.2.3.4", p.cf_domain()))
-        names = [n["name"] for n in doc["proxies"]]
-        self.assertEqual(len(names), 3)
-        self.assertIn("1.2.3.4-CF(推荐)", names)
-        self.assertIn("1.2.3.4-直连IP", names)
-        sel = {g["name"]: g["proxies"] for g in doc["proxy-groups"]}
-        self.assertIn("1.2.3.4-CF(推荐)", sel["🚀 节点选择"])
-        self.assertIn("1.2.3.4-直连IP", sel["其他手动"])
-        self.assertEqual(len(sel["自动测速"]), 1)
-        again = _yaml.safe_load(p.merged_yaml(p.merged_yaml(their, "1.2.3.4", p.cf_domain()), "1.2.3.4", p.cf_domain()))
-        self.assertEqual(len(again["proxies"]), 3)
+        with self._listen() as cf_port, self._listen() as direct_port:
+            p = self._pool_on(cf_port, direct_port)
+            doc = _yaml.safe_load(p.merged_yaml(their, "1.2.3.4", p.cf_domain()))
+            names = [n["name"] for n in doc["proxies"]]
+            self.assertEqual(len(names), 3)
+            self.assertIn("1.2.3.4-CF(推荐)", names)
+            self.assertIn("1.2.3.4-直连IP", names)
+            sel = {g["name"]: g["proxies"] for g in doc["proxy-groups"]}
+            self.assertIn("1.2.3.4-CF(推荐)", sel["🚀 节点选择"])
+            self.assertIn("1.2.3.4-直连IP", sel["其他手动"])
+            self.assertEqual(len(sel["自动测速"]), 1)
+            again = _yaml.safe_load(p.merged_yaml(p.merged_yaml(their, "1.2.3.4", p.cf_domain()),
+                                                  "1.2.3.4", p.cf_domain()))
+            self.assertEqual(len(again["proxies"]), 3)
+
+    def test_merged_yaml_keeps_their_nodes_when_ours_are_dead(self):
+        """本机的节点给不出地址，也不该把整份机场订阅废掉——但少了什么要写在文件里。"""
+        import yaml as _yaml
+        their = ("proxies:\n  - {name: 机场HK, type: ss, server: a.com, port: 1, "
+                 "cipher: aes-128-gcm, password: x}\nrules: [MATCH,DIRECT]\n")
+        p = self._pool_on(self._closed_port(), self._closed_port())
+        text = p.merged_yaml(their, "1.2.3.4", p.cf_domain())
+        doc = _yaml.safe_load(text)
+        self.assertEqual([n["name"] for n in doc["proxies"]], ["机场HK"])
+        self.assertIn("只生成了 0/2 个节点", text)
+        self.assertNotIn("<服务器公网IP>", text)
 
     def test_merged_yaml_rejects_base64_sub(self):
         p = self._fake_pool()
