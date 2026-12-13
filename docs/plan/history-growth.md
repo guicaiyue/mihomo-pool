@@ -54,6 +54,16 @@ HISTORY_STATE_NAME = ".prune-state.json"   # 最近一次清理的记录（点�
 `import_source()` 这条老的单来源写入路径也走同一个 `_write_history()`，否则目录还能从
 另一条路长起来。
 
+**「写 + 清理」在同一把锁里串行**（评审补充）。服务是 `ThreadingHTTPServer`，两条导入
+可以同时进 `_write_history()`；不串行时 A 的清理会删掉 B 刚写的那份、B 的清理再删 A 的，
+两边回执都写 `kept=1`、盘上却可能一份不剩。现在 `with self._lock:`（`Pool._lock` 是
+`RLock`，reload 等已在锁里的同线程调用重入不会死锁）包住「选文件名 + 写盘 + 清理」。
+
+**同一秒内同名两次导入不会互相覆盖**（评审补充）。时间戳只到秒，撞名时第一个仍是
+`YYYYmmdd-HHMMSS-<name>`，第二个起加 `-2` / `-3` 后缀；前面那段时间戳形状不变
+（`docs/plan` 与用例都按它读）。选名字和 `open(..., "wb")` 都在锁内，不会两边同时
+看到「不存在」后写同一个文件名。
+
 ### 二、回执与日志
 
 `add_source()` 的返回多一段 `history`：
@@ -139,28 +149,30 @@ history: kept=3 pruned=1 pruned_bytes=10 failed=0 reason=
 - [x] 实现 `history_usage`（status + config，重算不缓存）
 - [x] 面板「历史版本」表上方提示 + 读不出来/空态分开
 - [x] README + 本文档
+- [x] 评审补充：写 + 清理串行化、同秒同名去重
 - [x] 门禁全绿 + 变异验证
 - [x] 开 PR、盯 CI（PR #79，gate / build 绿，deploy 对 PR 跳过）
 
 ## 门禁（实测）
 
 ```
-.venv/bin/python tests/run_all.py     → 620/620 passed, 0 skipped
+.venv/bin/python tests/run_all.py     → 623/623 passed, 0 skipped
 node tools/ui-audit.mjs               → 52 pass / 0 warn / 0 fail · 14 项检查域
 node tools/contrast-check.mjs         → 42/42 过 4.5:1
 ```
 
 面板相关改动（表上方提示 + 空态/读不出来两句）连跑门禁三次全绿。连跑中撞到过一次
 固定测试端口被并发门禁占着（`20023` / `20024` 等 `Address already in use`，同一台机器
-上另一个 worktree 的门禁在跑），不是本改动引入；那之后连续三次 620/620。
+上另一个 worktree 的门禁在跑），不是本改动引入；那之后连续三次 620/620（评审补充的
+3 条并发/同秒用例加入后是 623/623）。
 
 开 PR 前 `git fetch` 到 origin/master 已前进（item 97 的 #78 合入，`a144a62`），已 rebase：
-`size_text()` 复用 item 97 那份，本分支没有再留第二份实现；620 个用例含 item 97 的
+`size_text()` 复用 item 97 那份，本分支没有再留第二份实现；623 个用例含 item 97 的
 日志轮转用例，全部通过。
 
 ## 变异验证
 
-31 处就地改错，全部变红；判据是 `subprocess.run(...).returncode`，每次跑前清
+33 处就地改错，全部变红；判据是 `subprocess.run(...).returncode`，每次跑前清
 `__pycache__` 并用 `python -B`（同秒同大小的 `.pyc` 会悄悄跑变异体）。
 
 （下表由 `.mut/mutate.py` 实跑生成；「红了哪条」取前几条。）
@@ -185,6 +197,8 @@ node tools/contrast-check.mjs         → 42/42 过 4.5:1
 | B16 | `kept` 数错（+1） | `test_count_cap_…`、`test_default_count_limit_is_fifty` |
 | B17 | `pruned_bytes` 不计 | `test_count_cap_…`、`test_last_prune_survives_restart_…` |
 | B18 | 表格列表倒成旧的在前 | `test_config_payload_lists_newest_first_and_carries_usage` |
+| B19 | 写 + 清理不在 `Pool._lock` 里 | `test_write_and_prune_run_under_the_pool_lock`、`test_concurrent_writes_with_cap_one_leave_exactly_one_archive` |
+| B20 | 同秒同名不去重（后一份覆盖前一份） | `test_same_second_writes_get_distinct_names_and_both_files` |
 | S1 | `/api/v1/config` 不带 `history_usage` | `test_config_endpoint_reports_history_usage` |
 | P1 | 面板不再说「恢复也会新增」 | `test_hint_and_rows_render_from_server_fields` |
 | P2 | 空目录说成「读不出来」 | 同上 |

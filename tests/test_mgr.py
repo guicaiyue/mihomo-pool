@@ -6045,6 +6045,96 @@ class TestHistoryGrowth(unittest.TestCase):
             self.assertIsNone(u["last_prune"])
             self.assertTrue(u["last_prune_error"], "记录读不出来要说出来，不能当没有")
 
+    def test_write_and_prune_run_under_the_pool_lock(self):
+        # 服务是 ThreadingHTTPServer：两条导入可以同时进来。要是「写 + 清理」不串行，
+        # A 的清理会把 B 刚写的那份删掉、B 的清理再删掉 A 的，两边回执都写 kept=1，
+        # 盘上却可能一份不剩。这里用一把间谍锁钉住：进锁/出锁各一次，而且出锁时
+        # 清理已经跑完（上限 1 份时盘上只剩刚写的那一份）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 1
+            self._archive(p, "20240101-000000-old.yaml", b"x" * 5, age_s=300)
+            events, at_release = [], []
+            hist_dir = p.hist_dir
+
+            class SpyLock:
+                def __enter__(self):
+                    events.append("acquire")
+                    return self
+
+                def __exit__(self, *exc):
+                    events.append("release")
+                    at_release.append(sorted(n for n in os.listdir(hist_dir)
+                                             if not n.startswith(".")))
+                    return False
+
+            p._lock = SpyLock()
+            r = p._write_history(b"y" * 7, "sub.yaml")
+            self.assertEqual(["acquire", "release"], events,
+                             "「写 + 清理」必须在 Pool._lock 里跑")
+            self.assertTrue(r["written"])
+            self.assertEqual(1, r["kept"])
+            self.assertEqual(1, len(at_release), "出锁时清理应该已经跑完")
+            self.assertEqual([r["file"]], at_release[0],
+                             "上限 1 份：出锁时盘上只剩刚写的那一份")
+
+    def test_concurrent_writes_with_cap_one_leave_exactly_one_archive(self):
+        # 两个线程同时导入、上限 1：每轮结束后目录里必须正好 1 份，且两份回执
+        # 报的 kept 都要对得上（不能出现「回执说留下 1 份、盘上一份没有」）。
+        # 不用 sleep 凑时序：Barrier 让两个线程同时出发。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.history_max_files = 1
+            p._lock = threading.RLock()
+            for round_no in range(30):
+                barrier = threading.Barrier(2)
+                receipts, errors = [], []
+
+                def worker(i):
+                    try:
+                        barrier.wait(timeout=10)
+                        rec = p._write_history(
+                            ("proxies: []\n# %d-%d\n" % (round_no, i)).encode(),
+                            "concurrent-%d-%d.yaml" % (round_no, i))
+                        receipts.append(rec)
+                    except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in (0, 1)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual([], errors, "第 %d 轮线程异常：%r" % (round_no, errors))
+                self.assertEqual(2, len(receipts))
+                self.assertTrue(all(r["written"] for r in receipts))
+                self.assertEqual(1, len(self._archives(p)),
+                                 "第 %d 轮结束后盘上必须正好 1 份 → %r"
+                                 % (round_no, self._archives(p)))
+                for r in receipts:
+                    self.assertEqual(1, r["kept"],
+                                     "第 %d 轮回执说留下的份数要和上限一致 → %r"
+                                     % (round_no, r))
+
+    def test_same_second_writes_get_distinct_names_and_both_files(self):
+        # 文件名只到秒：同一秒内同名导入两次，第二份以前会直接盖掉第一份，回执照样
+        # written:true / file:<同名>。加 -2 / -3 后缀，前缀 YYYYmmdd-HHMMSS 不变。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p._lock = threading.RLock()
+            with unittest.mock.patch.object(m.time, "strftime",
+                                            return_value="20240101-000000"):
+                r1 = p._write_history(b"first", "sub.yaml")
+                r2 = p._write_history(b"second", "sub.yaml")
+            self.assertTrue(r1["written"] and r2["written"])
+            self.assertNotEqual(r1["file"], r2["file"], "同一秒的两份留档不能互相覆盖")
+            self.assertEqual(2, len(self._archives(p)))
+            for rec, payload in ((r1, b"first"), (r2, b"second")):
+                self.assertTrue(rec["file"].startswith("20240101-000000-"),
+                                "时间戳前缀形状不变 → %r" % rec["file"])
+                with open(os.path.join(p.hist_dir, rec["file"]), "rb") as fh:
+                    self.assertEqual(payload, fh.read(), "两份内容都要还在")
+
     def test_status_carries_history_usage_and_never_prunes(self):
         import shutil
         d = tempfile.mkdtemp(prefix="mpool-history-status-")

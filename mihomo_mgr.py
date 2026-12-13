@@ -3037,19 +3037,35 @@ class Pool:
         留档写失败**不把导入判成失败**（来源本体照常写盘），但回执里 ``written:false``
         + ``write_error`` + ``reason`` 必须说出来；日志里 kept/pruned/pruned_bytes/
         failed/reason 五个字段一条不落。
+
+        「写 + 清理」必须在 ``self._lock`` 里串行：ThreadingHTTPServer 里两条导入可以
+        同时跑，A 清掉 B 刚写的那份、B 又清掉 A 的，两边回执都写 kept=1、盘上却可能
+        一份不剩。``Pool._lock`` 是 RLock，reload 等已经在锁里的调用方重入不会死锁。
+        同一秒内同名两次导入也要各留一份：文件名撞了就加 ``-2`` / ``-3`` 后缀，
+        前面那段 ``YYYYmmdd-HHMMSS`` 的形状不变。
         """
         stamp = time.strftime("%Y%m%d-%H%M%S")
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "upload.yaml"
-        fname = "%s-%s" % (stamp, safe)
-        path = os.path.join(self.hist_dir, fname)
-        written, write_error = False, ""
-        try:
-            with open(path, "wb") as fh:
-                fh.write(data)
-            written = True
-        except OSError as exc:
-            write_error = str(exc)
-        prune = self._prune_history(path if written else None)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            # 用例里用 __new__ 拼的假池子没有锁；真实 Pool 在 __init__ 一定建了 RLock。
+            lock = threading.RLock()
+        with lock:
+            fname = "%s-%s" % (stamp, safe)
+            path = os.path.join(self.hist_dir, fname)
+            seq = 1
+            while os.path.exists(path):
+                seq += 1
+                fname = "%s-%s-%d" % (stamp, safe, seq)
+                path = os.path.join(self.hist_dir, fname)
+            written, write_error = False, ""
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                written = True
+            except OSError as exc:
+                write_error = str(exc)
+            prune = self._prune_history(path if written else None)
         problems = []
         if write_error:
             problems.append("留档没写成（%s）：%s" % (fname, write_error))
