@@ -849,6 +849,12 @@ class Handler(BaseHTTPRequestHandler):
             body = self._json_body()
             res = POOL.toggle_port_entry(body.get("port"), bool(body.get("enabled", True)))
             return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/portentries/repair":
+            # 显式动作：成员被订阅轮换掉了才做，不合成配置时自动改盘（见
+            # Pool.repair_port_entry 的注释）。内核没就绪时 409，不拿空名单当失效。
+            body = self._json_body()
+            res = POOL.repair_port_entry(body.get("port"))
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/zones/sync":
             res = POOL.sync_country_zones()
             return self._json(200, {"ok": True, **res})

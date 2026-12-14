@@ -1507,6 +1507,155 @@ class Pool:
             return {"entry": dict(entry), "applied": applied,
                     "saved": saved, "write": write}
 
+    def _repair_candidates(self, entry):
+        """从当前池挑替补成员：先门限内「可用」，再其余；同档按池里的顺序。
+
+        重挑策略是 item 153 定稿前的暂定值，刻意写得可复现、可解释：先把已经有整数
+        延迟且 ≤ max_ms 的节点排前面（与节点页「可用」同一判据，同档按延迟升序），
+        没有测速数据或超门限的排后面（同档按 ``node_list`` 顺序）——那只是「还没证明
+        可用」，不是判死（测速 timeout 不等于不通，线上 20004 反证过）。排序全序、
+        可复现，所以回执里写的替换名就是真写进 port_entries.json 的那批。
+        """
+        settings = getattr(self, "settings", None) or {}
+        max_ms = int(settings.get("max_ms") or 500)
+        delays = getattr(self, "last_delays", None) or {}
+        avoid = {str(m) for m in (entry.get("members") or [])}
+        # chain 的 via 不能当落点（_entry_plan 里 via == 落点 会整条跳过）。
+        if str(entry.get("mode")) == "chain" and entry.get("via"):
+            avoid.add(str(entry["via"]))
+        pool = []
+        for raw in (getattr(self, "node_list", None) or []):
+            name = str(raw)
+            if not name or name in avoid or name in self.disabled_nodes:
+                continue
+            if entry.get("mode") == "specify" and "," in name:
+                # 规则用逗号分隔，带逗号的节点名会把 IN-USER 拆坏（见 _entry_plan）。
+                continue
+            if name not in pool:
+                pool.append(name)
+
+        def rank(row):
+            idx, name = row
+            delay = delays.get(name)
+            usable = isinstance(delay, int) and delay <= max_ms
+            return (0 if usable else 1, delay if usable else 0, idx)
+
+        return [name for _, name in sorted(enumerate(pool), key=rank)]
+
+    def repair_port_entry(self, port):
+        """显式重挑一条手写条目里失效的成员（订阅换名后条目整条失效的那个动作）。
+
+        为什么是「显式动作」而不是合成配置时自动改盘：成员是运维在条目里选的，自动
+        换掉会让人下次打开面板时看到一份自己没写过的成员表；而当前规模下（线上三条
+        条目）一次点击比一轮猜策略便宜。重挑策略仍是暂定值（见 ``_repair_candidates``），
+        item 153 定稿后只改那一个函数。
+
+        三件必须说清的事：
+
+        · **判不了就不动**：内核没就绪 / 节点名单没建立（``_entry_members_state`` 答
+          ``False``）时直接 409，绝不把「没加载」当成「成员失效」重挑；
+        · **只补缺的那几个**：还在池里的成员原地保留，不整条换血；
+        · **账号映射跟着成员走且回执可见**：sticky 的账号→节点映射重指到新成员，
+          specify 的用户名由成员派生、自动跟着变；两种都把「谁换成了谁」写进回执与
+          日志，绝不静默改。
+        """
+        port = self._require_port(port)
+        with self._lock:
+            entry = self._find_entry(port)
+            if entry is None:
+                raise PoolError("端口 %d 没有条目" % port)
+            self._reject_auto_entry(entry, "重挑成员")
+            missing, known = self._entry_members_state(entry)
+            if not known:
+                raise PoolError(
+                    "内核还没就绪 / 节点名单还没建立：现在判不了成员是否失效，也不重挑"
+                    "（等内核起来、节点加载完再试；这不是「成员全死了」）")
+            old_members = [str(m) for m in (entry.get("members") or [])]
+            picked = self._repair_candidates(entry)[:len(missing)]
+            slot_map = {}
+            unfilled = []
+            new_members = []
+            for name in old_members:
+                if name not in missing:
+                    new_members.append(name)
+                elif picked:
+                    repl = picked.pop(0)
+                    slot_map[name] = repl
+                    new_members.append(repl)
+                else:
+                    unfilled.append(name)
+            if not new_members:
+                raise PoolError(
+                    "当前池里没有可用节点，重挑端口 %d 的成员会得到一条空条目：先把节点"
+                    "恢复 / 等内核加载完再试" % port)
+            users = dict(entry.get("users") or {})
+            users_changed = []
+            if entry.get("mode") == "sticky":
+                dead = [acct for acct in sorted(users)
+                        if (users.get(acct) or "") and str(users[acct]) not in new_members]
+                for i, acct in enumerate(dead):
+                    node = str(users[acct])
+                    # 换掉的成员有明确接班人就跟它走；账号指向的节点根本不是成员时，
+                    # 按账号顺序均摊到成员上（同一账号仍然恒定同一节点）。
+                    target = slot_map.get(node) or new_members[i % len(new_members)]
+                    users[acct] = target
+                    users_changed.append({"user": acct, "from": node, "to": target})
+            credentials_changed = []
+            if entry.get("mode") == "specify":
+                # specify 的用户名不是存下来的，而是每次由成员名派生：重挑后自动变。
+                # 回执里仍要把「旧用户名 → 新用户名」列出来，运维才知道客户端要重配哪个。
+                old_users = {u["node"]: u["username"]
+                             for u in self._specify_users(port, old_members)}
+                new_users = {u["node"]: u["username"]
+                             for u in self._specify_users(port, new_members)}
+                for old_node, new_node in slot_map.items():
+                    credentials_changed.append({
+                        "from_node": old_node, "from_user": old_users.get(old_node, ""),
+                        "to_node": new_node, "to_user": new_users.get(new_node, ""),
+                    })
+            if not slot_map and not users_changed:
+                return {"changed": False, "port": port,
+                        "reason": "成员都在当前池里，账号映射也都指着成员，不用重挑",
+                        "members_before": old_members, "members_after": old_members,
+                        "replaced": [], "unfilled": [], "users_changed": [],
+                        "credentials_changed": [],
+                        "entry": dict(entry), "applied": None, "saved": True, "write": None}
+            replacement = dict(entry)
+            replacement["members"] = new_members
+            replacement["users"] = users
+            before_entries = [dict(e) for e in self.port_entries]
+            self.port_entries[self.port_entries.index(entry)] = replacement
+            saved, write = self._save_port_entries()
+            try:
+                applied = self.apply_port_entries()
+            except Exception:
+                self.port_entries = before_entries
+                self._save_port_entries()
+                raise
+            details = []
+            if unfilled:
+                details.append("unfilled " + ", ".join(unfilled))
+            if users_changed:
+                details.append("sticky users " + ", ".join(
+                    "%s: %s -> %s" % (x["user"], x["from"], x["to"])
+                    for x in users_changed))
+            if credentials_changed:
+                details.append("specify usernames " + ", ".join(
+                    "%s -> %s" % (x["from_user"], x["to_user"])
+                    for x in credentials_changed))
+            self.log("repair port entry %d: %d missing member(s); replaced %s%s" % (
+                port, len(missing),
+                ", ".join("%s -> %s" % (o, n) for o, n in slot_map.items()) or "none",
+                ("; " + "; ".join(details)) if details else ""))
+            return {"changed": True, "port": port, "reason": "",
+                    "members_before": old_members, "members_after": new_members,
+                    "replaced": [{"from": o, "to": n} for o, n in slot_map.items()],
+                    "unfilled": unfilled,
+                    "users_changed": users_changed,
+                    "credentials_changed": credentials_changed,
+                    "entry": dict(replacement),
+                    "applied": applied, "saved": saved, "write": write}
+
     def _probe_credentials(self, entry):
         """测通该用哪个账号：random / chain 的 listener 不认证，sticky / specify 认证。
 
@@ -4487,6 +4636,34 @@ class Pool:
             return "degraded", item["reason"], 1
         return "ok", "", 1
 
+    def _entry_members_state(self, entry):
+        """条目成员相对「当前池」的状态：``(缺失名单, 判得了吗)``。
+
+        判据只用 ``node_list``——reload 成功后由内核 ``/proxies`` 给出的那份，
+        并要求 ``runtime_ok``。内核还没起来 / 节点名单还没建立时，条目里的名字看起来
+        「全都不在池里」，那只是没加载，不是成员失效：这时必须答「判不了」，绝不给
+        重挑开绿灯——否则一次启动失败就能把成员表洗成空池。
+        """
+        pool = set(getattr(self, "node_list", None) or [])
+        if not getattr(self, "runtime_ok", False) or not pool:
+            return [], False
+        missing = [str(m) for m in (entry.get("members") or []) if str(m) not in pool]
+        return missing, True
+
+    @staticmethod
+    def _entry_stale_users(entry):
+        """sticky 里指向成员之外节点的账号（账号映射失效，与「成员失效」是两件事）。
+
+        只回答「映射还指不指得着成员」：账号值为空是「不指定节点、走哈希兜底」，
+        属于正常用法，不算失效。
+        """
+        if entry.get("mode") != "sticky":
+            return []
+        members = {str(m) for m in (entry.get("members") or [])}
+        users = entry.get("users") or {}
+        return [str(acct) for acct in sorted(users)
+                if str(users.get(acct) or "") and str(users.get(acct)) not in members]
+
     def _entry_plan(self, names=None, batch=None):
         """把 port_entries 解析成可生成的条目：``(plan, skips, skip_kinds)``。
 
@@ -4798,6 +4975,36 @@ class Pool:
             # 条目没生成才叫 skip；生成成功但测速不达标走 state/warn_reason，
             # 两个概念别混——前者是「这条端口不存在」，后者是「存在但偏慢」。
             view["skip_reason"] = skips.get(entry["port"], "")
+            # 成员轮换后的检测（item 152）：成员名单是固定名字，而订阅里的住宅节点会
+            # 换名，换完这条条目就整条不生成。三态给面板一个明确依据：
+            #   ok / partial（丢了一部分，仍生成）/ dead（一个都不在池里，不生成）；
+            #   unknown = 内核没就绪或节点名单还没建立——**判不了**，不是失效结论。
+            members_missing, members_known = self._entry_members_state(entry)
+            present = [m for m in (entry.get("members") or []) if m not in members_missing]
+            if not members_known:
+                members_state = "unknown"
+            elif not entry.get("members"):
+                members_state = "empty"
+            elif not present:
+                members_state = "dead"
+            elif members_missing:
+                members_state = "partial"
+            else:
+                members_state = "ok"
+            view["members_missing"] = members_missing
+            view["members_state"] = members_state
+            # 「内核没起来 / 名单没建立」时，这一轮的 skip_reason 是拿空池比出来的，
+            # 不能说成「成员都被禁用或不可用」——那不是这一轮的事实。
+            if not members_known:
+                if view["skip_reason"] == "成员都被禁用或不可用":
+                    view["skip_reason"] = "内核没就绪，判不了成员是否失效"
+                elif view["skip_reason"].startswith("落点节点不可用:"):
+                    view["skip_reason"] = "内核没就绪，判不了落点节点是否失效"
+            view["users_stale"] = (self._entry_stale_users(entry) if members_known else [])
+            # 手写条目才给这个动作：自动分区条目的成员由同步每轮重算，面板不该插手。
+            view["repair_available"] = bool(
+                members_known and not entry.get("auto_country")
+                and (members_missing or view["users_stale"]))
             probe = self._probe_of(entry["port"])
             if probe:
                 age = int(max(0, time.time() - float(probe.get("ts") or 0)))

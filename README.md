@@ -44,6 +44,11 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
+条目成员是**固定名字**，而订阅里的住宅节点会轮换名字：换完之后条目引用的节点全都不在池里，这一条 listener 就不生成（面板成员列 `0/N`、状态写「成员都被禁用或不可用」）。两个口径别混：
+
+- `members_state`（`GET /api/v1/portentries`）：`ok` / `partial`（丢了一部分，条目仍生成）/ `dead`（一个都不在，不生成）/ `unknown`（内核没起来或节点名单还没建立——**判不了**，不是失效结论；这时不给重挑，也绝不把「没加载」当死）。
+- 修复是**显式动作**：`POST /api/v1/portentries/repair {"port":20001}`（面板行内「重挑成员」）。只补当前池里缺的那几个，还在池里的成员原地保留；替补优先门限内可用节点（同档按延迟升序），没有测速数据或超门限的排后面、同档按池内顺序（策略暂定，item 153 定稿只改 `_repair_candidates`）。sticky 的账号→节点映射跟着成员改，specify 的用户名由成员派生、自动重算；回执 `replaced` / `users_changed` / `credentials_changed` 逐条列出谁换成了谁，日志同样记一行。自动分区条目的成员由同步维护，不接受这个动作（409）。
+
 `chain` 条目的判据分两层——**测速不达标不等于死**。一次现场反证（2026-12-12 的一条 `chain` 条目，当晚已经删掉）：落点与 `via` 在节点表里都是 `delay_ms: null / availability: timeout`，`portentries/probe` 连打 2 次却都 ok（3.7–3.8s，出口 IP 正是落点自己的）。原因是门限很紧：`max_ms` 是 500ms 时，301 个节点里这一轮能测出数的只有几十个（那一天是 58 个），「测速 timeout」多半只是这一轮没抢到测速名额。**这个个数每轮都在变，别把上面这句当当前数字**——现在是多少看 `GET /api/v1/status` 的 `cache_measured` / `cache_usable`。
 
 - **`hard_dead`（才允许摘）**：`via` 或落点不在本次加载的节点名单里 → 整条条目跳过，原因 `via 节点不可用: <节点>` / `落点节点不可用: <节点>`。这是唯一的硬判据；没有加真实探活（生成配置是热路径，全量探活会拖慢），代码注释里写了为什么不用 `last_delays` 判死。
@@ -214,7 +219,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 ```
 GET  /api/v1/pick?port=20001&key=account-42  在该端口条目内稳定选一个节点（返回 user/password/proxy_url；不接受 keywords/max_ms，传了 400；那个口上不是本池内核时 409，不给地址）
 GET  /api/v1/assign?port=20001&key=account-42  pick 的兼容旧名，参数和返回完全一样
-GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块）
+GET  /api/v1/portentries                     端口条目列表 + 范围 + 当前状态（含 zones 块；每条的 members_state / members_missing / repair_available）
 GET  /api/v1/listeners[?budget=3]            每个端口现在是谁在应答（listener_ok 只数 ok = 确认；listener_unknown 是判不了；unchecked 是没查；problems 只圈确凿故障；别拿 count−problems−unchecked 当确认数；只读）
 GET  /api/v1/zones                           国家分区状态（每国成员数 / 阈值 / 端口 / 绑定）
 POST /api/v1/zones/sync                      立即重算国家分区（自动测速后本来也会跑；关闭状态下只清自动条目）
@@ -223,6 +228,7 @@ POST /api/v1/portentries/save                新增/修改一条（越界 409；
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
 POST /api/v1/portentries/probe {"port":20001} 测通：先问这个口上是谁，再真经它打一次，回出口 IP 与耗时
+POST /api/v1/portentries/repair {"port":20001} 显式重挑一条手写条目里已不在池里的成员（只补缺的；sticky/specify 的账号映射变化逐条进回执与日志；内核没就绪 / 名单没建立时 409——不把「没加载」当成员失效）
 GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）

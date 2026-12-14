@@ -236,7 +236,11 @@
             </table>
           </div>
           <div class="muted narrow-only" style="font-size:11px;margin-top:6px">窄屏下这张表可左右滑动，编辑/连接/停用/删除在最右侧。</div>
-          <div class="hint">国家分区自动生成的那几条不在这一块，在下面「国家分区」里；它们只能由同步维护。</div>
+          <div class="hint">国家分区自动生成的那几条不在这一块，在下面「国家分区」里；它们只能由同步维护。
+            手写条目的成员被订阅轮换掉（成员列 0/N、状态写「成员都被禁用或不可用」）时行内会出现「重挑成员」：
+            从当前池补上缺的成员并重建 listener，sticky 账号映射跟着改、回执里列明谁换成了谁。
+            内核没起来 / 节点名单还没建立时成员列写「判不了」——那不是成员失效，也不会给重挑动作。</div>
+          <div class="hint" id="ports-repair-hint"></div>
         </div>
         <div class="box">
           <h3>国家分区</h3>
@@ -596,6 +600,7 @@ document.addEventListener('click',async e=>{
     return;
   }
   else if(act==='pe-probe')probeEntry(Number(b.dataset.port));
+  else if(act==='pe-repair')repairEntry(Number(b.dataset.port));
   if(act==='pe-creds')showCreds(Number(b.dataset.port));
   else if(act==='alias'){
     const tr=document.getElementById('alias-'+b.dataset.i);
@@ -860,16 +865,21 @@ function entryCardText(entries,fallback){
   const none=entries.filter(e=>live(e)&&e.listener_state==='none');
   const missing=entries.filter(e=>live(e)&&e.listener_state!=='foreign'&&e.listener_state!=='none'
     &&!!e.skip_reason&&e.skip_reason!=='已停用');
+  // 成员被订阅轮换掉、但条目这一轮还在（partial）或账号映射失效时，状态列不会报红；
+  // 概览这一行得先把「有条目要重挑」说出来，否则只有翻到端口页才发现。
+  const repairable=entries.filter(e=>live(e)&&e.repair_available);
   const parts=[];
   if(foreign.length)parts.push(foreign.length+' 条口上是别人的服务');
   if(none.length)parts.push(none.length+' 条端口没在监听');
   if(missing.length)parts.push(missing.length+' 条没生成');
+  if(repairable.length)parts.push(repairable.length+' 条成员失效可重挑');
   const html=esc(String(entries.length));
   if(!parts.length)return {html,sub:'',title};
   const detail=[].concat(
     foreign.map(e=>e.port+' 口上是别人的服务'),
     none.map(e=>e.port+' 没在监听'),
-    missing.map(e=>e.port+' 没生成'+(e.skip_reason?('（'+e.skip_reason+'）'):''))
+    missing.map(e=>e.port+' 没生成'+(e.skip_reason?('（'+e.skip_reason+'）'):'')),
+    repairable.map(e=>e.port+' 成员可重挑')
   ).join('；');
   // 副行走 innerHTML（要转义）；title 走 el.title 属性赋值，那里的文本不再解码，
   // 转义了反而会把 &quot; 这类实体原样显示在 tooltip 里。
@@ -2049,13 +2059,28 @@ function entryRows(list,withAct,emptyText,coreUp,probeUi){
   const MEMBERS_TIP='生效成员数/条目成员数：还在节点名单里的成员（被删掉的节点记在 dropped_members，不算）。这不是「可用性」——门限内可用看节点页「可用」列，成员有无测速数值看接口的 alive。';
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">'+(emptyText||'还没有端口条目，先在下面建一条')+'</td></tr>';
   return list.map(e=>{
-    const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
+    // 成员格两种口径分开：正常给「生效成员/条目成员」；内核没就绪 / 名单还没建立时
+    // 只能写「判不了」——那时条目里的名字看起来全不在池里，那只是没加载，不是失效。
+    const totalMembers=(e.members||[]).length;
+    const activeMembers=(e.members_active||[]).length;
+    const members=e.members_state==='unknown'
+      ?'<span class="muted" title="内核还没就绪 / 节点名单还没建立：这一轮判不了成员是否失效，不当作失效，也不给重挑">判不了</span>'
+      :(activeMembers+'/'+totalMembers);
     let act='';
     if(withAct){
       const ui=probeUi?probeUi[e.port]:null;
       const gate=probeGate(e,coreUp,ui);
       const line=probeInline(e,ui);
-      act=`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button>`
+      // 显式动作（item 152）：成员被订阅轮换掉 / sticky 账号映射指着池外节点时才出现。
+      // 点了才从当前池补，不在合成配置时自动改盘；回执里会写清谁换成了谁。
+      const miss=(e.members_missing||[]).length;
+      const repairLabel=e.members_state==='dead'?'重挑成员':(miss?'补成员':'修账号映射');
+      const repairTip='成员已不在当前池里（或 sticky 账号映射指着池外节点）：从当前池补缺的成员并重建 listener；'
+        +'sticky 账号映射会跟着成员改、回执里列明谁换成了谁；specify 的用户名随成员重算。';
+      const repair=e.repair_available
+        ?`<button class="btn mini" data-act="pe-repair" data-port="${e.port}" title="${esc(repairTip)}">${repairLabel}</button>`
+        :'';
+      act=`<td class="act">${repair}<button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button>`
         +`<button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button>`
         +`<button class="btn mini gray" data-act="pe-probe" data-port="${e.port}" title="${esc(gate.title)}" aria-label="测试端口 ${e.port} 是否通"${gate.disabled?' disabled':''}>${esc(gate.label)}</button>`
         +`<button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button>`
@@ -2116,7 +2141,7 @@ async function loadPortEntries(){
   const auto=PORTENTRIES.filter(e=>e.auto_country).length;
   $('#zones-hint').textContent=zonesHint(d,auto);
   $('#ports-hint').textContent=portsHint(PORTMETA);
-  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。':'还没有条目，去「端口」页建一条。';
+  $('#home-entries-hint').textContent=PORTENTRIES.length?'成员列是「生效成员数/条目成员数」（成员还在节点名单里的个数，被删掉的节点不算），不是「可用性」；「自动分区 · 」开头的是国家分区自动维护的；chain 条目的状态是 可用 / 慢但可用 / 实测不通 三态。成员被订阅轮换掉时去「端口」页点「重挑成员」（只补缺的成员，sticky 账号映射跟着改）；内核没起来时成员列写「判不了」，那不是失效。':'还没有条目，去「端口」页建一条。';
   // 概览那张卡跟条目表用同一份证据重画：refresh() 先用 /status 的条数兜底，
   // 这里拿到 listener_state 之后才有资格说「有一条口上是别人的服务」。
   renderEntryCard(PORTENTRIES,PORTENTRIES.length);
@@ -2376,6 +2401,55 @@ async function removeEntry(port,name){
     toast(changeToastText(actionToastText('已删除端口 '+port,d),d.applied),
           actionToastBad(d,changeToastBad(d.applied))?1:0);
     if(EDIT_PORT===port)resetPortForm();await refreshAfterPortsChange()}catch(e){toast(actionToastText('删除端口 '+port,{error:e.message}),1)}
+}
+// 成员重挑（item 152）：订阅里的住宅节点换名后，条目的固定成员整条失效、listener 不生成。
+// 这里是**显式动作**——不点就不改盘（自动换掉会让人下次看到一份自己没写过的成员表）：
+// · 只补当前池里缺的那几个，还在池里的成员原地保留；
+// · sticky 账号→节点映射跟着成员改，specify 的用户名随成员重算，回执里逐条列出；
+// · 内核没起来 / 节点名单没建立时不重挑（服务端 409）——「判不了」不是「成员失效」。
+function repairPrompt(e){
+  const miss=e.members_missing||[],stale=e.users_stale||[];
+  const why=[];
+  if(miss.length)why.push('成员已不在当前池里：'+miss.join('、'));
+  if(stale.length)why.push('sticky 账号映射指向池外节点：'+stale.join('、'));
+  const modeTip=e.mode==='sticky'
+    ?'账号→节点映射会跟着成员改，回执里列出谁换成了谁。'
+    :(e.mode==='specify'?'specify 的用户名由成员派生，会跟着重算，回执里列出改了哪个用户名。':'');
+  const fill=miss.length
+    ?`从当前池补 ${miss.length} 个成员（优先门限内可用节点，其次没测速/超门限的；选中的名字会列在回执里）。`
+    :'成员都还在池里，只把账号映射重指到现有成员。';
+  return `端口 ${e.port}（${modeText(e.mode)}）${why.join('；')}。\n`
+    +fill+modeTip+'继续？';
+}
+async function repairEntry(port){
+  const e=PORTENTRIES.find(x=>x.port===port);
+  if(!e){toast('没有端口 '+port+' 的条目',1);return}
+  if(!confirm(repairPrompt(e)))return;
+  try{
+    const d=await api('/api/v1/portentries/repair',{method:'POST',body:JSON.stringify({port})});
+    const rep=(d.replaced||[]).map(x=>x.from+'→'+x.to);
+    const us=(d.users_changed||[]).map(x=>x.user+': '+x.from+'→'+x.to);
+    const label=(d.changed===false)
+      ?('端口 '+port+'：'+(d.reason||'不用重挑'))
+      :((rep.length
+          ?('已重挑端口 '+port+'：'+rep.length+' 个成员（'+rep.join('、')+'）')
+          :('已修好端口 '+port+' 的账号映射'))
+        +(us.length?('；账号映射 '+us.length+' 条（'+us.join('、')+'）'):''));
+    // 回执留在表下面这一行：toast 3.2 秒就没了，而「谁换成了谁」是要照着改客户端凭据的。
+    const hint=$('#ports-repair-hint');
+    if(hint){
+      if(d.changed===false)hint.textContent=label;
+      else{
+        hint.textContent=label+'。成员：'+(d.members_before||[]).join('、')+' → '
+          +(d.members_after||[]).join('、')
+          +((d.unfilled||[]).length?('；池里没有替补、未补：'+d.unfilled.join('、')):'')
+          +'（这行只留到下次刷新）';
+      }
+    }
+    toast(changeToastText(actionToastText(label,d),d.applied),
+          actionToastBad(d,changeToastBad(d.applied))?1:0);
+    await refreshAfterPortsChange();
+  }catch(err){toast(actionToastText('重挑端口 '+port,{error:err.message}),1)}
 }
 // 「连接」对话框给出去的是「怎么连」，所以它也必须回答「这个口现在是谁在应答」——
 // 这是同一条线上第四个「用户的动作」：条目表挂了红徽标、测通也会先问一句，但用户真正

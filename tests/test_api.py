@@ -178,6 +178,24 @@ class FakePool:
             raise m.PoolError("没有端口 %s 的条目" % port)
         return {"port": 20001, "enabled": bool(enabled), "applied": {"applied": False}}
 
+    repair_kwargs = {}
+
+    def repair_port_entry(self, port):
+        # 显式重挑（item 152）：路由只负责把端口交给 Pool、把回执原样带出去。
+        FakePool.repair_kwargs = {"port": port}
+        if int(port or 0) != 20001:
+            raise m.PoolError("端口 %s 没有条目" % port)
+        return {
+            "changed": True, "port": 20001,
+            "members_before": ["a", "b"], "members_after": ["x", "y"],
+            "replaced": [{"from": "a", "to": "x"}, {"from": "b", "to": "y"}],
+            "unfilled": [],
+            "users_changed": [{"user": "acct", "from": "a", "to": "x"}],
+            "credentials_changed": [],
+            "applied": {"applied": False, "reason": "用例只验路由"},
+            "saved": True, "write": None,
+        }
+
     pick_kwargs = {}
 
     def pick(self, key=None, port=None):
@@ -837,6 +855,26 @@ class TestApi(unittest.TestCase):
         code, data = self.req("/api/v1/portentries/probe", "POST", json.dumps({"port": 20099}))
         self.assertEqual(code, 409)
         self.assertIn("没有端口", data.get("error", ""))
+
+    def test_portentries_repair_route_returns_the_receipt(self):
+        # 显式重挑（item 152）：路由要把端口交给 Pool，并把「谁换成了谁 / 账号映射怎么变」
+        # 原样带回面板——面板的确认与回执就靠这几个字段，路由吞掉任何一个都等于静默改。
+        code, data = self.req("/api/v1/portentries/repair", "POST",
+                              json.dumps({"port": 20001}))
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual({"port": 20001}, FakePool.repair_kwargs)
+        self.assertEqual(["a", "b"], data["members_before"])
+        self.assertEqual(["x", "y"], data["members_after"])
+        self.assertEqual([{"from": "a", "to": "x"}, {"from": "b", "to": "y"}],
+                         data["replaced"])
+        self.assertEqual([{"user": "acct", "from": "a", "to": "x"}],
+                         data["users_changed"])
+        # Pool 判「内核没就绪 / 没有条目」时抛 PoolError，路由不许吞成 200。
+        code, data = self.req("/api/v1/portentries/repair", "POST",
+                              json.dumps({"port": 20099}))
+        self.assertEqual(code, 409)
+        self.assertIn("没有条目", data.get("error", ""))
 
     def test_portentries_probe_disabled_entry_is_409(self):
         code, data = self.req("/api/v1/portentries/probe", "POST", json.dumps({"port": 20001}))

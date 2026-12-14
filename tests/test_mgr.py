@@ -2068,6 +2068,180 @@ class TestPortModel(unittest.TestCase):
         self.assertIn("test is successful", proc.stdout + proc.stderr)
 
 
+    # ---- item 152：成员轮换后的检测与显式重挑 ----
+    def _repair_pool(self, d, entries, nodes):
+        """重挑用例的池：runtime 就绪、source.yaml 里有 nodes、内核接口用桩。
+
+        apply_port_entries 是从 source.yaml 真重建 runtime 配置的，所以这里必须有一份
+        真配置；只桩掉 apply 的话，「重挑后有 listener」验的就是 mock 而不是真生成的组。
+        """
+        import yaml
+        p = self._pool(d, entries=entries, nodes=nodes)
+        p.source_path = os.path.join(d, "source.yaml")
+        p.runtime_path = os.path.join(d, "config.yaml")
+        p.runtime_ok = True
+        with open(p.source_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(self._doc(nodes), fh, allow_unicode=True)
+
+        class Ctrl:
+            def __init__(self):
+                self.loaded = []
+
+            def load_config(self, path):
+                self.loaded.append(path)
+
+            def proxies(self):
+                # 视图会读组归属；用例只看成员检测，不起真内核也不探 listener。
+                raise m.ControllerError("没有可用内核（用例不探 listener）")
+
+        p.ctrl = Ctrl()
+        return p
+
+    def test_all_members_gone_repair_writes_back_and_builds_a_listener(self):
+        # 线上形态：订阅换了一批住宅节点名，三条条目 members_active=0、listener 不生成。
+        # 显式重挑后：条目成员写回盘、组与 listener 按新成员重建（不是只改内存）。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._repair_pool(d, [self._entry(20001, "random",
+                                                  ["hk-old-1", "hk-old-2"])],
+                                  ("hk-new-1", "hk-new-2"))
+            logs = []
+            p.log = logs.append
+            res = p.repair_port_entry(20001)
+            self.assertTrue(res["changed"])
+            self.assertEqual(["hk-new-1", "hk-new-2"], res["members_after"])
+            self.assertEqual([{"from": "hk-old-1", "to": "hk-new-1"},
+                              {"from": "hk-old-2", "to": "hk-new-2"}], res["replaced"])
+            # 盘上必须真的换了：重启后不能又退回旧名单。
+            with open(p._entries_path, encoding="utf-8") as fh:
+                self.assertEqual(["hk-new-1", "hk-new-2"],
+                                 yaml.safe_load(fh)["entries"][0]["members"])
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                runtime = yaml.safe_load(fh)
+            group = next(g for g in runtime["proxy-groups"] if g["name"] == "POOL-20001")
+            self.assertEqual(["hk-new-1", "hk-new-2"], group["proxies"])
+            self.assertIn({"name": "PORT-20001", "type": "mixed", "port": 20001,
+                           "proxy": "POOL-20001"}, runtime["listeners"],
+                          "重挑后这条端口要有 listener")
+            # 日志说清谁替换了谁。
+            self.assertTrue(any("hk-old-1 -> hk-new-1" in line for line in logs), logs)
+
+    def test_partial_member_loss_only_fills_the_missing_slot(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._repair_pool(d, [self._entry(20001, "random",
+                                                  ["hk-alive", "hk-gone"])],
+                                  ("hk-b", "hk-alive", "hk-c"))
+            res = p.repair_port_entry(20001)
+            self.assertTrue(res["changed"])
+            self.assertEqual(["hk-alive", "hk-b"], res["members_after"],
+                             "还在池里的成员原地保留，只补缺的那一个")
+            self.assertEqual([{"from": "hk-gone", "to": "hk-b"}], res["replaced"])
+            with open(p._entries_path, encoding="utf-8") as fh:
+                self.assertEqual(["hk-alive", "hk-b"],
+                                 yaml.safe_load(fh)["entries"][0]["members"])
+
+    def test_view_reports_dead_and_partial_but_never_when_core_is_down(self):
+        # 内核没起来 / 名单还没建立：条目里那些名字看起来全不在池里，但这只是没加载。
+        # 面板必须收到「判不了」（members_state=unknown、不给重挑），修复动作也必须
+        # 409，而且一个字节都不写。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, entries=[self._entry(20001, "random", ["old-1", "old-2"])],
+                           nodes=())
+            p.runtime_ok = False
+            view = p.port_entries_view()
+            item = view["entries"][0]
+            self.assertEqual("unknown", item["members_state"])
+            self.assertEqual([], item["members_missing"], "判不了时不能报成员缺失")
+            self.assertFalse(item["repair_available"], "内核没起时不许给重挑动作")
+            self.assertNotIn("成员都被禁用或不可用", item["skip_reason"])
+            with self.assertRaises(m.PoolError):
+                p.repair_port_entry(20001)
+            self.assertEqual(["old-1", "old-2"], p.port_entries[0]["members"])
+            self.assertFalse(os.path.exists(p._entries_path), "判不了时不许写盘")
+
+    def test_view_reports_dead_and_partial_members_when_pool_is_known(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._repair_pool(d, [
+                self._entry(20001, "random", ["old-1"]),
+                self._entry(20002, "random", ["hk-new-1", "old-2"]),
+                self._entry(20003, "random", ["hk-new-1"]),
+            ], ("hk-new-1", "hk-new-2"))
+            view = {e["port"]: e for e in p.port_entries_view()["entries"]}
+            self.assertEqual("dead", view[20001]["members_state"])
+            self.assertEqual(["old-1"], view[20001]["members_missing"])
+            self.assertTrue(view[20001]["repair_available"])
+            self.assertEqual("partial", view[20002]["members_state"])
+            self.assertEqual(["old-2"], view[20002]["members_missing"])
+            self.assertTrue(view[20002]["repair_available"])
+            self.assertEqual("ok", view[20003]["members_state"])
+            self.assertFalse(view[20003]["repair_available"])
+
+    def test_sticky_repair_remaps_accounts_and_the_receipt_names_them(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            entry = self._entry(20001, "sticky", ["old-a", "old-b"],
+                                users={"acct-1": "old-a", "acct-2": "old-b",
+                                       "acct-3": "", "acct-4": "never-a-member"})
+            p = self._repair_pool(d, [entry], ("new-a", "new-b"))
+            logs = []
+            p.log = logs.append
+            res = p.repair_port_entry(20001)
+            self.assertTrue(res["changed"])
+            # 账号映射跟着成员走：写在盘上、也写在回执里（谁换成了谁）。
+            with open(p._entries_path, encoding="utf-8") as fh:
+                stored = yaml.safe_load(fh)["entries"][0]
+            self.assertEqual({"acct-1": "new-a", "acct-2": "new-b", "acct-3": "",
+                              "acct-4": "new-a"}, stored["users"])
+            moved = {x["user"]: (x["from"], x["to"]) for x in res["users_changed"]}
+            self.assertEqual(("old-a", "new-a"), moved["acct-1"])
+            self.assertEqual(("old-b", "new-b"), moved["acct-2"])
+            self.assertEqual(("never-a-member", "new-a"), moved["acct-4"])
+            self.assertNotIn("acct-3", moved, "空映射是正常用法，不算失效")
+            self.assertTrue(any("acct-1: old-a -> new-a" in line for line in logs), logs)
+            # IN-USER 规则按新映射生成：账号仍恒定指向同一个节点。
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                runtime = yaml.safe_load(fh)
+            self.assertIn("IN-USER,acct-1,new-a", runtime["rules"])
+            self.assertIn("IN-USER,acct-2,new-b", runtime["rules"])
+
+    def test_specify_repair_reports_the_derived_usernames_that_changed(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._repair_pool(d, [self._entry(20001, "specify", ["old-a"])],
+                                  ("new-a",))
+            res = p.repair_port_entry(20001)
+            self.assertTrue(res["changed"])
+            changed = res["credentials_changed"]
+            self.assertEqual(1, len(changed))
+            self.assertEqual("old-a", changed[0]["from_node"])
+            self.assertEqual("new-a", changed[0]["to_node"])
+            self.assertTrue(changed[0]["from_user"].startswith("u20001-"))
+            self.assertTrue(changed[0]["to_user"].startswith("u20001-"))
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                runtime = yaml.safe_load(fh)
+            self.assertIn("IN-USER,%s,new-a" % changed[0]["to_user"], runtime["rules"])
+
+    def test_repair_is_a_noop_when_members_and_mappings_are_fine(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._repair_pool(d, [self._entry(20001, "sticky", ["n-1"],
+                                                  users={"acct-1": "n-1"})],
+                                  ("n-1",))
+            res = p.repair_port_entry(20001)
+            self.assertFalse(res["changed"])
+            self.assertEqual([], p.ctrl.loaded, "不用重挑就不该重载内核")
+            self.assertEqual(["n-1"], p.port_entries[0]["members"])
+
+    def test_repair_refuses_auto_zone_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            entry = dict(self._entry(20001, "random", ["old-1"]), auto_country="JP")
+            p = self._repair_pool(d, [entry], ("new-1",))
+            with self.assertRaises(m.PoolError) as ctx:
+                p.repair_port_entry(20001)
+            self.assertIn("自动条目", str(ctx.exception))
+            self.assertEqual(["old-1"], p.port_entries[0]["members"])
+
+
 class _FakePeer:
     """在端口池挑的 127.0.0.1 口上冒充应答者（真 socket，不是 mock 掉的握手）。
 
