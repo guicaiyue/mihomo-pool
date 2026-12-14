@@ -180,6 +180,13 @@ CHAIN_OVERHEAD_MS = 60.0
 # 并如实报出来（回执的 transits_used 与每条实际候选数），不改判据。
 TRANSIT_POOL = 20
 CANDIDATES_PER_TARGET = 3
+# 一次性链路实测（item 162）：临时把「目标经中转」下发给内核、从 /proxies 读回真实
+# dialer-proxy、测一次延迟，再删掉临时配置并重载回原配置。持久状态（端口条目、来源
+# 索引）全程只读。三个常数是同一个承诺：一次实测最多多久、最多跟几跳。
+CHAIN_PROBE_PREFIX = POOL_PREFIX + "PROBE-"
+CHAIN_PROBE_LOAD_TIMEOUT_S = 8.0     # 每次 PUT /configs 的上限
+CHAIN_PROBE_MAX_HOPS = 4             # 跟随 /proxies 里 dialer-proxy 的最大跳数
+CHAIN_PROBE_MAX_S = 30               # 对外承诺的上限：探活 1 + 两次重载 8 + 8 + /proxies 5 + 测速 8
 # 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
 AUTO_PATH_MAX_HOPS = 3
 
@@ -761,8 +768,11 @@ class Controller:
     def version(self, timeout=None):
         return self._req("GET", "/version", timeout=timeout)
 
-    def load_config(self, path):
-        return self._req("PUT", "/configs?force=true", {"path": os.path.abspath(path)}, timeout=15.0)
+    def load_config(self, path, timeout=15.0):
+        # timeout 可给调用方收紧：一次性链路实测的两次重载共用一个 25 秒的对外预算，
+        # 不能沿用全量 reload 的 15 秒。
+        return self._req("PUT", "/configs?force=true", {"path": os.path.abspath(path)},
+                         timeout=timeout)
 
     def proxies(self):
         data = self._req("GET", "/proxies")
@@ -794,18 +804,27 @@ class Controller:
         data = self._req("GET", path, timeout=45.0)
         return data if isinstance(data, dict) else {}
 
-    def proxy_delay(self, name, url, timeout_ms):
+    def proxy_delay_detail(self, name, url, timeout_ms):
+        """一次节点延迟测量的原始回执：``{"delay": int|None, "error": str}``。
+
+        ``proxy_delay`` 把失败折叠成 None，全量测速不需要原因；但面板上的一次性链路
+        实测要告诉用户「不通」是哪一种（内核 503 = 真打不通，超时 = 没测出来），
+        所以失败原因要能带出去，不能只剩一个 None。
+        """
         path = "/proxies/%s/delay?%s" % (
             urllib.parse.quote(name, safe=""),
             urllib.parse.urlencode({"url": url, "timeout": int(timeout_ms)}),
         )
         try:
             data = self._req("GET", path, timeout=max(5.0, timeout_ms / 1000.0 + 5.0))
-        except ControllerError:
-            return None
+        except ControllerError as exc:
+            return {"delay": None, "error": str(exc)}
         if isinstance(data, dict) and isinstance(data.get("delay"), int):
-            return data["delay"]
-        return None
+            return {"delay": data["delay"], "error": ""}
+        return {"delay": None, "error": "内核 delay 回执里没有 delay 数值：%r" % (data,)}
+
+    def proxy_delay(self, name, url, timeout_ms):
+        return self.proxy_delay_detail(name, url, timeout_ms).get("delay")
 
 
 class DelayCache:
@@ -1864,6 +1883,239 @@ class Pool:
             except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
                 failed.append({"target": target, "error": str(exc)})
         return {"created": created, "failed": failed}
+
+    @staticmethod
+    def _chain_probe_first_line(text):
+        text = str(text or "").strip()
+        return text.splitlines()[0] if text else ""
+
+    def _restore_after_chain_probe(self, tmp_path, meta):
+        """一次性链路实测的收尾：重载回原配置、删临时文件。**绝不抛**。
+
+        临时配置只比原配置多一条 ``POOL-PROBE-*`` 代理，但它是内核正在读的那份：
+        测完必须 ``PUT /configs`` 回 ``runtime/config.yaml`` 再删临时文件。任何一步
+        失败都只记账、进回执（``restore_ok`` / ``restore_error`` / ``note``），不许
+        盖住已经测出来的结果，也不许装作清理干净了。
+        """
+        restore_ok = None
+        restore_error = ""
+        if meta.get("loaded"):
+            try:
+                self.ctrl.load_config(self.runtime_path,
+                                      timeout=CHAIN_PROBE_LOAD_TIMEOUT_S)
+                restore_ok = True
+            except Exception as exc:  # noqa: BLE001 - 清理失败只记账，不盖住测量结果
+                restore_ok = False
+                restore_error = str(exc)[:300]
+                self.log("chain probe restore failed: %s" % restore_error)
+        removed = None
+        if meta.get("written"):
+            try:
+                os.unlink(tmp_path)
+                removed = True
+            except FileNotFoundError:
+                removed = True
+            except OSError as exc:
+                removed = False
+                self.log("chain probe temp remove failed: %s" % exc)
+        parts = []
+        if meta.get("written"):
+            parts.append("临时建了 %s（%s 经 %s）"
+                         % (meta["name"], meta["target"], meta["transit"]))
+        if removed is True:
+            parts.append("已删除临时配置文件")
+        elif removed is False:
+            parts.append("临时配置文件删除失败，残留在 runtime/ 下")
+        if restore_ok is True:
+            parts.append("已重载回原配置")
+        elif restore_ok is False:
+            parts.append("重载回原配置失败：%s" % (restore_error or "没给原因"))
+        elif meta.get("written"):
+            parts.append("内核没载入临时配置，原配置未动")
+        meta["restore_ok"] = restore_ok
+        meta["restore_error"] = restore_error
+        meta["removed"] = removed
+        meta["note"] = "；".join(parts)
+
+    def probe_chain(self, target, transit):
+        """指定「目标经中转」打一次真实链路（item 162）。
+
+        用户要的是「手动选目标 + 中转，打一次实测并回显真实路径」，不是又建一条端口
+        条目。做法：
+
+        · 读当前 ``runtime/config.yaml``，追加一条临时 ``POOL-PROBE-*``（复制目标节点
+          的字段 + ``dialer-proxy: 中转``），写临时文件下发给内核；
+        · 从内核 ``GET /proxies`` 读回这条临时代理的 ``dialer-proxy``——**这是唯一
+          的路径来源**，内核没给就明说「内核没给路径」，绝不拿请求里的中转冒充；
+        · 延迟走 ``Controller`` 的 ``/proxies/<name>/delay``，URL 取设置里的
+          ``test_url``、超时与 ``refresh_delays()`` 同一公式，不另立判据；
+        · 无论成败都在 ``finally`` 里重载回原配置、删临时文件。``runtime/port_entries.json``
+          与 ``configs/sources.json`` 全程只读。
+
+        收尾之后即使重载失败，也照实回 ``temp.restore_ok=false``；测量结果不因此作废。
+        """
+        target = str(target or "").strip()
+        transit = str(transit or "").strip()
+        started = time.time()
+        if not target:
+            raise ValueError("缺少目标节点（target）")
+        if not transit:
+            raise ValueError("缺少中转节点（transit）")
+        if target == transit:
+            raise ValueError("目标和中转不能是同一个节点")
+        with self._lock:
+            if not getattr(self, "runtime_ok", False):
+                raise PoolError("内核不可用：运行时未就绪（先导入配置 / 等内核起来）")
+            names = list(getattr(self, "node_list", None) or [])
+            off = set(getattr(self, "disabled_nodes", None) or ())
+            for label, name in (("目标", target), ("中转", transit)):
+                # 先判「已停用」：node_list 本身已经剔掉了停用节点，顺序反了会把
+                # 「停用」说成「不在池里」，用户会去查一个不存在的名单问题。
+                if name in off:
+                    raise ValueError("%s节点已停用：%s" % (label, name))
+                if name not in names:
+                    raise ValueError("%s节点不在当前池里：%s" % (label, name))
+            # 与节点页/链式推荐同一份延迟：这批数字是什么时候的，回执照旧由调用方
+            # 从别处读（这里只回答「目标/中转有没有测过」）。
+            delays, _ts = self._visible_delays_with_ts()
+            if target not in delays:
+                raise PoolError("目标没有测速值：%s 还没有任何测速结果（先跑一轮测速再来）"
+                                % target)
+            target_delay = delays.get(target)
+            target_delay = target_delay if isinstance(target_delay, int) else None
+            max_ms = int(self.settings.get("max_ms") or 500)
+            if target_delay is None:
+                target_state = "timeout"
+            elif target_delay <= max_ms:
+                target_state = "ok"
+            else:
+                target_state = "slow"
+            transit_delay = delays.get(transit)
+            if not isinstance(transit_delay, int):
+                raise PoolError("中转不可用：%s 这批测速没有数值（timeout / 未测），"
+                                "没法当拨号链" % transit)
+            if not os.path.exists(self.runtime_path):
+                raise PoolError("配置拒绝：运行时配置还没生成（%s 不存在）"
+                                % self.runtime_path)
+            try:
+                with open(self.runtime_path, "rb") as fh:
+                    doc = yaml.safe_load(fh.read().decode("utf-8-sig", "replace"))
+            except Exception as exc:  # noqa: BLE001 - 读不出来也是「配置拒绝」
+                raise PoolError("配置拒绝：读不了运行时配置（%s: %s）"
+                                % (type(exc).__name__, exc)) from None
+            if not isinstance(doc, dict):
+                raise PoolError("配置拒绝：运行时配置根节点不是映射")
+            proxies = doc.get("proxies")
+            if not isinstance(proxies, list):
+                proxies = []
+                doc["proxies"] = proxies
+            src = next((p for p in proxies
+                        if isinstance(p, dict) and str(p.get("name") or "") == target), None)
+            if src is None:
+                # 与 chain 端口条目同一条限制：proxy-providers 的节点在运行时配置里
+                # 没有字段可复制，临时链路建不出来。
+                raise PoolError(
+                    "配置拒绝：%s 由 proxy-providers 提供，运行时配置的 proxies 里"
+                    "没有它的字段，临时链路建不出来" % target)
+            try:
+                self.ctrl.version(timeout=1.0)
+            except Exception as exc:  # noqa: BLE001 - 内核不可用与配置拒绝要分开说
+                raise PoolError("内核不可用：控制口连不上（%s）" % exc) from None
+            temp_name = CHAIN_PROBE_PREFIX + hashlib.sha1(
+                ("%s|%s|%s" % (target, transit, time.time())).encode("utf-8")).hexdigest()[:8]
+            temp_meta = {"name": temp_name, "target": target, "transit": transit,
+                         "written": False, "loaded": False, "removed": None,
+                         "restore_ok": None, "restore_error": "", "note": ""}
+            tmp_path = self.runtime_path + ".chainprobe.%s.tmp" % temp_name[-8:]
+            try:
+                try:
+                    chained = dict(src)
+                    chained["name"] = temp_name
+                    chained["dialer-proxy"] = transit
+                    proxies.append(chained)
+                    try:
+                        self._dump(doc, tmp_path)
+                    except Exception as exc:  # noqa: BLE001 - runtime 目录写不了
+                        raise PoolError("配置拒绝：写不了临时链路配置（%s: %s）"
+                                        % (type(exc).__name__, exc)) from None
+                    temp_meta["written"] = True
+                    try:
+                        self.ctrl.load_config(tmp_path,
+                                              timeout=CHAIN_PROBE_LOAD_TIMEOUT_S)
+                    except Exception as exc:  # noqa: BLE001 - 内核拒收临时配置
+                        raise PoolError("配置拒绝：内核没收下临时链路配置（%s）"
+                                        % exc) from None
+                    temp_meta["loaded"] = True
+                    try:
+                        kernel_proxies = self.ctrl.proxies()
+                    except Exception as exc:  # noqa: BLE001 - 读不到 /proxies
+                        raise PoolError("内核不可用：读不到 /proxies（%s）"
+                                        % exc) from None
+                    if not (kernel_proxies.get(temp_name) or {}):
+                        raise PoolError(
+                            "配置拒绝：内核 /proxies 里没有临时代理 %s（配置没生效）"
+                            % temp_name)
+                    # 路径只认内核回执：从临时代理开始顺着 dialer-proxy 往上读，
+                    # 最多 CHAIN_PROBE_MAX_HOPS 跳；读到什么写什么。
+                    dialers = []
+                    seen = set()
+                    hop = temp_name
+                    for _ in range(CHAIN_PROBE_MAX_HOPS):
+                        info = kernel_proxies.get(hop) or {}
+                        dialer = str(info.get("dialer-proxy") or "").strip()
+                        if not dialer or dialer in seen:
+                            break
+                        seen.add(dialer)
+                        dialers.append(dialer)
+                        hop = dialer
+                    timeout_ms = min(3000, max(1000, max_ms * 3))
+                    test_url = str(self.settings.get("test_url") or DEFAULT_TEST_URL)
+                    detail = self.ctrl.proxy_delay_detail(temp_name, test_url, timeout_ms)
+                    latency = (detail or {}).get("delay")
+                    latency = latency if isinstance(latency, int) else None
+                    delay_error = str((detail or {}).get("error") or "")
+                finally:
+                    self._restore_after_chain_probe(tmp_path, temp_meta)
+            except PoolError as exc:
+                note = str(temp_meta.get("note") or "")
+                raise PoolError("%s；%s" % (exc, note) if note else str(exc)) from None
+            path = None
+            path_source = "kernel-missing"
+            path_note = ""
+            if dialers:
+                path = [target] + dialers
+                path_source = "kernel"
+                if dialers[0] != transit:
+                    path_note = ("内核给的拨号链是 %s，不是请求里的中转 %s（按内核回执写）"
+                                 % (" → ".join(dialers), transit))
+            else:
+                path_note = ("内核没给路径：/proxies 的 %s 没有 dialer-proxy，"
+                             "不拿请求里的中转冒充" % temp_name)
+            reachable = latency is not None
+            if reachable:
+                reason = ""
+            else:
+                reason = "链路实测不通：%s" % (
+                    self._chain_probe_first_line(delay_error)
+                    or "内核 %dms 内没给出延迟" % timeout_ms)
+            return {
+                "reachable": reachable,
+                "status": "ok" if reachable else "fail",
+                "target": target, "transit": transit,
+                "latency_ms": latency,
+                "target_delay_ms": target_delay, "target_state": target_state,
+                "transit_delay_ms": transit_delay,
+                "transit_slow": transit_delay > max_ms,
+                "path": path, "path_source": path_source, "path_note": path_note,
+                "kernel_dialer": (dialers[0] if dialers else ""),
+                "reason": reason,
+                "detail": "" if reachable else delay_error,
+                "test_url": test_url, "timeout_ms": timeout_ms,
+                "max_s": CHAIN_PROBE_MAX_S,
+                "started_ts": started, "probed_at": time.time(),
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "temp": temp_meta,
+            }
 
     def _probe_listener_state(self, port):
         """「测通」前的第一问：这个口上到底是本池内核、别人的服务，还是没人听。

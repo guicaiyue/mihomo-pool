@@ -3717,6 +3717,368 @@ class TestChainSuggest(unittest.TestCase):
         self.assertEqual(len(res["failed"]), 1)
 
 
+class _ChainProbeCtrl:
+    """假内核：按下发路径读回临时配置，像真 mihomo 一样回 /proxies 的 dialer-proxy。
+
+    关键点：``dialer`` 与请求里的中转是**两个独立输入**。用例把它改成别的值/空串，
+    就能钉住「面板显示的路径来自内核回执，不是拿请求参数冒充」。
+    """
+
+    def __init__(self, dialer="b", delay=88, delay_error="", reject_temp=False,
+                 reject_restore=False, kernel_down=False, hide_temp=False,
+                 proxies_down=False):
+        self.dialer = dialer
+        self.delay = delay
+        self.delay_error = delay_error
+        self.reject_temp = reject_temp
+        self.reject_restore = reject_restore
+        self.kernel_down = kernel_down
+        self.hide_temp = hide_temp
+        self.proxies_down = proxies_down
+        self.loaded = []
+        self.delay_args = {}
+        self.probe_proxy = None
+        self.version_calls = 0
+
+    def version(self, timeout=None):
+        self.version_calls += 1
+        if self.kernel_down:
+            raise m.ControllerError("controller GET /version 失败: Connection refused")
+        return {"version": "v1.19.33"}
+
+    def load_config(self, path, timeout=None):
+        self.loaded.append(path)
+        if self.kernel_down:
+            raise m.ControllerError("controller PUT /configs 失败: Connection refused")
+        if self.reject_temp and path.endswith(".tmp"):
+            raise m.ControllerError(
+                'controller PUT /configs -> 400 {"message":"proxy not found"}')
+        if self.reject_restore and path.endswith("config.yaml"):
+            raise m.ControllerError(
+                'controller PUT /configs -> 500 {"message":"reload failed"}')
+        import yaml
+        with open(path, encoding="utf-8") as fh:
+            doc = yaml.safe_load(fh) or {}
+        found = [p for p in (doc.get("proxies") or [])
+                 if isinstance(p, dict) and str(p.get("name") or "").startswith("POOL-PROBE-")]
+        if found:
+            self.probe_proxy = dict(found[-1])
+
+    def proxies(self):
+        if self.kernel_down or self.proxies_down:
+            raise m.ControllerError("controller GET /proxies 失败: Connection refused")
+        if not self.probe_proxy or self.hide_temp:
+            return {}
+        return {self.probe_proxy["name"]: {
+            "type": self.probe_proxy.get("type", ""),
+            "dialer-proxy": self.dialer,
+        }}
+
+    def proxy_delay_detail(self, name, url, timeout_ms):
+        self.delay_args = {"name": name, "url": url, "timeout_ms": timeout_ms}
+        if self.delay_error:
+            return {"delay": None, "error": self.delay_error}
+        return {"delay": self.delay, "error": ""}
+
+
+class TestChainProbe(unittest.TestCase):
+    """item 162：指定目标 + 中转打一次真实链路，路径从内核 /proxies 读。
+
+    每一条都对着用户那句话：
+      · 目标/中转必须在池里且未停用 → 400；
+      · 不能测时给原因（没有测速值 / 中转不可用 / 内核不可用 / 配置拒绝）；
+      · 路径来自内核 /proxies，内核没给就明写「内核没给路径」，不许编；
+      · 临时配置用完删除并重载回原配置，失败也清理；
+      · runtime/port_entries.json 与 configs/sources.json 前后 sha 不变。
+    """
+
+    def _pool(self, d, nodes=("a", "b"), delays=None, disabled=(), config_proxies=None):
+        """能跑 probe_chain 的最小池子：真 runtime 配置 + 假内核。"""
+        import yaml
+        p = m.Pool.__new__(m.Pool)
+        p.root = d
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["max_ms"] = 500
+        p.settings["test_url"] = "https://probe.test/generate_204"
+        p.log = lambda s: None
+        p.node_list = list(nodes)
+        p.disabled_nodes = set(disabled)
+        p.last_delays = dict(delays if delays is not None
+                             else {n: 100 for n in nodes})
+        p.last_delays_ts = time.time()
+        p.cache = m.DelayCache()
+        p.port_entries = []
+        p.runtime_ok = True
+        p.runtime_path = os.path.join(d, "config.yaml")
+        p.source_path = os.path.join(d, "source.yaml")
+        p._entries_path = os.path.join(d, "runtime", "port_entries.json")
+        p.sources_index_path = os.path.join(d, "configs", "sources.json")
+        os.makedirs(os.path.dirname(p._entries_path), exist_ok=True)
+        os.makedirs(os.path.dirname(p.sources_index_path), exist_ok=True)
+        doc = {
+            "proxies": config_proxies if config_proxies is not None else [
+                {"name": n, "type": "ss", "server": "1.1.1.1", "port": 443}
+                for n in nodes],
+            "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": list(nodes)}],
+            "rules": ["MATCH,PROXY"],
+        }
+        with open(p.runtime_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(doc, fh)
+        p._lock = threading.RLock()
+        p.ctrl = _ChainProbeCtrl()
+        return p
+
+    @staticmethod
+    def _sha(path):
+        import hashlib
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+
+    def test_unknown_and_disabled_nodes_are_rejected_before_any_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            cases = [
+                ({"target": "", "transit": "b"}, "缺少目标"),
+                ({"target": "a", "transit": ""}, "缺少中转"),
+                ({"target": "a", "transit": "a"}, "不能是同一个"),
+                ({"target": "不在池里", "transit": "b"}, "目标节点不在当前池里"),
+                ({"target": "a", "transit": "不在池里"}, "中转节点不在当前池里"),
+            ]
+            for kw, why in cases:
+                with self.assertRaises(ValueError, msg=why) as ctx:
+                    p.probe_chain(**kw)
+                self.assertIn(why, str(ctx.exception))
+            self.assertEqual([], p.ctrl.loaded, "入参不合法时不许碰内核")
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, disabled=("a",))
+            with self.assertRaises(ValueError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("目标节点已停用", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, disabled=("b",))
+            with self.assertRaises(ValueError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("中转节点已停用", str(ctx.exception))
+        # 生产形态：node_list 已经剔掉停用节点，此时不能把「停用」说成「不在池里」。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("b",), disabled=("a",),
+                           delays={"a": 120, "b": 80})
+            with self.assertRaises(ValueError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("目标节点已停用", str(ctx.exception))
+
+    def test_target_without_any_measurement_is_refused_with_reason(self):
+        # 「目标没有测速值」是任务点名的四种不能测之一：从没进过任何一轮测速才算。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"b": 100})
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("目标没有测速值", str(ctx.exception))
+            self.assertEqual([], p.ctrl.loaded, "测不了就别改内核配置")
+
+    def test_transit_without_numeric_delay_is_refused_with_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"a": 120, "b": "x"})
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("中转不可用", str(ctx.exception))
+
+    def test_timeout_target_is_allowed_because_that_is_what_we_rescue(self):
+        # 目标上一轮记成 "x" 是「有测速值（超时）」，链式实测正是要救它，不能拒。
+        # 中转超门限（900ms > 500ms）也只标慢，不拒绝——它仍是一个可用中转。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"a": "x", "b": 900})
+            res = p.probe_chain("a", "b")
+            self.assertTrue(res["reachable"])
+            self.assertEqual("timeout", res["target_state"])
+            self.assertIsNone(res["target_delay_ms"])
+            self.assertEqual(900, res["transit_delay_ms"])
+            self.assertTrue(res["transit_slow"])
+
+    def test_delay_uses_settings_test_url_and_the_same_timeout_formula(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            res = p.probe_chain("a", "b")
+            self.assertEqual(p.settings["test_url"], p.ctrl.delay_args["url"],
+                             "测速 URL 必须取设置里的 test_url")
+            self.assertEqual(min(3000, max(1000, int(p.settings["max_ms"]) * 3)),
+                             p.ctrl.delay_args["timeout_ms"],
+                             "与 refresh_delays() 同一个超时公式，不另立判据")
+            self.assertEqual(res["test_url"], p.settings["test_url"])
+            self.assertTrue(p.ctrl.delay_args["name"].startswith("POOL-PROBE-"),
+                            "测的是临时链路代理，不是目标节点直连")
+
+    def test_path_comes_from_kernel_and_target_fields_are_copied(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            res = p.probe_chain("a", "b")
+            temp = p.ctrl.probe_proxy
+            self.assertIsNotNone(temp, "临时配置里要有一条 POOL-PROBE-* 代理")
+            self.assertEqual("b", temp.get("dialer-proxy"))
+            self.assertEqual("ss", temp.get("type"))
+            self.assertEqual("1.1.1.1", temp.get("server"), "落点字段要从目标节点复制")
+            self.assertEqual(["a", "b"], res["path"])
+            self.assertEqual("kernel", res["path_source"])
+            self.assertEqual("b", res["kernel_dialer"])
+
+    def test_kernel_missing_path_is_not_invented_from_the_request(self):
+        # 内核不给 dialer-proxy：只能说「内核没给路径」，不许拿请求里的中转凑一条。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.dialer = ""
+            res = p.probe_chain("a", "b")
+            self.assertTrue(res["reachable"], "延迟测出来了，链路是通的")
+            self.assertIsNone(res["path"])
+            self.assertEqual("kernel-missing", res["path_source"])
+            self.assertIn("内核没给路径", res["path_note"])
+
+    def test_other_kernel_dialer_is_reported_verbatim(self):
+        # 内核回的拨号与请求不同（例如它自己又套了一层）：写内核说的那条，并说明差异。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.dialer = "kernel-chosen"
+            res = p.probe_chain("a", "b")
+            self.assertEqual(["a", "kernel-chosen"], res["path"])
+            self.assertIn("kernel-chosen", res["path_note"])
+            self.assertIn("b", res["path_note"], "要说明请求的中转和内核回执不一致")
+
+    def test_temp_config_is_removed_and_original_config_reloaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            res = p.probe_chain("a", "b")
+            temp_path, restore_path = p.ctrl.loaded[0], p.ctrl.loaded[-1]
+            self.assertTrue(temp_path.endswith(".tmp"), "临时配置用 .tmp 文件名")
+            self.assertEqual(p.runtime_path, restore_path, "测完必须重载回原配置")
+            self.assertFalse(os.path.exists(temp_path), "临时配置用完必须删除")
+            self.assertTrue(res["temp"]["removed"])
+            self.assertTrue(res["temp"]["restore_ok"])
+            self.assertIn("临时", res["temp"]["note"])
+            self.assertIn("已删除", res["temp"]["note"])
+            self.assertIn("已重载回原配置", res["temp"]["note"])
+            # 原配置本身一个字节都没被改：它还是我们写进去的那份。
+            import yaml
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertFalse([x for x in doc["proxies"]
+                              if str(x.get("name", "")).startswith("POOL-PROBE-")],
+                             "runtime/config.yaml 里不许留下临时代理")
+
+    def test_failed_measurement_still_cleans_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.delay_error = 'controller GET /proxies/X/delay -> 503 {"message":"An error occurred in the delay test"}'
+            res = p.probe_chain("a", "b")
+            self.assertFalse(res["reachable"])
+            self.assertEqual("fail", res["status"])
+            self.assertIn("不通", res["reason"])
+            self.assertNotIn("\n", res["reason"], "面板首行只放一句原因")
+            self.assertIn("503", res["detail"], "全文给 detail，别把原因丢掉")
+            self.assertEqual(p.runtime_path, p.ctrl.loaded[-1])
+            self.assertFalse(os.path.exists(p.ctrl.loaded[0]))
+            self.assertTrue(res["temp"]["removed"])
+            self.assertTrue(res["temp"]["restore_ok"])
+
+    def test_kernel_rejecting_temp_config_still_removes_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.reject_temp = True
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("配置拒绝", str(ctx.exception))
+            self.assertIn("已删除", str(ctx.exception), "失败回执也要说临时文件删了")
+            self.assertEqual(1, len(p.ctrl.loaded), "内核没载入成功就不该再重载一次")
+            self.assertFalse(os.path.exists(p.ctrl.loaded[0]))
+
+    def test_kernel_down_is_refused_before_touching_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.kernel_down = True
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("内核不可用", str(ctx.exception))
+            self.assertEqual([], p.ctrl.loaded)
+
+    def test_kernel_that_loses_proxies_after_load_still_restores(self):
+        # 临时配置收下了，但读 /proxies 时内核失联：按「内核不可用」回，且照样清理。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.proxies_down = True
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("内核不可用", str(ctx.exception))
+            self.assertEqual(p.runtime_path, p.ctrl.loaded[-1],
+                             "临时配置载入过，失败路径也要重载回原配置")
+            self.assertFalse(os.path.exists(p.ctrl.loaded[0]))
+            self.assertIn("已删除", str(ctx.exception))
+
+    def test_kernel_not_listing_temp_proxy_is_config_refused_and_cleaned(self):
+        # PUT 收了但 /proxies 里看不到临时代理（配置没生效）：按「配置拒绝」说清楚。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.hide_temp = True
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("a", "b")
+            self.assertIn("配置拒绝", str(ctx.exception))
+            self.assertIn("没有临时代理", str(ctx.exception))
+            self.assertEqual(p.runtime_path, p.ctrl.loaded[-1])
+            self.assertFalse(os.path.exists(p.ctrl.loaded[0]))
+
+    def test_provider_landing_is_config_refused(self):
+        # proxy-providers 的节点在运行时配置里没有可复制的字段：按「配置拒绝」说清楚。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b", "p1"),
+                           delays={"a": 100, "b": 80, "p1": 120},
+                           config_proxies=[
+                               {"name": "a", "type": "ss", "server": "1.1.1.1", "port": 443},
+                               {"name": "b", "type": "ss", "server": "1.1.1.1", "port": 443},
+                           ])
+            with self.assertRaises(m.PoolError) as ctx:
+                p.probe_chain("p1", "b")
+            self.assertIn("配置拒绝", str(ctx.exception))
+            self.assertIn("proxy-providers", str(ctx.exception))
+            self.assertEqual([], p.ctrl.loaded)
+
+    def test_persistent_state_sha_unchanged(self):
+        # 任务点名要钉住：port_entries.json（运行时持久状态）与 sources.json 前后 sha 一致。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.port_entries = [{"port": 20001, "name": "别人的条目", "mode": "random",
+                               "members": ["a"], "enabled": True}]
+            with open(p._entries_path, "w", encoding="utf-8") as fh:
+                json.dump({"entries": p.port_entries}, fh, ensure_ascii=False)
+            with open(p.sources_index_path, "w", encoding="utf-8") as fh:
+                json.dump({"sources": [{"id": "s1", "name": "s.yaml"}]}, fh)
+            before = (self._sha(p._entries_path), self._sha(p.sources_index_path))
+            p.probe_chain("a", "b")
+            after = (self._sha(p._entries_path), self._sha(p.sources_index_path))
+            self.assertEqual(before, after,
+                             "一次性实测不许改端口条目与来源的持久状态")
+            self.assertEqual([{"port": 20001, "name": "别人的条目", "mode": "random",
+                               "members": ["a"], "enabled": True}], p.port_entries)
+
+    def test_restore_failure_is_reported_not_hidden(self):
+        # 清理也失败时不许装作成功：结果里带 restore_ok=false + 原因；临时文件仍删掉。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.ctrl.reject_restore = True
+            res = p.probe_chain("a", "b")
+            self.assertTrue(res["reachable"], "链本身测通了，这个事实不能被清理失败盖掉")
+            self.assertFalse(res["temp"]["restore_ok"])
+            self.assertIn("reload failed", res["temp"]["restore_error"])
+            self.assertIn("重载回原配置失败", res["temp"]["note"])
+            self.assertFalse(os.path.exists(p.ctrl.loaded[0]))
+
+    def test_receipt_states_the_max_duration(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            res = p.probe_chain("a", "b")
+            self.assertEqual(m.CHAIN_PROBE_MAX_S, res["max_s"])
+            self.assertLessEqual(m.CHAIN_PROBE_MAX_S, 30,
+                                 "一次实测最久不能超过半分钟，按钮不许永远转")
+            self.assertIsInstance(res["elapsed_ms"], int)
+            self.assertGreaterEqual(res["elapsed_ms"], 0)
+
+
 class TestNodeBestPath(unittest.TestCase):
     """每节点最短路径：直连优先、超时找中转、链式可拼接、深度受限。"""
 

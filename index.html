@@ -275,6 +275,20 @@
           </div>
           <div class="hint" id="ports-hint"></div>
         </div>
+        <div class="box">
+          <h3>手动链路实测</h3>
+          <div class="row" style="margin-bottom:8px">
+            <label class="f" style="margin:0;min-width:220px;flex:1">目标节点
+              <select id="chain-probe-target"><option value="">加载节点中…</option></select>
+            </label>
+            <label class="f" style="margin:0;min-width:220px;flex:1">中转节点
+              <select id="chain-probe-transit"><option value="">加载节点中…</option></select>
+            </label>
+            <button class="btn" id="chain-probe-btn" onclick="runChainProbe()">实测这条链路</button>
+          </div>
+          <div class="hint" style="margin-top:0">指定「目标经中转」打一次真实测速：临时下发一条链路给内核，从 <code>/proxies</code> 读回真实生效的 <code>dialer-proxy</code>，用完删掉并重载回原配置。一次最长 30 秒，超时按失败报；不建端口条目，也不碰端口条目与来源的持久状态（<code>runtime/port_entries.json</code>、<code>configs/sources.json</code>）。</div>
+          <div id="chain-probe-result" class="muted" style="font-size:13px;line-height:1.8;margin-top:10px">还没实测过：选好目标和中转，点「实测这条链路」。结果会留在这里，不会只弹一下。</div>
+        </div>
         <div class="box" id="ports-creds" style="display:none">
           <h3>连接信息</h3>
           <div class="row" id="ports-creds-warn-row" style="display:none;margin:0 0 10px">
@@ -597,6 +611,12 @@ document.addEventListener('click',async e=>{
   else if(act==='chain-one'){
     const t=CHAIN_SUGGEST[+b.dataset.i];
     if(t)applyChainPlans(t);
+    return;
+  }
+  else if(act==='chain-probe-one'){
+    const t=CHAIN_SUGGEST[+b.dataset.i];
+    const c=t&&t.candidates&&t.candidates[0];
+    if(t&&c)runChainProbe(t.target,c.transit);
     return;
   }
   else if(act==='pe-probe')probeEntry(Number(b.dataset.port));
@@ -2042,6 +2062,99 @@ function chainApplyLabel(d){
   const n=(d&&typeof d.shown==='number')?d.shown:0;
   return n>0?'自动试建列出的 '+n+' 条':'自动试建列出的条目';
 }
+// ── 手动链路实测（item 162） ────────────────────────────────────────────────
+// 用户要的是「选目标 + 选中转，打一次实测，看真实路径与延迟」，而不是又建一条端口
+// 条目。结果写进 #chain-probe-result 并留在页面上（可回看），不是 toast。路径只认
+// 服务端从内核 /proxies 读回的 dialer-proxy：内核没给就写「内核没给路径」，面板不
+// 拿下拉框里的中转自己拼一条。
+const CHAIN_PROBE_MAX_S=30;
+let CHAIN_PROBE_LAST=null;
+function chainProbeFirstLine(s){
+  const t=String(s==null?'':s).trim();
+  return t?t.split(/\r?\n/)[0]:'';
+}
+function chainProbeResultHtml(d){
+  d=d||{};
+  if(d.status==='running'){
+    const max=(typeof d.max_s==='number')?d.max_s:CHAIN_PROBE_MAX_S;
+    return '<span class="badge info">实测中</span> <span class="muted" style="font-size:12px">'
+      +'正在临时建链并实测（最长 '+max+' 秒），结果会留在这里</span>';
+  }
+  const target=esc(d.target||'—'), transit=esc(d.transit||'—');
+  const where=target+' <span class="muted">→</span> '+transit;
+  const note=(d.temp&&d.temp.note)
+    ?'<div class="muted" style="font-size:11px;margin-top:4px">'+esc(d.temp.note)+'</div>':'';
+  if(d.status==='ok'&&d.reachable){
+    const ms=(typeof d.latency_ms==='number')?(d.latency_ms+'ms'):'没给延迟';
+    let path;
+    if(Array.isArray(d.path)&&d.path.length>1){
+      path='<span>实际路径 '+esc(d.path.join(' → '))+'</span>'
+        +'<span class="muted" style="font-size:11px">（内核 /proxies 的 dialer-proxy）</span>';
+    }else{
+      path='<span class="warn">'+esc(d.path_note||'内核没给路径')+'</span>';
+    }
+    const diff=(d.path_note&&Array.isArray(d.path)&&d.path.length>1)
+      ?' <span class="muted" style="font-size:11px">'+esc(d.path_note)+'</span>':'';
+    return '<div><span class="badge on">通</span> <b>'+where+'</b> · 实测延迟 '+ms+'</div>'
+      +'<div style="font-size:12px;margin-top:4px">'+path+diff+'</div>'+note;
+  }
+  if(d.status==='fail'||d.reachable===false){
+    const reason=chainProbeFirstLine(d.reason)||'没给原因';
+    const tip=d.detail?(' title="'+esc(d.detail)+'"'):'';
+    return '<div><span class="badge off">不通</span> <b>'+where+'</b> · '
+      +'<span class="err"'+tip+'>'+esc(reason)+'</span></div>'+note;
+  }
+  const reason=chainProbeFirstLine(d.reason)||'没给原因';
+  return '<div><span class="badge warn">测不了</span> <span class="err">'+esc(reason)+'</span></div>';
+}
+function setChainProbeResult(d){
+  CHAIN_PROBE_LAST=d||null;
+  const box=$('#chain-probe-result');
+  if(!box)return;
+  box.className=(d&&d.status==='running')?'muted':'';
+  box.innerHTML=chainProbeResultHtml(d);
+}
+function renderChainProbeOptions(){
+  const nodes=(PORT_NODES||[]).filter(n=>!n.disabled);
+  const target=$('#chain-probe-target'), transit=$('#chain-probe-transit');
+  if(!target||!transit)return;
+  const text=n=>n.name+' · '+(n.delay_ms==null?'未测':(n.delay_ms+'ms'));
+  const opts=nodes.map(n=>`<option value="${esc(n.name)}">${esc(text(n))}</option>`).join('');
+  const keepT=target.value, keepV=transit.value;
+  target.innerHTML=opts||'<option value="">没有未停用的节点</option>';
+  transit.innerHTML=opts||'<option value="">没有未停用的节点</option>';
+  if(keepT&&nodes.some(n=>n.name===keepT))target.value=keepT;
+  if(keepV&&nodes.some(n=>n.name===keepV))transit.value=keepV;
+  else if(nodes.length>1)transit.value=nodes[1].name;
+}
+async function runChainProbe(target,transit){
+  const tSel=$('#chain-probe-target'), vSel=$('#chain-probe-transit');
+  const t=String(target||(tSel?tSel.value:'')||'').trim();
+  const v=String(transit||(vSel?vSel.value:'')||'').trim();
+  if(!t||!v){setChainProbeResult({status:'blocked',target:t,transit:v,reason:'先选目标节点和中转节点'});return}
+  if(t===v){setChainProbeResult({status:'blocked',target:t,transit:v,reason:'目标和中转不能是同一个节点'});return}
+  if(tSel)tSel.value=t;
+  if(vSel)vSel.value=v;
+  const btn=$('#chain-probe-btn');
+  if(btn)btn.disabled=true;
+  setChainProbeResult({status:'running',target:t,transit:v,max_s:CHAIN_PROBE_MAX_S});
+  // 服务端有 30 秒预算；前端再加一道 35 秒兜底：服务端失联/杀进程时按钮也不会永远转。
+  const ctl=('AbortController'in window)?new AbortController():null;
+  const timer=ctl?setTimeout(()=>ctl.abort(),35000):null;
+  try{
+    const d=await api('/api/v1/chains/probe',{method:'POST',
+      body:JSON.stringify({target:t,transit:v}),signal:ctl?ctl.signal:undefined});
+    setChainProbeResult(d);
+  }catch(e){
+    const why=(e&&e.name==='AbortError')
+      ?('35 秒没有回执，按失败处理（服务端上限 '+CHAIN_PROBE_MAX_S+' 秒）')
+      :((e&&e.message)||'没给原因');
+    setChainProbeResult({status:'blocked',target:t,transit:v,reason:why});
+  }finally{
+    if(timer)clearTimeout(timer);
+    if(btn)btn.disabled=false;
+  }
+}
 let CHAIN_SUGGEST=[];
 async function loadChainSuggest(){
   try{
@@ -2055,7 +2168,8 @@ async function loadChainSuggest(){
       return `<tr><td class="name">${esc(t.target)}</td><td>${kind}</td><td class="geo">${geo}</td>`
         +`<td>${c0.transit?esc(c0.transit):'<span class="muted">无</span>'} <span class="muted">≈${c0.est_ms||'—'}ms</span></td>`
         +`<td class="muted" style="font-size:11px">${rest}</td>`
-        +`<td class="act"><button class="btn mini gray" data-act="chain-one" data-i="${i}">建这条</button></td></tr>`;
+        +`<td class="act"><button class="btn mini gray" data-act="chain-probe-one" data-i="${i}" title="不建端口条目，直接实测这条链">实测这条</button>`
+        +`<button class="btn mini gray" data-act="chain-one" data-i="${i}">建这条</button></td></tr>`;
     }).join('');
     $('#chain-body').innerHTML=rows||('<tr><td colspan="6" class="muted">'+chainEmptyText(d)+'</td></tr>');
     // 别写「活着的中转」：这里的 alive 是「有测速数值」的节点数，超门限的也在里面。
@@ -2359,6 +2473,7 @@ async function loadPortNodes(){
   const via=$('#pe-via');const cur=via.value;
   via.innerHTML='<option value="">（自动：成员第二个）</option>'+PORT_NODES.filter(n=>!n.disabled).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
   via.value=cur;
+  renderChainProbeOptions();
 }
 function syncPortForm(){
   const m=$('#pe-mode').value;

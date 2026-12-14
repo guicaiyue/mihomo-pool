@@ -4647,3 +4647,136 @@ class TestPortProbeAccount(unittest.TestCase):
                       "只有带账号的条目才把 user 放进请求体")
         self.assertIn("probeAccountNote(e", body,
                       "结果文案要区分「账号 X」与「本条目不区分账号」")
+
+
+# ── item 162：手动链路实测的结果区（不是 toast） ────────────────────────────────
+# 用户那句话：「选目标 + 选中转 → 显示进行中与结果（通：实测延迟 + 实际路径；不通：
+# 原因首行），结果可回看，不只 toast。」这里真跑 `chainProbeResultHtml`，喂四种回执
+# 断言可见文字；路径必须来自内核回执，内核没给就明写「内核没给路径」，不许拿请求参数
+# 凑一条。
+CHAIN_PROBE_DRIVER = DRIVER_HEAD + """
+const strip = h => String(h || '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ');
+
+const ok = chainProbeResultHtml({
+  status: 'ok', reachable: true, target: '目标A', transit: '中转B',
+  latency_ms: 123, path: ['目标A', '中转B'], path_source: 'kernel', path_note: '',
+  temp: {removed: true, restore_ok: true,
+         note: '临时建了 POOL-PROBE-x；已删除临时配置；已重载回原配置'}});
+const okText = strip(ok);
+check(okText.includes('通'), '通的结果要显式写「通」 → ' + okText);
+check(okText.includes('123ms'), '通时显示实测延迟 → ' + okText);
+check(okText.includes('目标A → 中转B'), '通时显示实际路径 → ' + okText);
+check(okText.includes('已删除'), '通时把「临时配置已删除」的回执带出来 → ' + okText);
+check(okText.includes('已重载回原配置'), '通时把重载回原配置也说出来 → ' + okText);
+
+const miss = chainProbeResultHtml({
+  status: 'ok', reachable: true, target: '目标A', transit: '中转B',
+  latency_ms: 88, path: null, path_source: 'kernel-missing',
+  path_note: '内核没给路径：/proxies 的 POOL-PROBE-x 没有 dialer-proxy，不拿请求里的中转冒充'});
+const missText = strip(miss);
+check(missText.includes('内核没给路径'), '内核没给路径时必须明写 → ' + missText);
+check(!missText.includes('实际路径'), '内核没给路径时不许写「实际路径」 → ' + missText);
+check(!missText.includes('实际路径 目标A → 中转B'), '内核没给路径时不许拿请求参数画一条 → ' + missText);
+
+const fail = chainProbeResultHtml({
+  status: 'fail', reachable: false, target: '目标A', transit: '中转B',
+  reason: '链路实测不通：503 Upstream\\n第二行完整原因',
+  detail: '完整：503 Upstream（含内核回执全文）'});
+const failText = strip(fail);
+check(failText.includes('不通'), '不通时要显式写「不通」 → ' + failText);
+check(failText.includes('链路实测不通：503 Upstream'), '不通时首行原因要可见 → ' + failText);
+check(!failText.includes('第二行完整原因'), '不通时正文只放原因首行 → ' + failText);
+check(/>.*title=/.test(fail) || /title="/.test(fail), '全文原因要放进 title 供回看 → ' + fail);
+
+const blocked = chainProbeResultHtml({
+  status: 'blocked', target: '目标A', transit: '中转B',
+  reason: '目标没有测速值：目标A 还没有任何测速结果'});
+const blockedText = strip(blocked);
+check(blockedText.includes('测不了'), '不能测时写「测不了」 → ' + blockedText);
+check(blockedText.includes('目标没有测速值'), '不能测时原因首句要可见 → ' + blockedText);
+
+const running = chainProbeResultHtml({status: 'running', max_s: 25});
+const runText = strip(running);
+check(runText.includes('实测中'), '进行中要能看见 → ' + runText);
+check(runText.includes('25'), '进行中要写清最长多少秒 → ' + runText);
+
+if (problems.length) {
+  console.error(problems.join('\\n'));
+  process.exit(1);
+}
+"""
+
+
+class TestChainProbePanel(unittest.TestCase):
+    """item 162 面板：选目标 + 中转，结果留在页面上（可回看），不是弹一下就没。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_result_rendering_covers_all_four_states(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过链路实测结果断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "chainProbeFirstLine",
+                                       "chainProbeResultHtml"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + CHAIN_PROBE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "链路实测结果断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_panel_has_target_transit_selects_and_a_persistent_result_area(self):
+        html = self._index()
+        for needle in ('id="chain-probe-target"', 'id="chain-probe-transit"',
+                       'onclick="runChainProbe()"', 'id="chain-probe-result"'):
+            self.assertIn(needle, html, "手动链路实测缺 %s" % needle)
+        self.assertIn("最长 30 秒", html,
+                      "面板要写清一次实测最多多久，按钮不许永远转")
+
+    def test_run_probe_fills_result_area_with_running_and_final_state(self):
+        html = self._index()
+        body = panel_function(html, "runChainProbe")
+        self.assertIn("/api/v1/chains/probe", body)
+        self.assertIn("chain-probe-target", body)
+        self.assertIn("chain-probe-transit", body)
+        self.assertIn("setChainProbeResult({status:'running'", body,
+                      "点下去先显示进行中，而不是只 toast")
+        self.assertIn("AbortController", body,
+                      "前端要有自己的兜底超时，服务端失联也不能让按钮永远转")
+        self.assertIn("finally", body, "无论成败都要把按钮恢复")
+        self.assertNotIn("toast(", body,
+                         "结果不能只弹 toast：必须留在结果区")
+        # 结果区真的写进 DOM，不是变量里存一下就完。
+        setter = panel_function(html, "setChainProbeResult")
+        self.assertIn("#chain-probe-result", setter)
+        self.assertIn("innerHTML", setter)
+
+    def test_port_page_refresh_populates_probe_selects(self):
+        html = self._index()
+        body = panel_function(html, "loadPortNodes")
+        self.assertIn("renderChainProbeOptions", body,
+                      "进端口页时要用手上的节点填目标/中转下拉")
+        opts = panel_function(html, "renderChainProbeOptions")
+        self.assertIn("chain-probe-target", opts)
+        self.assertIn("chain-probe-transit", opts)
+        self.assertIn("disabled", opts, "停用节点不进下拉（否则只能吃 400）")
+
+    def test_chain_suggestion_row_can_probe_without_creating_an_entry(self):
+        html = self._index()
+        rows = panel_function(html, "loadChainSuggest")
+        self.assertIn("chain-probe-one", rows,
+                      "链式推荐每行要给「实测这条」入口")
+        m = re.search(r"act==='chain-probe-one'\)\{([^}]*)\}", html)
+        self.assertIsNotNone(m, "点击委托没接 chain-probe-one")
+        self.assertIn("runChainProbe", m.group(1))
+        self.assertNotIn("/api/v1/chains/apply", m.group(1),
+                         "实测入口不许顺手建端口条目")

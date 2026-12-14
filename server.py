@@ -836,6 +836,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "plans 或 pairs 至少给一个")
             res = POOL.create_chain_entries(pairs, str(body.get("name_prefix") or "链式"))
             return self._json(200, {"ok": True, **res})
+        if path == "/api/v1/chains/probe":
+            # 一次性链路实测（item 162）：不建端口条目、不改持久状态；临时配置的
+            # 创建/删除与「路径从内核 /proxies 读」都由 Pool 负责，路由只透传。
+            body = self._json_body()
+            target = str(body.get("target") or "").strip()
+            transit = str(body.get("transit") or "").strip()
+            if not target:
+                return self._error(400, "缺少 target（目标节点）")
+            if not transit:
+                return self._error(400, "缺少 transit（中转节点）")
+            res = POOL.probe_chain(target, transit)
+            # 外层 ok 仍是「请求被受理并执行完」；链路通没通看 reachable/status。
+            # 这样「不通」也是一份结构化结果，面板能把原因首行与路径留在页面上。
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/portentries/probe":
             body = self._json_body()
             res = POOL.probe_port_entry(body.get("port"),

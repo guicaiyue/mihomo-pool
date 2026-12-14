@@ -196,6 +196,28 @@ class FakePool:
             "saved": True, "write": None,
         }
 
+    probe_kwargs = {}
+
+    def probe_chain(self, target, transit):
+        # item 162：路由用例只验「目标/中转原样交给 Pool、回执原样带出去」；
+        # 临时配置、路径来源、清理这些行为在 test_mgr.TestChainProbe 里验。
+        FakePool.probe_kwargs = {"target": target, "transit": transit}
+        if str(target or "") == "缺":
+            raise m.PoolError("目标没有测速值：缺 还没有任何测速结果")
+        return {
+            "reachable": True, "status": "ok",
+            "target": target, "transit": transit,
+            "latency_ms": 123, "target_delay_ms": 200, "target_state": "ok",
+            "transit_delay_ms": 80, "transit_slow": False,
+            "path": [target, transit], "path_source": "kernel", "path_note": "",
+            "kernel_dialer": transit, "reason": "", "detail": "",
+            "test_url": "https://probe.test/204", "timeout_ms": 3000, "max_s": 25,
+            "started_ts": 1765000000.0, "probed_at": 1765000001.0, "elapsed_ms": 1000,
+            "temp": {"name": "POOL-PROBE-test", "written": True, "loaded": True,
+                     "removed": True, "restore_ok": True, "restore_error": "",
+                     "note": "临时建了 POOL-PROBE-test；已删除临时配置；已重载回原配置"},
+        }
+
     pick_kwargs = {}
 
     def pick(self, key=None, port=None):
@@ -888,6 +910,41 @@ class TestApi(unittest.TestCase):
                                           "password": "pw-9"}))
         self.assertEqual(code, 200)
         self.assertEqual(data["user"], "acct-9")
+
+    def test_chain_probe_route_passes_both_nodes_and_the_receipt(self):
+        # item 162：一次性链路实测。路由只做两件事——把目标/中转原样交给 Pool，
+        # 把回执（含「内核没给路径」「临时配置已删除」）原样带回面板。
+        code, data = self.req("/api/v1/chains/probe", "POST",
+                              json.dumps({"target": "a", "transit": "b"}))
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual({"target": "a", "transit": "b"}, FakePool.probe_kwargs)
+        self.assertTrue(data["reachable"])
+        self.assertEqual(["a", "b"], data["path"])
+        self.assertEqual("kernel", data["path_source"])
+        self.assertEqual(123, data["latency_ms"])
+        self.assertTrue(data["temp"]["removed"])
+        self.assertTrue(data["temp"]["restore_ok"])
+
+    def test_chain_probe_route_requires_both_nodes(self):
+        code, data = self.req("/api/v1/chains/probe", "POST",
+                              json.dumps({"transit": "b"}))
+        self.assertEqual(code, 400)
+        self.assertIn("target", data.get("error", ""))
+        code, data = self.req("/api/v1/chains/probe", "POST",
+                              json.dumps({"target": "a"}))
+        self.assertEqual(code, 400)
+        self.assertIn("transit", data.get("error", ""))
+        code, data = self.req("/api/v1/chains/probe", "POST", json.dumps({}))
+        self.assertEqual(code, 400)
+        self.assertIn("target", data.get("error", ""))
+
+    def test_chain_probe_route_does_not_swallow_refusals(self):
+        # 「目标没有测速值」这类可受理但测不了的状态走 409，原因原样到面板。
+        code, data = self.req("/api/v1/chains/probe", "POST",
+                              json.dumps({"target": "缺", "transit": "b"}))
+        self.assertEqual(code, 409)
+        self.assertIn("目标没有测速值", data.get("error", ""))
 
     def test_portentries_toggle_and_remove(self):
         code, data = self.req("/api/v1/portentries/toggle", "POST",
