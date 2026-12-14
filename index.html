@@ -578,6 +578,14 @@ document.addEventListener('click',async e=>{
   if(act==='refresh-all'){refreshAll();return}
   if(act==='src-toggle')toggleSource(b.dataset.id,b.dataset.en==='1'?0:1);
   else if(act==='src-remove')removeSource(b.dataset.id,b.dataset.name);
+  else if(act==='src-url'){
+    toggleFullUrl(b);
+    return;
+  }
+  else if(act==='src-url-copy'){
+    copyFullUrl(b);
+    return;
+  }
   else if(act==='hist-restore')restore(b.dataset.file);
   else if(act==='pe-edit')editPortEntry(Number(b.dataset.port));
   else if(act==='pe-toggle')toggleEntry(Number(b.dataset.port),b.dataset.en==='1');
@@ -587,16 +595,7 @@ document.addEventListener('click',async e=>{
     if(t)applyChainPlans(t);
     return;
   }
-  else if(act==='pe-probe'){
-    const port=Number(b.dataset.port);
-    try{
-      toast('正在经 :'+port+' 打一次请求…');
-      const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
-      const who=r.user?(' · 账号 '+r.user):'';
-      toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'+who):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
-    }catch(e){toast(e.message,1)}
-    return;
-  }
+  else if(act==='pe-probe')probeEntry(Number(b.dataset.port));
   if(act==='pe-creds')showCreds(Number(b.dataset.port));
   else if(act==='alias'){
     const tr=document.getElementById('alias-'+b.dataset.i);
@@ -1312,6 +1311,9 @@ async function refresh(opts){
   renderStateWriteBanner(s);
   // 每次 refresh 都按服务端结论重画：横幅是这件事的结论，不是一次性的提示。
   renderAuthBanner(s.auth);
+  // 「测通」的禁用条件跟着内核在不在走：refreshAfterPortsChange 是先画表后刷 status 的，
+  // 这里用缓存条目补画一次（不重取 /portentries，那条会再逐口握手）。
+  if(PORTENTRIES.length&&coreUsable()!==PAINTED_CORE)paintPortTables();
   $('#ver').textContent=s.mihomo_version?('mihomo '+s.mihomo_version):'';
   const pv=s.panel_version;
   $('#pver').textContent=pv&&(pv.commit||pv.date)?('面板 '+[pv.commit,pv.date].filter(Boolean).join(' · ')):'';
@@ -1809,6 +1811,10 @@ async function toggleNode(btn){
 let PORTENTRIES=[],PORTMETA={first:20000,last:20999,source:'default'},PORT_NODES=[],EDIT_PORT=null;
 // 国家分区：国家清单来自 /api/v1/portentries 的 zones 块；自动条目是 PORTENTRIES 里 auto_country 非空的那几条。
 let ZONES=[],ZONE_ENABLED=false;
+// 「测通」的行内状态：端口 → {running} 或 {ok,ip,ms,user,error}。刷新列表后这份会丢，
+// 那时回落到服务端记在条目里的 probe（/_record_probe 只存最近一次）。
+// PAINTED_CORE 是上次画条目表时 status 给的内核结论，用来发现「内核状态变了要重画」。
+let PROBE_UI={},PAINTED_CORE=null;
 function modeText(m){return ({random:'random · 轮询',sticky:'sticky · 账号粘性',specify:'specify · 用户名指定',chain:'chain · 链式'})[m]||m}
 // chain 条目有三态（可用 / 慢但可用 / 实测不通）：测速不达标只算「慢但可用」，
 // 出口路径没变；只有「测通」明确失败才是「实测不通」。原因可能很长，限宽省略、全文进 title。
@@ -1842,6 +1848,64 @@ function entryState(e){
   }
   const tip='这个口由本池内核的 listener 应答（SOCKS5 握手有回应）';
   return '<span class="badge on" title="'+esc(tip)+'">运行中</span>';
+}
+// 内核现在能不能测：status.core_alive 是权威；老服务端只给 runtime_ok 时退回它。
+// 两个都没有（还没取到 /status）时返回 null——判不了就不禁用，别把「没取到」当成「内核没了」。
+function coreUsable(){
+  const s=STATUS||{};
+  if(typeof s.core_alive==='boolean')return s.core_alive;
+  if(typeof s.runtime_ok==='boolean')return s.runtime_ok;
+  return null;
+}
+// 「测通」按钮为什么不能点：已停用 / 内核不可用 / 这一轮没生成。后端对前两种会回 409，
+// 第三种会拿一个没有 listener 的口去打；行里先禁用并把前提写进 title。
+function probeGate(e,coreUp,ui){
+  const port=(e&&e.port)||'';
+  if(ui&&ui.running)return {disabled:true,label:'测试中…',
+    title:'正在经 :'+port+' 打一次请求（最长 12 秒），结果会留在这一行'};
+  if(e&&e.enabled===false)return {disabled:true,label:'测通',
+    title:'条目已停用：先在右侧点「启用」，这个口上有 listener 才测得通'};
+  if(coreUp===false)return {disabled:true,label:'测通',
+    title:'内核不可用（status.core_alive=false）：先让内核起来，再测这条端口'};
+  if(e&&e.listener_ok===false){
+    const why=e.skip_reason?('这一轮没生成：'+e.skip_reason):'这一轮没生成（内核没收下这条 listener）';
+    return {disabled:true,label:'测通',
+      title:why+'；没有 listener 就没有可测的端口，先看「状态」列与概览的运行状态'};
+  }
+  return {disabled:false,label:'测通',
+    title:'经 :'+port+' 打一次 HTTPS 请求：通就回出口 IP、耗时与账号，不通回原因（最长 12 秒）；结果会留在这一行'};
+}
+// 失败原因可能多行：行内只放首行（限长），全文进 title。
+function probeReasonLine(s){
+  // 先按换行切首行，再把这一行里的空白压成单空格（别把第二行接上来）。
+  const first=String(s==null?'':s).split(/\r?\n/)[0];
+  const t=first.replace(/\s+/g,' ').trim()||'没给原因';
+  return t.length>120?t.slice(0,120)+'…':t;
+}
+// 「测通」的行内状态：进行中 / 这次的结果 / 服务端记的上一次结果 / 还没测过。
+// 结果不能只靠 toast（3.2 秒后消失）：刷新列表后还能从条目自带的 probe 回看。
+function probeInline(e,ui){
+  const port=(e&&e.port)||'';
+  if(ui&&ui.running)return {cls:'',
+    text:'测试中…（经 :'+port+' 打一次请求，最长 12 秒）',
+    tip:'请求已经发出，结果会替换这一行'};
+  if(ui&&typeof ui.ok==='boolean'){
+    if(ui.ok)return {cls:'ok',
+      text:'通 · 出口 '+(ui.ip||'—')+' · '+(ui.ms??'—')+'ms'+(ui.user?(' · 账号 '+ui.user):''),
+      tip:'这次测通的结果：出口 IP、耗时与账号；留在这里可回看'};
+    return {cls:'err',text:'不通 · '+probeReasonLine(ui.error),
+      tip:'这次测通失败的原因全文：'+String(ui.error||'没给原因')};
+  }
+  const p=e&&e.probe;
+  if(p&&p.ts){
+    const when=(typeof p.age_s==='number')?(' · '+ageText(p.age_s)+'前'):'';
+    if(p.ok)return {cls:'ok',
+      text:'上次测通 · 出口 '+(p.ip||'—')+' · '+(p.ms??'—')+'ms'+(p.user?(' · 账号 '+p.user):'')+when,
+      tip:'服务端记下的上一次测通结果'+(typeof p.age_s==='number'?('（'+ageText(p.age_s)+'前）'):'')};
+    return {cls:'err',text:'上次不通 · '+probeReasonLine(p.error)+when,
+      tip:'服务端记下的上一次失败原因：'+String(p.error||'没给原因')};
+  }
+  return {cls:'muted',text:'还没测过',tip:'点「测通」经这条端口打一次请求，结果会留在这里'};
 }
 // 链式推荐下方的提示：中转是从「有延迟的节点」里挑的、排序也按那批延迟，
 // 所以得说清是哪一次测速的数字（换订阅/重启之后可能是几小时前的）。
@@ -1981,12 +2045,23 @@ async function applyChainPlans(only){
 // 成员列 = 生效成员数/条目成员数：「生效」只表示这个成员还在节点名单里（被删掉的节点进
 // dropped_members，不再参与）。它既不是门限内「可用」，也不是接口的 alive（成员里有测速
 // 数值的个数）——那两者都在状态列/接口里，别把「3 个成员生效 2 个」读成「2 个能用」。
-function entryRows(list,withAct,emptyText){
+function entryRows(list,withAct,emptyText,coreUp,probeUi){
   const MEMBERS_TIP='生效成员数/条目成员数：还在节点名单里的成员（被删掉的节点记在 dropped_members，不算）。这不是「可用性」——门限内可用看节点页「可用」列，成员有无测速数值看接口的 alive。';
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">'+(emptyText||'还没有端口条目，先在下面建一条')+'</td></tr>';
   return list.map(e=>{
     const members=(e.members_active||[]).length+'/'+(e.members||[]).length;
-    const act=withAct?`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button><button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button><button class="btn mini gray" data-act="pe-probe" data-port="${e.port}">测通</button><button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button><button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button></td>`:'';
+    let act='';
+    if(withAct){
+      const ui=probeUi?probeUi[e.port]:null;
+      const gate=probeGate(e,coreUp,ui);
+      const line=probeInline(e,ui);
+      act=`<td class="act"><button class="btn mini gray" data-act="pe-edit" data-port="${e.port}">编辑</button>`
+        +`<button class="btn mini gray" data-act="pe-creds" data-port="${e.port}">连接</button>`
+        +`<button class="btn mini gray" data-act="pe-probe" data-port="${e.port}" title="${esc(gate.title)}" aria-label="测试端口 ${e.port} 是否通"${gate.disabled?' disabled':''}>${esc(gate.label)}</button>`
+        +`<button class="btn mini gray" data-act="pe-toggle" data-port="${e.port}" data-en="${e.enabled?0:1}">${e.enabled?'停用':'启用'}</button>`
+        +`<button class="btn mini gray" data-act="pe-remove" data-port="${e.port}" data-name="${esc(e.name||e.port)}">删除</button>`
+        +`<div class="probe-state${line.cls?' '+line.cls:''}" data-probe-port="${e.port}" title="${esc(line.tip)}">${esc(line.text)}</div></td>`;
+    }
     return `<tr class="${e.enabled?'':'node-disabled'}"><td>${e.port}</td><td class="name">${esc(e.name||'—')}${e.note?`<div class="muted" style="font-size:11px">${esc(e.note)}</div>`:''}</td><td class="col-mode">${esc(modeText(e.mode))}</td><td class="col-members" title="${esc(MEMBERS_TIP)}">${members}</td><td>${entryState(e)}</td>${act}</tr>`;
   }).join('');
 }
@@ -2036,9 +2111,7 @@ async function loadPortEntries(){
   $('#port-range').textContent=PORTMETA.first+'-'+PORTMETA.last;
   $('#port-range-2').textContent=PORTMETA.first+'-'+PORTMETA.last;
   // 两块分开画：手写条目能编辑/删除，自动条目只能由同步维护，混在一张表里迟早有人点错。
-  const manual=PORTENTRIES.filter(e=>!e.auto_country);
-  $('#ports-body').innerHTML=entryRows(manual,true, PORTENTRIES.length?'手写条目还没有，自动分区在下面':'还没有端口条目，先在下面建一条');
-  $('#home-entries').innerHTML=entryRows(PORTENTRIES,false);
+  paintPortTables();
   $('#zones-body').innerHTML=zoneRows(ZONES,ZONE_ENABLED);
   const auto=PORTENTRIES.filter(e=>e.auto_country).length;
   $('#zones-hint').textContent=zonesHint(d,auto);
@@ -2050,6 +2123,38 @@ async function loadPortEntries(){
   // 把这份 payload 交回去：API 页的示例端口要读同一份 listener 证据，而这条请求
   // 正是整页最贵的那个（逐口握手）。让调用方转手给 buildApi，就只打一遍。
   return d;
+}
+// 只重画两张条目表（不重取 /portentries——那条会逐口握手）：测通进行中/结果、
+// 以及 status 的内核结论变化，都只影响行内状态。
+function paintPortTables(){
+  const core=PAINTED_CORE=coreUsable();
+  const manual=PORTENTRIES.filter(e=>!e.auto_country);
+  $('#ports-body').innerHTML=entryRows(manual,true,
+    PORTENTRIES.length?'手写条目还没有，自动分区在下面':'还没有端口条目，先在下面建一条',
+    core,PROBE_UI);
+  $('#home-entries').innerHTML=entryRows(PORTENTRIES,false,'',core,PROBE_UI);
+}
+// 「测通」：行内先转「测试中…」，返回后把结果留在这一行。接口与返回字段都不改。
+async function probeEntry(port){
+  const e=PORTENTRIES.find(x=>x.port===port);
+  if(!e){toast('没有端口 '+port+' 的条目',1);return}
+  const gate=probeGate(e,coreUsable(),PROBE_UI[port]);
+  if(gate.disabled){toast(gate.title,1);return}
+  PROBE_UI[port]={running:true};
+  paintPortTables();
+  toast('正在经 :'+port+' 打一次请求…');
+  try{
+    const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
+    PROBE_UI[port]={ok:!!r.ok,ip:r.ip||'',ms:(typeof r.ms==='number')?r.ms:null,
+                    user:r.user||'',error:r.error||''};
+    const who=r.user?(' · 账号 '+r.user):'';
+    toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'+who):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
+  }catch(err){
+    // 服务端把「不通」也包成 ok:false，api() 会按失败抛出来；错误文案就是原因。
+    PROBE_UI[port]={ok:false,error:err.message};
+    toast(err.message,1);
+  }
+  paintPortTables();
 }
 // 端口页那行提示：范围、三态各自的判据、以及「这些提示是按哪一轮测速判的」。
 // 以前只写「测速超门限、timeout、没测过」，读起来像此刻的事实；现在徽标里自带时刻
@@ -2479,14 +2584,37 @@ function sourceDelayCells(s,maxMs,ageS){
     : '<td class="'+(usable?'d-ok':'muted')+'" title="'+esc(uTip)+'">'+usable+'</td>';
   return mCell+uCell;
 }
+// 订阅地址默认只给脱敏形态：scheme+host 留着（认得出是哪家订阅），路径 / query / hash
+// 一律掩掉。不是标准 URL 的整串写「地址已隐藏」——宁可认不出，也不把 token 带出来。
+function maskUrl(u){
+  const s=String(u==null?'':u).trim();
+  if(!s)return '';
+  let p=null;
+  try{p=new URL(s)}catch(e){}
+  if(!p||!p.host)return '（地址已隐藏）';
+  const creds=(p.username||p.password)?'***@':'';
+  const path=(p.pathname&&p.pathname!=='/')?'/…':'/';
+  const query=p.search?'?***':'';
+  const hash=p.hash?'#***':'';
+  return p.protocol+'//'+creds+p.host+path+query+hash;
+}
 function sourceRowHtml(s,maxMs,ageS){
   const en=s.enabled!==false;
-  const url=s.url?`<span class="muted" style="font-size:11px" title="${esc(s.url)}">${esc(s.url)}</span>`:'<span class="muted">（本地导入）</span>';
-  return `<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
+  // 完整地址里有 token：默认视图与任何 title 都不许出现；只有点「显示完整地址」
+  // 才在紧跟的这一行展开，收起后回到脱敏形态。
+  const url=s.url
+    ?`<span class="muted" style="font-size:11px" title="已脱敏：只保留协议与主机，路径和参数都隐藏了">${esc(maskUrl(s.url))}</span>`
+      +`<button class="btn mini gray url-btn" data-act="src-url" aria-expanded="false" title="显示完整订阅地址（含 token；确认周围没人看时再点）">显示完整地址</button>`
+    :'<span class="muted">（本地导入）</span>';
+  const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
     +`<td>${s.node_count??0}</td>`+sourceDelayCells(s,maxMs,ageS)
     +`<td class="url">${url}</td>`
     +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
     +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
+  if(!s.url)return main;
+  return main
+    +`<tr class="url-row" hidden><td colspan="6"><div class="url-full"><code>${esc(s.url)}</code>`
+    +`<button class="btn mini gray" data-act="src-url-copy" title="把完整订阅地址复制到剪贴板">复制</button></div></td></tr>`;
 }
 function sourcesHint(maxMs,ageS){
   const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
@@ -2719,6 +2847,21 @@ function updMerge(){
   $('#merge-sub').value=u?location.origin+link:'（先填机场订阅 URL）';
 }
 function copyText(t){navigator.clipboard.writeText(t).then(()=>toast('已复制')).catch(()=>toast('复制失败',1))}
+// 订阅地址的显式动作：只认主行后面那个 url-row（别把整页地址都展开），
+// 复制也只读展开块里的 <code>——完整地址不在任何 title / data-* 属性里再存一份。
+function toggleFullUrl(b){
+  const tr=b.closest('tr');
+  const full=tr&&tr.nextElementSibling;
+  if(!full||!full.classList.contains('url-row'))return;
+  const open=full.hidden;
+  full.hidden=!open;
+  b.setAttribute('aria-expanded',open?'true':'false');
+  b.textContent=open?'收起完整地址':'显示完整地址';
+}
+function copyFullUrl(b){
+  const code=b.closest('.url-full')?.querySelector('code');
+  if(code)copyText(code.textContent);
+}
 // API 页的示例命令也是「把地址递给程序」——这一族前面几轮修的都是接口和对话框：
 // /api/v1/pick 在口上应答的不是本池时会 409、不递地址；「连接信息」对话框在地址前插
 // 一行 `# ⚠` 注释；条目表 / 分区表 / 重载 toast 都挂状态。而这页以前直接拿「第一个

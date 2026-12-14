@@ -274,8 +274,16 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
 .tbl{overflow-x:auto;overflow-y:visible;border-radius:14px;background:var(--surface);position:relative}
 .tbl table{table-layout:auto;min-width:100%}
 .tbl td.name,.tbl th.name{max-width:260px;overflow:hidden;text-overflow:ellipsis}
-/* 订阅地址可以很长：限宽 + 省略号，鼠标悬停看全文（title 由 JS 补） */
-.tbl td.url{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 订阅地址默认脱敏（只留 scheme+host）：限宽 + 省略号；完整地址里有 token，
+   只能点行内的「显示完整地址」在下一行展开，不许再塞回 title。 */
+.tbl td.url{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tbl td.url .url-btn{display:block;margin:2px 0 0;padding:0 6px}
+/* 展开的那一行是同一份数据的附属信息，不是新数据行：整行宽度、等宽字体、可换行。 */
+.tbl tr.url-row td{height:auto;padding:8px 12px;white-space:normal;background:var(--surface-2)}
+.url-full{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}
+.url-full[hidden]{display:none}
+.url-full code{flex:1;min-width:240px;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11px;line-height:1.7;color:var(--ink-2);white-space:pre-wrap;word-break:break-all}
 /* 动作列不许被挤掉：窄的时候先让 name 列收，act 列保持完整宽度。 */
 .tbl td.act{white-space:nowrap;text-align:right;padding-right:12px}
 /* 窄屏不要靠换行解决拥挤：动作列一换行，行高就从 44 撑到 100+，
@@ -288,6 +296,9 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
   .tbl .col-qscore{display:none}
 }
 .tbl td.act .btn{margin-left:6px}
+/* 「测通」的行内状态：测试中 / 结果都留在这一行，toast 只是并存的一条提示。
+   结果文本可能比按钮长，允许换行并限宽，避免把动作列撑到把表格顶出屏幕。 */
+.tbl td.act .probe-state{margin-top:4px;font-size:11px;line-height:1.5;white-space:normal;max-width:340px;margin-left:auto}
 /* 节点页：合并行点开显示组内全部真实节点名；这是同一行的附属信息，不是新数据行。 */
 .tbl td.name .nm{display:inline-block;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 .tbl td.geo{max-width:200px;overflow:hidden;text-overflow:ellipsis}
