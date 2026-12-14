@@ -429,6 +429,127 @@ class TestPortEntriesWording(unittest.TestCase):
                         "条目表 hint 要明写成员数不是可用性")
 
 
+# ── item 152：成员轮换后的面板动作 ─────────────────────────────────────────────
+# 成员被订阅轮换掉时，条目表要给出「重挑成员」这个显式动作；但「内核没起来 / 名单没
+# 建立」时只能写「判不了」——那只是没加载，不是成员失效，绝不许给重挑按钮。两组状态
+# 都真跑 entryRows 断言，改回「unknow 也当失效」或删掉按钮都要红。
+ENTRY_REPAIR_DRIVER = DRIVER_HEAD + """
+const base = {port: 20001, name: 'x', mode: 'random', enabled: true, note: '',
+  state: '', state_label: '', warn_reason: ''};
+
+// 内核没就绪：成员列「判不了」+ 不给动作。
+const unknown = entryRows([Object.assign({}, base, {
+  listener_ok: false, skip_reason: '内核没就绪，判不了成员是否失效',
+  members: ['old-1'], members_active: [], dropped_members: [],
+  members_state: 'unknown', members_missing: [], users_stale: [],
+  repair_available: false})], true, '', true, {});
+const ut = unknown.replace(/<[^>]*>/g, ' ');
+check(ut.includes('判不了'), '内核没起来时成员列写「判不了」 → ' + ut);
+check(!/pe-repair/.test(unknown), '判不了时不给重挑按钮');
+
+// 成员全灭：给「重挑成员」。
+const dead = entryRows([Object.assign({}, base, {
+  listener_ok: false, skip_reason: '成员都被禁用或不可用',
+  members: ['old-1', 'old-2'], members_active: [], dropped_members: ['old-1', 'old-2'],
+  members_state: 'dead', members_missing: ['old-1', 'old-2'], users_stale: [],
+  repair_available: true})], true, '', true, {});
+check(/data-act="pe-repair"/.test(dead), '成员全灭时出现重挑按钮 → ' + dead);
+check(/重挑成员/.test(dead), '全灭的按钮叫「重挑成员」');
+check(/说明谁换成了谁|谁换成了谁/.test(dead), '按钮 title 说清回执里会列谁换成了谁');
+
+// 只丢一个：按钮叫「补成员」，成员列仍给 1/2。
+const partial = entryRows([Object.assign({}, base, {
+  listener_ok: true, skip_reason: '', members: ['a', 'old-1'], members_active: ['a'],
+  dropped_members: ['old-1'], members_state: 'partial',
+  members_missing: ['old-1'], users_stale: [], repair_available: true})], true, '', true, {});
+check(/补成员/.test(partial), '只丢一个的按钮叫「补成员」');
+check(/1\\/2/.test(partial.replace(/<[^>]*>/g, ' ')), '成员列仍给 1/2 → ' + partial);
+
+// 成员都在、只有 sticky 账号映射指着池外节点：也要能修，但按钮说清是修映射。
+const stale = entryRows([Object.assign({}, base, {
+  listener_ok: true, skip_reason: '', mode: 'sticky',
+  members: ['a'], members_active: ['a'], dropped_members: [],
+  members_state: 'ok', members_missing: [], users_stale: ['acct-x'],
+  repair_available: true})], true, '', true, {});
+check(/修账号映射/.test(stale), '只有账号映射失效时按钮叫「修账号映射」');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('entry repair ui: all checks passed');
+"""
+
+
+class TestEntryRepairUi(unittest.TestCase):
+    """成员轮换的检测/动作在面板上要能看见、且内核没起时不误报（item 152）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_entry_rows_offer_repair_but_not_when_unjudgeable(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过条目表重挑动作断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in
+                          ("esc", "modeText", "entryState", "probeGate",
+                           "probeInline", "entryRows"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + ENTRY_REPAIR_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "条目表重挑动作断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_repair_prompt_says_what_will_change(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过重挑确认文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in
+                          ("esc", "modeText", "repairPrompt"))
+        driver = DRIVER_HEAD + """
+const p = repairPrompt({port: 20001, mode: 'sticky',
+  members_missing: ['old-a', 'old-b'], users_stale: ['acct-x']});
+check(p.includes('sticky 账号映射指向池外节点：acct-x'), '确认框说出池外账号 → ' + p);
+check(p.includes('账号→节点映射会跟着成员改'), '确认框说清 sticky 映射会跟着改');
+check(p.includes('谁换成了谁'), '确认框说清回执能看见谁换成了谁');
+const r = repairPrompt({port: 20002, mode: 'random', members_missing: ['old-a']});
+check(r.includes('成员已不在当前池里：old-a'), '确认框列出失效成员 → ' + r);
+const onlyStale = repairPrompt({port: 20003, mode: 'sticky', members_missing: [],
+  users_stale: ['acct-x']});
+check(onlyStale.includes('成员都还在池里'), '只有账号映射失效时不说「补 0 个成员」 → ' + onlyStale);
+if (problems.length) {
+  for (const q of problems) console.error('FAIL ' + q);
+  process.exit(1);
+}
+console.log('repair prompt: all checks passed');
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + driver)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "重挑确认文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_repair_is_an_explicit_confirmed_action(self):
+        body = panel_function(self._index(), "repairEntry")
+        self.assertIn("/api/v1/portentries/repair", body)
+        self.assertIn("confirm(", body, "重挑必须先确认：它会改盘并重建 listener")
+        self.assertIn("users_changed", body, "回执里的账号映射变化要显示出来")
+        self.assertIn("members_before", body, "回执要留下重挑前的成员")
+
+
 class TestSourcePageText(unittest.TestCase):
     """来源页两列的文案与设置页门限提示：真跑 index.html 里的函数，喂假数据断言。"""
 
