@@ -443,7 +443,8 @@ class TestSourcePageText(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("esc", "ageText", "delayStampTip", "maxMsHint",
-                                       "sourceDelayCells", "sourceRowHtml", "sourcesHint"))
+                                       "sourceDelayCells", "maskUrl", "sourceRowHtml",
+                                       "sourcesHint"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_DRIVER)
             path = fh.name
@@ -4105,3 +4106,300 @@ class TestSourceMetaLine(unittest.TestCase):
                       "来源那行要调 sourceMetaText（status.source 里的证据都在它里面）")
         self.assertNotIn("导入于 ${s.source.imported_at}", body,
                          "别再在 refresh 里自己拼一句「导入于 …」：时间来源与年龄要说清")
+
+
+# ── item 149：订阅地址默认不能把完整 URL 摆出来（悬停 / 截图 / 录屏都算视图）──────
+# 来源页以前把 `s.url` 同时当可见文本和 title：可见文本被 CSS 截断，但鼠标一停就整条
+# 露出来，里面有 token。这里钉两件事：**主行与任何 title 都不含完整 URL**；完整地址
+# 只能由显式动作展开，复制也只能从展开后的块里点。
+SOURCE_URL_MASK_DRIVER = DRIVER_HEAD + r"""
+const secret = 'https://sub.example.com/api/v1/sub?token=SECRET123&user=alice#frag';
+const snap = {id: 'clash', name: 'clash', url: secret, node_count: 3,
+  measured_count: 2, usable_count: 1, enabled: true, imported_at: '2026-12-13'};
+
+// 掩码本身：只留 scheme+host，路径 / query / hash 都压掉，原文一个字都不能反推。
+const masked = maskUrl(secret);
+check(masked === 'https://sub.example.com/…?***#***',
+      '默认文本保留 scheme+host，路径 / query / hash 掩掉 → ' + masked);
+const creds = maskUrl('https://user:pass@h.example.com/p?t=1');
+check(creds === 'https://***@h.example.com/…?***', '带账号密码时压成 ***@host → ' + creds);
+check(!creds.includes('user') && !creds.includes('pass'), '掩码不许带出用户名密码 → ' + creds);
+const noPath = maskUrl('https://h.example.com');
+check(noPath === 'https://h.example.com/', '没有路径时也不补出原文 → ' + noPath);
+const bad = maskUrl('sub.example.com/path?token=SECRET123');
+check(bad === '（地址已隐藏）', '不是标准 URL 时整串掩掉，不许带出任何片段 → ' + bad);
+check(!bad.includes('SECRET123') && !bad.includes('sub.example.com'), '非 URL 兜底不带原文');
+
+// 整行渲染：主行（可见文本 + 全部 title）不许出现路径 / 参数 / token。
+const row = sourceRowHtml(snap, 500, 180);
+const cut = row.indexOf('<tr class="url-row"');
+const main = cut < 0 ? row : row.slice(0, cut);
+check(cut >= 0, '完整地址必须单独放在可展开的子行里（默认隐藏）');
+check(!main.includes(secret), '主行不许出现完整订阅 URL');
+check(!main.includes('SECRET123'), '主行不许出现 token');
+check(!main.includes('/api/v1/sub'), '主行不许出现订阅路径');
+check(!main.includes('alice'), '主行不许出现 query 里的账号');
+check(main.includes('https://sub.example.com'), '主行仍要能认出是哪个 host');
+check(main.includes('…?***'), '主行给出脱敏形态（路径与参数已掩）');
+check(main.includes('data-act="src-url"'), '主行有显式的「显示完整地址」按钮');
+check(main.includes('aria-expanded="false"'), '展开按钮默认 aria-expanded=false');
+check(main.includes('显示完整地址'), '按钮文案说清这是显式动作');
+for (const m of main.matchAll(/title="([^"]*)"/g)) {
+  const t = m[1];
+  check(!t.includes('SECRET123') && !t.includes('/api/v1/sub') && !t.includes('?token='),
+        '任何 title 都不许放完整地址 → ' + t);
+  check(t !== secret, 'title 不许是完整 URL 本身 → ' + t);
+}
+
+// 子行默认 hidden；完整地址与复制入口只在展开后出现。
+check(row.includes('<tr class="url-row" hidden>'), '展开块默认 hidden');
+check(row.includes('SECRET123'), '展开块里才放完整地址（点开才能看见）');
+check(row.includes('<code>'), '展开块用代码样式展示全文');
+check(row.includes('data-act="src-url-copy"'), '复制是展开块里的显式动作');
+
+// 本地导入没有 URL：不给展开按钮，也不凭空造一个地址。
+const local = sourceRowHtml({id: 'local', name: '本地', url: '', node_count: 1,
+  measured_count: 0, usable_count: 0, enabled: true, imported_at: '2026-12-13'}, 500, 180);
+check(local.includes('（本地导入）'), '本地导入仍写「（本地导入）」');
+check(!local.includes('src-url'), '本地导入没有可展开的地址');
+
+// ── 显式展开 / 收起的回路（用一个最小假 DOM）──
+const fullRow = {hidden: true, classList: {contains(n) { return n === 'url-row'; }}};
+const mainRow = {nextElementSibling: fullRow};
+const btn = {textContent: '显示完整地址', attrs: {}, _row: mainRow,
+  closest(sel) { return sel === 'tr' ? this._row : null; },
+  setAttribute(k, v) { this.attrs[k] = v; }};
+toggleFullUrl(btn);
+check(fullRow.hidden === false, '点「显示完整地址」后才展开');
+check(btn.textContent === '收起完整地址', '展开后按钮转「收起完整地址」 → ' + btn.textContent);
+check(btn.attrs['aria-expanded'] === 'true', '展开后 aria-expanded=true');
+toggleFullUrl(btn);
+check(fullRow.hidden === true, '再点一次收起，回到脱敏');
+check(btn.textContent === '显示完整地址' && btn.attrs['aria-expanded'] === 'false',
+      '收起后按钮与 aria-expanded 都回到默认');
+
+// 复制只读展开块里的 <code>，并且只走 copyText（= 剪贴板）。
+let copied = null;
+function copyText(t) { copied = t; }
+const codeEl = {textContent: secret};
+copyFullUrl({closest(sel) {
+  return sel === '.url-full' ? {querySelector(q) { return q === 'code' ? codeEl : null; }} : null;
+}});
+check(copied === secret, '复制的内容来自展开块里的 <code>（不是另存的 data-*）');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('source url masking: all checks passed');
+"""
+
+
+class TestSourceUrlMasking(unittest.TestCase):
+    """item 149：默认视图与 title 都不许出现完整订阅 URL（含 token）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_default_row_and_titles_hide_the_full_url(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源地址脱敏断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "ageText", "delayStampTip",
+                                       "sourceDelayCells", "maskUrl", "sourceRowHtml",
+                                       "toggleFullUrl", "copyFullUrl"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + SOURCE_URL_MASK_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "来源地址脱敏断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_the_old_full_url_in_title_is_gone_and_reveal_is_wired(self):
+        html = self._index()
+        self.assertTrue('title="${esc(s.url)}"' not in html,
+                        "完整订阅地址不许再放进 title（悬停就全露出来了）")
+        row = panel_function(html, "sourceRowHtml")
+        self.assertIn("maskUrl(s.url)", row, "来源行必须渲染脱敏后的地址")
+        self.assertTrue('title="${esc(s.url)}"' not in row,
+                        "sourceRowHtml 里也不许有旧的 title 写法")
+        # 展开/复制必须真接上：按钮 data-act 在点击委托里，复制只读展开块里的 <code>。
+        self.assertIn("act==='src-url'", html, "「显示完整地址」按钮没有点击分支")
+        self.assertIn("act==='src-url-copy'", html, "展开块里的复制按钮没有点击分支")
+        self.assertIn("toggleFullUrl(b)", html, "展开分支要接 toggleFullUrl")
+        self.assertIn("copyFullUrl(b)", html, "复制分支要接 copyFullUrl")
+        self.assertIn("classList.contains('url-row')", panel_function(html, "toggleFullUrl"),
+                      "展开只认紧跟主行的 url-row（别把整页地址都展开）")
+        self.assertIn("querySelector('code')", panel_function(html, "copyFullUrl"),
+                      "复制要读展开块里的 <code>，别把完整地址另存一份到 data-* 属性")
+
+
+# ── item 150：端口条目的「测通」要有行内进行中 / 结果，不可测时禁用并说明前提 ─────
+PROBE_STATE_DRIVER = DRIVER_HEAD + r"""
+const base = {port: 20001, name: 'random3', mode: 'random', enabled: true,
+  listener_ok: true, skip_reason: '', state: '', state_label: '', warn_reason: '',
+  members: ['A'], members_active: ['A'], dropped_members: [], note: '', probe: {}};
+function probeBtn(html) {
+  const m = html.match(/<button[^>]*data-act="pe-probe"[^>]*>[^<]*<\/button>/);
+  return m ? m[0] : '';
+}
+
+// ── 可测 / 三种不可测前提 ──
+let g = probeGate(base, true, null);
+check(g.disabled === false, '可测时按钮不禁用');
+check(g.label === '测通', '可测时按钮文案是「测通」 → ' + g.label);
+check(typeof g.title === 'string' && g.title.includes('20001') && g.title.includes('12 秒'),
+      '可测时 title 说清打哪条口、最长多久 → ' + g.title);
+
+g = probeGate({...base, enabled: false}, true, null);
+check(g.disabled === true, '已停用条目禁用「测通」');
+check(g.title.includes('已停用'), '已停用时 title 说清前提 → ' + g.title);
+
+g = probeGate({...base, listener_ok: false, skip_reason: '成员不在节点名单'},
+              true, null);
+check(g.disabled === true, '这一轮没生成的条目禁用「测通」');
+check(g.title.includes('没生成') && g.title.includes('成员不在节点名单'),
+      '未生成时 title 带 skip_reason → ' + g.title);
+
+g = probeGate(base, false, null);
+check(g.disabled === true, '内核不可用时禁用「测通」');
+check(g.title.includes('内核不可用'), '内核不可用时 title 说清原因 → ' + g.title);
+
+g = probeGate(base, true, {running: true});
+check(g.disabled === true, '进行中按钮禁用，防重复发请求');
+check(g.label.includes('测试中'), '进行中按钮转「测试中…」 → ' + g.label);
+
+// coreUp 未知（还没取到 /status）时不禁用：不把「没取到」当成「内核没了」。
+g = probeGate(base, null, null);
+check(g.disabled === false, '内核状态未知时不禁用（还没取到 status）');
+
+// ── 行内状态文案 ──
+const running = probeInline(base, {running: true});
+check(running.text.includes('测试中'), '行内进行中写「测试中」 → ' + running.text);
+
+const ok = probeInline(base, {ok: true, ip: '203.0.113.9', ms: 321, user: 'acct-1'});
+check(ok.cls === 'ok', '成功结果用 ok 类');
+check(ok.text.includes('203.0.113.9') && ok.text.includes('321ms')
+      && ok.text.includes('acct-1'),
+      '通：出口 IP + 耗时 + 账号都要在行里 → ' + ok.text);
+
+const bad = probeInline(base, {ok: false,
+  error: 'URLError: timed out\n第二行不该出现在行内'});
+check(bad.cls === 'err', '失败结果用 err 类');
+check(bad.text.includes('URLError: timed out'), '不通：行内给原因 → ' + bad.text);
+check(!bad.text.includes('第二行不该出现在行内'), '不通：行内只取原因首行 → ' + bad.text);
+check(bad.tip.includes('第二行不该出现在行内'), '原因全文进 title，行内不被长原因撑开');
+
+// 服务端记下的上一次结果：刷新列表后还能回看，且写清是多久以前。
+const lastOk = probeInline({...base,
+  probe: {ok: true, ip: '198.51.100.7', ms: 88, age_s: 180, ts: 1}}, null);
+check(lastOk.text.includes('198.51.100.7') && lastOk.text.includes('88ms'),
+      '上次测通也能回看 IP 与耗时 → ' + lastOk.text);
+check(lastOk.text.includes('3 分钟前'), '上次结果写明多久以前 → ' + lastOk.text);
+const lastBad = probeInline({...base,
+  probe: {ok: false, error: 'connect refused', age_s: 20, ts: 1}}, null);
+check(lastBad.text.includes('connect refused') && lastBad.text.includes('20 秒前'),
+      '上次不通也回看原因与时间 → ' + lastBad.text);
+const never = probeInline(base, null);
+check(never.text.includes('还没测过'), '没测过的行要说「还没测过」 → ' + never.text);
+
+// ── 行渲染：按钮 disabled 条件、title / aria-label、行内结果元素 ──
+const okRow = entryRows([base], true, '', true, {});
+let btn = probeBtn(okRow);
+check(!!btn, '可测行有「测通」按钮');
+check(!/ disabled/.test(btn), '可测行按钮不禁用 → ' + btn);
+check(/title="[^"]+"/.test(btn), '按钮有 title（可读名称） → ' + btn);
+check(/aria-label="[^"]+"/.test(btn), '按钮有无障碍名称 → ' + btn);
+check(okRow.includes('class="probe-state'), '行内有结果元素');
+check(okRow.includes('data-probe-port="20001"'), '结果元素标了端口，重画时能对上');
+
+const offRow = entryRows([{...base, enabled: false}], true, '', true, {});
+btn = probeBtn(offRow);
+check(/ disabled/.test(btn), '已停用行按钮 disabled → ' + btn);
+check(/title="[^"]*已停用/.test(btn), '已停用行 title 说清前提 → ' + btn);
+
+const skipRow = entryRows([{...base, listener_ok: false}], true, '', true, {});
+btn = probeBtn(skipRow);
+check(/ disabled/.test(btn), '未生成行按钮 disabled → ' + btn);
+check(/title="[^"]*没生成/.test(btn), '未生成行 title 说清前提 → ' + btn);
+
+const coreRow = entryRows([base], true, '', false, {});
+btn = probeBtn(coreRow);
+check(/ disabled/.test(btn), '内核不可用时按钮 disabled → ' + btn);
+check(/title="[^"]*内核不可用/.test(btn), '内核不可用 title 说清原因 → ' + btn);
+
+const runningRow = entryRows([base], true, '', true, {20001: {running: true}});
+btn = probeBtn(runningRow);
+check(/ disabled/.test(btn), '测试中按钮 disabled → ' + btn);
+check(btn.includes('测试中…'), '测试中按钮转文案 → ' + btn);
+
+const resultRow = entryRows([base], true, '',
+  true, {20001: {ok: true, ip: '1.2.3.4', ms: 5, user: 'u'}});
+check(/probe-state ok/.test(resultRow), '成功结果留在行里（ok 类）');
+check(resultRow.includes('1.2.3.4'), '成功结果的行内文本带出口 IP');
+
+// 概览那张表没有动作列，别把测通按钮/结果塞进去。
+const home = entryRows([base], false, '', true, {});
+check(!home.includes('pe-probe'), '概览条目表不出现「测通」按钮');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('port entry probe state: all checks passed');
+"""
+
+
+class TestPortProbeState(unittest.TestCase):
+    """item 150：「测通」的三态禁用、行内进行中/结果、按钮可读名称。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_probe_gate_inline_state_and_rows(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过端口测通状态断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "ageText", "modeText", "entryState",
+                                       "probeGate", "probeReasonLine", "probeInline",
+                                       "entryRows"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + PROBE_STATE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "端口测通状态断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_probe_is_wired_to_inline_state_without_backend_change(self):
+        html = self._index()
+        body = panel_function(html, "probeEntry")
+        self.assertIn("/api/v1/portentries/probe", body,
+                      "probeEntry 还打原来那条接口")
+        self.assertIn("PROBE_UI[port]={running:true}", body,
+                      "点击后先把该行置为进行中")
+        self.assertGreaterEqual(body.count("paintPortTables()"), 2,
+                                "进行中与结果各重画一次行内状态")
+        self.assertIn("if(act==='pe-probe')probeEntry(", html,
+                      "点击委托要接到 probeEntry，别只留 toast")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("paintPortTables()", refresh,
+                      "status 的内核结论变了要用缓存条目重画（禁用条件跟着走）")
+        # 后端语义与返回不改：probe 路由仍是一行透传。
+        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
+            server = fh.read()
+        self.assertIn('POOL.probe_port_entry(body.get("port"),', server,
+                      "probe 路由不该被面板改动带着改")

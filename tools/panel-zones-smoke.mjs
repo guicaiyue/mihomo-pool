@@ -3,7 +3,8 @@
  *
  * 用最小 DOM 跑 index.html 里的面板脚本，喂一份假 /api/v1/portentries：
  * 断言手写条目表只放手写条目、国家分区表画国家/节点/阈值/端口（0 端口写「未分配」，
- * 零节点的国家整行置灰）、设置页的国家→端口绑定能解析也能回显、保存时三个新键真的发出去。
+ * 零节点的国家整行置灰）、设置页的国家→端口绑定能解析也能回显、保存时三个新键真的发出去，
+ * 以及「测通」真的从「测试中…」走到行内结果（item 150）。
  *
  *   node tools/panel-zones-smoke.mjs
  * 退出码 1 = 渲染断言失败。它在 gate 里（`tests/test_panel_js.py` 的
@@ -59,7 +60,8 @@ const portentries = {
   range: { first: 20000, last: 20999, source: 'default' },
   entries: [
     { port: 20005, name: '手写池', mode: 'random', members: ['a'], users: {}, via: '',
-      note: '', enabled: true, auto_country: '', members_active: ['a'], credentials: [] },
+      note: '', enabled: true, auto_country: '', members_active: ['a'], credentials: [],
+      listener_ok: true, skip_reason: '', probe: {} },
     { port: 20000, name: '自动分区 · 日本', mode: 'random', members: ['JP-a', 'JP-b'],
       users: {}, via: '', note: '', enabled: true, auto_country: 'JP',
       members_active: ['JP-a', 'JP-b'], credentials: [] },
@@ -164,6 +166,25 @@ const body = JSON.parse(saved.body);
 assert.strictEqual(body.country_zones, 1);
 assert.strictEqual(body.country_threshold_ms, 1500);
 assert.deepStrictEqual(JSON.parse(JSON.stringify(body.country_bindings)), { JP: 20010 });
+
+// ── item 150：测通的行内三态（进行中 → 结果）──
+// 用一个自己控制的 Promise 卡住接口，才能看到「测试中…」那一帧；放行后结果留在行里。
+let resolveProbe = null;
+context.__routes['/api/v1/portentries/probe'] = new Promise(res => { resolveProbe = res; });
+const probePromise = vm.runInContext('probeEntry(20005)', context);
+const running = el('#ports-body').innerHTML;
+assert(/data-act="pe-probe"[^>]*disabled/.test(running),
+  '点测通后这一行的按钮要禁用：' + running.slice(0, 400));
+assert(running.includes('测试中…'), '按钮要转「测试中…」：' + running.slice(0, 400));
+assert(running.includes('class="probe-state') && running.includes('测试中'),
+  '行内要有进行中的状态元素：' + running.slice(0, 400));
+resolveProbe({ ok: true, ip: '203.0.113.9', ms: 321, user: 'acct-1' });
+await probePromise;
+const done = el('#ports-body').innerHTML;
+assert(done.includes('通 · 出口 203.0.113.9'), '成功后行内要有出口 IP：' + done.slice(0, 500));
+assert(done.includes('321ms') && done.includes('账号 acct-1'), '行内要有耗时与账号');
+assert(!done.includes('测试中…'), '结果回来后不能再停在「测试中…」');
+assert(done.includes('data-probe-port="20005"'), '结果元素要标端口，重画时能对上');
 
 console.log('panel-zones-smoke: OK · 手写 ' + (manual.match(/<tr/g) || []).length +
   ' 行 / 分区 ' + portentries.zones.length + ' 行');
