@@ -829,6 +829,18 @@ class TestSettings(unittest.TestCase):
             with self.assertRaises(m.PoolError):
                 p.update_settings({"auto_test_s": -1})
 
+    def test_nodes_view_globe_positions(self):
+        p = TestInject._fake_pool(self)
+        p.node_list = ["JP-Tokyo", "HK-Central", "unknown"]
+        p.node_types = {}
+        p.cache = m.DelayCache()
+        p.node_quality = {"JP-Tokyo": {"lat": 35.7, "lon": 139.7}}
+        rows = {n["name"]: n for n in p.nodes_view(dedupe=False)}
+        self.assertEqual(rows["JP-Tokyo"]["geo"], (35.7, 139.7))
+        self.assertEqual(rows["JP-Tokyo"]["geo_source"], "measured")
+        self.assertEqual(rows["HK-Central"]["geo_source"], "region:HK")
+        self.assertIsNone(rows["unknown"]["geo"])
+
     def test_nodes_view_tested_flag(self):
         p = TestInject._fake_pool(self)
         p.node_list = ["a", "b", "c"]

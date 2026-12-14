@@ -15,7 +15,7 @@
   }catch(e){}
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=1">
+<link rel="stylesheet" href="/static/app.css?v=2">
 </head>
 <body>
 <div id="login">
@@ -119,6 +119,27 @@
           <button class="btn gray" onclick="refresh()">刷新</button>
           <span id="home-msg" class="muted"></span>
         </div>
+        <section class="box" id="globe">
+          <h3>节点地球仪</h3>
+          <div class="orbit">
+            <canvas aria-label="拖动旋转地球，悬停或轻触节点预览往返路径"></canvas>
+            <div class="orbit-panel">
+              <strong id="orbit-count">正在读取节点…</strong>
+              <div class="muted">拖动旋转 · 悬停或轻触节点 · 同址可在下方切换</div>
+              <form id="orbit-origin">
+                <label>机器位置（纬度, 经度）<input required placeholder="例如 31.23, 121.47" aria-label="机器纬度和经度"></label>
+                <button class="btn gray">设置</button>
+                <button type="button" class="btn gray" id="orbit-place" aria-pressed="false">球面选点</button>
+              </form>
+              <div class="muted" id="orbit-note">设置起点后可播放往返动画，仅保存在此浏览器。</div>
+              <select aria-label="选择节点" id="orbit-node"></select>
+              <select aria-label="选择链路" id="orbit-port" hidden></select>
+              <div id="orbit-route"></div>
+              <div class="row"><button class="btn" id="orbit-play" disabled>播放往返</button><span id="orbit-phase" class="muted"></span></div>
+              <div class="muted">配置路径示意 · 位置取自出口 IP 缓存或地区估算</div>
+            </div>
+          </div>
+        </section>
         <div class="box">
           <h3>端口条目</h3>
           <div class="tbl">
@@ -446,6 +467,8 @@
   </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
+<script src="/static/land.js"></script>
+<script src="/static/globe.js"></script>
 <script>
 const $=s=>document.querySelector(s);
 function token(){return localStorage.getItem('mpool_token')||''}
@@ -2358,6 +2381,7 @@ function zoneRows(list,enabled){
 }
 async function loadPortEntries(){
   const d=await api('/api/v1/portentries');
+  if(typeof window!=='undefined' && window.nodeGlobe)window.nodeGlobe.refresh(api,d.entries||[]);
   PORTENTRIES=d.entries||[];PORTMETA=d.range||PORTMETA;
   ZONES=d.zones||[];ZONE_ENABLED=!!d.zone_enabled;
   $('#port-range').textContent=PORTMETA.first+'-'+PORTMETA.last;

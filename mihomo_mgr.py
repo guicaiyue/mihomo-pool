@@ -6720,6 +6720,7 @@ class Pool:
                 q = None
             ip_age_s, quality_age_s = self._quality_ages(q)
             delay = fresh.get(name)
+            geo, geo_source = self.node_geo(name)
             is_disabled = name in disabled
             tested = name in fresh
             source = src_map.get(name, "")
@@ -6727,6 +6728,8 @@ class Pool:
                 "name": name,
                 "names": [name],
                 "aliases": 1,
+                "geo": geo,
+                "geo_source": geo_source,
                 "type": self.node_types.get(name, ""),
                 "delay_ms": delay,
                 "tested": tested,

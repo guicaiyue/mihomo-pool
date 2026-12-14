@@ -705,3 +705,14 @@ tools/listeners-watch.py --base-url http://192.168.1.4:8006 \
 - **「测通」也要先问这个口上是谁应答**：`POST /api/v1/portentries/probe` 打之前先做同一句 SOCKS5 问候（`listener_answer`），`foreign` / `none` 直接按「这条端口不存在」回并带上原因，不再往别人的服务上发 `CONNECT`——否则对方的 `400` 会被记成这条链的失败依据（`chain` 条目第三态说的也是「端口上是谁在应答」，不是 `URLError`）。判不了（`unknown`）时照旧真打，不误伤一次正常测通。这和「新建前查」「停用→启用查」「列表里问谁在应答」是同一族的三道门，缺一条就会留下一句误导人的话。
 - 日志：内核 `runtime/mihomo.log`，**有上限**（8 MiB，超了由面板自己 copytruncate 成 `mihomo.log.1`，见上面「内核日志」一节；多大、轮转过没有看 `GET /api/v1/status` 的 `logs`）；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了，面板也不轮转它）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准；**SKIP 会让它退出 1**）；节点页与端口页的渲染冒烟由门禁自己跑（`tools/panel-*-smoke.mjs`，无浏览器时用最小 DOM 验列头、合并行与真实节点名勾选）。
+
+### 概览中的节点地球仪
+
+首次使用请点「球面选点」并在地球上指定运行机器的位置，或填写纬度、经度。
+坐标仅保存在当前浏览器。拖动可旋转，悬停或轻触节点能播放往返路径，同址节点用列表切换。
+链式端口可按端口选择。线路按当前配置和自动路径推算，不表示实时流量或实际回程路由。
+出口 IP 缓存缺坐标时按节点名估算地区，仍无法定位的节点保留在列表里。
+陆地点阵来自 Natural Earth 1:110m land（公有领域），渲染不依赖外部地图服务。
+
+浏览器冒烟在仓库根运行 `node tools/globe-smoke.cjs`，需 playwright-core 和 Chrome，
+可用 CHROME_BIN 指定可执行文件。测试使用模拟接口，不操作真实端口。
