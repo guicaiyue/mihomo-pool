@@ -1826,6 +1826,62 @@ class TestPortModel(unittest.TestCase):
             self.assertEqual(sum(1 for r in second["rules"] if r.startswith("IN-USER,")), 2)
             self.assertEqual(len(p.ctrl.loaded), 2)
 
+    def _apply_source_doc(self, p, d, doc):
+        """把 doc 写成 source.yaml，跑一次 apply_port_entries，返回重建后的 runtime doc。"""
+        import yaml
+        p.source_path = os.path.join(d, "source.yaml")
+        p.runtime_path = os.path.join(d, "config.yaml")
+        p.runtime_ok = True
+        with open(p.source_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(doc, fh, allow_unicode=True)
+
+        class Ctrl:
+            def __init__(self):
+                self.loaded = []
+
+            def load_config(self, path):
+                self.loaded.append(path)
+
+        p.ctrl = Ctrl()
+        p.apply_port_entries()
+        with open(p.runtime_path, encoding="utf-8") as fh:
+            return yaml.safe_load(fh)
+
+    def test_apply_keeps_rule_providers_from_source(self):
+        # 重建配置这条路上 providers 不能丢：source.yaml 里有，runtime 就得有，
+        # 否则 apply 一次（改条目 / 重载）又把池子写成必 fatal 的样子。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, entries=[self._entry(20003, "random", ["a", "b"])])
+            doc = self._doc()
+            doc["rule-providers"] = {"lan": {
+                "type": "http", "behavior": "ipcidr",
+                "url": "https://rules.example/lan.yaml",
+                "path": "./rules/lan.yaml"}}
+            doc["rules"] = ["RULE-SET,lan,DIRECT", "MATCH,PROXY"]
+            got = self._apply_source_doc(p, d, doc)
+            self.assertEqual(doc["rule-providers"], got.get("rule-providers"),
+                             "apply 重建后 rule-providers 要原样还在")
+            self.assertIn("RULE-SET,lan,DIRECT", got["rules"],
+                          "provider 在，规则就得留着")
+
+    def test_apply_drops_rule_set_left_over_from_a_broken_merge(self):
+        # 升级前的合并产物只搬了 rules、没搬 providers。开机 reload 走的就是这条
+        # 重建路，要先把引用缺失的 RULE-SET 剔掉，池子才能起来；否则升级完还是 fatal。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, entries=[self._entry(20003, "random", ["a", "b"])])
+            logs = []
+            p.log = logs.append
+            doc = self._doc()
+            doc["rules"] = ["RULE-SET,legacy_missing,DIRECT", "MATCH,PROXY"]
+            got = self._apply_source_doc(p, d, doc)
+            self.assertFalse(any("legacy_missing" in r for r in got["rules"]),
+                             "source.yaml 里缺 provider 的旧规则不能进 runtime → %r"
+                             % (got["rules"],))
+            self.assertTrue(any(r.upper().startswith("MATCH,") for r in got["rules"]),
+                            "MATCH 兜底不受影响")
+            self.assertTrue(any("legacy_missing" in line for line in logs),
+                            "剔旧规则要进日志 → %r" % (logs,))
+
     def test_apply_is_a_noop_before_the_first_reload(self):
         p = self._pool(entries=[self._entry(20001, "random", ["a"])])
         p.runtime_ok = False
@@ -2451,6 +2507,107 @@ class TestMultiSource(unittest.TestCase):
             rules = doc["rules"]
             self.assertFalse(any("不存在的组" in r for r in rules))
             self.assertTrue(any(r.upper().startswith("MATCH,") for r in rules))
+
+    def test_rule_set_providers_are_carried_with_the_rules_they_back(self):
+        # 根因回归（2026-12-14 线上整池掉线）：合并只搬 rules、不搬 rule-providers，
+        # 于是 `RULE-SET,lan_non_ip,DIRECT` 没有定义 → 内核 `rule set [lan_non_ip]
+        # not found` fatal。这里两份来源：A 自带 provider 并用它，A 的另一条规则
+        # 引用只在 B 里定义的 provider——合并后两类都得在。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            cfg_a = yaml.safe_dump({
+                "proxies": [{"name": "hk-01", "type": "ss", "server": "a.example.com",
+                             "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+                "rule-providers": {"lan_non_ip": {
+                    "type": "http", "behavior": "ipcidr",
+                    "url": "https://rules.example/lan.yaml",
+                    "path": "./rules/lan.yaml", "interval": 86400}},
+                "rules": ["RULE-SET,lan_non_ip,DIRECT",
+                          "RULE-SET,cross_source,DIRECT",
+                          "DOMAIN,keep.example.com,DIRECT",
+                          "MATCH,DIRECT"],
+            }, allow_unicode=True).encode()
+            cfg_b = yaml.safe_dump({
+                "proxies": [{"name": "jp-01", "type": "ss", "server": "b.example.com",
+                             "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+                "rule-providers": {"cross_source": {
+                    "type": "http", "behavior": "domain",
+                    "url": "https://rules.example/cross.yaml",
+                    "path": "./rules/cross.yaml"}},
+                "rules": ["MATCH,DIRECT"],
+            }, allow_unicode=True).encode()
+            p.add_source(cfg_a, "a.yaml")
+            p.add_source(cfg_b, "b.yaml")
+            doc = yaml.safe_load(open(p.source_path, encoding="utf-8"))
+            providers = doc.get("rule-providers")
+            self.assertIsInstance(providers, dict, "合并结果必须带上 rule-providers")
+            self.assertEqual({"lan_non_ip", "cross_source"}, set(providers))
+            # 定义是原样搬过来的，不是只搬了个名字。
+            self.assertEqual("ipcidr", providers["lan_non_ip"]["behavior"])
+            self.assertEqual("https://rules.example/lan.yaml", providers["lan_non_ip"]["url"])
+            # 留下的每条 RULE-SET 规则，引用的 provider 都必须在。
+            rule_set = [r for r in doc["rules"] if r.upper().startswith("RULE-SET,")]
+            self.assertEqual(2, len(rule_set), "两条 RULE-SET 都得留住 → %r" % (doc["rules"],))
+            for r in rule_set:
+                self.assertIn(r.split(",")[1], providers, "规则 %r 的 provider 不在合并结果里" % r)
+
+    def test_rule_set_without_provider_is_dropped_and_logged(self):
+        # 变异用例：删掉 merge 里那道「provider 不存在就丢规则」的滤网，这条必红——
+        # ghost 规则会留在 source.yaml 里，内核下次启动就是 fatal。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            cfg_a = yaml.safe_dump({
+                "proxies": [{"name": "hk-01", "type": "ss", "server": "a.example.com",
+                             "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+                "rules": ["RULE-SET,ghost,DIRECT",
+                          "DOMAIN,keep.example.com,DIRECT",
+                          "MATCH,DIRECT"],
+            }, allow_unicode=True).encode()
+            cfg_b = yaml.safe_dump({
+                "proxies": [{"name": "jp-01", "type": "ss", "server": "b.example.com",
+                             "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+                "rule-providers": {"real": {
+                    "type": "http", "behavior": "domain",
+                    "url": "https://rules.example/real.yaml",
+                    "path": "./rules/real.yaml"}},
+                "rules": ["RULE-SET,real,DIRECT", "MATCH,DIRECT"],
+            }, allow_unicode=True).encode()
+            p.add_source(cfg_a, "a.yaml")
+            p.add_source(cfg_b, "b.yaml")
+            doc = yaml.safe_load(open(p.source_path, encoding="utf-8"))
+            rules = doc["rules"]
+            self.assertFalse(any("ghost" in r for r in rules),
+                             "引用缺失 provider 的规则必须丢 → %r" % (rules,))
+            self.assertIn("RULE-SET,real,DIRECT", rules,
+                          "provider 齐全的 RULE-SET 不能陪葬")
+            self.assertIn("DOMAIN,keep.example.com,DIRECT", rules, "其余规则不受影响")
+            self.assertTrue(any(r.upper().startswith("MATCH,") for r in rules), "MATCH 兜底要在")
+            dropped = [line for line in logs if "dropped 1" in line and "ghost" in line]
+            self.assertTrue(dropped, "丢规则要进日志（几条、缺哪个 provider）→ %r" % (logs,))
+
+    def test_rule_set_inside_logical_rule_is_checked_too(self):
+        # 内嵌写法 `AND,((RULE-SET,x),(DOMAIN,y)),DIRECT` 一样会让内核 fatal；
+        # 按逗号切第二段会把 provider 名看错，所以这里钉住「整条扫」。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            cfg = yaml.safe_dump({
+                "proxies": [{"name": "hk-01", "type": "ss", "server": "a.example.com",
+                             "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+                "rules": ["AND,((RULE-SET,ghost),(DOMAIN,x.example.com)),DIRECT",
+                          "MATCH,DIRECT"],
+            }, allow_unicode=True).encode()
+            p.add_source(cfg, "a.yaml")
+            doc = yaml.safe_load(open(p.source_path, encoding="utf-8"))
+            self.assertFalse(any("ghost" in r for r in doc["rules"]),
+                             "逻辑规则里缺 provider 也要丢 → %r" % (doc["rules"],))
+            self.assertTrue(any("ghost" in line for line in logs), "要记下缺的是哪个 provider")
 
     def test_bulk_disable_saves_once(self):
         with tempfile.TemporaryDirectory() as d:
