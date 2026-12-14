@@ -11,6 +11,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -991,6 +992,64 @@ class TestTagPushDeploys(unittest.TestCase):
         # summary 只是给人看的那一行：显示前 12 位，但不能拿它当 detail.sha
         self.assertIn(full[:12], payload["summary"])
         self.assertNotIn(full, payload["summary"])
+
+    def test_duplicate_event_is_announced_instead_of_looking_like_a_fresh_run(self):
+        """同一 sha 的重复事件要自证：中台只回放上一次结论，这次没有执行部署。
+
+        2026-12-14 发 v2026.12.14 时 deploy 先因拉镜像失败判红；重跑后中台回
+        `{"event":6674,"duplicate":true,...}`——事件 id 里的 sha 已经发过，所以没有重新执行。
+        旧日志只有一行裸 JSON，看的人会以为重试也真的部署了一遍。这里同时钉住：重复时要打
+        ::notice:: 并写 step summary（带上中台的 state）；老中台没有 duplicate 字段时照旧
+        静默通过，不许被 set -e 判红。
+        """
+        run = self.step("deploy", "mihomopool.deploy")["run"]
+        code = shell_code(run)
+        # 判据必须真的读 .duplicate，取不到时显式落到 false（老中台）
+        self.assertIn('has("duplicate")', code)
+        self.assertIn("|| echo false", code)
+        self.assertIn("::notice::", code)
+        self.assertIn("GITHUB_STEP_SUMMARY", code)
+        for phrase in ["重复事件", "本次没有执行部署", "上一次执行"]:
+            self.assertIn(phrase, code, "重复事件的回执没写清：%s" % phrase)
+
+        # 把那一段原样跑一遍，别只做字符串检查
+        start = code.index('duplicate=$(echo "$resp"')
+        end = code.index('echo "已发 ${id}', start)
+        block = code[start:end]
+        full = "0123456789abcdef0123456789abcdef01234567"
+        event_id = "mihomopool.deploy:guicaiyue/mihomo-pool:" + full
+
+        def run_block(resp):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = os.path.join(tmp, "summary.md")
+                script = "\n".join([
+                    "set -euo pipefail",
+                    "id=%s" % shlex.quote(event_id),
+                    "resp=%s" % shlex.quote(resp),
+                    "GITHUB_STEP_SUMMARY=%s" % shlex.quote(summary),
+                    block,
+                ])
+                out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+                body = read(summary) if os.path.exists(summary) else ""
+            return out, body
+
+        out, body = run_block(json.dumps(
+            {"event": 6674, "duplicate": True, "state": "done"},
+            ensure_ascii=False))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("::notice::", out.stdout)
+        self.assertIn("本次没有执行部署", out.stdout)
+        self.assertIn("上一次执行", out.stdout)
+        self.assertIn(event_id, out.stdout)
+        self.assertIn("本次没有执行部署", body)
+        self.assertIn("上一次执行", body)
+        self.assertIn("done", body, "summary 要附上中台回执里的 state")
+
+        # 老中台回执没有 duplicate 字段：不告警、不写 summary，更不能非 0 退出
+        out, body = run_block(json.dumps({"event": 6675}, ensure_ascii=False))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("::notice::", out.stdout)
+        self.assertEqual("", body, "没有 duplicate 字段时不该写重复事件的 summary")
 
     def test_success_is_judged_by_the_first_line(self):
         run = self.step("deploy", "mihomopool.deploy")["run"]
