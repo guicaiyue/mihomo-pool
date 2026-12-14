@@ -103,6 +103,14 @@ class TestController(unittest.TestCase):
         self.assertEqual(self._ctrl().proxy_delay("hk", "http://x/204", 500), 88)
         self.assertIsNone(self._ctrl().proxy_delay("nope", "http://x/204", 500))
 
+    def test_proxy_delay_detail_keeps_the_failure_reason(self):
+        # 一次性链路实测要把「不通」的原因带到面板；proxy_delay 只回 None 是不够的。
+        ok = self._ctrl().proxy_delay_detail("hk", "http://x/204", 500)
+        self.assertEqual({"delay": 88, "error": ""}, ok)
+        bad = self._ctrl().proxy_delay_detail("nope", "http://x/204", 500)
+        self.assertIsNone(bad["delay"])
+        self.assertIn("404", bad["error"])
+
     def test_select_sends_name(self):
         self._ctrl().select("HUB-ROTATE", "hk")
         self.assertEqual(FakeController.last_select, "hk")
