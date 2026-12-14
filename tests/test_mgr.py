@@ -2799,6 +2799,52 @@ class TestMultiSource(unittest.TestCase):
             with self.assertRaises(m.ConfigError):
                 p.set_source_enabled(r["source"]["id"], False)
 
+    def test_toggle_last_readable_source_preserves_index_and_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            active = p.add_source(self._cfg("hk"), "sub-29.yaml")["source"]
+            standby = p.add_source(self._cfg("jp", prefix="jp"), "standby.yaml")["source"]
+            os.remove(p._source_file(standby["id"]))
+            p.rebuild_source()
+
+            def snapshot():
+                with open(p.sources_index_path, "rb") as index, open(p.source_path, "rb") as config:
+                    return index.read(), config.read()
+
+            before = snapshot()
+            with self.assertRaises(m.ConfigError) as error:
+                p.set_source_enabled(active["id"], False)
+            self.assertTrue(self._ready_sources_view(p)[0]["enabled"])
+            self.assertEqual(snapshot(), before)
+            self.assertIn("未停用", str(error.exception))
+            self.assertIn("先", str(error.exception))
+
+    def test_toggle_with_unmeasured_alternative_and_write_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            active = p.add_source(self._cfg("hk"), "sub-29.yaml")["source"]
+            p.add_source(self._cfg("d1", "d2", "d3", prefix="dead"), "dead-3.yaml")
+            with unittest.mock.patch.object(p, "_write_state_text", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    p.set_source_enabled(active["id"], False)
+            self.assertTrue(p.sources[0]["enabled"])
+            with open(p.sources_index_path) as fh:
+                self.assertTrue(json.load(fh)[0]["enabled"])
+            p.set_source_enabled(active["id"], False)
+            a, b = self._ready_sources_view(p)
+            self.assertFalse(a["enabled"])
+            self.assertEqual((0, 3), (a["merged_count"], b["merged_count"]))
+
+    def test_duplicate_count_distinguishes_within_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("a"), "first.yaml")
+            data = self._cfg("b", "c", "d").replace(b"hk2.example", b"hk1.example")
+            p.add_source(data, "second.yaml")
+            row = self._ready_sources_view(p)[1]
+            self.assertEqual(2, row["duplicate_count"])
+            self.assertEqual(1, row["other_source_duplicate_count"])
+
     def test_rules_pointing_at_missing_nodes_dropped(self):
         # 来源 A 的规则指向来源 B 的组名，B 停用后这条规则必须丢，
         # 否则 mihomo 会因为未知目标整份配置加载失败。
@@ -8207,7 +8253,7 @@ class TestStateWriteFailures(unittest.TestCase):
         p = self._pool()
         p.node_list = ["a"]
         p.sources = [{"id": "s1", "name": "s1", "enabled": True}]
-        p.rebuild_source = lambda: {"sources": 1, "nodes": 1}
+        p.rebuild_source = lambda candidate=None: {"sources": 1, "nodes": 1}
         port = portpool.free_port()
         with unittest.mock.patch.object(m, "host_port_busy", lambda port: False), \
                 self._fail_writes("port_entries.json", "settings.json", "sources.json"):
