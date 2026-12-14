@@ -195,6 +195,29 @@ jobs:
             -H 'content-type: application/json' -d "$payload")
           echo "$resp"
           event=$(echo "$resp" | jq -r .event)
+
+          # 中台按事件 id 去重：同一个 `mihomopool.deploy:<repo>:<sha>` 再发一次不会重新执行，
+          # 只回放上一次的结论。2026-12-14 发 v2026.12.14 时 deploy 先因拉镜像失败判红，重跑后
+          # 中台只回了一行 `{"event":...,"duplicate":true,...}`——日志里看不出「这次没有执行部署」，
+          # 很容易被读成「重试也跑过了」。重复事件必须在 CI 回执里自己说清，不能只留一行裸 JSON。
+          # 老中台没有 duplicate 字段：jq 取不到就按 false 走，行为与以前完全一致（不因 set -e 炸）。
+          duplicate=$(echo "$resp" | jq -r 'if has("duplicate") then (.duplicate == true) else false end' 2>/dev/null || echo false)
+          if [ "$duplicate" = "true" ]; then
+            # 中台若在回执里带了 state 就一起写进 step summary；没有就不写这一行。
+            hub_state=$(echo "$resp" | jq -r 'try ((.state // .runs[0].state) // empty) catch empty' 2>/dev/null || true)
+            notice="中台判定这是重复事件（${id} 里的同一个 sha 之前已经发过），本次没有执行部署，下面的结论来自上一次执行。"
+            echo "::notice::${notice}"
+            {
+              echo "## 重复事件：本次没有执行部署"
+              echo ""
+              echo "${notice}"
+              if [ -n "${hub_state:-}" ]; then
+                echo ""
+                echo "- 中台回执 state：\`${hub_state}\`"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           echo "已发 ${id}（中台事件 ${event}），最多等 $((WAIT / 60)) 分钟"
 
           # 按**墙上时间**截止，不按轮数：旧写法是 rounds=$((WAIT / 4)) 次「sleep 4 + 一次 curl」，
