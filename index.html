@@ -2878,6 +2878,10 @@ function setImportBusy(busy,kind){
   if(busy){
     const receipt=$('#imp-'+kind+'-receipt');
     if(receipt)receipt.textContent='';
+    const previous=$('#toast');
+    clearTimeout(previous._h);
+    previous.style.display='none';
+    previous.textContent='';
   }
   ['imp-url','imp-path','imp-url-btn','imp-path-btn'].forEach(id=>{
     const el=$('#'+id);if(el)el.disabled=!!busy;
