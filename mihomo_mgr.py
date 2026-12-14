@@ -4216,6 +4216,8 @@ class Pool:
         # 同一份内容再导入是「更新同一条」，不是新增：把「这次和上次是不是同一份」
         # 作为回执的一部分交给面板，别让面板拿 nodes 数去猜。
         previous_sha = target.get("sha256") if isinstance(target, dict) else None
+        previous_name = target.get("name") if target else None
+        previous_url = target.get("url") if target else None
         same_content = bool(previous_sha and previous_sha == sha)
         action = "updated" if target is not None else "added"
         if target is None:
@@ -4254,6 +4256,8 @@ class Pool:
         if merge:
             self.rebuild_source()
         return {"source": dict(target), "action": action, "history": history,
+                "name_changed": action == "updated" and previous_name != target.get("name"),
+                "url_changed": action == "updated" and previous_url != target.get("url"),
                 "same_content": same_content, "saved": saved, "write": write}
 
     def remove_source(self, source_id):
@@ -4286,9 +4290,11 @@ class Pool:
         target = self._find_source(source_id)
         if target is None:
             raise PoolError("来源不存在: %s" % source_id)
-        target["enabled"] = bool(enabled)
+        # 用候选列表重建，失败时读者和 sources.json 都仍看到原状态。
+        candidate = dict(target, enabled=bool(enabled))
+        self.rebuild_source(candidate=candidate)
+        target["enabled"] = candidate["enabled"]
         saved, write = self._save_sources()
-        self.rebuild_source()
         return {"source": dict(target), "saved": saved, "write": write}
 
     def sources_view(self):
@@ -4347,6 +4353,7 @@ class Pool:
                 item["merged_count"] = None
                 item["skipped_count"] = None
                 item["duplicate_count"] = None
+                item["other_source_duplicate_count"] = None
                 item["name_conflict_count"] = None
                 item["invalid_count"] = None
                 item["skip_reason"] = item["file_error"]
@@ -4370,6 +4377,7 @@ class Pool:
             item["merged_count"] = int(a.get("merged_count") or 0)
             item["skipped_count"] = int(a.get("skipped_count") or 0)
             item["duplicate_count"] = int(a.get("duplicate_count") or 0)
+            item["other_source_duplicate_count"] = int(a.get("other_source_duplicate_count") or 0)
             item["name_conflict_count"] = int(a.get("name_conflict_count") or 0)
             item["invalid_count"] = int(a.get("invalid_count") or 0)
             item["skip_reason"] = a.get("skip_reason") or ""
@@ -4481,6 +4489,7 @@ class Pool:
                 "merged_count": 0,
                 "skipped_count": 0,
                 "duplicate_count": 0,
+                "other_source_duplicate_count": 0,
                 "name_conflict_count": 0,
                 "invalid_count": 0,
                 "skip_reason": "",
@@ -4510,9 +4519,12 @@ class Pool:
                 fp = self.node_fingerprint(p)
                 if fp in seen_fp:
                     rec["duplicate_count"] += 1
+                    owner_id, owner_label = seen_fp[fp]
+                    if owner_id != sid:
+                        rec["other_source_duplicate_count"] += 1
                     if not rec["skip_reason"]:
                         rec["skip_reason"] = (
-                            "与来源 %s 的节点内容重复（同内容指纹）" % seen_fp[fp])
+                            "与来源 %s 的节点内容重复（同内容指纹）" % owner_label)
                     continue
                 if name in seen_names:
                     rec["name_conflict_count"] += 1
@@ -4522,7 +4534,7 @@ class Pool:
                             % (seen_names[name][0], seen_names[name][1], name))
                     continue
                 merged_names.append(name)
-                seen_fp[fp] = label
+                seen_fp[fp] = (sid, label)
                 seen_names[name] = (label, "节点")
                 rec["merged_count"] += 1
             rec["skipped_count"] = rec["file_nodes"] - rec["merged_count"]
@@ -4539,7 +4551,7 @@ class Pool:
             audit[sid] = rec
         return audit
 
-    def rebuild_source(self):
+    def rebuild_source(self, candidate=None):
         """把所有启用来源合并成 source.yaml。
 
         · 节点按内容指纹去重，同一节点只保留第一次出现的名字；
@@ -4552,7 +4564,10 @@ class Pool:
         静默。收尾一行汇总 sources/dropped_sources/proxies_in/proxies_out/dedupe_*；
         同名不同内容的冲突单独再记一句（最多列 5 条）。
         """
-        enabled = [s for s in self.sources if s.get("enabled", True)]
+        sources = self.sources
+        if candidate is not None:
+            sources = [candidate if s["id"] == candidate["id"] else s for s in sources]
+        enabled = [s for s in sources if s.get("enabled", True)]
         merged = {
             "allow-lan": True,
             "mode": "rule",
@@ -4650,6 +4665,8 @@ class Pool:
                     carried_providers.setdefault(str(pname), pdef)
             carried_rules.extend(doc.get("rules") or [])
         if not merged["proxies"]:
+            if candidate is not None and not candidate["enabled"]:
+                raise ConfigError("未停用：其他来源没有可合并的节点，请先导入或启用有节点的来源，或修复缺失的来源文件")
             raise ConfigError("所有来源都没有可用节点（或都已停用）")
         if carried_providers:
             merged["rule-providers"] = carried_providers

@@ -4745,6 +4745,9 @@ class TestChainProbePanel(unittest.TestCase):
 
     def test_panel_has_target_transit_selects_and_a_persistent_result_area(self):
         html = self._index()
+        nodes = html.split('id="p-nodes"', 1)[1].split('<div class="page"', 1)[0]
+        self.assertIn("指定中转", nodes)
+        self.assertIn("端口页的「手动链路实测」", nodes)
         for needle in ('id="chain-probe-target"', 'id="chain-probe-transit"',
                        'onclick="runChainProbe()"', 'id="chain-probe-result"'):
             self.assertIn(needle, html, "手动链路实测缺 %s" % needle)
@@ -5001,6 +5004,13 @@ const okReload = {nodes: 5, skipped_entries: [], listeners: []};
         '失败后输入与按钮也必须恢复');
   check(E['imp-url-busy'].textContent === '', '失败后进行中说明清掉');
 
+  const retry = impUrl();
+  check(!E['imp-url-receipt'].textContent && E['imp-url-busy'].textContent.includes('正在拉取'),
+        '重试时旧失败回执应已清空');
+  pending.shift().res({action: 'added', source: {name:'retry.yaml'}, reload:okReload});
+  await retry;
+  check(E['imp-url-receipt'].textContent.includes('retry.yaml'), '只显示本次结果');
+
   // 5) 文件导入同一套：进行中态在文件按钮旁。
   $('#imp-path-receipt').textContent = '';
   const third = impPath();
@@ -5118,6 +5128,17 @@ check(mergedRow.includes('与来源 clash 的节点内容重复'),
 check(mergedRow.includes('内容重复 3'), '差额原因带重复计数 3');
 check(mergedRow.includes('同名 1'), '差额原因带同名计数 1');
 
+const duplicate = sourceRowHtml({...merged, merged_count:0, skipped_count:29,
+  duplicate_count:29, other_source_duplicate_count:29, name_conflict_count:0,
+  measured_count:20, usable_count:16}, 500, 180).split('</td>');
+check(duplicate[2].replace(/<[^>]+>/g, ' ').includes('与其他来源内容重复 29'),
+      '进配置格内写明跨来源重复数');
+[20,16].forEach((n,i)=>{
+  const title=duplicate[3+i].match(/title="([^"]+)"/)[1];
+  check(title.includes(n+' 个节点') && title.includes('按节点名匹配合并池测速记录')
+        && title.includes('含其他来源的同名节点') && title.includes('不是本来源单独测速'),
+        '测速两格 title 写明单位与口径 → '+title);
+});
 const allIn = Object.assign({}, merged, {merged_count: 29, skipped_count: 0,
   duplicate_count: 0, name_conflict_count: 0, skip_reason: ''});
 const allInRow = sourceRowHtml(allIn, 500, 180);
@@ -5131,7 +5152,13 @@ check(same.includes('已更新来源') && same.includes('clash'),
       '同 sha 回执写更新与来源名 → ' + same);
 check(same.includes('307'), '同 sha 回执带文件节点数 307');
 check(same.includes('同一 sha256'), '同 sha 回执点明同一 sha256');
-check(same.includes('来源没有变化'), '同 sha 回执说清来源没有变化');
+const renamed = importReceiptText({action:'updated', same_content:true,
+  name_changed:true, url_changed:false, source:{name:'b.yaml'}});
+check(renamed.includes('同一 sha256') && renamed.includes('名称已更新')
+      && renamed.includes('订阅地址未变') && !renamed.includes('来源没有变化'), '改名回执 → '+renamed);
+const linked = importReceiptText({action:'updated', same_content:true,
+  name_changed:false, url_changed:true});
+check(linked.includes('名称未变') && linked.includes('订阅地址已更新'), '补地址回执 → '+linked);
 check(same.includes('不是这次的改动数'), '同 sha 回执说清节点数不是这次改动数');
 const changed = importReceiptText({action: 'updated', same_content: false,
   source: {id: 'clash', name: 'clash', nodes: 307},
@@ -5157,6 +5184,56 @@ class TestSourceTruth(unittest.TestCase):
     def _index(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             return fh.read()
+
+    def test_toggle_failure_refreshes_source_button_from_server(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "esc", "ageText", "delayStampTip", "sourceDelayCells", "sourceNodeCell",
+            "sourceMergeCell", "sourceFileNote", "sourceRowHtml", "loadSources",
+            "toggleSource", "writeReceiptProblems", "writeReceiptText", "actionToastText"))
+        start = html.index("document.addEventListener('click',async e=>{")
+        handler = html[start:html.index("\n});", start)+4]
+        driver = r'''
+const assert=require('node:assert/strict');
+let click;
+const document={addEventListener:(event,fn)=>{click=fn}};
+''' + handler + r'''
+const STATUS={}, list={}, $=id=>id==='#src-list'?list:null;
+let enabled=true, message='', reads=0;
+function toast(msg){message=msg}
+const requests=[];
+async function api(path,opt){
+  if(path==='/api/v1/sources/toggle'){
+    requests.push(JSON.parse(opt.body));
+    throw Error('未停用：请先启用其他来源');
+  }
+  assert.equal(path,'/api/v1/sources');
+  reads++;
+  return {sources:[{id:'a',enabled,merged_count:enabled?23:0}]};
+}
+(async()=>{
+  function press(){
+    const row=sourceRowHtml({id:'a',enabled},500,null);
+    const [,act,id,en]=row.match(/data-act="(src-toggle)" data-id="([^"]+)" data-en="([01])"/);
+    return click({target:{closest:()=>({dataset:{act,id,en}})}});
+  }
+  await press();
+  assert.deepEqual(requests,[{id:'a',enabled:false}]);
+  assert.equal(reads,1);
+  assert.match(message,/请先启用其他来源/);
+  assert.match(list.innerHTML,/data-en="0">停用</);
+  enabled=false;
+  await press();
+  assert.deepEqual(requests[1],{id:'a',enabled:true});
+  assert.equal(reads,2);
+  assert.match(list.innerHTML,/data-en="1">启用</);
+})().catch(e=>{console.error(e);process.exit(1)});
+'''
+        proc = subprocess.run([node, "-"], input=funcs + driver, text=True, capture_output=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
 
     def test_missing_file_merge_delta_and_same_sha(self):
         node = shutil.which("node")
