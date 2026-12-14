@@ -3977,6 +3977,7 @@ class Pool:
         valid_targets = set()
         carried_groups = []
         carried_rules = []
+        carried_providers = {}
         for src in sorted(enabled, key=lambda s: (s.get("order", 0), str(s.get("id")))):
             doc = self._source_doc(src)
             if not isinstance(doc, dict):
@@ -4012,9 +4013,23 @@ class Pool:
             for g in doc.get("proxy-groups") or []:
                 if isinstance(g, dict) and g.get("name"):
                     carried_groups.append(g)
+            # rule-providers 是 RULE-SET 规则的内容来源，不能只搬 rules 不搬它：
+            # 否则合并出来的配置带着 `RULE-SET,x,DIRECT` 却没有 x 的定义，内核
+            # 直接 `rule set [x] not found` fatal，整池起不来（2026-12-14 线上）。
+            # 同名冲突保留先出现的：来源按 order 排序，先出现的是运维的原始定义；
+            # 后一个来源用同名但不同 URL 的 provider 属于真冲突，换掉会让前面的
+            # 规则内容悄悄变，所以宁可不换（不静默漂移）。
+            providers = doc.get("rule-providers")
+            if isinstance(providers, dict):
+                for pname, pdef in providers.items():
+                    if not pname or not isinstance(pdef, dict):
+                        continue
+                    carried_providers.setdefault(str(pname), pdef)
             carried_rules.extend(doc.get("rules") or [])
         if not merged["proxies"]:
             raise ConfigError("所有来源都没有可用节点（或都已停用）")
+        if carried_providers:
+            merged["rule-providers"] = carried_providers
         valid_targets.update(seen_names)
         valid_targets.update(SPECIAL_PROXIES)
         # 汇总出口：全部节点，运维从一个组里挑
@@ -4048,6 +4063,10 @@ class Pool:
                 continue
             if r not in out_rules:
                 out_rules.append(r)
+        # 第二道：目标合法不代表依赖齐全。RULE-SET 引用的 provider 不在合并后的
+        # rule-providers 里就整条丢，宁可少一条规则也不能交一份必 fatal 的配置。
+        out_rules, _ = self._drop_rule_set_without_provider(
+            out_rules, carried_providers, "merge sources")
         if not any(r.upper().startswith("MATCH,") for r in out_rules):
             out_rules.append("MATCH,汇总出口")
         merged["rules"] = out_rules
@@ -4085,6 +4104,42 @@ class Pool:
             {"name": "HUB-IN-PROBE", "type": "mixed", "port": self.ipq_port, "proxy": GROUP_PROBE, "listen": "127.0.0.1"},
         ]
 
+    # `RULE-SET,<provider>,...`。逻辑规则里也内嵌同一个写法
+    # （`AND,((RULE-SET,x),(DOMAIN,y)),DIRECT`），所以按整条规则扫，不按逗号切：
+    # 切出来的第二段在逻辑规则里是 `((RULE-SET`，会把 provider 名看错。
+    RULE_SET_REF = re.compile(r"RULE-SET,\s*([^,()\s]+)")
+
+    def _drop_rule_set_without_provider(self, rules, providers, where):
+        """丢掉引用了不存在的 rule-providers 的规则；返回（留下的规则, 缺的 provider 计数）。
+
+        内核碰到这种规则是 fatal——`rules[0] [RULE-SET,x,DIRECT] error: rule set [x]
+        not found`——整份配置加载不了，nodes/runtime 全没了。所以宁可丢一条规则，也
+        不能把必定 fatal 的配置交给内核；丢了几条、缺哪几个 provider 必须进日志，
+        不能静默（静默丢规则会让运维以为规则还在生效）。
+
+        `providers` 不是映射（整份配置没有 rule-providers 段）就当作一个都没有。
+        """
+        known = providers if isinstance(providers, dict) else {}
+        kept = []
+        missing = {}
+        for rule in rules or []:
+            if not isinstance(rule, str):
+                # 形状不对的规则不在这里替内核判：原样留着，让内核自己报。
+                kept.append(rule)
+                continue
+            used = {m.group(1) for m in self.RULE_SET_REF.finditer(rule)}
+            absent = sorted(p for p in used if p not in known)
+            if not absent:
+                kept.append(rule)
+                continue
+            for pname in absent:
+                missing[pname] = missing.get(pname, 0) + 1
+        if missing:
+            self.log("%s: dropped %d rules referencing missing rule-providers: %s"
+                     % (where, len(rules or []) - len(kept),
+                        ", ".join("%s×%d" % (p, n) for p, n in sorted(missing.items()))))
+        return kept, missing
+
     def _phase1_doc(self, doc):
         removed = {}
         for key in PORT_KEYS:
@@ -4103,6 +4158,13 @@ class Pool:
         existing = {g.get("name") for g in groups if isinstance(g, dict)}
         if GROUP_PROBE not in existing:
             groups.append({"name": GROUP_PROBE, "type": "select", "proxies": ["DIRECT"]})
+        # 交给内核之前的最后一道：升级前由旧版合并写下的 source.yaml 里只有 rules、
+        # 没有 rule-providers，开机 reload 会照旧 fatal。这里先把引用缺失的 RULE-SET
+        # 规则剔掉，让池子先起来；重建来源后这些规则会随 provider 一起回来。
+        rules = doc.get("rules")
+        if isinstance(rules, list):
+            doc["rules"], _ = self._drop_rule_set_without_provider(
+                rules, doc.get("rule-providers"), "load config")
         return removed, (len(user_listeners) if isinstance(user_listeners, list) else 0)
 
     def _drop_disabled(self, doc):
