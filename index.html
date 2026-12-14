@@ -1867,6 +1867,25 @@ function coreUsable(){
   if(typeof s.runtime_ok==='boolean')return s.runtime_ok;
   return null;
 }
+// 「测通」用哪个账号：条目带账号（sticky / specify）时默认用第一个，random / chain
+// 本来就不带账号。账号列表与「连接信息」同源（后端 view 的 credentials），不在这里
+// 自己拼密码；老服务端没有 credentials 时，sticky 退回 users 的键（密码由后端派生）。
+function probeAccount(e){
+  const list=(e&&Array.isArray(e.credentials))?e.credentials.filter(c=>c&&c.user):[];
+  if(list.length)return list[0];
+  if(e&&e.mode==='sticky'&&e.users){
+    const acct=Object.keys(e.users)[0];
+    if(acct)return {user:acct};
+  }
+  return null;
+}
+// 行内结果的账号后缀：带账号写清是谁；random / chain 没有账号，明确写「本条目不区分账号」，
+// 别让结果里空一截看起来像漏了。sticky / specify 却一个可用账号都没有时也不能冒充 random。
+function probeAccountNote(e,user){
+  if(user)return ' · 账号 '+user;
+  if(e&&(e.mode==='random'||e.mode==='chain'))return ' · 本条目不区分账号';
+  return ' · 本次未带账号';
+}
 // 「测通」按钮为什么不能点：已停用 / 内核不可用 / 这一轮没生成。后端对前两种会回 409，
 // 第三种会拿一个没有 listener 的口去打；行里先禁用并把前提写进 title。
 function probeGate(e,coreUp,ui){
@@ -1882,8 +1901,15 @@ function probeGate(e,coreUp,ui){
     return {disabled:true,label:'测通',
       title:why+'；没有 listener 就没有可测的端口，先看「状态」列与概览的运行状态'};
   }
+  const acct=probeAccount(e);
+  const acctCount=(e&&Array.isArray(e.credentials))
+    ?e.credentials.filter(c=>c&&c.user).length:0;
+  const acctTip=acct
+    ?('；用账号 '+acct.user+(acctCount>1?('（共 '+acctCount+' 个账号，默认第一个）'):''))
+    :((e&&(e.mode==='random'||e.mode==='chain'))?'；本条目不区分账号':'');
   return {disabled:false,label:'测通',
-    title:'经 :'+port+' 打一次 HTTPS 请求：通就回出口 IP、耗时与账号，不通回原因（最长 12 秒）；结果会留在这一行'};
+    title:'经 :'+port+' 打一次 HTTPS 请求：通就回出口 IP、耗时与账号，不通回原因（最长 12 秒）'
+      +acctTip+'；结果会留在这一行'};
 }
 // 失败原因可能多行：行内只放首行（限长），全文进 title。
 function probeReasonLine(s){
@@ -1901,18 +1927,18 @@ function probeInline(e,ui){
     tip:'请求已经发出，结果会替换这一行'};
   if(ui&&typeof ui.ok==='boolean'){
     if(ui.ok)return {cls:'ok',
-      text:'通 · 出口 '+(ui.ip||'—')+' · '+(ui.ms??'—')+'ms'+(ui.user?(' · 账号 '+ui.user):''),
+      text:'通 · 出口 '+(ui.ip||'—')+' · '+(ui.ms??'—')+'ms'+probeAccountNote(e,ui.user),
       tip:'这次测通的结果：出口 IP、耗时与账号；留在这里可回看'};
-    return {cls:'err',text:'不通 · '+probeReasonLine(ui.error),
+    return {cls:'err',text:'不通 · '+(ui.user?('账号 '+ui.user+' · '):'')+probeReasonLine(ui.error),
       tip:'这次测通失败的原因全文：'+String(ui.error||'没给原因')};
   }
   const p=e&&e.probe;
   if(p&&p.ts){
     const when=(typeof p.age_s==='number')?(' · '+ageText(p.age_s)+'前'):'';
     if(p.ok)return {cls:'ok',
-      text:'上次测通 · 出口 '+(p.ip||'—')+' · '+(p.ms??'—')+'ms'+(p.user?(' · 账号 '+p.user):'')+when,
+      text:'上次测通 · 出口 '+(p.ip||'—')+' · '+(p.ms??'—')+'ms'+probeAccountNote(e,p.user)+when,
       tip:'服务端记下的上一次测通结果'+(typeof p.age_s==='number'?('（'+ageText(p.age_s)+'前）'):'')};
-    return {cls:'err',text:'上次不通 · '+probeReasonLine(p.error)+when,
+    return {cls:'err',text:'上次不通 · '+(p.user?('账号 '+p.user+' · '):'')+probeReasonLine(p.error)+when,
       tip:'服务端记下的上一次失败原因：'+String(p.error||'没给原因')};
   }
   return {cls:'muted',text:'还没测过',tip:'点「测通」经这条端口打一次请求，结果会留在这里'};
@@ -2165,19 +2191,24 @@ async function probeEntry(port){
   if(!e){toast('没有端口 '+port+' 的条目',1);return}
   const gate=probeGate(e,coreUsable(),PROBE_UI[port]);
   if(gate.disabled){toast(gate.title,1);return}
+  // 带账号的条目必须「用某个账号」测：listener 写了 users，不带账号只会 407。
+  // 默认第一个账号（与「连接信息」列表同序）；多账号时结果里会写清用的是哪一个。
+  const acct=probeAccount(e);
   PROBE_UI[port]={running:true};
   paintPortTables();
-  toast('正在经 :'+port+' 打一次请求…');
+  toast('正在经 :'+port+' 打一次请求…'+(acct?('（账号 '+acct.user+'）'):''));
   try{
-    const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify({port})});
+    const body={port};
+    if(acct)body.user=acct.user;
+    const r=await api('/api/v1/portentries/probe',{method:'POST',body:JSON.stringify(body)});
     PROBE_UI[port]={ok:!!r.ok,ip:r.ip||'',ms:(typeof r.ms==='number')?r.ms:null,
-                    user:r.user||'',error:r.error||''};
-    const who=r.user?(' · 账号 '+r.user):'';
+                    user:r.user||(acct?acct.user:''),error:r.error||''};
+    const who=probeAccountNote(e,r.user||(acct?acct.user:''));
     toast(r.ok?('端口 '+port+' 通 · 出口 '+r.ip+' · '+r.ms+'ms'+who):('端口 '+port+' 不通：'+r.error),r.ok?0:1);
   }catch(err){
     // 服务端把「不通」也包成 ok:false，api() 会按失败抛出来；错误文案就是原因。
-    PROBE_UI[port]={ok:false,error:err.message};
-    toast(err.message,1);
+    PROBE_UI[port]={ok:false,error:err.message,user:acct?acct.user:''};
+    toast((acct?('账号 '+acct.user+' · '):'')+err.message,1);
   }
   paintPortTables();
 }

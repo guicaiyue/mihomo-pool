@@ -494,8 +494,9 @@ class TestEntryRepairUi(unittest.TestCase):
             self.skipTest("没有 node，跳过条目表重挑动作断言")
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in
-                          ("esc", "modeText", "entryState", "probeGate",
-                           "probeInline", "entryRows"))
+                          ("esc", "modeText", "entryState", "probeAccount",
+                           "probeAccountNote", "probeGate", "probeInline",
+                           "entryRows"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + ENTRY_REPAIR_DRIVER)
             path = fh.name
@@ -4492,8 +4493,8 @@ class TestPortProbeState(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("esc", "ageText", "modeText", "entryState",
-                                       "probeGate", "probeReasonLine", "probeInline",
-                                       "entryRows"))
+                                       "probeAccount", "probeAccountNote", "probeGate",
+                                       "probeReasonLine", "probeInline", "entryRows"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + PROBE_STATE_DRIVER)
             path = fh.name
@@ -4524,3 +4525,125 @@ class TestPortProbeState(unittest.TestCase):
             server = fh.read()
         self.assertIn('POOL.probe_port_entry(body.get("port"),', server,
                       "probe 路由不该被面板改动带着改")
+
+
+# ── 带账号的条目「测通」必须带账号，random 要明说本条目不区分账号 ────────────────
+# 规格：sticky / specify 默认取账号列表第一个（结果里写清账号 X），random 不带账号且
+# 文案含「本条目不区分账号」；失败时按账号测的那次也要把账号留在原因行。
+PROBE_ACCOUNT_DRIVER = DRIVER_HEAD + r"""
+let PORTENTRIES = [
+  {port: 20001, name: 'sticky2', mode: 'sticky', enabled: true,
+   listener_ok: true, skip_reason: '', probe: {}, users: {'acct-1': 'A', 'acct-2': 'B'},
+   credentials: [{user: 'acct-1', password: 'p1', node: 'A'},
+                 {user: 'acct-2', password: 'p2', node: 'B'}]},
+  {port: 20002, name: 'specify1', mode: 'specify', enabled: true,
+   listener_ok: true, skip_reason: '', probe: {}, users: {},
+   credentials: [{user: 'u20002-hk-a-1234', password: 'p3', node: 'hk-a'}]},
+  {port: 20003, name: 'random3', mode: 'random', enabled: true,
+   listener_ok: true, skip_reason: '', probe: {}, users: {}, credentials: []},
+];
+let PROBE_UI = {};
+const calls = [], toasts = [];
+let apiMode = 'ok';
+function coreUsable() { return true; }
+function paintPortTables() {}
+function toast(text, bad) { toasts.push({text: text, bad: bad}); }
+async function api(path, opts) {
+  const body = JSON.parse(opts.body);
+  calls.push({path: path, body: body});
+  if (apiMode === 'throw') throw new Error('URLError: timed out');
+  return {ok: true, ip: '203.0.113.9', ms: 120, user: body.user || ''};
+}
+
+(async () => {
+  // sticky：默认第一个账号，请求体里带 user，结果行写清用的是谁。
+  await probeEntry(20001);
+  check(calls[0].body.port === 20001, 'sticky 请求仍打这条端口 → ' + JSON.stringify(calls[0].body));
+  check(calls[0].body.user === 'acct-1', 'sticky 默认用账号列表第一个 → ' + JSON.stringify(calls[0].body));
+  const stickyGate = probeGate(PORTENTRIES[0], true, null);
+  check(stickyGate.title.includes('acct-1') && stickyGate.title.includes('默认第一个'),
+        '多账号条目的按钮 title 说清默认用第一个 → ' + stickyGate.title);
+  const stickyText = probeInline(PORTENTRIES[0], PROBE_UI[20001]).text;
+  check(stickyText.includes('账号 acct-1'), 'sticky 结果行带账号 → ' + stickyText);
+
+  // specify：账号是派生用户名，也要带进请求体与结果行。
+  await probeEntry(20002);
+  check(calls[1].body.user === 'u20002-hk-a-1234',
+        'specify 请求体带派生账号 → ' + JSON.stringify(calls[1].body));
+  const specifyText = probeInline(PORTENTRIES[1], PROBE_UI[20002]).text;
+  check(specifyText.includes('账号 u20002-hk-a-1234'), 'specify 结果行带账号 → ' + specifyText);
+
+  // random：不带 user，成功行必须明说「本条目不区分账号」，不能空一截。
+  await probeEntry(20003);
+  check(!Object.prototype.hasOwnProperty.call(calls[2].body, 'user'),
+        'random 请求体不带账号 → ' + JSON.stringify(calls[2].body));
+  const randomText = probeInline(PORTENTRIES[2], PROBE_UI[20003]).text;
+  check(randomText.includes('本条目不区分账号'),
+        'random 成功行写「本条目不区分账号」 → ' + randomText);
+  check(!randomText.includes('账号 —') && !/·\s*账号\s*$/.test(randomText),
+        'random 成功行不留空的账号字段 → ' + randomText);
+
+  // 老服务端的条目没有 credentials：sticky 退回 users 的键，账号照样要带上。
+  PORTENTRIES.push({port: 20004, name: 'legacy', mode: 'sticky', enabled: true,
+                    listener_ok: true, skip_reason: '', probe: {},
+                    users: {'legacy-a': 'A'}});
+  await probeEntry(20004);
+  check(calls[3].body.user === 'legacy-a',
+        '没有 credentials 时 sticky 退回 users 第一个账号 → ' + JSON.stringify(calls[3].body));
+
+  // 失败分支：按账号测的，账号要留在原因行与 toast 里。
+  apiMode = 'throw';
+  await probeEntry(20001);
+  const badText = probeInline(PORTENTRIES[0], PROBE_UI[20001]).text;
+  check(badText.includes('账号 acct-1') && badText.includes('URLError'),
+        '失败行同时带账号与原因 → ' + badText);
+  check(toasts[toasts.length - 1].text.includes('账号 acct-1'),
+        '失败 toast 也带账号 → ' + toasts[toasts.length - 1].text);
+
+  if (problems.length) {
+    for (const p of problems) console.error('FAIL ' + p);
+    process.exit(1);
+  }
+  console.log('probe account: all checks passed');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class TestPortProbeAccount(unittest.TestCase):
+    """带账号条目的测通要带账号；random 无账号且文案明确。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_probe_carries_account_and_random_says_none(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过测通带账号断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ageText", "probeAccount", "probeAccountNote",
+                                       "probeGate", "probeReasonLine", "probeInline",
+                                       "probeEntry"))
+        # panel_function 从 "function" 开始截，async 关键字在它前面：补回去，否则
+        # node 会把 probeEntry 当普通函数，里面的 await 直接语法错误。
+        funcs = funcs.replace("\nfunction probeEntry(", "\nasync function probeEntry(")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + PROBE_ACCOUNT_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "测通带账号断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_probe_entry_passes_user_only_when_the_entry_has_one(self):
+        body = panel_function(self._index(), "probeEntry")
+        self.assertIn("const acct=probeAccount(e)", body,
+                      "测通要先取条目账号（默认第一个）")
+        self.assertIn("if(acct)body.user=acct.user", body,
+                      "只有带账号的条目才把 user 放进请求体")
+        self.assertIn("probeAccountNote(e", body,
+                      "结果文案要区分「账号 X」与「本条目不区分账号」")
