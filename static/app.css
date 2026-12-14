@@ -204,6 +204,7 @@ select[multiple]{height:auto;min-height:168px;padding:8px 12px;background-image:
 textarea{width:100%;height:auto;min-height:110px;padding:8px 12px;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6}
 input::placeholder,textarea::placeholder{color:var(--placeholder);opacity:1}
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--ink-3)}
+input:disabled,textarea:disabled,select:disabled{opacity:.55;cursor:not-allowed}
 input[type=number]{width:110px}
 input[type=file]{padding:4px 12px;color:var(--ink-2);font-size:12px}
 input[type=checkbox]{

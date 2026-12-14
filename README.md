@@ -127,6 +127,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **转换失败时回执会说是哪一步**：没配转换器 / 转换器连不上 / 回来的内容不是 Clash / 转出来超过 10MB，四种情况各给一句下一步（只有「没配」才让你去配 `MPOOL_SUBCONVERTER`）；失败回执带 `convert.reason` 与 `convert.detail`，`runtime/service.log` 也留一行（只写目标主机、原因与耗时，不写整条订阅 URL）。成功回执固定带 `"convert": null`。
 - **「刷新」走同一个转换助手**：`/api/v1/sources/refresh` 拉到非 Clash 内容时也会先交给 subconverter，每条来源回执带 `convert`；导入时靠转换进来的 base64 订阅，刷新不会再报「配置根节点必须是映射」这种 YAML 错。
 - **来源 id 按身份派生**：同名但地址不同的订阅各占一条；同一地址改名字重导仍是更新，id 不变。
+- **导入期间先锁入口，结果留在导入区**：拉订阅/读文件最长 30 秒、10MB，点击后立刻禁用两个输入框与两个导入按钮，并在按钮旁写「正在拉取订阅 / 正在读取文件」；请求期间再点不会发第二个请求。成功回执写新增/更新、来源名、文件节点数、合并后节点数与这一轮 listener 重建结果，失败回执只留原因首行与重试提示——都放在导入按钮下面，不靠屏底 3.2 秒就淡出的 toast。
 
 ## 多来源叠加与分组
 
@@ -143,7 +144,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 来源相关接口：
 
 ```
-GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count；envelope 带 delays_ts/delays_age_s）
+GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count / 进配置 merged_count / file_state；envelope 带 delays_ts/delays_age_s）
 POST /api/v1/sources/toggle {"id":"...","enabled":false}   停用/启用来源
 POST /api/v1/sources/remove {"id":"..."}        删除来源（历史版本仍留档）
 POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的）
@@ -243,7 +244,7 @@ POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
 GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / required / weak / reason / 节点数（面板进门用；鉴权结论与 status.auth 同一处）
 GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
-GET  /api/v1/sources                         来源列表（节点数/测出延迟/门限内可用/启用状态 + delays_ts/age：这批数字是哪次测速的）
+GET  /api/v1/sources                         来源列表（节点数/进配置/测出延迟/门限内可用/文件状态 + delays_ts/age：这批数字是哪次测速的）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
 POST /api/v1/reload                          重新注入并热重载
@@ -329,6 +330,8 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
   2026-12-12 的线上快照是 `node_count=307、measured_count=64`（老字段 `alive_count` 同值），同一时刻 `max_ms=500` 下真可用只有 **2**——
   以前这一列就叫「存活」，会被读成「可用 64」。面板现在显示「测出延迟 64 / 门限内可用 2」两列，`title` 各写各的口径。
   **这两个数还是「某一轮测速」的结果**：回执同时给 `delays_ts` / `delays_age_s`（与节点页同源同刻——两边都只读 `_visible_delays_with_ts`，各挑一份就会出现「节点页说未测、来源页把它算进测出延迟」），面板把时间写在提示行与两列 `title` 里；服务端给不出时点时为 `null`，面板明写「不知道这批数字是哪次测的」，绝不拿页面时刻冒充（线上每次上线都重启，重启后到首轮测速之间用的正是上一个进程落盘的那批数）。
+  **来源页还多两格证据**：`merged_count` 是这条来源里实际进了合并配置 `source.yaml` 的节点数，差额按 `skipped_count` 与 `duplicate_count` / `name_conflict_count` / `invalid_count` 给出，`skip_reason` 是第一条原因（指纹重复 / 同名 / 缺 `type`）；面板「进配置」格写合并数，有差额时再写「少 N」，完整原因在 `title`。
+  `file_state` 是来源文件状态：`ok` / `missing`（文件没了）/ `unreadable`（YAML 解析失败、根节点不是映射、`proxies` 不是列表）。**读不到时 `node_count`、`loaded_count`、`measured_count`、`usable_count`、`merged_count`、`skipped_count` 全是 `null`，不是 0**；面板写「—」并给出「来源文件读不到（导入记录还在，N 个是上次的）」与重新导入的修复动作。0 会被读成「文件里没有节点」，与文件没了/读不懂是两件事。
   **订阅地址默认脱敏**：完整 URL 里有 token，默认只显示 `scheme://host/…?***`（路径与 query 掩掉），完整地址只能点行内「显示完整地址」在下一行展开、复制也只从展开块里点；默认视图与任何 `title` 都不放全文。
 - **节点页的「关键词」列**：显示节点名是否命中当前关键词（空关键词时显示「—」），与可用性无关；旧版这一列误叫「门限」。
 - **按出口 IP 合并**（默认开）：同一出口 IP 的多个节点名合并成一行，节点列标「别名 N」，悬浮或点开可看全部名字；
@@ -409,6 +412,8 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 
 **时点给不出就是 `null`，绝不写 `0`**（0 读起来是「刚刚」）。每次运行在 `runtime/service.log` 留**一行**（成功 / 部分成功 / 失败 + 各源计数 + 预算与上限截掉多少），不再把 traceback 折进日志行。
 面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。
+关掉时行内空着的出口 IP / 地理位置单元格 `title` 也写「已关闭」与恢复路径（设置 → IP 质量检测 → 开启；下一轮测速才会顺带补出口 IP），不画成「还没测」；开着但这一轮没跑过（`last_run=null` 且 `sources.*.asked=0`）才写「还没跑」。
+一条出口 IP 都没有时（尤其是 ipq 关掉），节点页「按出口 IP 合并」开关旁会写「现在没有出口 IP，按出口合并不会生效」，关闭态并附恢复路径——不然勾选前后都是 23 行，看起来像开关失效。
 还有一种是「这个进程还没跑过一轮、但盘上有旧记录」：以前只写「这个进程启动前刷的」，而「启动」没有落点；现在用 `status.process` 分四种形态说，且都不编时间：起点可用 → 「早于 14:32 这次启动（3 小时前）刷的」；**空回执 `{}`（`STATUS` 初值 = 面板还没取到过 `/status`，这是面板自己的缺失，不是服务端的毛病）**→ 「面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）」；`started_ts` 为 `null` → 「服务端不知道这次进程是哪一刻起的」；回执有别的键但没有 `process` 字段（老服务端）→ 「这个服务端没给进程起点」。判据是「这份回执是不是空的 / 有没有取到过」，不能只判 `st == null`——真界面传的是 `STATUS` 的初值 `{}`。节点页这条路由 `loadNodes()` 渲染，`/api/v1/nodes` 回执不带 `process`，所以显式把最近一次 `/status` 的 `STATUS` 传进 `ipqHealthText()`（`Pool` 构造只发生一次，起点不会变）。
 
 **这些数各自是什么时候量的**（两套缓存各有窗口：出口 IP 6h、IP 情报 48h）——复用是省外部请求的设计，

@@ -3073,6 +3073,132 @@ class TestMultiSource(unittest.TestCase):
         self.assertEqual(m.Pool.node_fingerprint(a), m.Pool.node_fingerprint(b))
         self.assertNotEqual(m.Pool.node_fingerprint(a), m.Pool.node_fingerprint(c))
 
+    # ---- item 161：来源文件读不到时不许画 0；进了配置几个要有差额原因 ----
+
+    def _ready_sources_view(self, p):
+        """sources_view 要读测速缓存与设置；这里把它们摆成最小可用的真实形状。"""
+        p.node_list = []
+        p.cache = m.DelayCache()
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.last_delays = {}
+        p.last_delays_ts = None
+        return p.sources_view()["sources"]
+
+    def test_sources_view_missing_file_is_not_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01", "hk-02", prefix="a"), "clash")
+            p.node_list = ["hk-01", "hk-02"]
+            view = self._ready_sources_view(p)[0]
+            self.assertEqual("ok", view["file_state"])
+            self.assertEqual(2, view["node_count"])
+            self.assertEqual(2, view["merged_count"])
+            path = p._source_file(view["id"])
+            os.remove(path)
+            view = self._ready_sources_view(p)[0]
+            self.assertEqual("missing", view["file_state"])
+            # 读不到 ≠ 0：节点数、加载数、测出数、可用数、进配置数都必须是 None。
+            for key in ("node_count", "loaded_count", "measured_count",
+                        "usable_count", "merged_count", "skipped_count"):
+                self.assertIsNone(view[key], "%s 读不到文件时不许写成 0" % key)
+            self.assertEqual(2, view["nodes"],
+                             "导入记录里的上次节点数（2）还在，供面板说「是上次的」")
+            self.assertIn("读不到", view["file_error"])
+
+    def test_sources_view_unreadable_yaml_is_not_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01"), "a.yaml")
+            view = self._ready_sources_view(p)[0]
+            with open(p._source_file(view["id"]), "wb") as fh:
+                fh.write(b"proxies: [unclosed\n")
+            view = self._ready_sources_view(p)[0]
+            self.assertEqual("unreadable", view["file_state"])
+            self.assertIsNone(view["node_count"])
+            self.assertIsNone(view["merged_count"])
+            self.assertIn("YAML", view["file_error"])
+            self.assertEqual(1, view["nodes"], "上次导入记录还在")
+
+    def test_sources_view_reports_merge_skips_with_first_reason(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a_nodes = [
+                {"name": "hk-01", "type": "ss", "server": "a1.example.com",
+                 "port": 443, "cipher": "aes-128-gcm", "password": "p"},
+                {"name": "hk-02", "type": "ss", "server": "a2.example.com",
+                 "port": 443, "cipher": "aes-128-gcm", "password": "p"},
+                {"name": "shared", "type": "ss", "server": "a3.example.com",
+                 "port": 443, "cipher": "aes-128-gcm", "password": "p"},
+            ]
+            b_nodes = [
+                # 与 hk-01 内容相同、名字不同：指纹去重会挡掉。
+                dict(a_nodes[0], name="hk-01-copy"),
+                # 与 hk-02 同名、内容不同：同名跳过会挡掉。
+                dict(a_nodes[1], server="b2.example.com"),
+                # 正常进配置。
+                {"name": "jp-01", "type": "ss", "server": "b3.example.com",
+                 "port": 443, "cipher": "aes-128-gcm", "password": "p"},
+            ]
+            p.add_source(yaml.safe_dump({"proxies": a_nodes}).encode(), "a.yaml")
+            r = p.add_source(yaml.safe_dump({"proxies": b_nodes}).encode(), "b.yaml")
+            # 来源文件在导入后可能被人改坏 / 换成不完整内容：缺 type 的节点
+            # rebuild_source 会跳过。导入接口本身会先拒绝这种条目，所以这里
+            # 直接改盘，模拟「文件里确实有、但进不了配置」的那一份。
+            with open(p._source_file(r["source"]["id"]), "wb") as fh:
+                fh.write(yaml.safe_dump({"proxies": b_nodes + [
+                    {"name": "jp-02", "server": "b4.example.com", "port": 443},
+                ]}).encode())
+            p.node_list = ["hk-01", "hk-02", "shared", "jp-01"]
+            view = {x["id"]: x for x in self._ready_sources_view(p)}
+            a_view = view[next(k for k in view if k.startswith("a"))]
+            b_view = view[r["source"]["id"]]
+            self.assertEqual((3, 3, 0), (a_view["node_count"],
+                                         a_view["merged_count"],
+                                         a_view["skipped_count"]))
+            self.assertEqual(4, b_view["node_count"])
+            self.assertEqual(1, b_view["merged_count"])
+            self.assertEqual(3, b_view["skipped_count"])
+            self.assertEqual(1, b_view["duplicate_count"])
+            self.assertEqual(1, b_view["name_conflict_count"])
+            self.assertEqual(1, b_view["invalid_count"])
+            self.assertIn("内容重复", b_view["skip_reason"])
+            self.assertIn("a.yaml", b_view["skip_reason"])
+            # 与真正的合并结果对齐：source.yaml 里只有 A 的三个 + jp-01。
+            doc = yaml.safe_load(open(p.source_path, encoding="utf-8"))
+            self.assertEqual({"hk-01", "hk-02", "shared", "jp-01"},
+                             {x["name"] for x in doc["proxies"]})
+
+    def test_sources_view_disabled_source_says_not_merged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("hk-01", prefix="a"), "a.yaml")
+            r = p.add_source(self._cfg("jp-01", prefix="b"), "b.yaml")
+            p.set_source_enabled(r["source"]["id"], False)
+            p.node_list = ["hk-01"]
+            view = {x["id"]: x for x in self._ready_sources_view(p)}
+            b_view = view[r["source"]["id"]]
+            self.assertEqual("ok", b_view["file_state"])
+            self.assertEqual(1, b_view["node_count"])
+            self.assertEqual(0, b_view["merged_count"])
+            self.assertEqual(1, b_view["skipped_count"])
+            self.assertIn("停用", b_view["skip_reason"])
+
+    def test_add_source_flags_unchanged_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            data = self._cfg("hk-01", prefix="a")
+            url = "https://sub.example/a"
+            r1 = p.add_source(data, "a.yaml", url=url)
+            r2 = p.add_source(data, "a.yaml", url=url)
+            r3 = p.add_source(self._cfg("hk-02", prefix="a"), "a.yaml", url=url)
+            self.assertFalse(r1["same_content"], "第一次导入不是「内容没变」")
+            self.assertEqual("updated", r2["action"])
+            self.assertTrue(r2["same_content"],
+                            "同一份 sha256 再导入要说「内容与上次相同」")
+            self.assertEqual("updated", r3["action"])
+            self.assertFalse(r3["same_content"], "内容变了就不能说同一 sha256")
+
 
 class TestCoreSupervision(unittest.TestCase):
     """内核退出后面板不许继续报绿，而且自己得把它拉回来。

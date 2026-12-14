@@ -95,6 +95,10 @@ def panel_function(html, name):
     if not found:
         raise AssertionError("index.html 里找不到 function %s：用例要断言面板真实源码" % name)
     start = found.start()
+    # async function 的 `async ` 在 function 前面：抽出来的源码要能直接跑，
+    # 不能只留 function 让 await 变成语法错误。
+    if html[max(0, start - 6):start] == "async ":
+        start -= 6
 
     def close_of(idx, opener, closer):
         depth = 0
@@ -565,8 +569,9 @@ class TestSourcePageText(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("esc", "ageText", "delayStampTip", "maxMsHint",
-                                       "sourceDelayCells", "maskUrl", "sourceRowHtml",
-                                       "sourcesHint"))
+                                       "sourceDelayCells", "maskUrl", "sourceNodeCell",
+                                       "sourceMergeCell", "sourceFileNote",
+                                       "sourceRowHtml", "sourcesHint"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_DRIVER)
             path = fh.name
@@ -586,11 +591,11 @@ class TestSourcePageText(unittest.TestCase):
         # <thead> 自己也以 <th 开头，所以只从 <tr> 之后开始扫 <th>，别把 <thead> 当列头。
         row = re.search(r"<tr>(.*?)</tr>", head.group(0), re.S).group(1)
         ths = re.findall(r"<th[^>]*>(.*?)</th>", row, re.S)
-        self.assertEqual(["来源", "节点", "测出延迟", "门限内可用", "订阅地址", ""], ths,
-                         "来源表列头 = 来源/节点/测出延迟/门限内可用/订阅地址/动作")
+        self.assertEqual(["来源", "节点", "进配置", "测出延迟", "门限内可用", "订阅地址", ""], ths,
+                         "来源表列头 = 来源/节点/进配置/测出延迟/门限内可用/订阅地址/动作")
         self.assertNotIn("存活", head.group(0), "来源表列头不许再出现「存活」")
         # 列头六列，空态与错误行的 colspan 必须一起改（少一格表格会错位）。
-        self.assertIn('id="src-list"><tr><td colspan="6"', html)
+        self.assertIn('id="src-list"><tr><td colspan="7"', html)
         self.assertNotIn('<th>存活</th>', html)
 
     def test_panel_wires_the_new_texts(self):
@@ -1521,7 +1526,8 @@ check(ipCell.includes('6 小时内复用'), '出口 IP 的 title 说清复用窗
 const ipNoAge = ipCellHtml({ip: '1.2.3.4'});
 check(!/\\d+ 秒前/.test(ipNoAge) && !ipNoAge.includes('刚刚'), '没有测量时点时不编时间 → ' + ipNoAge);
 check(ipNoAge.includes('不知道'), '没有测量时点时说不知道 → ' + ipNoAge);
-check(ipCellHtml({}) === '<span class="muted">—</span>', '没有 IP 就是「—」，不是空字符串');
+check(/^<span class="muted" title="[^"]*">—<\\/span>$/.test(ipCellHtml({})),
+      '没有 IP 就是「—」，不是空字符串（title 要说明原因） → ' + ipCellHtml({}));
 check(!ipCellHtml({ip: '1.2.3.4', ip_age_s: 3600}, null).includes('复用'),
       '服务端没给窗口时不要凭空写一个窗口数字');
 
@@ -1539,7 +1545,8 @@ check(!/\\d+ 秒前/.test(qUnknown), '纯度不知道时间时不许写「N 秒�
 const geo = geoCellHtml({country: '美国', city: '洛杉矶', quality_age_s: 7200}, 172800);
 check(geo.includes('美国 · 洛杉矶'), '地理单元格可见文字不变 → ' + geo);
 check(geo.includes('2 小时前查的'), '地理的 title 说清情报年龄 → ' + geo);
-check(geoCellHtml({}, 172800) === '<span class="muted">—</span>', '没有地理信息就是「—」');
+check(/^<span class="muted" title="[^"]*">—<\\/span>$/.test(geoCellHtml({}, 172800)),
+      '没有地理信息就是「—」（title 要说明原因） → ' + geoCellHtml({}, 172800));
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
@@ -1571,6 +1578,7 @@ class TestNodesPageNumbers(unittest.TestCase):
         # qualityCoverageNote 也要一起抽出来——这段用例抽的是面板真在跑的源码。
         funcs = "\n".join(panel_function(html, name) for name in
                           ("esc", "ageText", "infoAgeNote", "qualityCoverageNote",
+                           "ipqExportState", "ipqRecoveryText", "ipqRowNote",
                            "qcell", "ipCellHtml", "geoCellHtml", "nodesAgeText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODES_AGE_DRIVER)
@@ -1588,8 +1596,10 @@ class TestNodesPageNumbers(unittest.TestCase):
         html = self._index()
         self.assertIn('<div id="nodes-age"', html, "页面要有放这句话的位置")
         self.assertIn("ageEl.textContent=t;", html, "loadNodes 要把页头那句话写进去")
-        self.assertIn("ipCellHtml(n,IP_TTL)", html, "行渲染要用带时间的出口 IP 单元格")
-        self.assertIn("geoCellHtml(n,IPQ_TTL)", html, "行渲染要用地埋单元格")
+        self.assertIn("ipCellHtml(n,IP_TTL,d.ipq_health)", html,
+                      "行渲染要用带时间的出口 IP 单元格，并拿同一份 ipq_health 说清空的原因")
+        self.assertIn("geoCellHtml(n,IPQ_TTL,d.ipq_health)", html,
+                      "行渲染要用地埋单元格，并拿同一份 ipq_health 说清空的原因")
         self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
                       "纯度单元格要带上这一行的情报年龄")
         self.assertIn("IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;", html,
@@ -1853,7 +1863,7 @@ class TestIpqHealthText(unittest.TestCase):
         funcs = "\n".join(panel_function(html, name) for name in
                           ("esc", "ageText", "clockText", "nowSec", "processStart",
                            "statusReceipt", "infoAgeNote", "qualityCoverageNote",
-                           "qcell", "ipqHealthText"))
+                           "qcell", "ipqRecoveryText", "ipqHealthText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IPQ_HEALTH_DRIVER)
             path = fh.name
@@ -4331,7 +4341,8 @@ class TestSourceUrlMasking(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("esc", "ageText", "delayStampTip",
-                                       "sourceDelayCells", "maskUrl", "sourceRowHtml",
+                                       "sourceDelayCells", "maskUrl", "sourceNodeCell",
+                                       "sourceMergeCell", "sourceFileNote", "sourceRowHtml",
                                        "toggleFullUrl", "copyFullUrl"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_URL_MASK_DRIVER)
@@ -4526,7 +4537,6 @@ class TestPortProbeState(unittest.TestCase):
         self.assertIn('POOL.probe_port_entry(body.get("port"),', server,
                       "probe 路由不该被面板改动带着改")
 
-
 # ── 带账号的条目「测通」必须带账号，random 要明说本条目不区分账号 ────────────────
 # 规格：sticky / specify 默认取账号列表第一个（结果里写清账号 X），random 不带账号且
 # 文案含「本条目不区分账号」；失败时按账号测的那次也要把账号留在原因行。
@@ -4647,7 +4657,6 @@ class TestPortProbeAccount(unittest.TestCase):
                       "只有带账号的条目才把 user 放进请求体")
         self.assertIn("probeAccountNote(e", body,
                       "结果文案要区分「账号 X」与「本条目不区分账号」")
-
 
 # ── item 162：手动链路实测的结果区（不是 toast） ────────────────────────────────
 # 用户那句话：「选目标 + 选中转 → 显示进行中与结果（通：实测延迟 + 实际路径；不通：
@@ -4780,3 +4789,478 @@ class TestChainProbePanel(unittest.TestCase):
         self.assertIn("runChainProbe", m.group(1))
         self.assertNotIn("/api/v1/chains/apply", m.group(1),
                          "实测入口不许顺手建端口条目")
+
+# ── item 159：没有出口 IP 时，面板要说清是哪一态（关闭 / 还没跑 / 失败 / 成功）──
+# 生产快照是 settings.ipq_enabled=0、ipq_health.enabled=false、四个源 asked=0、
+# last_run=null：节点页 23 行出口 IP / 地理位置全空，页头却只留一片空白。这里真跑
+# index.html 里的状态判据与两个空单元格渲染器，四态文案必须互不相同，关闭态不许
+# 被画成「还没测」，恢复路径要指到 设置 → IP 质量检测。
+IPQ_EXPORT_STATE_DRIVER = r"""
+IPQ_SRC_TOTAL = 4;
+const SRC_OFF = {
+  'ip-api': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+  'ipapi.is': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+  'proxycheck': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+  'stopforumspam': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+};
+const SRC_OK = {
+  'ip-api': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'ipapi.is': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'proxycheck': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'stopforumspam': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+};
+const BASE = {
+  enabled: true, has_data: false, failures: 0, last_status: 'none',
+  last_run_ts: null, last_run_age_s: null, last_ok_ts: null, last_ok_age_s: null,
+  last_fail: {ts: null, age_s: null, reason: '', source: ''},
+  skipped_budget: 0, skipped_cap: 0, sources: SRC_OFF, auto_test_s: 1800,
+  budget_s: 45, max_ips: 40, last_run: null, last_skip: null,
+};
+const OFF = Object.assign({}, BASE, {enabled: false});
+const NEVER = Object.assign({}, BASE);
+const FAILED = Object.assign({}, BASE, {
+  has_data: false, failures: 2, last_status: 'fail',
+  last_run_ts: 100, last_run_age_s: 120, sources: SRC_OK,
+  last_fail: {ts: 100, age_s: 120, reason: 'ip-api 批量失败：超时', source: 'ip-api'},
+  last_run: {ts: 100, probed: 0, quality_updated: false, ips_saved: false},
+});
+const OK = Object.assign({}, BASE, {
+  has_data: true, last_status: 'ok', last_run_ts: 100, last_run_age_s: 120,
+  last_ok_ts: 100, last_ok_age_s: 120, sources: SRC_OK,
+  last_run: {ts: 100, probed: 2, quality_updated: true, ips_saved: true},
+});
+
+// 四态判据只来自 ipq_health：关闭 / 还没跑 / 跑了但失败 / 成功。
+check(ipqExportState(OFF) === 'off', '关闭态判据 = off → ' + ipqExportState(OFF));
+check(ipqExportState(NEVER) === 'not_run', '还没跑判据 = not_run → ' + ipqExportState(NEVER));
+check(ipqExportState(FAILED) === 'failed', '失败判据 = failed → ' + ipqExportState(FAILED));
+check(ipqExportState(OK) === 'ok', '成功判据 = ok → ' + ipqExportState(OK));
+
+const recovery = ipqRecoveryText();
+check(recovery.includes('设置') && recovery.includes('IP 质量检测'),
+      '恢复路径点明「设置 → IP 质量检测」 → ' + recovery);
+check(recovery.includes('开启'), '恢复路径说清要开启 → ' + recovery);
+check(recovery.includes('下一轮测速'), '恢复路径说清下一轮测速才会带出口 IP → ' + recovery);
+check(!recovery.includes('马上'), '恢复路径不许承诺「马上」 → ' + recovery);
+
+const offText = ipqHealthText(OFF);
+const neverText = ipqHealthText(NEVER);
+const failedText = ipqHealthText(FAILED);
+const okText = ipqHealthText(OK);
+check(offText.includes('已关闭'), '关闭态页头写「已关闭」 → ' + offText);
+check(offText.includes('出口 IP') && offText.includes('地理位置'),
+      '关闭态要点名出口 IP 与地理位置（不只是纯度） → ' + offText);
+check(offText.includes('设置') && offText.includes('IP 质量检测') && offText.includes('开启'),
+      '关闭态页头给恢复路径 → ' + offText);
+check(!offText.includes('还没测'), '关闭态不许画成「还没测」 → ' + offText);
+check(neverText.includes('还没跑'), '开着但没跑过：写「还没跑」 → ' + neverText);
+check(failedText.includes('失败') && failedText.includes('ip-api 批量失败：超时'),
+      '失败态照抄服务端失败原因 → ' + failedText);
+check(okText.includes('出口 IP') && okText.includes('探到'),
+      '成功态说清这一轮探到了出口 IP → ' + okText);
+check(new Set([offText, neverText, failedText, okText]).size === 4,
+      '四态页头文案必须互不相同');
+
+// 每行空单元格：同一个判据，同一套话术。关闭不是「还没测」。
+const offNote = ipqRowNote(OFF);
+check(offNote.includes('已关闭') && offNote.includes('设置') && offNote.includes('IP 质量检测'),
+      '关闭态行内说明给恢复路径 → ' + offNote);
+check(!offNote.includes('还没测'), '关闭态行内也不许写「还没测」 → ' + offNote);
+check(ipqRowNote(NEVER).includes('还没跑'), '没跑过的行内写「还没跑」');
+check(ipqRowNote(FAILED).includes('ip-api 批量失败：超时'),
+      '失败的行内带上服务端失败原因');
+check(/没有这条|没探到/.test(ipqRowNote(OK)), '成功态但这一行没结果时说明没探到这条');
+
+const ipEmpty = ipCellHtml({ip: '', disabled: false}, 21600, OFF);
+check(ipEmpty.includes('title=') && ipEmpty.includes('已关闭'),
+      '出口 IP 空单元格的 title 要说清是关掉了 → ' + ipEmpty);
+check(!ipEmpty.includes('还没测'), '出口 IP 空单元格不许把关闭画成「还没测」');
+const geoEmpty = geoCellHtml({ip: '', country: '', city: '', quality_age_s: null}, 172800, OFF);
+check(geoEmpty.includes('title=') && geoEmpty.includes('已关闭'),
+      '地理位置空单元格的 title 要说清是关掉了 → ' + geoEmpty);
+const ipFull = ipCellHtml({ip: '1.2.3.4', ip_age_s: 60}, 21600, OFF);
+check(ipFull.includes('1.2.3.4'), '有出口 IP 时照旧只显示地址');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('ipq export states: all checks passed');
+"""
+
+
+class TestIpqExportStates(unittest.TestCase):
+    """item 159：关闭 / 还没跑 / 失败 / 成功四态，页头与行内同一判据（真跑面板函数）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_four_states_and_empty_cells(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过出口 IP 四态断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "ageText", "clockText", "nowSec",
+                                       "processStart", "statusReceipt", "ipqExportState",
+                                       "ipqRecoveryText", "ipqRowNote", "ipqHealthText",
+                                       "ipCellHtml", "geoCellHtml"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + IPQ_EXPORT_STATE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "出口 IP 四态断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_nodes_page_hands_the_same_health_to_empty_cells(self):
+        html = self._index()
+        self.assertIn("ipCellHtml(n,IP_TTL,d.ipq_health)", html,
+                      "节点页出口 IP 空单元格要拿到同一份 ipq_health")
+        self.assertIn("geoCellHtml(n,IPQ_TTL,d.ipq_health)", html,
+                      "节点页地理位置空单元格要拿到同一份 ipq_health")
+
+
+# ── item 160：导入请求期间的进行中态、回执与失败留存（真跑 impUrl/impPath）──
+IMPORT_FEEDBACK_DRIVER = r"""
+let IMP_BUSY = false;
+const E = {};
+function $(sel) {
+  const id = String(sel).replace(/^#/, '');
+  if (!E[id]) E[id] = {id, value: id === 'imp-url' ? 'https://sub.example/x' : '/tmp/x.yaml',
+                       disabled: false, textContent: '', className: '', style: {}};
+  return E[id];
+}
+const calls = [];
+let pending = [];
+function api(path, opt) {
+  calls.push({path, opt});
+  return new Promise((res, rej) => pending.push({res, rej}));
+}
+function toast() {}
+function loadHistory() {}
+function loadSources() {}
+function refresh() {}
+
+const okReload = {nodes: 5, skipped_entries: [], listeners: []};
+
+(async () => {
+  // 1) 进行中：两个输入/按钮都禁用，按钮旁立刻出现拉取说明。
+  const first = impUrl();
+  await Promise.resolve();
+  check(E['imp-url'].disabled === true, '导入中禁用 URL 输入框');
+  check(E['imp-path'].disabled === true, '导入中禁用文件输入框');
+  check(E['imp-url-btn'].disabled === true, '导入中禁用 URL 导入按钮');
+  check(E['imp-path-btn'].disabled === true, '导入中禁用文件导入按钮');
+  check(E['imp-url-busy'].textContent.includes('正在拉取订阅'),
+        '按钮旁立刻显示「正在拉取订阅」 → ' + E['imp-url-busy'].textContent);
+  check(E['imp-url-busy'].textContent.includes('30 秒')
+        && E['imp-url-busy'].textContent.includes('10MB'),
+        '进行中态说清最长 30 秒 / 10MB → ' + E['imp-url-busy'].textContent);
+
+  // 2) 防重复：请求还没回来时再点不得发第二个请求。
+  await impUrl();
+  check(calls.length === 1, '请求期间再点不得发第二个请求 → ' + calls.length);
+
+  // 3) 成功：导入区留下可回看的回执，输入/按钮恢复。
+  pending.shift().res({action: 'added',
+    source: {id: 'sub', name: 'sub.example', nodes: 3}, reload: okReload});
+  await first;
+  check(E['imp-url'].disabled === false && E['imp-url-btn'].disabled === false,
+        '成功后输入与按钮恢复');
+  check(E['imp-url-busy'].textContent === '', '成功后进行中说明清掉');
+  const okText = E['imp-url-receipt'].textContent;
+  check(okText.includes('已新增来源') && okText.includes('sub.example'),
+        '导入区回执写明新增/更新与来源名 → ' + okText);
+  check(okText.includes('3') && okText.includes('5'),
+        '导入区回执写明文件节点数与合并后节点数 → ' + okText);
+  check(okText.includes('节点'), '导入区回执里节点数有落点 → ' + okText);
+  const withListener = importReceiptText({action: 'updated',
+    source: {id: 'sub', name: 'sub.example', nodes: 2},
+    reload: {nodes: 2, skipped_entries: [{port: 22001, reason: '成员为空'}],
+             listeners: []}});
+  check(withListener.includes('22001') && withListener.includes('没生成'),
+        '导入回执复用 changeToastText，带这一轮 listener 重建结果 → ' + withListener);
+
+  // 4) 失败：导入区留下原因首行 + 重试提示，按钮恢复。
+  E['imp-url-receipt'].textContent = '';
+  const second = impUrl();
+  await Promise.resolve();
+  pending.shift().rej(new Error('订阅拉取失败：HTTP 500\n堆栈不该出现在导入区'));
+  await second;
+  const badText = E['imp-url-receipt'].textContent;
+  check(badText.includes('HTTP 500'), '失败回执带服务端原因 → ' + badText);
+  check(!badText.includes('堆栈不该出现在导入区'),
+        '失败回执只留原因首行（多行堆栈不塞进导入区） → ' + badText);
+  check(badText.includes('重试'), '失败回执给重试提示 → ' + badText);
+  check(E['imp-url'].disabled === false && E['imp-url-btn'].disabled === false,
+        '失败后输入与按钮也必须恢复');
+  check(E['imp-url-busy'].textContent === '', '失败后进行中说明清掉');
+
+  // 5) 文件导入同一套：进行中态在文件按钮旁。
+  $('#imp-path-receipt').textContent = '';
+  const third = impPath();
+  await Promise.resolve();
+  check(E['imp-path'].disabled === true && E['imp-path-btn'].disabled === true,
+        '文件导入中禁用两个输入与按钮');
+  check(E['imp-path-busy'].textContent.includes('正在读取文件'),
+        '文件按钮旁显示读取说明 → ' + E['imp-path-busy'].textContent);
+  pending.shift().res({action: 'updated',
+    source: {id: 'local', name: 'x.yaml', nodes: 2}, reload: okReload});
+  await third;
+  check(E['imp-path-receipt'].textContent.includes('已更新来源'),
+        '文件导入成功也留导入区回执');
+  check(E['imp-path'].disabled === false, '文件导入结束按钮恢复');
+
+  if (problems.length) {
+    for (const p of problems) console.error('FAIL ' + p);
+    process.exit(1);
+  }
+  console.log('import feedback: all checks passed');
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });
+"""
+
+
+class TestImportFeedback(unittest.TestCase):
+    """item 160：导入期间进行中态 / 防连点 / 成功与失败都留在导入区。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_busy_state_receipt_and_recovery(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过导入回执断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "changeSkipped", "changeListenerProblems",
+                                       "changeNotApplied", "writeReceiptProblems",
+                                       "writeReceiptText", "writeReceiptBad",
+                                       "actionToastText", "actionToastBad",
+                                       "changeToastText", "changeToastBad",
+                                       "importReceiptText", "importErrorText",
+                                       "setImportBusy", "showImportReceipt",
+                                       "impUrl", "impPath"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + IMPORT_FEEDBACK_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "导入回执断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-3000:]))
+
+    def test_import_area_has_busy_receipt_and_button_ids(self):
+        html = self._index()
+        for needle in ('id="imp-url-btn"', 'id="imp-path-btn"',
+                       'id="imp-url-busy"', 'id="imp-path-busy"',
+                       'id="imp-url-receipt"', 'id="imp-path-receipt"'):
+            self.assertIn(needle, html, "导入区缺 %s：进行中态与回执都要有落点" % needle)
+        # 回执就在导入按钮下面，不是屏底 toast：1666×1389 打开这一页时，
+        # 用户点完按钮不用等它淡出，也不用滚动去找 #toast。
+        start = html.index('<div class="page" id="p-import">')
+        end = html.index('<div class="page" id="p-ports">', start)
+        page = html[start:end]
+        self.assertLess(page.index('id="imp-url-btn"'),
+                        page.index('id="imp-url-receipt"'),
+                        "URL 导入回执要排在按钮之后（同一块导入区）")
+        self.assertLess(page.index('id="imp-path-btn"'),
+                        page.index('id="imp-path-receipt"'),
+                        "文件导入回执要排在按钮之后（同一块导入区）")
+        self.assertNotIn('id="imp-url-receipt" style="display:none"', page,
+                         "回执不是隐藏元素：结果要在视口里可见")
+        for name in ("impUrl", "impPath"):
+            body = panel_function(html, name)
+            self.assertIn("if(IMP_BUSY)", body, "%s 要先挡连点" % name)
+            self.assertIn("setImportBusy(true", body, "%s 点击后立刻进入进行中态" % name)
+            self.assertIn("finally", body, "%s 无论成功失败都要恢复按钮" % name)
+            self.assertIn("showImportReceipt(", body, "%s 结果要留在导入区" % name)
+
+
+# ── item 161：来源文件读不到不许画 0；差额原因与同 sha 回执 ──
+SOURCE_TRUTH_DRIVER = DRIVER_HEAD + r"""
+const missing = {id: 'clash', name: 'clash', url: 'https://sub.example/clash',
+  file_state: 'missing', file_error: '', node_count: null, loaded_count: null,
+  measured_count: null, usable_count: null, merged_count: null, skipped_count: null,
+  duplicate_count: 0, name_conflict_count: 0, invalid_count: 0, skip_reason: '',
+  nodes: 307, enabled: true, imported_at: '2026-12-11 10:00'};
+const missingRow = sourceRowHtml(missing, 500, 180);
+check(missingRow.includes('来源文件读不到'), '缺文件时行内说清读不到 → ' + missingRow.slice(0, 400));
+check(missingRow.includes('307'), '缺文件时引用上次导入记录的节点数（307）');
+check(missingRow.includes('重新导入'), '缺文件时给修复动作：重新导入这条');
+check(!/<td[^>]*>\s*0\s*<\/td>/.test(missingRow), '读不到文件不许把节点数画成 0');
+check(!missingRow.includes('>0</td>'), '读不到文件时任何一格都不许落成 0');
+
+const unreadable = Object.assign({}, missing, {file_state: 'unreadable',
+  file_error: 'YAML 解析失败：line 2'});
+const unreadableRow = sourceRowHtml(unreadable, 500, 180);
+check(unreadableRow.includes('读不出来'), '解析失败说「读不出来」');
+check(unreadableRow.includes('YAML 解析失败：line 2'), '解析失败照抄服务端原因');
+
+const merged = {id: 'clash-577ed6', name: 'clash-577ed6', url: 'https://sub.example/c',
+  file_state: 'ok', node_count: 29, loaded_count: 23, measured_count: 20,
+  usable_count: 12, merged_count: 25, skipped_count: 4, duplicate_count: 3,
+  name_conflict_count: 1, invalid_count: 0,
+  skip_reason: '与来源 clash 的节点内容重复（同内容指纹）',
+  nodes: 29, enabled: true, imported_at: '2026-12-11 10:30'};
+const mergedRow = sourceRowHtml(merged, 500, 180);
+check(mergedRow.includes('>25<'), '进了配置几个要写成可见数字 25 → ' + mergedRow);
+check(mergedRow.includes('少 4'), '差额 4 个要可见 → ' + mergedRow);
+check(mergedRow.includes('与来源 clash 的节点内容重复'),
+      '差额第一条原因要在 title 里 → ' + mergedRow);
+check(mergedRow.includes('内容重复 3'), '差额原因带重复计数 3');
+check(mergedRow.includes('同名 1'), '差额原因带同名计数 1');
+
+const allIn = Object.assign({}, merged, {merged_count: 29, skipped_count: 0,
+  duplicate_count: 0, name_conflict_count: 0, skip_reason: ''});
+const allInRow = sourceRowHtml(allIn, 500, 180);
+check(allInRow.includes('>29<'), '全部进了配置时照给 29');
+check(!allInRow.includes('少 0'), '没有差额时不写「少 0」');
+
+const same = importReceiptText({action: 'updated', same_content: true,
+  source: {id: 'clash', name: 'clash', nodes: 307},
+  reload: {nodes: 301, skipped_entries: [], listeners: []}}, 'url');
+check(same.includes('已更新来源') && same.includes('clash'),
+      '同 sha 回执写更新与来源名 → ' + same);
+check(same.includes('307'), '同 sha 回执带文件节点数 307');
+check(same.includes('同一 sha256'), '同 sha 回执点明同一 sha256');
+check(same.includes('来源没有变化'), '同 sha 回执说清来源没有变化');
+check(same.includes('不是这次的改动数'), '同 sha 回执说清节点数不是这次改动数');
+const changed = importReceiptText({action: 'updated', same_content: false,
+  source: {id: 'clash', name: 'clash', nodes: 307},
+  reload: {nodes: 301, skipped_entries: [], listeners: []}}, 'url');
+check(!changed.includes('同一 sha256'), '内容变了就不许说同一 sha256');
+
+const hint = sourcesHint(500, 180);
+check(hint.includes('进配置'), '来源页提示解释「进配置」列 → ' + hint);
+check(hint.includes('读不到') && hint.includes('—'),
+      '来源页提示说清读不到文件时显示「—」而不是 0 → ' + hint);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('source truth: all checks passed');
+"""
+
+
+class TestSourceTruth(unittest.TestCase):
+    """item 161：来源文件缺失不画 0、差额可查、同 sha 导入回执。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_missing_file_merge_delta_and_same_sha(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源真实性断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "ageText", "delayStampTip",
+                                       "sourceDelayCells", "maskUrl", "sourceNodeCell",
+                                       "sourceMergeCell", "sourceFileNote",
+                                       "sourceRowHtml", "sourcesHint",
+                                       "changeSkipped", "changeListenerProblems",
+                                       "changeNotApplied", "writeReceiptProblems",
+                                       "writeReceiptText", "writeReceiptBad",
+                                       "actionToastText", "changeToastText",
+                                       "importReceiptText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + SOURCE_TRUTH_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "来源真实性断言失败：\n%s\n%s"
+                         % (proc.stdout[-3000:], proc.stderr[-3000:]))
+
+
+# ── item 159 补充：没有任何出口 IP 时，「按出口 IP 合并」开关要说明不生效 ──
+# 产品体验 16:50 的观察：ipq 关闭时 23 行都没有出口 IP，勾选前后还是 23 行，
+# 看起来像开关坏了。判据只取回执里的 nodes 与 ipq_health，不看全局设置。
+DEDUPE_NOTE_DRIVER = r"""
+const OFF = {enabled: false, sources: {}, last_run: null, last_status: 'none'};
+const NEVER = {enabled: true, sources: {}, last_run: null, last_status: 'none',
+  last_skip: {reason: '没有可测节点'}};
+const FAILED = {enabled: true, sources: {}, last_run: {probed: 0},
+  last_status: 'fail', last_fail: {reason: 'ip-api 批量失败：超时', source: 'ip-api'}};
+
+const offNote = dedupeNoteText({
+  nodes: [{name: 'hk-01', ip: ''}, {name: 'hk-02', ip: null}],
+  ipq_health: OFF,
+});
+check(offNote.includes('现在没有出口 IP'), '全缺时开关旁写「现在没有出口 IP」 → ' + offNote);
+check(offNote.includes('按出口合并不会生效'),
+      '全缺时说清「按出口合并不会生效」 → ' + offNote);
+check(offNote.includes('IP 质量检测已关闭'),
+      'ipq 关闭时要说明为什么没有出口 IP → ' + offNote);
+check(offNote.includes('设置') && offNote.includes('IP 质量检测'),
+      'ipq 关闭时给恢复路径，别只说不会生效 → ' + offNote);
+
+// 只要有一条出口 IP，合并就可能生效，不许再挂「不会生效」。
+const mixed = dedupeNoteText({
+  nodes: [{name: 'hk-01', ip: ''}, {name: 'hk-02', ip: '1.2.3.4'}],
+  ipq_health: OFF,
+});
+check(mixed === '', '只要有一条出口 IP 就不写「不会生效」 → ' + mixed);
+
+// 没关但这一轮还没跑 / 跑了失败，也要按服务端健康状态说不同的话。
+check(dedupeNoteText({nodes: [{name: 'a', ip: ''}], ipq_health: NEVER})
+        .includes('还没跑过'),
+      '开着但没跑过：说清还没跑过');
+check(dedupeNoteText({nodes: [{name: 'a', ip: ''}], ipq_health: FAILED})
+        .includes('ip-api 批量失败：超时'),
+      '探测失败：照抄服务端失败原因');
+check(dedupeNoteText({nodes: [], ipq_health: OFF}) === '',
+      '没有节点时不挂这句（页面已经写了「没有节点」）');
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('dedupe note: all checks passed');
+"""
+
+
+class TestDedupeNote(unittest.TestCase):
+    """item 159 补充：出口 IP 全缺时，「按出口 IP 合并」开关旁说明不生效。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_toggle_says_merge_will_not_apply_without_ips(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过去重开关说明断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("ipqExportState", "ipqRecoveryText",
+                                       "dedupeNoteText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + DEDUPE_NOTE_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "去重开关说明断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_load_nodes_paints_the_note_from_the_receipt(self):
+        html = self._index()
+        self.assertIn('id="dedupe-note"', html,
+                      "「按出口 IP 合并」开关旁要有放说明的位置")
+        self.assertIn("dedupeNoteText(d)", html,
+                      "loadNodes 要按回执里的 nodes 与 ipq_health 更新这句说明")
