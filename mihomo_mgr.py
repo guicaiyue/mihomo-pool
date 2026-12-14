@@ -4341,12 +4341,43 @@ class Pool:
             "delays_age_s": self._age_since(ts),
         }
 
-    def _source_doc(self, src):
+    def _source_doc_and_reason(self, src):
+        """读一条来源文件：返回 ``(doc, reason)``，读成功时 ``reason`` 是 ``None``。
+
+        ``_source_doc`` 只需要文档，合并层却还要说清「这条来源为什么没进来」：
+        文件被删、YAML 坏了都只回一个 ``None`` 的话，整条来源消失是静默的。
+        这里把原因一并带出来，但**不抛**——坏一条来源只隔离它自己。
+        """
+        path = self._source_file(src.get("id"))
         try:
-            with open(self._source_file(src.get("id")), "rb") as fh:
-                return yaml.safe_load(fh.read().decode("utf-8-sig", "replace"))
-        except (OSError, yaml.YAMLError):
-            return None
+            with open(path, "rb") as fh:
+                raw = fh.read().decode("utf-8-sig", "replace")
+        except FileNotFoundError:
+            return None, "文件不见了（%s）" % path
+        except OSError as exc:
+            return None, "文件读不出来（%s）" % exc
+        try:
+            return yaml.safe_load(raw), None
+        except yaml.YAMLError as exc:
+            lines = str(exc).strip().splitlines()
+            detail = lines[0] if lines else type(exc).__name__
+            return None, "YAML 解析失败（%s）" % detail
+
+    def _source_doc(self, src):
+        doc, _reason = self._source_doc_and_reason(src)
+        return doc
+
+    @staticmethod
+    def _source_label(src):
+        """日志里的来源称呼：名字优先，没名字才退回 id。"""
+        return str(src.get("name") or src.get("id") or "(未命名来源)")
+
+    @staticmethod
+    def _source_label_with_id(src):
+        """排查用：名字 + id 一起给，两条来源重名时也分得清是哪条。"""
+        label = Pool._source_label(src)
+        sid = src.get("id")
+        return "%s (id=%s)" % (label, sid) if sid else label
 
     def _source_node_names(self, src):
         doc = self._source_doc(src)
@@ -4362,6 +4393,11 @@ class Pool:
         · 每个来源生成一个 `[来源] 名称` 分组，便于快速切换与批量启停；
         · 再生成一个 `汇总出口` 分组，装全部存活节点；
         · 规则原样保留，但目标已不存在的规则会被剔除，避免整份配置加载失败。
+
+        一条来源读不出来（文件被删 / YAML 坏了）只隔离它自己，**不抛异常**，别的
+        来源照常合并；但「哪条来源没了、为什么、本应有多少节点」必须进日志，不能
+        静默。收尾一行汇总 sources/dropped_sources/proxies_in/proxies_out/dedupe_*；
+        同名不同内容的冲突单独再记一句（最多列 5 条）。
         """
         enabled = [s for s in self.sources if s.get("enabled", True)]
         merged = {
@@ -4374,30 +4410,63 @@ class Pool:
         }
         seen_fp = {}
         seen_names = set()
+        # 这一轮「进来几个、出去几个、按什么规则少掉的」必须对得上账：proxies_in
+        # 只数通过 name/type 校验、真正进入去重判定的节点，因此
+        # proxies_in == proxies_out + dedupe_fp + dedupe_name。
+        # dropped_sources 是整条没进合并结果的来源（读不出来 / 没有可用节点 /
+        # 节点全部被别的来源去重），收尾把名字一起给出来。
+        name_source = {}
         per_source = []
+        dropped_sources = []
+        name_conflicts = []
+        dedupe_fp = 0
+        dedupe_name = 0
+        proxies_in = 0
         valid_targets = set()
         carried_groups = []
         carried_rules = []
         carried_providers = {}
         for src in sorted(enabled, key=lambda s: (s.get("order", 0), str(s.get("id")))):
-            doc = self._source_doc(src)
+            label = self._source_label(src)
+            doc, reason = self._source_doc_and_reason(src)
+            expected = src.get("nodes")
+            expected_text = ("%d 个节点" % expected) if isinstance(expected, int) else "节点数未知"
             if not isinstance(doc, dict):
+                dropped_sources.append(label)
+                self.log("source %s 未参与合并：%s；本应 %s"
+                         % (self._source_label_with_id(src),
+                            reason or "内容为空或根节点不是映射", expected_text))
                 continue
             names = []
+            valid_here = 0
             for p in doc.get("proxies") or []:
                 if not isinstance(p, dict) or not p.get("name") or not p.get("type"):
                     continue
+                valid_here += 1
+                proxies_in += 1
                 name = str(p["name"])
                 fp = self.node_fingerprint(p)
                 if fp in seen_fp:
+                    dedupe_fp += 1
                     continue
                 if name in seen_names:
+                    dedupe_name += 1
+                    name_conflicts.append(
+                        (name, label, name_source.get(name) or "先出现的来源"))
                     continue
                 merged["proxies"].append(p)
                 seen_fp[fp] = name
                 seen_names.add(name)
+                name_source[name] = label
                 names.append(name)
             if not names:
+                dropped_sources.append(label)
+                if valid_here:
+                    why = "节点全部被去重（有效 %d 个，留下 0 个）" % valid_here
+                else:
+                    why = "没有可合并的节点（proxies 为空或条目缺 name/type）"
+                self.log("source %s 未参与合并：%s；本应 %s"
+                         % (self._source_label_with_id(src), why, expected_text))
                 continue
             group_name = "[来源] %s" % (src.get("name") or src.get("id"))
             base = group_name
@@ -4484,7 +4553,16 @@ class Pool:
             record={"name": merged_name, "imported_ts": ts, "imported_at": at})
         self._save_source_meta(self.source_meta)
         self.source_groups = per_source
-        self.log("merge sources: %d sources -> %d nodes" % (len(per_source), len(all_names)))
+        dropped_text = ("(%s)" % ", ".join(dropped_sources)) if dropped_sources else ""
+        self.log("sources=%d dropped_sources=%d%s proxies_in=%d proxies_out=%d "
+                 "dedupe_fp=%d dedupe_name=%d"
+                 % (len(enabled), len(dropped_sources), dropped_text,
+                    proxies_in, len(all_names), dedupe_fp, dedupe_name))
+        for name, later, kept in name_conflicts[:5]:
+            self.log("名字 %s 来自来源 %s 与 %s 冲突，保留 %s"
+                     % (name, later, kept, kept))
+        if len(name_conflicts) > 5:
+            self.log("同名冲突其余 …共 %d 条" % len(name_conflicts))
         return {"sources": len(per_source), "nodes": len(all_names), "groups": per_source}
 
     def set_nodes_disabled(self, names, disabled):

@@ -2636,6 +2636,128 @@ class TestMultiSource(unittest.TestCase):
             names = [x["name"] for x in doc["proxies"]]
             self.assertEqual(names, ["shared"])
 
+    # ---- 来源被丢了 / 节点被去重了，都不许静默 ----
+
+    @staticmethod
+    def _summary(logs):
+        """取合并收尾那行汇总；没有就断言失败（这本身就是「静默」的形态）。"""
+        lines = [x for x in logs if x.startswith("sources=")]
+        if not lines:
+            raise AssertionError("合并收尾没有汇总行，丢来源/去重都是静默的 → %r" % (logs,))
+        return lines[-1]
+
+    def test_missing_source_file_is_dropped_and_merge_still_succeeds(self):
+        # 线上形态：来源索引还在、盘上文件被删。旧行为是 rebuild 里 continue：
+        # 整条来源消失且一个字都不记；现在别的来源照常合并，日志必须点名+说原因。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            p.add_source(self._cfg("good-01", prefix="a"), "good.yaml")
+            r = p.add_source(self._cfg("gone-01", prefix="b"), "gone.yaml")
+            os.remove(p._source_file(r["source"]["id"]))
+            logs.clear()
+            p.rebuild_source()
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertEqual(["good-01"], [x["name"] for x in doc["proxies"]],
+                             "坏来源只隔离它自己，好来源照常合并")
+            self.assertTrue(any("gone.yaml" in line and "文件不见了" in line
+                                and "本应 1 个节点" in line for line in logs),
+                            "文件被删要进日志（来源名+原因+本应几个节点）→ %r" % (logs,))
+            self.assertIn("sources=2 dropped_sources=1(gone.yaml)", self._summary(logs))
+            self.assertIn("proxies_in=1 proxies_out=1", self._summary(logs))
+
+    def test_broken_yaml_source_is_dropped_and_logged(self):
+        # 文件在、但内容坏了：同样是整条来源消失，必须写「YAML 解析失败」。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            p.add_source(self._cfg("good-01", prefix="a"), "good.yaml")
+            r = p.add_source(self._cfg("bad-01", prefix="b"), "bad.yaml")
+            with open(p._source_file(r["source"]["id"]), "wb") as fh:
+                fh.write(b"proxies: [\n  - {name: broken\n")
+            logs.clear()
+            p.rebuild_source()
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertEqual(["good-01"], [x["name"] for x in doc["proxies"]])
+            self.assertTrue(any("bad.yaml" in line and "YAML 解析失败" in line
+                                for line in logs),
+                            "坏 YAML 要进日志（来源名+原因）→ %r" % (logs,))
+            self.assertIn("sources=2 dropped_sources=1(bad.yaml)", self._summary(logs))
+
+    def test_duplicate_fingerprint_is_dropped_and_logged(self):
+        # 同一节点（指纹只看内容，名字不同也算）只留一份；丢了几份要进汇总。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            node = {"name": "shared", "type": "ss", "server": "1.1.1.1",
+                    "port": 443, "cipher": "aes-128-gcm", "password": "p"}
+            p.add_source(yaml.safe_dump({"proxies": [node]}).encode(), "a.yaml")
+            dup = dict(node, name="shared-renamed")
+            p.add_source(yaml.safe_dump({"proxies": [dup]}).encode(), "b.yaml")
+            logs.clear()
+            p.rebuild_source()
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertEqual(["shared"], [x["name"] for x in doc["proxies"]])
+            summary = self._summary(logs)
+            self.assertIn("dedupe_fp=1", summary, "指纹去重数必须进汇总")
+            self.assertIn("dedupe_name=0", summary)
+            self.assertIn("proxies_in=2 proxies_out=1", summary)
+
+    def test_same_name_different_content_first_wins_and_is_logged(self):
+        # 同名不同内容：先出现的赢（来源按 order 排），后出现的整条丢掉；
+        # 这曾是最隐蔽的一种丢节点——名字在页面上还在，内容却悄悄换了人。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            first = {"name": "same", "type": "ss", "server": "a.example.com",
+                     "port": 443, "cipher": "aes-128-gcm", "password": "p"}
+            second = dict(first, server="b.example.com")
+            p.add_source(yaml.safe_dump({"proxies": [first]}).encode(), "a.yaml")
+            p.add_source(yaml.safe_dump({"proxies": [second]}).encode(), "b.yaml")
+            logs.clear()
+            p.rebuild_source()
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertEqual(["same"], [x["name"] for x in doc["proxies"]])
+            self.assertEqual("a.example.com", doc["proxies"][0]["server"],
+                             "同名冲突保留先出现的来源")
+            self.assertIn("dedupe_name=1", self._summary(logs))
+            self.assertTrue(
+                any("名字 same 来自来源 b.yaml 与 a.yaml 冲突，保留 a.yaml" in line
+                    for line in logs),
+                "同名冲突要单独记一句 → %r" % (logs,))
+
+    def test_name_conflicts_list_at_most_five_and_summarize_the_rest(self):
+        # 冲突可能几十条，逐条刷屏等于把日志变成噪音；最多列 5 条，其余给总数。
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            logs = []
+            p.log = logs.append
+            for i in range(8):
+                node = {"name": "dup", "type": "ss", "server": "10.0.0.%d" % i,
+                        "port": 443, "cipher": "aes-128-gcm", "password": "p"}
+                p.add_source(yaml.safe_dump({"proxies": [node]}).encode(),
+                             "s%d.yaml" % i)
+            logs.clear()
+            p.rebuild_source()
+            detail = [x for x in logs if "冲突，保留" in x]
+            self.assertEqual(5, len(detail), "冲突最多逐条列 5 条 → %r" % (logs,))
+            self.assertTrue(any("…共 7 条" in x for x in logs),
+                            "其余冲突要给总数 → %r" % (logs,))
+            self.assertIn("dedupe_name=7", self._summary(logs))
+
     def test_disabled_source_excluded_from_merge(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
