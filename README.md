@@ -44,6 +44,8 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 
 条目保存在 `runtime/port_entries.json`，重载与重启沿用；停用条目只是不生成 listener，配置保留。端口条目生成的组名是 `POOL-<端口>`，用户名以 `u<端口>-` 开头。
 
+「测通」按条目自己的账号去打：sticky / specify 默认用账号列表第一个（按钮 title 写清默认账号，结果行写「账号 X」；多账号不会替你挑第二个），random / chain 不带账号并在结果行明写「本条目不区分账号」；不通时按账号测的那次把账号留在原因行。账号列表与「连接信息」同源（后端 view 的 `credentials`），凭据不在面板里另算一份。
+
 条目成员是**固定名字**，而订阅里的住宅节点会轮换名字：换完之后条目引用的节点全都不在池里，这一条 listener 就不生成（面板成员列 `0/N`、状态写「成员都被禁用或不可用」）。两个口径别混：
 
 - `members_state`（`GET /api/v1/portentries`）：`ok` / `partial`（丢了一部分，条目仍生成）/ `dead`（一个都不在，不生成）/ `unknown`（内核没起来或节点名单还没建立——**判不了**，不是失效结论；这时不给重挑，也绝不把「没加载」当死）。
@@ -227,7 +229,7 @@ POST /api/v1/zones/preview {"threshold_ms":800} 只读预算：该阈值会分�
 POST /api/v1/portentries/save                新增/修改一条（越界 409；新建时端口被别的进程占着 409）
 POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
-POST /api/v1/portentries/probe {"port":20001} 测通：先问这个口上是谁，再真经它打一次，回出口 IP 与耗时
+POST /api/v1/portentries/probe {"port":20001[, "user":账号]} 测通：先问这个口上是谁，再真经它打一次，回出口 IP、耗时与用的账号；不带 user 时 sticky/specify 默认取第一个账号，random 结果明说本条目不区分账号
 POST /api/v1/portentries/repair {"port":20001} 显式重挑一条手写条目里已不在池里的成员（只补缺的；sticky/specify 的账号映射变化逐条进回执与日志；内核没就绪 / 名单没建立时 409——不把「没加载」当成员失效）
 GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
