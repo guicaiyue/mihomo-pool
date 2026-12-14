@@ -4216,6 +4216,8 @@ class Pool:
         # 同一份内容再导入是「更新同一条」，不是新增：把「这次和上次是不是同一份」
         # 作为回执的一部分交给面板，别让面板拿 nodes 数去猜。
         previous_sha = target.get("sha256") if isinstance(target, dict) else None
+        previous_name = target.get("name") if target else None
+        previous_url = target.get("url") if target else None
         same_content = bool(previous_sha and previous_sha == sha)
         action = "updated" if target is not None else "added"
         if target is None:
@@ -4254,6 +4256,8 @@ class Pool:
         if merge:
             self.rebuild_source()
         return {"source": dict(target), "action": action, "history": history,
+                "name_changed": action == "updated" and previous_name != target.get("name"),
+                "url_changed": action == "updated" and previous_url != target.get("url"),
                 "same_content": same_content, "saved": saved, "write": write}
 
     def remove_source(self, source_id):

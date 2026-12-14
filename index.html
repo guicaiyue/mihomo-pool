@@ -159,7 +159,7 @@
       <div class="page" id="p-nodes">
         <div class="page-head">
           <h1>节点</h1>
-          <div class="sub">延迟、出口 IP、纯度与来源；默认按出口 IP 合并，勾选后可批量启停或拆分配置</div>
+          <div class="sub">延迟、出口 IP、纯度与来源；默认按出口 IP 合并，勾选后可批量启停或拆分配置。要指定中转，请到端口页的「手动链路实测」选择目标和中转节点。</div>
         </div>
         <div class="row">
           <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
@@ -2875,6 +2875,10 @@ async function doReload(){
 let IMP_BUSY=false;
 function setImportBusy(busy,kind){
   IMP_BUSY=!!busy;
+  if(busy){
+    const receipt=$('#imp-'+kind+'-receipt');
+    if(receipt)receipt.textContent='';
+  }
   ['imp-url','imp-path','imp-url-btn','imp-path-btn'].forEach(id=>{
     const el=$('#'+id);if(el)el.disabled=!!busy;
   });
@@ -2905,8 +2909,12 @@ function importReceiptText(d){
   // 同一条来源重导、内容一个字节都没变：这不是「这次改了 0 个节点」，
   // 是「文件还是上次那份，节点数是文件里的」。
   if(d&&d.same_content){
-    text+='；这次内容与上次相同（同一 sha256），来源没有变化；'
+    text+='；这次内容与上次相同（同一 sha256）；'
       +'节点数是文件里的，不是这次的改动数';
+  }
+  if(d&&d.action==='updated'){
+    if(typeof d.name_changed==='boolean')text+=d.name_changed?'；名称已更新':'；名称未变';
+    if(typeof d.url_changed==='boolean')text+=d.url_changed?'；订阅地址已更新':'；订阅地址未变';
   }
   return text;
 }
@@ -3036,7 +3044,8 @@ function sourceMergeCell(s){
     tip+='；全部进了配置';
   }
   const sub=skipped>0
-    ?'<div class="muted" style="font-size:11px">少 '+skipped+'</div>':'';
+    ?'<div class="muted" style="font-size:11px">少 '+skipped
+      +(dup?'，内容重复 '+dup:'')+'</div>':'';
   return '<td title="'+esc(tip)+'">'+merged+sub+'</td>';
 }
 // 订阅地址默认只给脱敏形态：scheme+host 留着（认得出是哪家订阅），路径 / query / hash
@@ -3065,7 +3074,7 @@ function sourceRowHtml(s,maxMs,ageS){
   const repair=(s.file_state&&s.file_state!=='ok'&&s.url)
     ?`<button class="btn mini gray" data-act="src-refresh" data-id="${esc(s.id)}" title="重新拉取这条订阅；内容还是上次那份时服务端会更新同一条来源">重新导入</button>`
     :'';
-  const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div>${fileNote?`<div class="err" style="font-size:11px;line-height:1.4">${esc(fileNote)}</div>`:''}</td>`
+  const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div>${s.file_state && s.file_state!=='ok'?'':'<div class="muted" style="font-size:11px">延迟与可用按节点名匹配合并池测速记录</div>'}${fileNote?`<div class="err" style="font-size:11px;line-height:1.4">${esc(fileNote)}</div>`:''}</td>`
     +sourceNodeCell(s)+sourceMergeCell(s)+sourceDelayCells(s,maxMs,ageS)
     +`<td class="url">${url}</td>`
     +`<td class="act">${repair}<button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`

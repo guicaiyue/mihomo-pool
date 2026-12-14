@@ -4745,6 +4745,9 @@ class TestChainProbePanel(unittest.TestCase):
 
     def test_panel_has_target_transit_selects_and_a_persistent_result_area(self):
         html = self._index()
+        nodes = html.split('id="p-nodes"', 1)[1].split('<div class="page"', 1)[0]
+        self.assertIn("指定中转", nodes)
+        self.assertIn("端口页的「手动链路实测」", nodes)
         for needle in ('id="chain-probe-target"', 'id="chain-probe-transit"',
                        'onclick="runChainProbe()"', 'id="chain-probe-result"'):
             self.assertIn(needle, html, "手动链路实测缺 %s" % needle)
@@ -5001,6 +5004,13 @@ const okReload = {nodes: 5, skipped_entries: [], listeners: []};
         '失败后输入与按钮也必须恢复');
   check(E['imp-url-busy'].textContent === '', '失败后进行中说明清掉');
 
+  const retry = impUrl();
+  check(!E['imp-url-receipt'].textContent && E['imp-url-busy'].textContent.includes('正在拉取'),
+        '重试时旧失败回执应已清空');
+  pending.shift().res({action: 'added', source: {name:'retry.yaml'}, reload:okReload});
+  await retry;
+  check(E['imp-url-receipt'].textContent.includes('retry.yaml'), '只显示本次结果');
+
   // 5) 文件导入同一套：进行中态在文件按钮旁。
   $('#imp-path-receipt').textContent = '';
   const third = impPath();
@@ -5118,6 +5128,11 @@ check(mergedRow.includes('与来源 clash 的节点内容重复'),
 check(mergedRow.includes('内容重复 3'), '差额原因带重复计数 3');
 check(mergedRow.includes('同名 1'), '差额原因带同名计数 1');
 
+const duplicate = sourceRowHtml({...merged, merged_count:0, skipped_count:29,
+  duplicate_count:29, name_conflict_count:0, measured_count:20, usable_count:16}, 500, 180)
+  .replace(/<[^>]+>/g, ' ');
+check(duplicate.includes('内容重复 29') && duplicate.includes('延迟与可用按节点名匹配合并池'),
+      '全重复时行内说明统计口径 → ' + duplicate);
 const allIn = Object.assign({}, merged, {merged_count: 29, skipped_count: 0,
   duplicate_count: 0, name_conflict_count: 0, skip_reason: ''});
 const allInRow = sourceRowHtml(allIn, 500, 180);
@@ -5131,7 +5146,13 @@ check(same.includes('已更新来源') && same.includes('clash'),
       '同 sha 回执写更新与来源名 → ' + same);
 check(same.includes('307'), '同 sha 回执带文件节点数 307');
 check(same.includes('同一 sha256'), '同 sha 回执点明同一 sha256');
-check(same.includes('来源没有变化'), '同 sha 回执说清来源没有变化');
+const renamed = importReceiptText({action:'updated', same_content:true,
+  name_changed:true, url_changed:false, source:{name:'b.yaml'}});
+check(renamed.includes('同一 sha256') && renamed.includes('名称已更新')
+      && renamed.includes('订阅地址未变') && !renamed.includes('来源没有变化'), '改名回执 → '+renamed);
+const linked = importReceiptText({action:'updated', same_content:true,
+  name_changed:false, url_changed:true});
+check(linked.includes('名称未变') && linked.includes('订阅地址已更新'), '补地址回执 → '+linked);
 check(same.includes('不是这次的改动数'), '同 sha 回执说清节点数不是这次改动数');
 const changed = importReceiptText({action: 'updated', same_content: false,
   source: {id: 'clash', name: 'clash', nodes: 307},

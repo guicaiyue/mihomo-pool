@@ -3196,6 +3196,23 @@ class TestMultiSource(unittest.TestCase):
             self.assertEqual(1, b_view["skipped_count"])
             self.assertIn("停用", b_view["skip_reason"])
 
+    def test_reimport_reports_only_persisted_metadata_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            data = self._cfg("hk-01", prefix="a")
+            p.add_source(data, "a.yaml")
+            url = "https://sub.example/a"
+            linked = p.add_source(data, "a.yaml", url=url)
+            self.assertTrue(linked["url_changed"])
+            self.assertFalse(linked["name_changed"])
+            renamed = p.add_source(data, "b.yaml", url=url)
+            self.assertTrue(renamed["same_content"])
+            self.assertTrue(renamed["name_changed"])
+            self.assertFalse(renamed["url_changed"])
+            kept = p.add_source(data, "upload.yaml", url=url + "2")
+            self.assertFalse(kept["name_changed"])
+            self.assertFalse(kept["url_changed"])
+
     def test_add_source_flags_unchanged_content(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
