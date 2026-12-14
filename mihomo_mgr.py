@@ -4213,6 +4213,10 @@ class Pool:
             target = next((s for s in self.sources if s.get("url") == url), None)
         if target is None:
             target = next((s for s in self.sources if s.get("sha256") == sha), None)
+        # 同一份内容再导入是「更新同一条」，不是新增：把「这次和上次是不是同一份」
+        # 作为回执的一部分交给面板，别让面板拿 nodes 数去猜。
+        previous_sha = target.get("sha256") if isinstance(target, dict) else None
+        same_content = bool(previous_sha and previous_sha == sha)
         action = "updated" if target is not None else "added"
         if target is None:
             target = {
@@ -4250,7 +4254,7 @@ class Pool:
         if merge:
             self.rebuild_source()
         return {"source": dict(target), "action": action, "history": history,
-                "saved": saved, "write": write}
+                "same_content": same_content, "saved": saved, "write": write}
 
     def remove_source(self, source_id):
         target = self._find_source(source_id)
@@ -4304,6 +4308,14 @@ class Pool:
         对着看，同一份测速在两页各挑一份数据、各给一个时点，等于让两个数互相打脸。
         所以这里返回 ``{"sources", "delays_ts", "delays_age_s"}``——时刻与数据出自
         同一次读取；给不出时刻时两者都是 ``None``（不写 0，0 会被读成「刚测的」）。
+
+        item 161 起每个来源还带三组证据，面板不再自己猜：
+
+        · ``file_state`` / ``file_error``：来源文件 ``ok`` / ``missing`` /
+          ``unreadable``；读不到时 ``node_count`` 等计数全是 ``None``（不是 0）；
+        · ``merged_count`` / ``skipped_count`` 与分类计数、``skip_reason``：按
+          ``rebuild_source()`` 的指纹去重、同名跳过规则算出「进了配置几个」；
+        · 原有 ``measured_count`` / ``usable_count`` 口径不变：测出延迟 ≠ 可用。
         """
         loaded = set(getattr(self, "node_list", []))
         # 这批延迟是什么时候的，以及三级来源（ttl 内结果 → 本轮结果 → 上次落盘的
@@ -4315,10 +4327,32 @@ class Pool:
         delays_now, ts = self._visible_delays_with_ts()
         max_ms = int(self.settings.get("max_ms") or 500)
         disabled = set(getattr(self, "disabled_nodes", None) or ())
+        audit = self._source_merge_audit()
         out = []
         for s in self.sources:
             item = dict(s)
-            names = self._source_node_names(s)
+            a = audit.get(str(s.get("id") or ""), {})
+            state = a.get("file_state") or "unreadable"
+            item["file_state"] = state
+            item["file_error"] = a.get("file_error") or ""
+            if state != "ok":
+                # 读不到 ≠ 0：节点数、加载数、测出数、可用数、进配置数全部是 None，
+                # 面板显示「—」并说清是文件没了/读不懂，而不是「文件里没有节点」。
+                item["node_count"] = None
+                item["loaded_count"] = None
+                item["measured_count"] = None
+                item["alive_count"] = None
+                item["usable_count"] = None
+                item["tested"] = None
+                item["merged_count"] = None
+                item["skipped_count"] = None
+                item["duplicate_count"] = None
+                item["name_conflict_count"] = None
+                item["invalid_count"] = None
+                item["skip_reason"] = item["file_error"]
+                out.append(item)
+                continue
+            names = a.get("names") or []
             item["node_count"] = len(names)
             item["loaded_count"] = len([n for n in names if n in loaded])
             # last_delays 的约定：整数=测通延迟，'x'=测过但超时。
@@ -4333,6 +4367,12 @@ class Pool:
             item["usable_count"] = sum(
                 1 for n, val in delays.items() if n not in disabled and val <= max_ms)
             item["tested"] = any(n in delays_now for n in names)
+            item["merged_count"] = int(a.get("merged_count") or 0)
+            item["skipped_count"] = int(a.get("skipped_count") or 0)
+            item["duplicate_count"] = int(a.get("duplicate_count") or 0)
+            item["name_conflict_count"] = int(a.get("name_conflict_count") or 0)
+            item["invalid_count"] = int(a.get("invalid_count") or 0)
+            item["skip_reason"] = a.get("skip_reason") or ""
             out.append(item)
         return {
             "sources": out,
@@ -4363,10 +4403,6 @@ class Pool:
             detail = lines[0] if lines else type(exc).__name__
             return None, "YAML 解析失败（%s）" % detail
 
-    def _source_doc(self, src):
-        doc, _reason = self._source_doc_and_reason(src)
-        return doc
-
     @staticmethod
     def _source_label(src):
         """日志里的来源称呼：名字优先，没名字才退回 id。"""
@@ -4379,12 +4415,129 @@ class Pool:
         sid = src.get("id")
         return "%s (id=%s)" % (label, sid) if sid else label
 
-    def _source_node_names(self, src):
-        doc = self._source_doc(src)
+    def _source_doc_state(self, src):
+        """读来源文件，返回 ``(doc, state, error)``。
+
+        ``state`` 只允许 ``ok`` / ``missing`` / ``unreadable`` 三种；面板据此决定
+        「节点数」能不能显示成数字。读不到时绝不返回 0——0 会被读成「文件里没有
+        节点」，而实际是文件没了/读不懂，两件事的修法不同（item 161）。
+        """
+        path = self._source_file(src.get("id"))
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return None, "missing", "来源文件读不到（不存在；导入记录还在）"
+        except OSError as exc:
+            return None, "unreadable", "来源文件读不出来：%s" % exc
+        try:
+            doc = yaml.safe_load(raw.decode("utf-8-sig", "replace"))
+        except yaml.YAMLError as exc:
+            return None, "unreadable", "YAML 解析失败：%s" % str(exc).splitlines()[0]
+        if not isinstance(doc, dict):
+            return None, "unreadable", "配置根节点不是映射"
+        if "proxies" in doc and not isinstance(doc.get("proxies"), list):
+            return None, "unreadable", "proxies 不是列表"
+        return doc, "ok", ""
+
+    def _source_doc(self, src):
+        doc, _state, _error = self._source_doc_state(src)
+        return doc
+
+    @staticmethod
+    def _source_node_names_from_doc(doc):
         if not isinstance(doc, dict):
             return []
         return [str(p.get("name")) for p in (doc.get("proxies") or [])
                 if isinstance(p, dict) and p.get("name")]
+
+    def _source_node_names(self, src):
+        return self._source_node_names_from_doc(self._source_doc(src))
+
+    def _source_merge_audit(self):
+        """按 ``rebuild_source()`` 的规则，给来源视图算「进了配置几个 / 为什么没进」。
+
+        合并的两道门和 ``rebuild_source()`` 一致：内容指纹去重（``node_fingerprint``
+        不看名字）与同名跳过；缺 ``type`` 的条目也会被跳过。顺序同样是
+        ``(order, id)``。这里只读、不写 ``source.yaml``，差额原因只保留第一条，
+        但各类计数分开给，面板不用自己再猜一遍。
+
+        返回的 ``names`` 是文件里读到的节点名，仅供 ``sources_view`` 算测量/可用
+        计数，不会原样发给面板（节点清单太大，也不是来源页要回答的问题）。
+        """
+        audit = {}
+        seen_fp = {}
+        seen_names = {}
+        ordered = sorted(self.sources,
+                         key=lambda s: (s.get("order", 0), str(s.get("id"))))
+        for src in ordered:
+            sid = str(src.get("id") or "")
+            doc, state, error = self._source_doc_state(src)
+            rec = {
+                "names": None,
+                "file_state": state,
+                "file_error": error,
+                "file_nodes": None,
+                "merged_count": 0,
+                "skipped_count": 0,
+                "duplicate_count": 0,
+                "name_conflict_count": 0,
+                "invalid_count": 0,
+                "skip_reason": "",
+            }
+            if state != "ok":
+                audit[sid] = rec
+                continue
+            names = self._source_node_names_from_doc(doc)
+            rec["names"] = names
+            rec["file_nodes"] = len(names)
+            if not src.get("enabled", True):
+                rec["skipped_count"] = len(names)
+                rec["skip_reason"] = "来源已停用，不参与合并（启用后才会进配置）"
+                audit[sid] = rec
+                continue
+            label = str(src.get("name") or src.get("id") or "未知来源")
+            merged_names = []
+            for p in doc.get("proxies") or []:
+                if not isinstance(p, dict) or not p.get("name"):
+                    continue
+                if not p.get("type"):
+                    rec["invalid_count"] += 1
+                    if not rec["skip_reason"]:
+                        rec["skip_reason"] = "节点缺少 type，未进配置"
+                    continue
+                name = str(p["name"])
+                fp = self.node_fingerprint(p)
+                if fp in seen_fp:
+                    rec["duplicate_count"] += 1
+                    if not rec["skip_reason"]:
+                        rec["skip_reason"] = (
+                            "与来源 %s 的节点内容重复（同内容指纹）" % seen_fp[fp])
+                    continue
+                if name in seen_names:
+                    rec["name_conflict_count"] += 1
+                    if not rec["skip_reason"]:
+                        rec["skip_reason"] = (
+                            "与来源 %s 的%s同名（%s）"
+                            % (seen_names[name][0], seen_names[name][1], name))
+                    continue
+                merged_names.append(name)
+                seen_fp[fp] = label
+                seen_names[name] = (label, "节点")
+                rec["merged_count"] += 1
+            rec["skipped_count"] = rec["file_nodes"] - rec["merged_count"]
+            # rebuild_source 会在每个有节点的来源后面登记「[来源] 名称」分组；
+            # 后面的节点撞上这个组名同样会被同名跳过。照着登记，别只算节点名。
+            if merged_names:
+                group_name = "[来源] %s" % label
+                base = group_name
+                n = 2
+                while group_name in seen_names:
+                    group_name = "%s (%d)" % (base, n)
+                    n += 1
+                seen_names[group_name] = (label, "分组")
+            audit[sid] = rec
+        return audit
 
     def rebuild_source(self):
         """把所有启用来源合并成 source.yaml。

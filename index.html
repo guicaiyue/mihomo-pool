@@ -146,6 +146,7 @@
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);white-space:nowrap">
             <input type="checkbox" id="dedupe" checked onchange="loadNodes()"> 按出口 IP 合并
           </label>
+          <span id="dedupe-note" class="muted" style="font-size:12px"></span>
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);white-space:nowrap">
             <input type="checkbox" id="only-ok" onchange="loadNodes()"> 只看可用
           </label>
@@ -198,19 +199,21 @@
             <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
           </div>
           <div class="tbl">
-            <table><thead><tr><th>来源</th><th>节点</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「可用」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
-            <tbody id="src-list"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table>
+            <table><thead><tr><th>来源</th><th>节点</th><th title="这条来源的节点里，实际进了合并配置 source.yaml 的个数；差额（内容重复 / 同名 / 缺 type）看本格 title">进配置</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「可用」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
+            <tbody id="src-list"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody></table>
           </div>
           <div class="hint" id="src-hint"></div>
         </div>
         <div class="box">
           <h3>① URL 订阅导入</h3>
-          <div class="row"><input id="imp-url" placeholder="https://.../clash" style="flex:1;min-width:240px"><button class="btn" onclick="impUrl()">导入并重载</button></div>
+          <div class="row"><input id="imp-url" placeholder="https://.../clash" style="flex:1;min-width:240px"><button class="btn" id="imp-url-btn" onclick="impUrl()">导入并重载</button><span id="imp-url-busy" class="muted" role="status" aria-live="polite" style="font-size:12px"></span></div>
+          <div class="hint" id="imp-url-receipt" role="status" aria-live="polite"></div>
           <div class="hint">拉取远端订阅（≤10MB）作为独立来源，与其他来源合并后热重载。同一个地址重复导入是更新，不新增。</div>
         </div>
         <div class="box">
           <h3>② 文件挂载（填路径）</h3>
-          <div class="row"><input id="imp-path" placeholder="/workspace/xxx/config.yaml 或 ./configs/挂载/xxx.yaml" style="flex:1;min-width:240px"><button class="btn" onclick="impPath()">导入并重载</button></div>
+          <div class="row"><input id="imp-path" placeholder="/workspace/xxx/config.yaml 或 ./configs/挂载/xxx.yaml" style="flex:1;min-width:240px"><button class="btn" id="imp-path-btn" onclick="impPath()">导入并重载</button><span id="imp-path-busy" class="muted" role="status" aria-live="polite" style="font-size:12px"></span></div>
+          <div class="hint" id="imp-path-receipt" role="status" aria-live="polite"></div>
           <div class="hint">读服务器本地已挂载的文件，作为独立来源。文件内容变化后重新点一次就是更新。</div>
         </div>
         <div class="box">
@@ -596,6 +599,7 @@ document.addEventListener('click',async e=>{
   if(act==='refresh-all'){refreshAll();return}
   if(act==='src-toggle')toggleSource(b.dataset.id,b.dataset.en==='1'?0:1);
   else if(act==='src-remove')removeSource(b.dataset.id,b.dataset.name);
+  else if(act==='src-refresh')refreshSources(b.dataset.id);
   else if(act==='src-url'){
     toggleFullUrl(b);
     return;
@@ -1440,6 +1444,76 @@ function nodesAgeText(d){
 //   · 时点/年龄给不出 → 说「不知道是哪次刷的」，绝不写 0（0 读起来是「刚刚」）；
 //   · enabled=false → 「关掉了」，不是「没有数据」；
 //   · auto_test_s=0 → 只有手动测速才会重试，不假装有个定时器。
+// 节点页每一行空着的「出口 IP / 地理位置」也用同一份判据（ipqRowNote）：
+// 关闭就是关闭，不能画成「还没测」；失败要照抄服务端的 last_fail.reason。
+function ipqExportState(h){
+  if(!h||typeof h.enabled!=='boolean')return 'unknown';
+  if(!h.enabled)return 'off';
+  const last=(h.last_run&&typeof h.last_run==='object')?h.last_run:null;
+  const srcs=(h.sources&&typeof h.sources==='object')?h.sources:{};
+  const asked=Object.keys(srcs).reduce((sum,k)=>sum+Number((srcs[k]&&srcs[k].asked)||0),0);
+  if(!last&&asked===0)return 'not_run';
+  const st=String(h.last_status||'');
+  if(st==='fail'||st==='partial')return 'failed';
+  return last?'ok':'not_run';
+}
+function ipqRecoveryText(){
+  return '恢复：到 设置 → IP 质量检测 开启；下一轮测速会顺带探测出口 IP（要等下一轮，不会立刻补）';
+}
+function ipqRowNote(h){
+  const state=ipqExportState(h);
+  if(state==='unknown'){
+    return '服务端没给出口 IP / 纯度这条后台路的健康信息，不知道这一行为什么没有出口 IP';
+  }
+  if(state==='off'){
+    return 'IP 质量检测已关闭，所以这一行没有出口 IP / 地理位置；'+ipqRecoveryText();
+  }
+  if(state==='not_run'){
+    const skip=(h.last_skip&&h.last_skip.reason)
+      ?('（最近一次没跑：'+h.last_skip.reason+'）'):'';
+    return 'IP 质量检测还没跑过这一轮，所以还没有出口 IP'+skip;
+  }
+  if(state==='failed'){
+    const why=(h.last_fail&&h.last_fail.reason)
+      ?String(h.last_fail.reason):'服务端没记下失败原因';
+    const src=(h.last_fail&&h.last_fail.source)?('（'+h.last_fail.source+'）'):'';
+    return '上一次出口 IP 探测失败'+src+'：'+why+'；所以这一行没有出口 IP';
+  }
+  const probed=(h.last_run&&typeof h.last_run.probed==='number')?h.last_run.probed:null;
+  const budget=(typeof h.skipped_budget==='number')?h.skipped_budget:0;
+  const cap=(typeof h.skipped_cap==='number')?h.skipped_cap:0;
+  let out=probed===null
+    ?'这一轮探测过出口 IP，但没探到这一条'
+    :('这一轮探到 '+probed+' 个出口 IP，没探到这一条');
+  if(budget>0||cap>0){
+    const bits=[];
+    if(budget>0)bits.push('预算截掉 '+budget+' 个节点');
+    if(cap>0)bits.push('上限截掉 '+cap+' 个 IP');
+    out+='（'+bits.join('、')+'，这些节点这一轮没轮到）';
+  }else{
+    out+='（可能这一轮没测出延迟，或探测还没有轮到它）';
+  }
+  return out;
+}
+// 「按出口 IP 合并」在一条出口 IP 都没有时，勾选前后行数不变，读起来像开关坏了。
+// 判据只取回执：nodes 里有没有 ip、ipq_health 是哪一态；不读全局设置，也不猜。
+function dedupeNoteText(d){
+  const rows=(d&&Array.isArray(d.nodes))?d.nodes:[];
+  if(!rows.length)return '';
+  if(rows.some(n=>n&&n.ip))return '';
+  const state=ipqExportState(d&&d.ipq_health);
+  let why='现在没有出口 IP，按出口合并不会生效';
+  if(state==='off'){
+    why+='（IP 质量检测已关闭；'+ipqRecoveryText()+'）';
+  }else if(state==='not_run'){
+    why+='（IP 质量检测还没跑过，等下一轮测速）';
+  }else if(state==='failed'){
+    const reason=(d.ipq_health&&d.ipq_health.last_fail&&d.ipq_health.last_fail.reason)
+      ?('：'+d.ipq_health.last_fail.reason):'';
+    why+='（上一轮出口 IP 探测失败'+reason+'）';
+  }
+  return why;
+}
 function ipqHealthText(h,st){
   if(!h||typeof h.enabled!=='boolean'){
     return '出口 IP / 纯度这条后台路的健康信息没拿到（服务端与面板版本不一致）：不知道这一栏是哪一刻刷的';
@@ -1482,7 +1556,8 @@ function ipqHealthText(h,st){
   const cover=known?(answeredNames.length+'/'+total):'';
   const parts=[];
   if(!h.enabled){
-    parts.push('IP 质量检测已关闭（设置页可开）：纯度这一栏不会更新——这是关掉了，不是没有数据');
+    parts.push('IP 质量检测已关闭：出口 IP / 地理位置 / 纯度这几栏不会更新——这是关掉了，不是没有数据');
+    parts.push(ipqRecoveryText());
     if(h.has_data){
       parts.push(okAge!==null
         ?('现存的分数是关掉之前刷的，最后一次全绿在 '+ageText(okAge)+'前')
@@ -1495,6 +1570,9 @@ function ipqHealthText(h,st){
   if(runAge!==null){
     const st=String(h.last_status||'');
     if(st==='ok'){
+      const probed=(h.last_run&&typeof h.last_run.probed==='number')?h.last_run.probed:null;
+      parts.push('出口 IP / 地理位置这一轮探到 '
+        +(probed===null?'几个不知道（回执没给探测数）':probed+' 个'));
       // ok 只说明「这一轮没有源失败」，不等于每个源都答上来了：按各源 answered 数。
       parts.push('纯度这一栏按 '+ageText(runAge)+'前那次刷新（'
         +(known?(cover+' 个源'+(answeredNames.length===total?'都':'')+'答上来了')
@@ -1550,17 +1628,17 @@ function ipqHealthText(h,st){
     const p=processStart(receipt);
     if(p.known){
       const age=Math.max(0,nowSec()-p.ts);
-      parts.push('纯度这一栏是早于 '+clockText(p.ts)+' 这次启动（'+ageText(age)
+      parts.push('这一轮还没跑；纯度这一栏是早于 '+clockText(p.ts)+' 这次启动（'+ageText(age)
         +'前）刷的，不知道是哪次刷的（重启后只能读回旧记录）');
     }else if(receipt==null){
-      parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
+      parts.push('这一轮还没跑；纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
         +'；面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）');
     }else{
-      parts.push('纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
+      parts.push('这一轮还没跑；纯度这一栏是这个进程启动前刷的，不知道是哪次刷的（重启后只能读回旧记录）'
         +(p.why==='unknown'?'；服务端不知道这次进程是哪一刻起的':'；这个服务端没给进程起点'));
     }
   }else{
-    parts.push('还没有刷新过');
+    parts.push('还没有刷新过（这一轮还没跑）');
   }
   if(h.last_skip&&h.last_skip.reason){
     parts.push('最近一次没跑：'+h.last_skip.reason);
@@ -1603,16 +1681,19 @@ function qcell(q,age,ttl){
 }
 // 出口 IP 单元格：地址本身不带时间，而它是 6 小时内复用来的——对「这条链出口到底落在哪」
 // 就是证据。可见文字只放地址（390 窄屏放不下更多），测量时点进 title。
-function ipCellHtml(n,ttl){
-  if(!n.ip)return '<span class="muted">—</span>';
+function ipCellHtml(n,ttl,ipq){
+  if(!n.ip)return '<span class="muted" title="'+esc(ipqRowNote(ipq))+'">—</span>';
   const age=(typeof n.ip_age_s==='number')?('出口 IP 于 '+ageText(n.ip_age_s)+'前测得'):'出口 IP 不知道是哪次测的';
   const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
   return `<span title="${esc(age+win)}">${esc(n.ip)}</span>`;
 }
 // 地理同理：国家/城市是从同一份 IP 情报里来的，不是节点名里猜的。
-function geoCellHtml(n,ttl){
+function geoCellHtml(n,ttl,ipq){
   const txt=[n.country,n.city].filter(Boolean).join(' · ');
-  if(!txt)return '<span class="muted">—</span>';
+  if(!txt)return '<span class="muted" title="'
+    +esc(n.ip
+      ?('出口 IP 已测到（'+n.ip+'），但这条 IP 没有地理情报')
+      :('地理位置来自出口 IP 的探测结果：'+ipqRowNote(ipq)))+'">—</span>';
   return `<span title="${esc(txt+' · '+infoAgeNote(n.quality_age_s,ttl))}">${esc(txt)}</span>`;
 }
 // 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限（`node_availability`）。
@@ -1690,6 +1771,12 @@ async function loadNodes(){
     ?Object.keys(d.ipq_health.sources).length:0;
   if(hSources>0)IPQ_SRC_TOTAL=hSources;
   const max=STATUS.settings?STATUS.settings.max_ms:500;
+  const dedupeNote=$('#dedupe-note');
+  if(dedupeNote){
+    const t=dedupeNoteText(d);
+    dedupeNote.textContent=t;
+    dedupeNote.style.display=t?'':'none';
+  }
   // 没设关键词时 keywords_match 对谁都返回真；面板这时显示「—」，
   // 否则整列都是「命中」，等于给了一个看不出信息的绿灯。
   const kwActive=(kw||(STATUS.settings&&STATUS.settings.keywords)||'').trim();
@@ -1744,8 +1831,8 @@ async function loadNodes(){
       : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
     const ck=`<input type="checkbox" class="node-ck" data-i="${idx}" ${allSel?'checked':''} onchange="toggleSel(this)">`;
     const rowCls=[n.disabled?'node-disabled':'',allSel?'sel':''].filter(Boolean).join(' ');
-    const geo=geoCellHtml(n,IPQ_TTL);
-    const ip=ipCellHtml(n,IP_TTL);
+    const geo=geoCellHtml(n,IPQ_TTL,d.ipq_health);
+    const ip=ipCellHtml(n,IP_TTL,d.ipq_health);
     const tags=(n.tags&&n.tags.length)?n.tags.map(t=>`<span class="badge">${esc(tagText(t))}</span>`).join(' '):'<span class="muted">—</span>';
     const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality,n.quality_age_s,IPQ_TTL)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
     const detail=multi
@@ -2758,17 +2845,78 @@ async function doReload(){
   try{const d=await api('/api/v1/reload',{method:'POST',body:'{}'});
     toast(reloadToastText(d),reloadToastBad(d)?1:0);refresh()}catch(e){toast('重载失败: '+e.message,1)}
 }
+// 导入是唯一一个点下去要等几十秒的写动作（远端订阅最长 30 秒、10MB）。以前请求
+// 期间按钮没有变化、可以连点，结果只在屏底 toast 里停 3.2 秒；现在开始就锁住两个
+// 导入入口，结果和失败原因都留在这个导入区的回执里。
+let IMP_BUSY=false;
+function setImportBusy(busy,kind){
+  IMP_BUSY=!!busy;
+  ['imp-url','imp-path','imp-url-btn','imp-path-btn'].forEach(id=>{
+    const el=$('#'+id);if(el)el.disabled=!!busy;
+  });
+  const urlNote=$('#imp-url-busy'),pathNote=$('#imp-path-busy');
+  if(urlNote)urlNote.textContent=(busy&&kind==='url')
+    ?'正在拉取订阅…（最长 30 秒 / 10MB）':'';
+  if(pathNote)pathNote.textContent=(busy&&kind==='path')
+    ?'正在读取文件…（最长 30 秒 / 10MB）':'';
+}
+function showImportReceipt(kind,text,bad){
+  const el=$('#'+(kind==='path'?'imp-path-receipt':'imp-url-receipt'));
+  if(!el)return;
+  el.textContent=text;
+  el.className='hint'+(bad?' err':'');
+  // 回执就在按钮下面；用户若刚好滚到别处，把它带进视口——不靠屏底 toast。
+  if(typeof el.scrollIntoView==='function')el.scrollIntoView({block:'nearest'});
+}
+function importReceiptText(d){
+  const src=(d&&d.source&&typeof d.source==='object')?d.source:{};
+  const name=src.name||src.id||'（服务端没给来源名）';
+  const action=(d&&d.action==='updated')?'已更新来源':'已新增来源';
+  const fileNodes=(typeof src.nodes==='number')
+    ?('文件里 '+src.nodes+' 个节点'):'节点数没拿到';
+  const merged=(d&&d.reload&&typeof d.reload.nodes==='number')
+    ?('合并后 '+d.reload.nodes+' 个节点'):'';
+  let text=action+'：'+name+'（'+fileNodes+(merged?('，'+merged):'')+'）';
+  text=changeToastText(actionToastText(text,d&&d.reload),d&&d.reload);
+  // 同一条来源重导、内容一个字节都没变：这不是「这次改了 0 个节点」，
+  // 是「文件还是上次那份，节点数是文件里的」。
+  if(d&&d.same_content){
+    text+='；这次内容与上次相同（同一 sha256），来源没有变化；'
+      +'节点数是文件里的，不是这次的改动数';
+  }
+  return text;
+}
+function importErrorText(e,label){
+  const raw=String((e&&e.message)||e||'服务端没给原因');
+  const reason=raw.split('\n')[0];
+  return actionToastText(label,{error:reason})
+    +'；检查订阅地址或文件后，点上面的导入按钮重试';
+}
 async function impUrl(){
+  if(IMP_BUSY)return;
+  setImportBusy(true,'url');
   try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});
+    showImportReceipt('url',importReceiptText(d),false);
     toast(changeToastText(actionToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d),d.reload),
           actionToastBad(d,changeToastBad(d.reload))?1:0);
-    loadHistory();loadSources();refresh()}catch(e){toast(actionToastText('导入订阅',{error:e.message}),1)}
+    loadHistory();loadSources();refresh()}
+  catch(e){
+    showImportReceipt('url',importErrorText(e,'导入订阅'),true);
+    toast(actionToastText('导入订阅',{error:e.message}),1)}
+  finally{setImportBusy(false,'url')}
 }
 async function impPath(){
+  if(IMP_BUSY)return;
+  setImportBusy(true,'path');
   try{const d=await api('/api/v1/config/import_path',{method:'POST',body:JSON.stringify({path:$('#imp-path').value.trim()})});
+    showImportReceipt('path',importReceiptText(d),false);
     toast(changeToastText(actionToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d),d.reload),
           actionToastBad(d,changeToastBad(d.reload))?1:0);
-    loadHistory();loadSources();refresh()}catch(e){toast(actionToastText('导入配置文件',{error:e.message}),1)}
+    loadHistory();loadSources();refresh()}
+  catch(e){
+    showImportReceipt('path',importErrorText(e,'导入配置文件'),true);
+    toast(actionToastText('导入配置文件',{error:e.message}),1)}
+  finally{setImportBusy(false,'path')}
 }
 // 设置页「门限」提示：只写实现事实（门限影响什么、不影响什么）。
 // 2026-12-12 之前这行把「pick 认门限」「端口条目存活统计认门限」两句都写了上去，两件事都不成立：
@@ -2791,18 +2939,81 @@ function delayStampTip(ageS){
     : '不知道这批数字是哪次测的（服务端给不出测量时刻）';
 }
 function sourceDelayCells(s,maxMs,ageS){
-  const measured=(typeof s.measured_count==='number')?s.measured_count:(s.alive_count??0);
+  const measured=(typeof s.measured_count==='number')?s.measured_count
+    :((typeof s.alive_count==='number')?s.alive_count:null);
   const usable=(typeof s.usable_count==='number')?s.usable_count:null;
   const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
   const when=delayStampTip(ageS);
   const mTip='有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」；'+when;
   const uTip='未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「可用」列同一判据；'+when;
   // 「测出延迟」不上绿色：64 个有测速结果不等于 64 个能用，绿色只会把误读再放大一次。
-  const mCell='<td'+(measured?'':' class="muted"')+' title="'+esc(mTip)+'">'+measured+'</td>';
+  // 来源文件读不到时 measured 是 null：写「—」，不许退回 0（0 会被读成「一个也没测出」）。
+  const mMissingTip=(s.file_state&&s.file_state!=='ok')
+    ?'来源文件读不到，不知道测出多少；不写 0。'
+    :'服务端没给测出延迟数（不是 0）；'+when;
+  const mCell=(measured===null)
+    ?'<td class="muted" title="'+esc(mMissingTip)+'">—</td>'
+    :'<td'+(measured?'':' class="muted"')+' title="'+esc(mTip)+'">'+measured+'</td>';
   const uCell=(usable===null)
     ? '<td class="muted" title="'+esc(uTip)+'">—</td>'
     : '<td class="'+(usable?'d-ok':'muted')+'" title="'+esc(uTip)+'">'+usable+'</td>';
   return mCell+uCell;
+}
+// 「节点」格只照服务端给的文件状态：ok 才给数字；missing/unreadable 一律「—」，
+// 并把「导入记录还在，上次是几个」写清楚——读不到不是 0（item 161）。
+function sourceFileNote(s){
+  const state=s.file_state||'ok';
+  if(state==='ok')return '';
+  const last=(typeof s.nodes==='number')
+    ?('导入记录还在，'+s.nodes+' 个是上次的'):'导入记录还在';
+  const fix=s.url?'点本行「重新导入」可修复':'在上面②重新填同一路径导入可修复';
+  if(state==='missing')return '来源文件读不到（'+last+'）；'+fix;
+  return '来源文件读不出来（'+(s.file_error||'服务端没给原因')+'；'+last+'）；'+fix;
+}
+function sourceNodeCell(s){
+  const state=s.file_state||'ok';
+  if(state==='ok'){
+    const n=(typeof s.node_count==='number')?s.node_count:null;
+    return (n===null)
+      ?'<td class="muted" title="服务端没给节点数（不是 0）">—</td>'
+      :'<td title="来源文件里的节点数（这次真的读到了）">'+n+'</td>';
+  }
+  const last=(typeof s.nodes==='number')?('导入记录里上次是 '+s.nodes+' 个'):'导入记录还在';
+  const why=state==='missing'
+    ?('来源文件读不到（'+last+'）；这里不写 0——0 会被读成「文件里没有节点」')
+    :('来源文件读不出来（'+(s.file_error||'服务端没给原因')+'；'+last+'）；这里不写 0');
+  return '<td class="muted" title="'+esc(why)+'">—</td>';
+}
+// 「进配置」= 按 rebuild_source 的规则实际进了 source.yaml 的节点数；差额原因由
+// 服务端 sources_view 算（内容指纹重复 / 同名 / 缺 type），面板只展示。
+function sourceMergeCell(s){
+  const state=s.file_state||'ok';
+  if(state!=='ok'){
+    return '<td class="muted" title="'
+      +esc('来源文件读不到，无法判断进了配置几个；这里不写 0')+'">—</td>';
+  }
+  if(s.enabled===false){
+    return '<td class="muted" title="'
+      +esc('来源已停用，不参与合并；启用后才会进配置')+'">未参与</td>';
+  }
+  const merged=(typeof s.merged_count==='number')?s.merged_count:null;
+  if(merged===null)
+    return '<td class="muted" title="服务端没给「进了配置几个」（不是 0）">—</td>';
+  const skipped=(typeof s.skipped_count==='number')?s.skipped_count:0;
+  const dup=(typeof s.duplicate_count==='number')?s.duplicate_count:0;
+  const sameName=(typeof s.name_conflict_count==='number')?s.name_conflict_count:0;
+  const invalid=(typeof s.invalid_count==='number')?s.invalid_count:0;
+  let tip='进了合并配置 '+merged+' 个';
+  if(typeof s.node_count==='number')tip+='（文件里 '+s.node_count+' 个）';
+  if(skipped>0){
+    tip+='；没进 '+skipped+' 个：内容重复 '+dup+'、同名 '+sameName+'、缺 type '+invalid;
+    if(s.skip_reason)tip+='；第一条：'+s.skip_reason;
+  }else{
+    tip+='；全部进了配置';
+  }
+  const sub=skipped>0
+    ?'<div class="muted" style="font-size:11px">少 '+skipped+'</div>':'';
+  return '<td title="'+esc(tip)+'">'+merged+sub+'</td>';
 }
 // 订阅地址默认只给脱敏形态：scheme+host 留着（认得出是哪家订阅），路径 / query / hash
 // 一律掩掉。不是标准 URL 的整串写「地址已隐藏」——宁可认不出，也不把 token 带出来。
@@ -2826,14 +3037,18 @@ function sourceRowHtml(s,maxMs,ageS){
     ?`<span class="muted" style="font-size:11px" title="已脱敏：只保留协议与主机，路径和参数都隐藏了">${esc(maskUrl(s.url))}</span>`
       +`<button class="btn mini gray url-btn" data-act="src-url" aria-expanded="false" title="显示完整订阅地址（含 token；确认周围没人看时再点）">显示完整地址</button>`
     :'<span class="muted">（本地导入）</span>';
-  const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div></td>`
-    +`<td>${s.node_count??0}</td>`+sourceDelayCells(s,maxMs,ageS)
+  const fileNote=sourceFileNote(s);
+  const repair=(s.file_state&&s.file_state!=='ok'&&s.url)
+    ?`<button class="btn mini gray" data-act="src-refresh" data-id="${esc(s.id)}" title="重新拉取这条订阅；内容还是上次那份时服务端会更新同一条来源">重新导入</button>`
+    :'';
+  const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div>${fileNote?`<div class="err" style="font-size:11px;line-height:1.4">${esc(fileNote)}</div>`:''}</td>`
+    +sourceNodeCell(s)+sourceMergeCell(s)+sourceDelayCells(s,maxMs,ageS)
     +`<td class="url">${url}</td>`
-    +`<td class="act"><button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
+    +`<td class="act">${repair}<button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
     +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
   if(!s.url)return main;
   return main
-    +`<tr class="url-row" hidden><td colspan="6"><div class="url-full"><code>${esc(s.url)}</code>`
+    +`<tr class="url-row" hidden><td colspan="7"><div class="url-full"><code>${esc(s.url)}</code>`
     +`<button class="btn mini gray" data-act="src-url-copy" title="把完整订阅地址复制到剪贴板">复制</button></div></td></tr>`;
 }
 function sourcesHint(maxMs,ageS){
@@ -2843,24 +3058,26 @@ function sourcesHint(maxMs,ageS){
     : '两列都按上一次测速算，但不知道那次是多久以前（服务端没给测量时刻）。';
   return '「测出延迟」= 有测速结果（拿到延迟数值）的节点数，测速超时的不算；'
     +'「门限内可用」= 其中未停用且延迟 ≤ '+limit+'ms 的节点数，与节点页「可用」列同一判据。'
+    +'「进配置」= 这条来源的节点里实际进了合并配置 source.yaml 的个数，差额（内容重复 / 同名 / 缺 type）看单元格 title。'
+    +'来源文件读不到时「节点」与「进配置」都显示「—」而不是 0。'
     +when+'两列都不是「这个来源现在能不能用」的结论。';
 }
 // 来源管理：每个订阅/配置文件是一条独立来源，导入只更新自己那条，
 // 合并后的节点在节点页按「[来源] 名称」分组，可整组启停。
 async function loadSources(){
   let d;
-  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`;return}
+  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="7" class="err">${esc(e.message)}</td></tr>`;return}
   const list=d.sources||[];
   const maxMs=(STATUS.settings&&STATUS.settings.max_ms)||500;
   // 这批数字是哪次测速的：服务端连数字一起给，别在这里按下发时刻现算。
   const ageS=(typeof d.delays_age_s==='number')?d.delays_age_s:null;
-  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="6" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="7" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
   const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs,ageS);
   // 节点页的来源筛选下拉同步
   const sel=$('#src-filter');
   if(sel){
     const cur=sel.value;
-    sel.innerHTML='<option value="">全部来源</option>'+list.map(s=>`<option value="${esc(s.name||s.id)}">${esc(s.name||s.id)}（${s.node_count??0}）</option>`).join('');
+    sel.innerHTML='<option value="">全部来源</option>'+list.map(s=>`<option value="${esc(s.name||s.id)}">${esc(s.name||s.id)}（${(typeof s.node_count==='number')?s.node_count:'—'}）</option>`).join('');
     sel.value=cur;
   }
 }
@@ -2879,9 +3096,9 @@ async function removeSource(id,name){
           actionToastBad(d,changeToastBad(d.reload))?1:0);
     loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('删除来源',{error:e.message}),1)}
 }
-async function refreshSources(){
-  toast('正在刷新订阅…');
-  try{const d=await api('/api/v1/sources/refresh',{method:'POST',body:JSON.stringify({})});
+async function refreshSources(id){
+  toast(id?'正在重新导入这条订阅…':'正在刷新订阅…');
+  try{const d=await api('/api/v1/sources/refresh',{method:'POST',body:JSON.stringify(id?{id}:{})});
     const rs=d.results||[];const bad=rs.filter(r=>!r.ok);
     // 订阅拉下来了、重载却失败：服务端回 ok:false + error，而运行中的配置与 listener
     // 还是上一版。这句不能并进「刷新完成」里——那等于把「什么都没换上去」说成完成。
