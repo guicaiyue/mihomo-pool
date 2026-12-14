@@ -62,7 +62,7 @@
 - [x] `tools/panel-zones-smoke.mjs`：真跑 `probeEntry(20005)` 的 running → 结果状态转换
 - [x] README 同步两处口径（来源地址默认脱敏、测通行内状态与三种禁用前提）
 - [x] 门禁三条真跑；界面改动连跑 `tests/test_panel_js.py` ≥3 次全绿
-- [ ] 推送 origin、开 PR、盯 CI 与评审
+- [x] 推送 origin、开 PR、盯 CI 与评审
 
 ## 验收
 
@@ -127,3 +127,8 @@
 - `tests.test_panel_js` 连跑 3 次全绿：每次 `Ran 81 tests ... OK`（3/3）。
 - 变异：把 item 149 的脱敏 span 换回 `title="${esc(s.url)}"` → `TestSourceUrlMasking` 红；
   删掉 item 150 的「未生成」禁用分支 → `TestPortProbeState` 红。
+
+### PR
+
+- https://github.com/guicaiyue/mihomo-pool/pull/118 （base `master`，head `guicaiyue/mussel`）
+- CI `gate`：pass（1m15s，runs/49239800546）；`gh pr view` → `MERGEABLE`，尚无评审。
