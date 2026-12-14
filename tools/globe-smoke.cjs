@@ -23,7 +23,7 @@ assert.equal(await page.getAttribute('#orbit-place','aria-pressed'),'false');
 await page.fill('#orbit-origin input','31.23,121.47');await page.click('#orbit-origin button');
 const text=id=>page.locator('#orbit-'+id).innerText();
 await page.waitForTimeout(400);
-console.log(await text('route'),await text('phase'));
+console.log('globe-smoke route: '+await text('route')+' · '+await text('phase'));
 await page.waitForFunction(()=>document.querySelector('#orbit-phase').textContent==='已返回机器');assert.equal(await text('phase'),'已返回机器');
 await page.selectOption('#orbit-node','法兰克福');
 assert.match(await text('route'),/东京 → 新加坡 → 法兰克福/);
@@ -36,5 +36,7 @@ await page.selectOption('#orbit-node','未知');assert(await page.isDisabled('#o
 await page.setViewportSize({width:390,height:850});await page.selectOption('#orbit-node','香港');
 assert(await page.evaluate(()=>document.querySelector('#globe').getBoundingClientRect().right<=innerWidth));
 assert.deepEqual(errors,[]);
+// 成功标记与真渲染结果一起打印：脚本被掏空成一句 OK、或者没走页面，run_all 会露馅。
+console.log('globe-smoke: OK '+await page.locator('#orbit-count').innerText()+' · '+await text('route')+' · '+await text('phase'));
 }finally{await b.close()}
 })();
