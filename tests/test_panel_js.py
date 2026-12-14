@@ -5264,3 +5264,51 @@ class TestDedupeNote(unittest.TestCase):
                       "「按出口 IP 合并」开关旁要有放说明的位置")
         self.assertIn("dedupeNoteText(d)", html,
                       "loadNodes 要按回执里的 nodes 与 ipq_health 更新这句说明")
+
+class TestGlobeWiring(unittest.TestCase):
+    """节点地球仪（item 166）的接线门禁：删掉接线必须红。
+
+    浏览器冒烟 `tools/globe-smoke.cjs` 要 playwright-core + Chrome，进不了 CI；
+    这里只钉「面板能不能加载地球仪、后端有没有给坐标」这几处接线，任何一处被
+    顺手改掉（换回旧 app.css?v=1、删掉挂载 section、删掉 script 标签、后端不再
+    回 geo）都在 CI 里直接红，不用等到人在浏览器里发现概览是空的。
+    """
+
+    def setUp(self):
+        self.html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        self.globe = open(os.path.join(ROOT, "static", "globe.js"), encoding="utf-8").read()
+
+    def test_index_html_mounts_globe(self):
+        for needle in ('id="globe"', '<script src="/static/land.js"></script>',
+                       '<script src="/static/globe.js"></script>',
+                       '<canvas aria-label="拖动旋转地球'):
+            self.assertIn(needle, self.html, "概览缺少地球仪接线：%s" % needle)
+        # 地球仪用的控件 id 必须都在页面上，否则 globe.js 取到 null 后整段不再执行
+        for ctrl in ("orbit-count", "orbit-node", "orbit-port", "orbit-route",
+                     "orbit-play", "orbit-phase", "orbit-origin", "orbit-place",
+                     "orbit-note"):
+            self.assertIn('id="%s"' % ctrl, self.html, "缺少地球仪控件 #%s" % ctrl)
+
+    def test_globe_js_exposes_entry_and_matches_ids(self):
+        self.assertIn("window.nodeGlobe", self.globe, "globe.js 没有向页面暴露 nodeGlobe")
+        for ctrl in ("orbit-count", "orbit-node", "orbit-port", "orbit-route",
+                     "orbit-play", "orbit-phase", "orbit-origin", "orbit-place",
+                     "orbit-note"):
+            self.assertIn("'%s'" % ctrl.split("-", 1)[1], self.globe,
+                          "globe.js 没有用到控件 %s（id 约定是 orbit-<名字>）" % ctrl)
+        self.assertIn("landDots", self.globe, "globe.js 不再读 landDots（陆地点阵）")
+
+    def test_backend_gives_geo(self):
+        src = open(os.path.join(ROOT, "mihomo_mgr.py"), encoding="utf-8").read()
+        self.assertIn('"geo": geo', src, "节点视图不再回 geo，地球仪拿不到坐标")
+        self.assertIn('"geo_source": geo_source', src, "节点视图不再回 geo_source")
+        self.assertIn("def node_geo(", src, "node_geo 被删了")
+
+    def test_globe_assets_parse(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过地球仪脚本语法检查")
+        for rel in ("static/globe.js", "static/land.js", "tools/globe-smoke.cjs"):
+            proc = subprocess.run([node, "--check", os.path.join(ROOT, rel)],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, "%s 语法错误：\n%s" % (rel, proc.stderr[:800]))
