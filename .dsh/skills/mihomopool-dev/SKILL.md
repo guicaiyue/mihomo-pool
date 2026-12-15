@@ -22,5 +22,6 @@ description: mihomo-pool 的开发轮：分析 → 开发自测 → 交棒给检
 
 ## 交棒
 
-- 回执第一行写「mihomo-pool 这次改 <什么>，检查见下」；事件由规则发，不要自己发。
+- 回执第一行写「mihomo-pool 这次改 <什么>，检查见下」。
+- 回执末尾附 `agent-autoloop` 块，在 `events` 里发 `type: mihomopool.check`：`id` 每轮不同、含轮次号；`subject` 写事项/对象；`summary` ≤200 字；`detail` 带分支与 sha。不要只发 `notice`，也不要自己调用 `agent-autoloop emit`。
 - 这一轮不 tag、不发布、不改 README 里的部署命令（属于发布轮）。

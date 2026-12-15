@@ -1,6 +1,6 @@
 ---
 name: mihomopool-check
-description: mihomo-pool 的检查轮：新会话核上一环交来的改动，过则交发布、不过退回开发。
+description: mihomo-pool 的检查轮：新会话核上一环交来的改动，过则交合并、不过退回开发。
 ---
 
 # mihomo-pool：检查
@@ -29,5 +29,5 @@ description: mihomo-pool 的检查轮：新会话核上一环交来的改动，�
 
 ## 结论
 
-- 合并只是进集成线；真正放行生产的是发布轮打 `v*` tag，所以这里通过的门禁会在打 tag 时再被 CI 跑一遍。
-- 通过 → 发 `mihomopool.publish`（detail 带分支名与 sha）；不合格 → 发 `mihomopool.develop` 退回，写清第几条、证据、怎么验。
+- 合并只是进集成线；真正放行生产的是发布轮打 `v*` tag，所以这里通过的门禁会在打 tag 时再被 CI 跑一遍。本规则 emits 只有 merge/develop，不发 `publish`。
+- 通过 → 发 `mihomopool.merge`（detail 带分支名与 sha）；不合格 → 发 `mihomopool.develop` 退回，写清第几条、证据、怎么验。
