@@ -49,7 +49,7 @@
 - [x] 覆盖 random / sticky / chain(via) 新建与编辑、取消点选、编辑回填、筛选回车
 - [x] 门禁三条并跑全绿；面板冒烟连跑 >=3 次全绿
 - [x] README / plan 同步与工作区清理（neat-freak）
-- [ ] 推 origin 分支开 PR（base master），记录 PR 链接、提交 sha 与门禁实测
+- [x] 推 origin 分支开 PR（base master），记录 PR 链接、提交 sha 与门禁实测
 
 > 实现补充：筛选状态下 DOM 只含当前可见选项，`syncMemberSelection()` 只同步可见行的
 > 选中状态，被筛掉但已选的成员保留；筛选框回车 `selectVisibleMembers()` 行为不变。
@@ -66,6 +66,7 @@
   - `node tools/ui-audit.mjs` → `52 pass / 0 warn / 0 fail · 14 项检查域`
   - `node tools/contrast-check.mjs` → `42/42 过 4.5:1`
 - 未改 CSS / 后端 / 配置 / 生产；README 无成员多选行为描述，无需改口。
+- 分支 `fix/item-186-members-click` 已推 origin；PR：https://github.com/guicaiyue/mihomo-pool/pull/129
 
 ## 验收
 
