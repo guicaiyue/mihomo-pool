@@ -4944,7 +4944,6 @@ function api(path, opt) {
   calls.push({path, opt});
   return new Promise((res, rej) => pending.push({res, rej}));
 }
-function toast() {}
 function loadHistory() {}
 function loadSources() {}
 function refresh() {}
@@ -5004,7 +5003,11 @@ const okReload = {nodes: 5, skipped_entries: [], listeners: []};
         '失败后输入与按钮也必须恢复');
   check(E['imp-url-busy'].textContent === '', '失败后进行中说明清掉');
 
+  check(E.toast.style.display==='block' && E.toast.textContent.includes('HTTP 500'),
+        '立即重试前底部仍显示失败 toast');
   const retry = impUrl();
+  check(E.toast.style.display==='none' && !E.toast.textContent,
+        '正在拉取时底部旧失败 toast 应消失并清空');
   check(!E['imp-url-receipt'].textContent && E['imp-url-busy'].textContent.includes('正在拉取'),
         '重试时旧失败回执应已清空');
   pending.shift().res({action: 'added', source: {name:'retry.yaml'}, reload:okReload});
@@ -5026,6 +5029,7 @@ const okReload = {nodes: 5, skipped_entries: [], listeners: []};
         '文件导入成功也留导入区回执');
   check(E['imp-path'].disabled === false, '文件导入结束按钮恢复');
 
+  clearTimeout(E.toast._h);
   if (problems.length) {
     for (const p of problems) console.error('FAIL ' + p);
     process.exit(1);
@@ -5054,7 +5058,7 @@ class TestImportFeedback(unittest.TestCase):
                                        "actionToastText", "actionToastBad",
                                        "changeToastText", "changeToastBad",
                                        "importReceiptText", "importErrorText",
-                                       "setImportBusy", "showImportReceipt",
+                                       "toast", "setImportBusy", "showImportReceipt",
                                        "impUrl", "impPath"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IMPORT_FEEDBACK_DRIVER)
