@@ -2157,7 +2157,7 @@ class TestChainSuggestText(unittest.TestCase):
 
 
 SMOKE_TOOLS = ("panel-nodes-smoke.mjs", "panel-zones-smoke.mjs", "panel-freshness-smoke.mjs",
-               "panel-auth-smoke.mjs")
+               "panel-auth-smoke.mjs", "panel-members-smoke.mjs")
 
 
 class TestPanelSmokeScripts(unittest.TestCase):
@@ -2212,6 +2212,16 @@ class TestPanelSmokeScripts(unittest.TestCase):
         self.assertIn("strong-token", out)
         self.assertIn("auth-required", out)
 
+    def test_members_click_smoke_passes(self):
+        """端口条目成员多选：鼠标点选/取消同步计数与保存集合、编辑回填、chain via。"""
+        out = self._run("panel-members-smoke.mjs")
+        self.assertIn("panel-members-smoke: OK", out)
+        # 输出里带上真跑出来的结论：脚本被掏空成一句 OK 就露馅。
+        self.assertIn("random new members=", out)
+        self.assertIn("ok mouse deselect", out)
+        self.assertIn("ok chain new via=C", out)
+        self.assertIn("ok chain edit members=", out)
+
     def test_the_smokes_render_the_real_page(self):
         """防「脚本被掏空」：它必须真读 index.html、真跑页面里的内联脚本。
 
@@ -2223,6 +2233,44 @@ class TestPanelSmokeScripts(unittest.TestCase):
                 src = fh.read()
             self.assertIn("index.html", src, "%s 必须读页面本身（index.html）" % script)
             self.assertIn("<script>", src, "%s 必须跑页面里的内联脚本" % script)
+
+
+
+class TestPortEntryMemberSelectionWiring(unittest.TestCase):
+    """item 186：成员多选必须把鼠标点选同步回 PE_SELECTED，而不是只在筛选回车时更新。"""
+
+    def _html(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_members_select_has_change_handler_syncing_selection(self):
+        html = self._html()
+        tag = re.search(r'<select[^>]*id="pe-members"[^>]*>', html)
+        self.assertIsNotNone(tag, "面板缺 #pe-members 多选框")
+        self.assertIn('onchange="syncMemberSelection()"', tag.group(0),
+                      "鼠标点选/取消 #pe-members 要触发 syncMemberSelection()")
+        body = panel_function(html, "syncMemberSelection")
+        self.assertIn("selectedOptions", body,
+                      "同步必须从 DOM 的 selectedOptions 读取鼠标点选结果")
+        self.assertIn("PE_SELECTED", body,
+                      "同步要把 selectedOptions 写回保存用的 PE_SELECTED")
+        self.assertIn("renderMemberCount", body,
+                      "同步要即时刷新「已选 N 个」计数")
+        # 计数渲染与回填/筛选重绘共用同一份逻辑，不能各写一套。
+        render = panel_function(html, "renderMemberOptions")
+        self.assertIn("renderMemberCount(", render,
+                      "筛选/回填重绘要复用同一份计数逻辑")
+        self.assertIn("PE_SELECTED.has(n.name)", render,
+                      "重绘选项时仍按 PE_SELECTED 标 selected（回填与筛选保留选择）")
+
+    def test_members_change_survives_filter_rerender_and_edit(self):
+        """点选后筛选框重绘/编辑回填都按保存集合走，旧版会把这些状态丢掉。"""
+        html = self._html()
+        for name in ("visiblePortNodes", "renderMemberCount", "renderMemberOptions",
+                     "selectVisibleMembers", "syncMemberSelection",
+                     "resetMemberSelection", "setMemberSelection"):
+            self.assertTrue(panel_function(html, name),
+                            "缺少成员选择函数 %s" % name)
 
 
 class TestPanelDoesNotRejudgeTheServer(unittest.TestCase):

@@ -343,7 +343,7 @@
             <div>
               <label class="f">成员节点（可多选）
                 <input id="pe-filter" placeholder="筛选：国家 / 关键词，回车=全选当前结果" style="margin-bottom:6px" oninput="renderMemberOptions()" onkeydown="if(event.key==='Enter'){event.preventDefault();selectVisibleMembers()}">
-                <select id="pe-members" multiple size="10"></select>
+                <select id="pe-members" multiple size="10" onchange="syncMemberSelection()"></select>
                 <span class="muted" id="pe-selcount" style="font-size:11px"></span>
               </label>
               <label class="f" id="pe-users-wrap">sticky 账号（每行一条：<code>账号</code> 或 <code>账号=节点</code>）
@@ -2554,13 +2554,31 @@ function visiblePortNodes(){
     return hay.includes(q);
   });
 }
+function renderMemberCount(){
+  const cnt=$('#pe-selcount');
+  if(!cnt)return;
+  const rows=visiblePortNodes();
+  cnt.textContent=`已选 ${PE_SELECTED.size} 个${rows.length!==PORT_NODES.length?` · 当前筛选 ${rows.length} 个`:''}`;
+}
 function renderMemberOptions(){
   const sel=$('#pe-members');
   if(!sel)return;
   const rows=visiblePortNodes();
   sel.innerHTML=rows.map(n=>`<option value="${esc(n.name)}"${PE_SELECTED.has(n.name)?' selected':''}>${esc(memberOptionText(n))}</option>`).join('');
-  const cnt=$('#pe-selcount');
-  if(cnt)cnt.textContent=`已选 ${PE_SELECTED.size} 个${rows.length!==PORT_NODES.length?` · 当前筛选 ${rows.length} 个`:''}`;
+  renderMemberCount();
+}
+// 鼠标点选/取消 #pe-members 时 DOM 只含当前筛选出来的选项：只按可见行同步
+// PE_SELECTED，被筛掉但已选的成员保留，别让筛选重绘顺手把隐藏选择清掉。
+function syncMemberSelection(){
+  const sel=$('#pe-members');
+  if(!sel)return;
+  const picked=new Set([...(sel.selectedOptions||[])].map(o=>o.value));
+  const valid=new Set(PORT_NODES.map(n=>n.name));
+  for(const name of [...PE_SELECTED])if(!valid.has(name))PE_SELECTED.delete(name);
+  visiblePortNodes().forEach(n=>{
+    if(picked.has(n.name))PE_SELECTED.add(n.name);else PE_SELECTED.delete(n.name);
+  });
+  renderMemberCount();
 }
 function selectVisibleMembers(){
   visiblePortNodes().forEach(n=>PE_SELECTED.add(n.name));
