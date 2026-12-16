@@ -10,12 +10,12 @@
 
 | 测试文件 | `def test_` 数 | 主要层次（目标） |
 | --- | ---: | --- |
-| `tests/test_mgr.py` | 471 | unit + scenario + contract |
+| `tests/test_mgr.py` | 474 | unit + scenario + contract |
 | `tests/test_panel_js.py` | 112 | unit + architecture + e2e（panel smoke） |
-| `tests/test_api.py` | 98 | contract + scenario |
+| `tests/test_api.py` | 99 | contract + scenario |
 | `tests/test_listeners_watch.py` | 70 | unit + scenario + e2e |
 | `tests/test_docker.py` | 69 | e2e / architecture（部署/安全契约） |
-| `tests/test_import_convert.py` | 17 | contract + e2e |
+| `tests/test_import_convert.py` | 18 | contract + e2e |
 | `tests/test_portpool.py` | 14 | architecture/测试基础设施 |
 | `tests/test_env.py` | 10 | contract/config |
 | `tests/test_controller.py` | 9 | contract + e2e（假 controller） |
@@ -23,10 +23,10 @@
 | `tests/test_systemd.py` | 4 | e2e/部署契约 |
 | `tests/test_contract.py` | 8（M0-2 新增） | contract：35 路由形状/失败码/鉴权/静态边界快照 |
 | `tests/test_architecture.py` | 17（M0-2 新增；PR-D 新增调度字段守卫 1 条） | architecture：路由清单/状态文件清单/未来包骨架/gate 只读守卫/来源调度字段 |
-| **合计** | **907**（RFC §7 基线 827；M0-1 830；M0-2 854；PR-A 854；PR-B 节点地理 866；PR-C 节点级链式 883；PR-D 订阅 cron/调度/diff 24 条后 907；以当轮 `run_all.py` 实际输出为准） | `run_all.py` 顺序加载 13 个模块 |
+| **合计** | **912**（RFC §7 基线 827；M0-1 830；M0-2 854；PR-A 854；PR-B 节点地理 866；PR-C 节点级链式 883；PR-D 订阅 cron/调度/diff 24 条后 907，退回修复补 5 条后 912；以当轮 `run_all.py` 实际输出为准） | `run_all.py` 顺序加载 13 个模块 |
 
 M0-1 新增 3 条 `test_docs.py` 文档守卫，M0-2 新增 `tests/test_contract.py`（8 条）与
-`tests/test_architecture.py`（16 条）；PR-A（item 208/210）把本地节点页 6 条渲染/接线用例改为「页面/函数已移除 + 旧 #local 回落 + 后端边界保留」3 条，并新增节点页精简/计数同源 3 条，总数不变；PR-B（item 206）新增 `TestNodeGeoDecoupled` 8 条与 `TestNodeGeoPanel` 2 条，PR-B 退回修复再新增 2 条（合计 12 条），修正了此前遗留的 864 写法（PR-B 落地后实测 866 条）；PR-C（item 207）新增 `TestNodeChains` 13 条（配置保存/重启/清除/非法/多跳/写盘与 reload 回滚、端口条目与 `GROUP_PROBE` 生效一致性、显式 via 优先级、内核 `/proxies` 路径读回与失败态、并发 single-flight、删除剪枝/禁用恢复、status/行字段）、`tests/test_api.py` 2 条与 `TestNodeChainPanel` 2 条（合计 17 条）；PR-D（item 209）新增 `TestCronExpression` 5 条、`TestSourceScheduleAndScheduler` 12 条（来源 cron 字段/重启恢复/错过窗口、到点触发/失败保留旧内容与推进 `next_run`、同来源 single-flight、每轮一次 merge/reload、diff 只分析新增/删节点清四类缓存且落盘不含/其他来源不清/端口条目不变、内容未变不分析、分析失败可见）、`test_api.py` 2 条、`test_import_convert.py` 2 条、`TestSourceCronPanel` 2 条与架构守卫 1 条（合计 24 条），当轮实测 907 条；当轮门禁用例总数以 `run_all.py` 实际输出为准
+`tests/test_architecture.py`（16 条）；PR-A（item 208/210）把本地节点页 6 条渲染/接线用例改为「页面/函数已移除 + 旧 #local 回落 + 后端边界保留」3 条，并新增节点页精简/计数同源 3 条，总数不变；PR-B（item 206）新增 `TestNodeGeoDecoupled` 8 条与 `TestNodeGeoPanel` 2 条，PR-B 退回修复再新增 2 条（合计 12 条），修正了此前遗留的 864 写法（PR-B 落地后实测 866 条）；PR-C（item 207）新增 `TestNodeChains` 13 条（配置保存/重启/清除/非法/多跳/写盘与 reload 回滚、端口条目与 `GROUP_PROBE` 生效一致性、显式 via 优先级、内核 `/proxies` 路径读回与失败态、并发 single-flight、删除剪枝/禁用恢复、status/行字段）、`tests/test_api.py` 2 条与 `TestNodeChainPanel` 2 条（合计 17 条）；PR-D（item 209）新增 `TestCronExpression` 5 条、`TestSourceScheduleAndScheduler` 12 条（来源 cron 字段/重启恢复/错过窗口、到点触发/失败保留旧内容与推进 `next_run`、同来源 single-flight、每轮一次 merge/reload、diff 只分析新增/删节点清四类缓存且落盘不含/其他来源不清/端口条目不变、内容未变不分析、分析失败可见）、`test_api.py` 2 条、`test_import_convert.py` 2 条、`TestSourceCronPanel` 2 条与架构守卫 1 条（合计 24 条），当轮实测 907 条；PR-D 退回修复补 5 条（多来源同批刷新每来源 `diff.analysis` 与顶层聚合、部分失败按来源归属、`add_source` 拒绝永不匹配 cron、`import_url` 永不匹配 cron 拉取前 400，`test_mgr.py` 3 条、`test_api.py` 1 条、`test_import_convert.py` 1 条），当轮实测 912 条；当轮门禁用例总数以 `run_all.py` 实际输出为准
 （不得写死旧数字；基线 827 仅作 RFC 映射基准）。M0-2 快照夹具：
 `tests/fixtures/api_contract_snapshot.json`、`tests/fixtures/state_files_snapshot.json`。
 
@@ -127,7 +127,7 @@ fold/tracker/输出/URL 纯函数；目标子进程 `32 -> 6-8`，消掉 `sleep(
   冷却 60s、`degraded` 保留上次）；
 - **diagnose 诊断码与脱敏**（未知≠正常、固定语义、事件/决策脱敏）；
 - **API 快照**（35 路由关键响应/错误/鉴权/静态路径/冻结字段）；
-- **订阅 cron 与节点 diff（item 209）**：5 段 cron 解析/校验/本地时区边界/周几 0/7；`sources.json` 调度字段持久化、旧记录宽容、重启重算并跳过错过窗口、写盘失败回滚/可见；假时钟到点触发、未到点不触发、失败保留旧来源/合并内容并推进 `next_run`、同来源 single-flight、每轮 merge/reload 一次；diff 新增节点无延迟也分析（scoped）/同 IP 复用/未变 0 新外呼/内容未变不分析/分析失败不编造；删除节点清 `ipq.json`/`last_delays.json`/`disabled_nodes.json`/`node_chains.json` 且落盘不含，其他来源仍存在时不清，端口条目与其他来源不受影响；`POST /api/v1/sources/cron` 成功/400/409 与 `import_url` 可选 cron 非法在拉取前 400 不落盘；面板来源行 cron 输入/保存/清空/展示/错误与导入表单 cron、刷新 diff 摘要；
+- **订阅 cron 与节点 diff（item 209）**：5 段 cron 解析/校验/本地时区边界/周几 0/7；`sources.json` 调度字段持久化、旧记录宽容、重启重算并跳过错过窗口、写盘失败回滚/可见；假时钟到点触发、未到点不触发、失败保留旧来源/合并内容并推进 `next_run`、同来源 single-flight、每轮 merge/reload 一次；diff 新增节点无延迟也分析（scoped）/同 IP 复用/未变 0 新外呼/内容未变不分析/分析失败不编造；多来源同批刷新每来源 `diff.analysis` 只统计该来源新增（未变来源 0/0/none，部分失败按来源归属），顶层保持整批聚合；删除节点清 `ipq.json`/`last_delays.json`/`disabled_nodes.json`/`node_chains.json` 且落盘不含，其他来源仍存在时不清，端口条目与其他来源不受影响；`POST /api/v1/sources/cron` 成功/400/409 与 `import_url` 可选 cron 非法或永不匹配（如 `0 0 31 2 *`）在拉取前 400 不拉取不落盘、`add_source` 直接拒绝永不匹配 cron 无副作用；面板来源行 cron 输入/保存/清空/展示/错误与导入表单 cron、刷新 diff 摘要；
 - **节点级链式（item 207）**：节点页配置/清除并持久化 `runtime/node_chains.json`；自串/循环/超 4 跳/不存在/禁用/provider 拒绝；写盘/reload 失败回滚并进 `state_write`；配置生成注入 `dialer-proxy` 使 random/sticky/specify/`GROUP_PROBE` 走链式；端口条目 chain 模式显式 via 优先、显式 via 尾链与 members/via 语义不变；链式无效条目明确跳过；单节点/全量/自动测速走链式端到端延迟，路径从内核 `/proxies` 读回（缺失/不符/不可用/超时均失败不冒充）；并发 single-flight；禁用/删除节点清理恢复；接口/路由/状态快照与架构守卫同步；
 - **节点地理（item 206）**：有延迟节点出口 IP/国家/城市/经纬度落 `ipq.json` 与 `/api/v1/nodes` 并重启保留；同 IP 复用一次外呼；6h/48h 缓存命中计次与 `ip_ts/info_ts` 不变；失败/超时/预算/上限/零结果不编造、保留旧情报且 `ipq_health.geo` 可见；无延迟/已删节点不请求不残留；旧 `ipq.json` 兼容与缺经纬度补查；`ipq_enabled=0` 地理仍运行且不调用四源；globe 实测/估算/未定位与节点页顶层 `lat/lon`；
 - **architecture**：import/副作用/依赖方向/domain 无 IO/模块规模/函数规模/单入口；

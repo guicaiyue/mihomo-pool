@@ -9879,6 +9879,98 @@ class TestSourceScheduleAndScheduler(unittest.TestCase):
             self.assertEqual(1, one["diff"]["analysis"]["failed"])
             self.assertNotIn("new", p.node_quality)
 
+    def test_multi_source_refresh_analysis_is_per_source_and_top_is_aggregate(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src_a = self._source(p, ["a-keep"], name="a.yaml",
+                                 url="https://sub.example/a", prefix="a")
+            src_b = self._source(p, ["b-keep"], name="b.yaml",
+                                 url="https://sub.example/b", prefix="b")
+            src_c = self._source(p, ["c-keep"], name="c.yaml",
+                                 url="https://sub.example/c", prefix="c")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._geo.update({"a-new": "1.1.1.1", "b-new": "2.2.2.2"})
+            updates = {
+                src_a["url"]: self._cfg("a-keep", "a-new", prefix="a"),
+                src_b["url"]: self._cfg("b-keep", "b-new", prefix="b"),
+                src_c["url"]: self._cfg("c-keep", prefix="c"),
+            }
+            p.source_fetcher = lambda url: {"data": updates[url]}
+            res = p.refresh_url_sources(trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            by_id = {r["id"]: r for r in res["results"]}
+            a = by_id[src_a["id"]]["diff"]
+            b = by_id[src_b["id"]]["diff"]
+            c = by_id[src_c["id"]]["diff"]
+            self.assertEqual(1, a["added_count"])
+            self.assertEqual(1, a["analysis"]["requested"])
+            self.assertEqual(1, a["analysis"]["analyzed"])
+            self.assertEqual(0, a["analysis"]["failed"])
+            self.assertEqual("ok", a["analysis"]["status"])
+            self.assertEqual(1, b["added_count"])
+            self.assertEqual(1, b["analysis"]["requested"])
+            self.assertEqual(1, b["analysis"]["analyzed"])
+            self.assertEqual(0, b["analysis"]["failed"])
+            self.assertEqual("ok", b["analysis"]["status"])
+            self.assertEqual(0, c["added_count"])
+            self.assertEqual(0, c["analysis"]["requested"])
+            self.assertEqual(0, c["analysis"]["analyzed"])
+            self.assertEqual(0, c["analysis"]["failed"])
+            self.assertEqual("none", c["analysis"]["status"])
+            self.assertEqual("", c["analysis"]["reason"])
+            # 顶层保持整批聚合。
+            self.assertEqual(2, res["diff"]["added_count"])
+            self.assertEqual(2, res["diff"]["analysis"]["requested"])
+            self.assertEqual(2, res["diff"]["analysis"]["analyzed"])
+            self.assertEqual(0, res["diff"]["analysis"]["failed"])
+            # last_diff 也按来源持久化，未变来源不是整批的 2/2。
+            self.assertEqual(1, p._find_source(src_a["id"])["last_diff"]["analysis"]["requested"])
+            self.assertEqual(1, p._find_source(src_b["id"])["last_diff"]["analysis"]["requested"])
+            self.assertEqual(0, p._find_source(src_c["id"])["last_diff"]["analysis"]["requested"])
+
+    def test_multi_source_partial_analysis_failure_is_attributed_per_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src_a = self._source(p, ["a-keep"], name="a.yaml",
+                                 url="https://sub.example/a", prefix="a")
+            src_b = self._source(p, ["b-keep"], name="b.yaml",
+                                 url="https://sub.example/b", prefix="b")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._geo.update({"a-new": "1.1.1.1"})  # b-new 探测失败
+            updates = {
+                src_a["url"]: self._cfg("a-keep", "a-new", prefix="a"),
+                src_b["url"]: self._cfg("b-keep", "b-new", prefix="b"),
+            }
+            p.source_fetcher = lambda url: {"data": updates[url]}
+            res = p.refresh_url_sources(trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            by_id = {r["id"]: r for r in res["results"]}
+            a = by_id[src_a["id"]]["diff"]["analysis"]
+            b = by_id[src_b["id"]]["diff"]["analysis"]
+            self.assertEqual((1, 1, 0, "ok"),
+                             (a["requested"], a["analyzed"], a["failed"], a["status"]))
+            self.assertEqual((1, 0, 1, "fail"),
+                             (b["requested"], b["analyzed"], b["failed"], b["status"]))
+            self.assertTrue(b["reason"])
+            top = res["diff"]["analysis"]
+            self.assertEqual((2, 1, 1),
+                             (top["requested"], top["analyzed"], top["failed"]))
+            self.assertEqual("partial", top["status"])
+
+    def test_add_source_rejects_unschedulable_cron_without_side_effect(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            with self.assertRaises(ValueError) as ctx:
+                p.add_source(self._cfg("a"), "sub.yaml",
+                             url="https://sub.example/sub", cron="0 0 31 2 *")
+            self.assertIn("没有匹配时刻", str(ctx.exception))
+            self.assertEqual([], p.sources, "永不匹配的 cron 不新增来源")
+            yaml_files = ([f for f in os.listdir(p.sources_dir) if f.endswith(".yaml")]
+                          if os.path.isdir(p.sources_dir) else [])
+            self.assertEqual([], yaml_files)
+
 
 if __name__ == "__main__":
     unittest.main()

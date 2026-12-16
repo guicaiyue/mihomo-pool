@@ -123,7 +123,7 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | `server.py` 行数 | 1047 |
 | `server.py` 唯一 `/api/v1` 路径 / method+path | 35 / 36（13 GET + 23 POST，PR-D item 209 有意新增 `/api/v1/sources/cron`；PR-C 已新增 `/api/v1/nodes/chain`） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 883；PR-D 新增订阅 cron/调度/diff 24 条后 907（当轮实测）；`tests/run_all.py` 加载 13 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 883；PR-D 新增订阅 cron/调度/diff 24 条后 907，退回修复补 5 条后 912（当轮实测）；`tests/run_all.py` 加载 13 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 

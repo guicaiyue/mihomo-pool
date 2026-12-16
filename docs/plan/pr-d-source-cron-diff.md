@@ -220,3 +220,36 @@
   - `node tools/contrast-check.mjs`：42/42 过 4.5:1。
 - 产品体验最终检查方式/隔离安全入口：见上文 §7（临时 checkout/隔离实例 + 本机 `127.0.0.1` 临时 HTTP 测试源 + `* * * * *` 或 `*/2 * * * *` 缩短周期；步骤与预期：新增节点有 IP/geo 与两类落盘缓存、删除节点四类文件不含、未变节点 0 新外呼、非法 cron 不落盘；生产只读核 `/api/v1/sources` 的调度字段与 `timezone`）。
 - 回滚方式：见上文 §8；本轮未触及 danger 区，不 tag/不发布、不改部署件。
+
+## 退回修复（第2问，2026-12-17，RUN 7433）
+
+检查退回的两条：
+
+1. 多来源同批刷新时，每来源 `diff.analysis` 误用整批聚合值（A/B 各增 1 却都报
+   requested=2/analyzed=2，未变来源也 2/2）。
+   - 修：`_refresh_source_batch` 仍只对整批新增节点调用一次 `check_ip_quality(scope=...)`，
+     但按每个来源的 `added` 与当前 `node_quality` 计算该来源的 `requested/analyzed/failed/
+     status/reason`；未变来源为 `requested=0/analyzed=0/status=none/reason=""`；顶层
+     `diff.analysis` 继续使用整批聚合值；`last_diff` 随每来源 diff 落盘。
+2. `import_url` 只过 `normalize_cron`，语法合法但永不匹配的 `0 0 31 2 *` 能落盘成
+   `next_run=null`（`/sources/cron` 同表达式为 400）。
+   - 修：`import_url` 在拉取前除语法校验外再调 `cron_next_run` 校验可调度性，失败 400
+     不拉取/不落盘；`add_source` 接收 cron 时同样先算 `next_run`（不再吞掉 `ValueError`
+     写成 null），失败不新增来源/不写文件。
+
+### 新增用例（5 条）
+
+- `tests/test_mgr.py`：`test_multi_source_refresh_analysis_is_per_source_and_top_is_aggregate`
+  （A/B 各增 1、C 未变，按来源 requested/analyzed/failed/status 与顶层聚合、last_diff）、
+  `test_multi_source_partial_analysis_failure_is_attributed_per_source`（部分失败按来源归属）、
+  `test_add_source_rejects_unschedulable_cron_without_side_effect`（永不匹配 cron 不新增来源/不写文件）。
+- `tests/test_api.py`：`test_import_url_impossible_cron_400_without_fetch`。
+- `tests/test_import_convert.py`：`test_import_url_impossible_cron_is_400_before_fetch`。
+
+### 门禁现跑（RUN 7433）
+
+- `.venv/bin/python tests/run_all.py`：**912/912 passed**（0 skip，约 73s）。
+- `node tools/ui-audit.mjs`：**52 pass / 0 warn / 0 fail**（14 项检查域）。
+- `node tools/contrast-check.mjs`：**42/42 过 4.5:1**。
+- 文档同步：README、docs/API_CONTRACT.md、docs/TEST_PLAN.md、docs/ARCHITECTURE.md 与本 plan。
+- 本次为后端 bug 修复（无界面/交互改动），门禁三条现跑一次全绿；本轮不 tag、不发布。

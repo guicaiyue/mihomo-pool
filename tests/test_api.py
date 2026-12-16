@@ -1500,6 +1500,23 @@ class TestApi(unittest.TestCase):
         finally:
             srv.POOL = old_pool
 
+    def test_import_url_impossible_cron_400_without_fetch(self):
+        old_pool = srv.POOL
+        try:
+            srv.POOL = FakePool()
+            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+                code, data = self.req(
+                    "/api/v1/config/import_url", "POST",
+                    json.dumps({"url": "https://sub.example/sub",
+                                "cron": "0 0 31 2 *"}))
+            self.assertEqual(400, code, data)
+            self.assertIn("cron", data["error"])
+            self.assertIn("没有匹配时刻", data["error"])
+            self.assertEqual([], fetcher.call_args_list,
+                             "语法合法但永不匹配的 cron 也必须在拉取前拒绝")
+        finally:
+            srv.POOL = old_pool
+
 
 class TestAuthHonesty(unittest.TestCase):
     """item 112：鉴权结论要有唯一判据，而且两个回执都带出去。

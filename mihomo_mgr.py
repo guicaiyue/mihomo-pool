@@ -5304,6 +5304,7 @@ class Pool:
         命中。每天刷新的订阅因此只占一条记录，不会越积越多。
         """
         cron_text = None
+        cron_next = None
         if cron is not None:
             cron_text = normalize_cron(cron)
             if not isinstance(cron, str):
@@ -5311,6 +5312,10 @@ class Pool:
             # 空串表示「本次不设置/保留已有」：清空走 set_source_cron。
             if not cron_text:
                 cron_text = None
+            else:
+                # 导入/更新前就校验可调度性：永不匹配的表达式（如 0 0 31 2 *）
+                # 不能落盘成 cron 有值而 next_run=null。
+                cron_next = cron_next_run(cron_text, self._now_ts())
         text = data.decode("utf-8-sig", "replace")
         try:
             doc = yaml.safe_load(text)
@@ -5365,10 +5370,7 @@ class Pool:
                 target.setdefault(key, default)
         if cron_text:
             target["cron"] = cron_text
-            try:
-                target["next_run"] = cron_next_run(cron_text, self._now_ts())
-            except ValueError:
-                target["next_run"] = None
+            target["next_run"] = cron_next
         # 这一条来源的 imported_at 是**导入这一刻**算的（存进 configs/sources.json，
         # 多来源那部分一直是对的）；与合并后的整体时刻是两件事，各自落各自的记录。
         ts, at = self._stamp_now()
@@ -5840,6 +5842,13 @@ class Pool:
         # 锁外：只分析本次新增且仍在合并池里的节点（暂无延迟也要能拿到 IP/geo）。
         added_live = []
         live_names = set(getattr(self, "node_list", None) or [])
+        per_source_live = {}
+        for p in prepared:
+            names = []
+            for n in p.get("added") or []:
+                if n in live_names and n not in names:
+                    names.append(n)
+            per_source_live[p["sid"]] = names
         for n in added_all:
             if n not in added_live and n in live_names:
                 added_live.append(n)
@@ -5871,6 +5880,43 @@ class Pool:
                 analysis.update({"failed": len(added_live),
                                  "status": "error",
                                  "reason": str(exc)[:200]})
+        # 每来源 diff.analysis 只统计该来源本次新增且仍在合并池的节点；
+        # 顶层 analysis 仍是整批聚合。
+        quality_now = getattr(self, "node_quality", {}) or {}
+
+        def _source_analysis(nodes):
+            requested = len(nodes)
+            if requested <= 0:
+                return {"requested": 0, "analyzed": 0, "failed": 0,
+                        "status": "none", "reason": "",
+                        "skipped_budget": 0, "skipped_cap": 0}
+            analyzed = 0
+            for n in nodes:
+                q = quality_now.get(n) if isinstance(quality_now, dict) else None
+                if isinstance(q, dict) and (
+                        q.get("ip") or q.get("country")
+                        or _num_or_none(q.get("lat")) is not None):
+                    analyzed += 1
+            failed = max(0, requested - analyzed)
+            agg_status = str(analysis.get("status") or "")
+            if agg_status == "error":
+                status = "error"
+            elif failed == 0:
+                status = "ok"
+            elif analyzed == 0:
+                status = "fail"
+            else:
+                status = "partial"
+            return {
+                "requested": requested,
+                "analyzed": analyzed,
+                "failed": failed,
+                "status": status,
+                "reason": (str(analysis.get("reason") or "")
+                           if failed else ""),
+                "skipped_budget": 0,
+                "skipped_cap": 0,
+            }
         # 写入运行记录 / 下一次窗口；所有 owner 一次落盘。
         with self._lock:
             for p in prepared:
@@ -5906,7 +5952,7 @@ class Pool:
                     "added_count": len(p.get("added") or []),
                     "removed_count": len(p.get("removed") or []),
                     "unchanged_count": len(p.get("unchanged") or []),
-                    "analysis": dict(analysis),
+                    "analysis": _source_analysis(per_source_live.get(sid, [])),
                 }
                 res = {
                     "id": sid, "ok": True,

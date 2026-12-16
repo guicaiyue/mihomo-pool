@@ -485,6 +485,17 @@ class TestImportUrlReceipts(EnvCase):
         self.assertIn("超出范围", data["error"])
         self.assertEqual([], self.pool.added)
 
+    def test_import_url_impossible_cron_is_400_before_fetch(self):
+        # 语法合法但永不匹配（2 月 31 日）也不能落盘成 next_run=null。
+        code, data = self.post("/api/v1/config/import_url", {
+            "url": self.sub.base + "/sub.txt?token=SECRET-TOKEN",
+            "cron": "0 0 31 2 *"})
+        self.assertEqual(400, code)
+        self.assertFalse(data["ok"])
+        self.assertIn("cron", data["error"])
+        self.assertIn("没有匹配时刻", data["error"])
+        self.assertEqual([], self.pool.added)
+
     def test_import_url_valid_cron_is_passed_to_add_source(self):
         clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
         self.addCleanup(clash_stub.close)

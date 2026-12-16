@@ -950,6 +950,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(400, "cron 需为字符串（5 段：分 时 日 月 周）")
                 try:
                     cron = mgr_mod.normalize_cron(cron)
+                    if cron:
+                        # 语法合法但永不匹配（如 0 0 31 2 *）同样在拉取前拒绝，
+                        # 否则会落盘成 cron 有值而 next_run 为空。
+                        mgr_mod.cron_next_run(cron, time.time())
                 except ValueError as exc:
                     return self._error(400, str(exc))
                 if not cron:
