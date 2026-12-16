@@ -85,6 +85,21 @@ class FakePool:
                         for name in m.IPQ_SOURCES},
             "has_data": False, "quality_records": 0, "auto_test_s": 300,
             "budget_s": m.IPQ_BUDGET_S, "max_ips": m.IPQ_MAX_IPS, "ttl_s": m.IPQ_TTL,
+            "ip_ttl_s": m.NODE_IP_TTL, "geo_enabled": True,
+            "geo": {
+                "enabled": True,
+                "last_run_ts": 1700000000.0, "last_run_age_s": 30,
+                "last_ok_ts": None, "last_ok_age_s": None,
+                "failures": 1,
+                "last_fail": {"ts": 1700000000.0, "age_s": 30,
+                              "reason": "ip-api 批量失败：超时",
+                              "source": "ip-api"},
+                "last_status": "fail",
+                "last_run": {"probed": 2, "quality_updated": False},
+                "last_skip": None, "skipped_budget": 1, "skipped_cap": 0,
+                "has_data": False, "records": 0,
+                "ttl_s": m.IPQ_TTL, "ip_ttl_s": m.NODE_IP_TTL,
+            },
         }
 
     # 节点表这批延迟是什么时候的：新接口字段，假池子也要如实给（用不到就给不知道）。

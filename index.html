@@ -1408,14 +1408,23 @@ function nodesAgeText(d){
 //   · auto_test_s=0 → 只有手动测速才会重试，不假装有个定时器。
 // 节点页每一行空着的「出口 IP / 地理位置」也用同一份判据（ipqRowNote）：
 // 关闭就是关闭，不能画成「还没测」；失败要照抄服务端的 last_fail.reason。
+// item 206：出口 IP / 地理分析已从纯度开关解耦（geo_enabled=true）。
+// 读地理健康（h.geo）；老服务端没有这两个字段时回落到旧口径（h 本体）。
+function geoHealth(h){
+  if(!h||h.geo_enabled!==true)return null;
+  return (h.geo&&typeof h.geo==='object')?h.geo:h;
+}
 function ipqExportState(h){
   if(!h||typeof h.enabled!=='boolean')return 'unknown';
-  if(!h.enabled)return 'off';
-  const last=(h.last_run&&typeof h.last_run==='object')?h.last_run:null;
-  const srcs=(h.sources&&typeof h.sources==='object')?h.sources:{};
+  const g=(h.geo_enabled===true)?((h.geo&&typeof h.geo==='object')?h.geo:h):null;
+  const src=g||h;
+  if(g&&g.enabled===false)return 'off';
+  if(!g&&!h.enabled)return 'off';
+  const last=(src.last_run&&typeof src.last_run==='object')?src.last_run:null;
+  const srcs=(src.sources&&typeof src.sources==='object')?src.sources:{};
   const asked=Object.keys(srcs).reduce((sum,k)=>sum+Number((srcs[k]&&srcs[k].asked)||0),0);
   if(!last&&asked===0)return 'not_run';
-  const st=String(h.last_status||'');
+  const st=String(src.last_status||'');
   if(st==='fail'||st==='partial')return 'failed';
   return last?'ok':'not_run';
 }
@@ -1424,6 +1433,8 @@ function ipqRecoveryText(){
 }
 function ipqRowNote(h){
   const state=ipqExportState(h);
+  const g=(h&&h.geo_enabled===true)?((h.geo&&typeof h.geo==='object')?h.geo:h):null;
+  const src=g||h;
   if(state==='unknown'){
     return '服务端没给出口 IP / 纯度这条后台路的健康信息，不知道这一行为什么没有出口 IP';
   }
@@ -1431,19 +1442,20 @@ function ipqRowNote(h){
     return 'IP 质量检测已关闭，所以这一行没有出口 IP / 地理位置；'+ipqRecoveryText();
   }
   if(state==='not_run'){
-    const skip=(h.last_skip&&h.last_skip.reason)
-      ?('（最近一次没跑：'+h.last_skip.reason+'）'):'';
-    return 'IP 质量检测还没跑过这一轮，所以还没有出口 IP'+skip;
+    const skip=(src&&src.last_skip&&src.last_skip.reason)
+      ?('（最近一次没跑：'+src.last_skip.reason+'）'):'';
+    return (g?'出口 IP / 地理位置':'IP 质量检测')+'还没跑过这一轮，所以还没有出口 IP'+skip;
   }
   if(state==='failed'){
-    const why=(h.last_fail&&h.last_fail.reason)
-      ?String(h.last_fail.reason):'服务端没记下失败原因';
-    const src=(h.last_fail&&h.last_fail.source)?('（'+h.last_fail.source+'）'):'';
-    return '上一次出口 IP 探测失败'+src+'：'+why+'；所以这一行没有出口 IP';
+    const why=(src&&src.last_fail&&src.last_fail.reason)
+      ?String(src.last_fail.reason):'服务端没记下失败原因';
+    const srcName=(src&&src.last_fail&&src.last_fail.source)?('（'+src.last_fail.source+'）'):'';
+    return '上一次出口 IP 探测失败'+srcName+'：'+why+'；所以这一行没有出口 IP';
   }
-  const probed=(h.last_run&&typeof h.last_run.probed==='number')?h.last_run.probed:null;
-  const budget=(typeof h.skipped_budget==='number')?h.skipped_budget:0;
-  const cap=(typeof h.skipped_cap==='number')?h.skipped_cap:0;
+  const run=(src&&src.last_run&&typeof src.last_run==='object')?src.last_run:null;
+  const probed=(run&&typeof run.probed==='number')?run.probed:null;
+  const budget=(src&&typeof src.skipped_budget==='number')?src.skipped_budget:0;
+  const cap=(src&&typeof src.skipped_cap==='number')?src.skipped_cap:0;
   let out=probed===null
     ?'这一轮探测过出口 IP，但没探到这一条'
     :('这一轮探到 '+probed+' 个出口 IP，没探到这一条');
@@ -1464,14 +1476,17 @@ function dedupeNoteText(d){
   if(!rows.length)return '';
   if(rows.some(n=>n&&n.ip))return '';
   const state=ipqExportState(d&&d.ipq_health);
+  const dhh=(d&&d.ipq_health)||null;
+  const g=(dhh&&dhh.geo_enabled===true)?((dhh.geo&&typeof dhh.geo==='object')?dhh.geo:dhh):null;
   let why='现在没有出口 IP，按出口合并不会生效';
   if(state==='off'){
     why+='（IP 质量检测已关闭；'+ipqRecoveryText()+'）';
   }else if(state==='not_run'){
-    why+='（IP 质量检测还没跑过，等下一轮测速）';
+    why+='（'+(g?'出口 IP / 地理位置还没跑过':'IP 质量检测还没跑过')+'，等下一轮测速）';
   }else if(state==='failed'){
-    const reason=(d.ipq_health&&d.ipq_health.last_fail&&d.ipq_health.last_fail.reason)
-      ?('：'+d.ipq_health.last_fail.reason):'';
+    const hs=g||(d&&d.ipq_health);
+    const reason=(hs&&hs.last_fail&&hs.last_fail.reason)
+      ?('：'+hs.last_fail.reason):'';
     why+='（上一轮出口 IP 探测失败'+reason+'）';
   }
   return why;
@@ -1479,6 +1494,55 @@ function dedupeNoteText(d){
 function ipqHealthText(h,st){
   if(!h||typeof h.enabled!=='boolean'){
     return '出口 IP / 纯度这条后台路的健康信息没拿到（服务端与面板版本不一致）：不知道这一栏是哪一刻刷的';
+  }
+  // item 206：纯度开关关掉时，出口 IP / 地理位置仍由独立子路径更新。
+  const geoOn=(h.geo_enabled===true)?((h.geo&&typeof h.geo==='object')?h.geo:h):null;
+  if(geoOn&&!h.enabled){
+    const parts=['纯度检测已关闭（只影响四源纯度评分；出口 IP / 地理位置仍会更新）'];
+    const gRunAge=(typeof geoOn.last_run_age_s==='number')?geoOn.last_run_age_s:null;
+    const gLast=(geoOn.last_run&&typeof geoOn.last_run==='object')?geoOn.last_run:null;
+    const gst=String(geoOn.last_status||'none');
+    const autoS=(typeof h.auto_test_s==='number')?h.auto_test_s:0;
+    if(gRunAge!==null){
+      if(gst==='ok'){
+        const probed=(gLast&&typeof gLast.probed==='number')?gLast.probed:null;
+        parts.push('出口 IP / 地理位置按 '+ageText(gRunAge)+'前那次刷新（这一轮探到 '
+          +(probed===null?'几个不知道':probed+' 个')+' 出口 IP）');
+      }else if(gst==='fail'){
+        const why=(geoOn.last_fail&&geoOn.last_fail.reason)
+          ?String(geoOn.last_fail.reason):'原因没记下来';
+        parts.push('上一次出口 IP / 地理位置刷新（'+ageText(gRunAge)+'前）失败：'+why);
+        if(geoOn.has_data){
+          parts.push('旧的位置记录保留着（'+(typeof geoOn.records==='number'?geoOn.records+' 条':'有记录')+'）');
+        }else{
+          parts.push('还没有任何位置记录');
+        }
+        if((geoOn.failures||0)>0)parts.push('已连续失败 '+geoOn.failures+' 次');
+        parts.push(autoS>0?('约每 '+ageText(autoS)+'一轮自动测速，届时会重试'):'自动测速是关的：只有手动测速才会重试');
+      }else if(gst==='skip'){
+        const why=(geoOn.last_skip&&geoOn.last_skip.reason)?String(geoOn.last_skip.reason):'这一轮没有可分析的节点';
+        parts.push('出口 IP / 地理位置这一轮没跑：'+why);
+      }else{
+        const why=(geoOn.last_fail&&geoOn.last_fail.reason)?('：'+geoOn.last_fail.reason):'';
+        parts.push('出口 IP / 地理位置按 '+ageText(gRunAge)+'前那次刷新（部分成功'+why+'）');
+      }
+      const budget=(typeof geoOn.skipped_budget==='number')?geoOn.skipped_budget:0;
+      const cap=(typeof geoOn.skipped_cap==='number')?geoOn.skipped_cap:0;
+      if(budget>0||cap>0){
+        const bits=[];
+        if(budget>0)bits.push('预算截掉 '+budget+' 个节点');
+        if(cap>0)bits.push('上限截掉 '+cap+' 个 IP');
+        parts.push('上一轮'+bits.join('、')+'，这些节点这一轮没轮到');
+      }
+      return parts.join('；');
+    }
+    if(geoOn.has_data){
+      parts.push('这一轮还没跑；现存 '+(typeof geoOn.records==='number'?geoOn.records+' 条':'有')+' 位置记录，不知道是哪次查的');
+    }else{
+      parts.push('出口 IP / 地理位置还没跑过（下一轮测速会探测）');
+    }
+    if(geoOn.last_skip&&geoOn.last_skip.reason)parts.push('最近一次没跑：'+geoOn.last_skip.reason);
+    return parts.join('；');
   }
   // 面板的 STATUS 初值是 {}（不是 null）：还没取到过 /status 时 loadNodes() 传进来的
   // 就是空回执。空对象与 null 同义——那是面板自己的缺失，不是服务端没给字段；判据
@@ -1625,12 +1689,15 @@ function ipCellHtml(n,ttl,ipq){
   const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
   return `<span title="${esc(age+win)}">${esc(n.ip)}</span>`;
 }
-// 经纬度只认 /api/v1/nodes 行里已有的实测字段（node_quality 的 lat/lon）；
-// 缺字段就返回 null，不拿国家质心或节点名去编一个坐标。
+// 经纬度优先认 /api/v1/nodes 行里顶层的实测 lat/lon（item 206 新增），
+// 缺就回退到旧服务端的 quality.lat/lon；缺字段返回 null，不拿国家质心或
+// 节点名去编一个坐标，也不把半个坐标当完整坐标展示。
 function geoCoords(n){
+  const isNum=x=>typeof x==='number'&&isFinite(x);
+  if(n&&isNum(n.lat)&&isNum(n.lon))return {lat:n.lat,lon:n.lon};
   const q=(n&&n.quality&&typeof n.quality==='object')?n.quality:null;
-  const lat=(q&&typeof q.lat==='number'&&isFinite(q.lat))?q.lat:null;
-  const lon=(q&&typeof q.lon==='number'&&isFinite(q.lon))?q.lon:null;
+  const lat=(q&&isNum(q.lat))?q.lat:null;
+  const lon=(q&&isNum(q.lon))?q.lon:null;
   return (lat===null||lon===null)?null:{lat,lon};
 }
 function geoCoordText(n){
@@ -1650,6 +1717,8 @@ function geoCellHtml(n,ttl,ipq){
     +(coord?`<div class="muted" style="font-size:11px">${esc(coord)}</div>`
       :(txt?'<div class="muted" style="font-size:11px">未定位</div>':''));
   const tipBits=[txt||'', coord?('纬度 '+c.lat.toFixed(4)+' · 经度 '+c.lon.toFixed(4)):'未定位'];
+  if(!coord&&txt)tipBits.push('未定位原因：这条 IP 没有可用的经纬度情报');
+  if(!coord&&!txt)tipBits.push(ipqRowNote(ipq));
   if(n.ip)tipBits.push('出口 IP '+n.ip);
   tipBits.push(infoAgeNote(n.quality_age_s,ttl));
   return `<span title="${esc(tipBits.filter(Boolean).join(' · '))}">${visible}</span>`;

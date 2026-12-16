@@ -72,8 +72,8 @@
 
 | # | 方法+路径 | 请求/查询 | 成功响应关键字段 | 错误/语义 |
 | --- | --- | --- | --- | --- |
-| 1 | `GET /api/v1/status` | 无 | `{"ok":true,"status":{...}}`；`status` 含 `runtime_ok,core_alive,last_error,mihomo_pid,controller,port_range{first,last,source},last_auto_test,node_count,port_entries,settings,source,cache_fresh,cache_measured,cache_usable,cache_ts,cache_age_s,cache_stale,mihomo_version,state_errors,state_history,history_usage,state_write,process,core_health,auto_health,ipq_health,logs,panel_version,auth{required,weak,reason}}` | 只读；`panel_version`/`auth` 由路由层补齐；冻结字段见 §1.3 |
-| 2 | `GET /api/v1/nodes` | `?keywords=<str>&dedupe=1\|0`（默认 `dedupe=1`） | `{"ok":true,"nodes":[...],"delays_ts":...,"delays_age_s":...,"ipq_health":{...},"ip_ttl_s":NODE_IP_TTL,"ipq_ttl_s":IPQ_TTL}` | 只读；`dedupe=1` 按出口 IP 合并；`available` 表示门限内可用 |
+| 1 | `GET /api/v1/status` | 无 | `{"ok":true,"status":{...}}`；`status` 含 `runtime_ok,core_alive,last_error,mihomo_pid,controller,port_range{first,last,source},last_auto_test,node_count,port_entries,settings,source,cache_fresh,cache_measured,cache_usable,cache_ts,cache_age_s,cache_stale,mihomo_version,state_errors,state_history,history_usage,state_write,process,core_health,auto_health,ipq_health,logs,panel_version,auth{required,weak,reason}}`；`ipq_health` 除旧纯度字段外新增 `geo_enabled:true`、`ip_ttl_s` 与 `geo{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail,last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,ttl_s,ip_ttl_s}` | 只读；`panel_version`/`auth` 由路由层补齐；冻结字段见 §1.3 |
+| 2 | `GET /api/v1/nodes` | `?keywords=<str>&dedupe=1\|0`（默认 `dedupe=1`） | `{"ok":true,"nodes":[...],"delays_ts":...,"delays_age_s":...,"ipq_health":{...},"ip_ttl_s":NODE_IP_TTL,"ipq_ttl_s":IPQ_TTL}`；每行保留旧字段并新增顶层 `lat/lon/ip_ts/info_ts`（`lat/lon` 仅实测数值、缺为 `null`；`ip_ts/info_ts` 数值或 `null`；合并行同样带出） | 只读；`dedupe=1` 按出口 IP 合并；`available` 表示门限内可用；`geo`/`geo_source` 语义不变（实测优先、否则地区质心 `region:XX`） |
 | 3 | `GET /api/v1/portentries` | 无 | `{"ok":true, **port_entries_view()}`；含 `range{first,last,source}`, `entries`（每条 `port,name,mode,members,users,via,note,enabled,auto_country` + 视图字段 `alive,members_active,dropped_members,listener_ok,listener_state,listen_note,skip_reason,state/state_label,probe,...`）, `zones`, `delays_ts/delays_age_s` | 只读；单独此处 `zones` 带 `listener_state`（同一轮探测证据）；一轮只握手一次 |
 | 4 | `GET /api/v1/listeners` | `?budget=<秒>`（可选，夹 0.5–10s） | `{"ok":true, ...listeners_view()}`；含 `core_up`, `listener_ok`（仅确认 `ok`；内核未应答为 `null`）, `listener_unknown`（列表）, `unchecked`（列表/`null` 状态）, `problems`（仅 `foreign/none`）, `listeners[{port,state,note}]`, `skipped[{port,kind,reason}]`, `budget_s` | 只读、不落盘、不 reload、不缓存；非数字 budget -> 400；`core_up:false` 时全部 `null` 进 `unchecked` |
 | 5 | `GET /api/v1/zones` | 无 | `{"ok":true, **zones_view()}`；含 `enabled`, `threshold_ms`, `bindings`, `delays_ts/delays_age_s`, `zones[{code,label,members,total,threshold_ms,port,active,listener_state,listen_note}]`（单独调用无 listener 证据，后两字段为 `null`/`""`） | 只读 |
@@ -145,7 +145,14 @@
     （如 `""`、`{}`、`0`）时会被当成空数组并走 `PoolError` → **409**；真值非数组（如 `"x"`）才
     返回 **400**。本文 §3.2 原写「`nodes` 非数组 → 400」，M0-2 快照同时冻结了这两种实际
     行为（`nodes_bulk_bad_type_400` / `nodes_bulk_falsy_non_array_409`），未改生产代码。
-  - `GET /api/v1/listeners`：`unchecked` 与 `listener_unknown` 实际是端口号数组（`[int]`），
-    不是对象数组；`problems` 是 listener 对象数组（`{port,state,note}`）；快照按实际类型冻结。
-  - `GET /api/v1/chains/suggest`：实际响应在本文列出的字段之外还带 `max_ms`、`delays_ts`、
-    `delays_age_s`（只加字段，不改变旧字段语义）。
+- `GET /api/v1/listeners`：`unchecked` 与 `listener_unknown` 实际是端口号数组（`[int]`），
+  不是对象数组；`problems` 是 listener 对象数组（`{port,state,note}`）；快照按实际类型冻结。
+- `GET /api/v1/chains/suggest`：实际响应在本文列出的字段之外还带 `max_ms`、`delays_ts`、
+  `delays_age_s`（只加字段，不改变旧字段语义）。
+- **item 206（PR-B 节点地理）**：`ipq_enabled` 仍只控制四源纯度评分（`enabled` 字段仍是它），
+  节点出口 IP / 地理（国家/城市/经纬度）分析独立于它始终运行并复用 `runtime/ipq.json`
+  三键；`/api/v1/nodes` 行新增顶层 `lat/lon/ip_ts/info_ts`，`/api/v1/status` 的
+  `ipq_health` 新增 `geo_enabled`、`ip_ttl_s` 与 `geo` 子视图（纯加法；旧字段/旧快照仍成立）。
+  `quality` 对「纯度关闭、只采地理」的记录是新形状：带 `ip/country/city/lat/lon/isp/as/
+  proxy/hosting/mobile/ts/ip_ts/info_ts`，纯度字段为 `score:null,kind:"",score_parts:0,sources:[]`；
+  同 IP 的旧纯度记录会被保留，旧客户端读到 `quality.lat/lon` 仍可用。

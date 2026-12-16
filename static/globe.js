@@ -10,6 +10,21 @@
   const valid = p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)
     && abs(p[0]) <= 90 && abs(p[1]) <= 180;
   const xyz = ([lat, lon]) => [cos(lat*rad)*sin(lon*rad), sin(lat*rad), cos(lat*rad)*cos(lon*rad)];
+  const isNum = x => typeof x === 'number' && Number.isFinite(x);
+  // 实测坐标优先（item 206 顶层 lat/lon 或 geo_source=measured）；只有缺实测
+  // 才退回地区质心并标「估算」，不把质心当实测、不拿 0/0 当位置。
+  function positionOf(n) {
+    if (isNum(n.lat) && isNum(n.lon) && valid([n.lat, n.lon])) {
+      return {v: xyz([n.lat, n.lon]), est: false};
+    }
+    if (n.geo_source === 'measured' && valid(n.geo)) {
+      return {v: xyz(n.geo), est: false};
+    }
+    if (valid(n.geo)) {
+      return {v: xyz(n.geo), est: String(n.geo_source || '').startsWith('region:')};
+    }
+    return {v: null, est: false};
+  }
   const land = (window.landDots || []).map(([x,y]) => xyz([y,x]));
   let origin, nodes = [], entries = [], byName = new Map(), paths = [];
   let yaw = 108*rad, pitch = 24*rad, radius, cx, cy, hits = [], route = [];
@@ -126,7 +141,7 @@
     if(!n){el('route').textContent='';draw();return}
     const names=paths[port.selectedIndex].names;
     const missing=names.filter(k=>!byName.get(k)?.v);
-    const label=k=>k+(byName.get(k)?.geo_source?.startsWith('region:')?'（估）':'');
+    const label=k=>k+((byName.get(k)?.est||byName.get(k)?.geo_source?.startsWith('region:'))?'（估）':'');
     el('route').textContent=['机器',...names.map(label)].join(' → ')+
       (missing.length?' · 缺少位置：'+missing.join('、'):' · 原路返回');
     if(n.v && !auto) focus(n.v);
@@ -246,11 +261,19 @@
       if(id!==generation)return;
       const previous=node.value;
       entries=ports;
-      nodes=data.nodes.map((n,index)=>({...n,index,v:valid(n.geo)?xyz(n.geo):null}));
+      nodes=data.nodes.map((n,index)=>{
+        const pos=positionOf(n);
+        return {...n,index,v:pos.v,est:pos.est};
+      });
       byName=new Map(nodes.map(n=>[n.name,n]));
       const count=nodes.filter(n=>n.v).length;
-      el('count').textContent='已定位 '+count+' / '+nodes.length+' · 未定位 '+(nodes.length-count);
-      node.replaceChildren(...nodes.map(n=>new Option(n.name+(n.disabled?' · 停用':'')+(n.v?'':' · 未定位'),n.name)));
+      const estimates=nodes.filter(n=>n.v&&n.est).length;
+      const measured=count-estimates;
+      el('count').textContent='已定位 '+count+' / '+nodes.length
+        +(estimates>0?('（实测 '+measured+' · 按地区估算 '+estimates+'）'):'')
+        +' · 未定位 '+(nodes.length-count);
+      node.replaceChildren(...nodes.map(n=>new Option(n.name
+        +(n.disabled?' · 停用':'')+(n.v?(n.est?' · 估算':''):' · 未定位'),n.name)));
       if(byName.has(previous))node.value=previous;
       else node.selectedIndex=nodes.findIndex(n=>n.v);
       if(node.selectedIndex<0 && nodes.length)node.selectedIndex=0;

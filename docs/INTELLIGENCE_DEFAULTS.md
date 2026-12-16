@@ -15,7 +15,7 @@
 | `ttl_s` | `30` | 延迟缓存复用窗口（秒） |
 | `node_name` | `""` | 本地节点显示名前缀 |
 | `auto_test_s` | `300` | 自动测速周期（秒）；0 关闭 |
-| `ipq_enabled` | `1` | IPQ 出口探测开关 |
+| `ipq_enabled` | `1` | 四源纯度评分开关（item 206 起只管纯度；节点出口 IP / 地理分析独立始终运行） |
 | `ipq_ipapi_key` | `""` | ip-api 可选 key；v1 GET 原文返回（契约冻结） |
 | `country_zones` | `0` | 国家分区开关，保持默认 0 |
 | `country_threshold_ms` | `1000` | 国家分区阈值（50–10000 校验） |
@@ -79,7 +79,9 @@
 - `_auto_loop` 每 1s 唤醒；`SUPERVISE_INTERVAL_S=5`；
 - 核心重启退避 `10..300s`；`CORE_LOG_CHECK_S=60`（日志上限 8MiB，保留尾部 1MiB 到 `.1`）；
 - 自动测速失败退避 `30..300s`；`PROBE_STATE_TTL_S=600`；
-- IPQ：`IPQ_TTL=48h`、`NODE_IP_TTL=6h`、`IPQ_BUDGET_S=45`、`IPQ_MAX_IPS=40`。
+- IPQ：`IPQ_TTL=48h`、`NODE_IP_TTL=6h`、`IPQ_BUDGET_S=45`、`IPQ_MAX_IPS=40`；出口 IP /
+  地理分析独立于 `ipq_enabled`，复用同一 `runtime/ipq.json` 三键；`ipq_enabled=0` 时不查
+  ipapi.is/proxycheck/StopForumSpam、不算/不改纯度分。
 
 ## 4. 诊断码与“未知 ≠ 正常”
 

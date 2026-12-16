@@ -6714,17 +6714,28 @@ class TestIpqHealth(unittest.TestCase):
     def test_disabled_is_off_not_missing(self):
         p = self._pool()
         p.settings["ipq_enabled"] = 0
+        # item 206：纯度开关关掉只影响四源评分，出口 IP / 地理子路径照常跑。
+        p._ipq_query = lambda ips: ({
+            ip: {"query": ip, "country": "US", "city": "New York",
+                 "lat": 40.7, "lon": -74.0} for ip in ips}, None)
         res = p.check_ip_quality()
-        self.assertEqual({"checked": 0, "skipped": "ipq_enabled=0", "enabled": False},
-                         res)
+        self.assertFalse(res["enabled"], "enabled 仍表示纯度开关")
+        self.assertTrue(res["geo_enabled"])
+        self.assertFalse(res["quality_updated"])
+        self.assertEqual(2, res["probed"])
+        self.assertEqual("US", p.node_quality["n1"]["country"])
+        self.assertIsNone(p.node_quality["n1"]["score"],
+                          "纯度关闭时不算不写纯度分")
         health = p.ipq_health_view()
         self.assertFalse(health["enabled"])
-        self.assertIsNone(health["last_run_ts"], "没跑过就是 null，绝不写 0")
-        self.assertIsNone(health["last_run_age_s"])
-        self.assertEqual(0, health["failures"])
+        self.assertTrue(health["geo_enabled"])
+        self.assertEqual("ok", health["geo"]["last_status"])
+        self.assertIsNotNone(health["geo"]["last_run_ts"])
+        self.assertEqual(0, health["geo"]["failures"])
         st = p.status()
         self.assertFalse(st["ipq_health"]["enabled"])
-        self.assertIsNone(st["ipq_health"]["last_run_ts"])
+        self.assertTrue(st["ipq_health"]["geo_enabled"])
+        self.assertEqual("ok", st["ipq_health"]["geo"]["last_status"])
 
     # ---- ⑥ 全成功：score_parts=4、last_ok_ts 前进 ----
 
@@ -6794,9 +6805,9 @@ class TestIpqHealth(unittest.TestCase):
         self.assertNotIn("ipq", res)
         self.assertEqual(receipt, res.ipq)
         self.assertIn('"n1"', json.dumps(res), "回执仍然是一份可以直接 JSON 的映射")
-        # 关掉 ipq 时 .ipq 是 None（这轮没跑），不是空字典冒充「跑过」。
+        # item 206：纯度关掉时测速仍触发地理分析，.ipq 是这一轮地理回执（不是 None）。
         p.settings["ipq_enabled"] = 0
-        self.assertIsNone(p.refresh_delays().ipq)
+        self.assertEqual(receipt, p.refresh_delays().ipq)
 
     def test_old_cache_records_get_their_coverage_backfilled(self):
         # 上一版写下的 ipq.json 没有 score_parts/sources：字段本身还在（risk/pc_risk/
@@ -6837,6 +6848,304 @@ class TestIpqHealth(unittest.TestCase):
         self.assertIn("内部错误", health["last_fail"]["source"])
         self.assertEqual(1, len(p.logs))
         self.assertNotIn("Traceback", p.logs[0])
+
+
+class TestNodeGeoDecoupled(unittest.TestCase):
+    """item 206：出口 IP / 地理 / 经纬度从纯度开关解耦（ipq_enabled 只管四源评分）。
+
+    有整数延迟的节点在测速（自动/手动）与启动/重载首轮必须拿到真实出口 IP、
+    国家/城市、lat/lon，落 ipq.json 与 /api/v1/nodes，重启保留；同一出口 IP
+    共用一份情报并各自保留 ip_ts/info_ts；失败/超时/预算/上限/零结果不编造、
+    保留旧情报且原因可见；无延迟/已删节点不请求也不残留。
+    """
+
+    def _pool(self, nodes=("n1", "n2"), ips=None, ipq_enabled=0):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["ipq_enabled"] = ipq_enabled
+        p.settings["auto_test_s"] = 1800
+        p._lock = threading.RLock()
+        p.node_list = list(nodes)
+        p.node_types = {n: "ss" for n in nodes}
+        p.last_delays = {n: 100 for n in nodes}
+        p.last_delays_ts = time.time()
+        p._ipq_cache = {"ips": {}, "node_ip": {}}
+        p.node_quality = {}
+        p.disabled_nodes = set()
+        p.ipq_port = 65534
+        p.runtime_ok = True
+        p.proc = None
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.sources = []
+        p.state_errors = []
+        p.runtime_dir = tempfile.mkdtemp(prefix="mpool-geo-")
+        self.addCleanup(shutil.rmtree, p.runtime_dir, True)
+        p.cfg_dir = p.runtime_dir
+        p._ipq_path = os.path.join(p.runtime_dir, "ipq.json")
+        p.cache = m.DelayCache()
+        for name in nodes:
+            p.cache.put(name, 100)
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.return_value = {"version": "vX"}
+        p.ctrl.select.return_value = None
+        p._core_lost = lambda: None
+        p.logs = []
+        p.log = p.logs.append
+        p._exit_ip_via_probe = lambda node: (ips or {
+            "n1": "1.2.3.4", "n2": "1.2.3.5"}).get(node)
+        return p
+
+    def _batch(self, p, rows=None, err=None, calls=None):
+        calls = calls if calls is not None else []
+
+        def fake(ips):
+            calls.append(list(ips))
+            if err is not None:
+                return {}, err
+            if rows is not None:
+                return {ip: rows[ip] for ip in ips if ip in rows}, None
+            return ({ip: {"query": ip, "country": "US", "city": "Los Angeles",
+                          "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP",
+                          "as": "AS1", "proxy": False, "hosting": False,
+                          "mobile": False} for ip in ips}, None)
+
+        p._ipq_query = fake
+
+        def must_not_ask(ip):
+            raise AssertionError("纯度四源在 ipq_enabled=0 时不许被调用")
+
+        p._ipq_query_ipapi = must_not_ask
+        p._ipq_query_proxycheck = must_not_ask
+        p._ipq_query_sfs = must_not_ask
+        return calls
+
+    def test_geo_runs_with_purity_off_persists_and_serves_nodes(self):
+        p = self._pool()
+        calls = self._batch(p)
+        res = p.check_ip_quality()
+        self.assertFalse(res["enabled"])
+        self.assertTrue(res["geo_enabled"])
+        self.assertEqual("ok", res["status"])
+        for name, ip in (("n1", "1.2.3.4"), ("n2", "1.2.3.5")):
+            rec = p.node_quality[name]
+            self.assertEqual(ip, rec["ip"])
+            self.assertEqual("US", rec["country"])
+            self.assertEqual("Los Angeles", rec["city"])
+            self.assertAlmostEqual(34.0522, rec["lat"], places=4)
+            self.assertAlmostEqual(-118.2437, rec["lon"], places=4)
+            self.assertIsNone(rec["score"], "纯度关闭时不写纯度分")
+            self.assertEqual(0, rec["score_parts"])
+            self.assertEqual([], rec["sources"])
+        self.assertEqual(1, len(calls), "两个不同 IP 合在一轮批量里查一次")
+        self.assertEqual(sorted(calls[0]), ["1.2.3.4", "1.2.3.5"])
+        with open(p._ipq_path, encoding="utf-8") as fh:
+            written = json.load(fh)
+        self.assertEqual({"nodes", "ips", "node_ip"}, set(written))
+        self.assertEqual("1.2.3.4", written["nodes"]["n1"]["ip"])
+        self.assertAlmostEqual(34.0522, written["nodes"]["n1"]["lat"], places=4)
+        # 重启：从同一份 ipq.json 读回，节点视图与地理仍在。
+        p2 = self._pool()
+        p2._ipq_path = p._ipq_path
+        p2._ipq_cache = {"ips": {}, "node_ip": {}}
+        p2.node_quality = {}
+        p2._load_ipq()
+        self.assertEqual("1.2.3.4", p2.node_quality["n1"]["ip"])
+        self.assertAlmostEqual(34.0522, p2.node_quality["n1"]["lat"], places=4)
+        rows = {r["name"]: r for r in p2.nodes_view(dedupe=False)}
+        self.assertEqual("1.2.3.4", rows["n1"]["ip"])
+        self.assertEqual("US", rows["n1"]["country"])
+        self.assertEqual("Los Angeles", rows["n1"]["city"])
+        self.assertAlmostEqual(34.0522, rows["n1"]["lat"], places=4)
+        self.assertAlmostEqual(-118.2437, rows["n1"]["lon"], places=4)
+        self.assertEqual("measured", rows["n1"]["geo_source"])
+        self.assertIsInstance(rows["n1"]["ip_ts"], float)
+        self.assertIsInstance(rows["n1"]["info_ts"], float)
+        health = p2.ipq_health_view()
+        self.assertTrue(health["geo_enabled"])
+        self.assertIn("geo", health)
+        self.assertTrue(health["geo"]["has_data"], "重启后地理位置记录仍在")
+        self.assertEqual(2, health["geo"]["records"])
+        self.assertEqual("ok", p.ipq_health_view()["geo"]["last_status"])
+
+    def test_same_ip_reuses_one_query_and_keeps_each_timestamp(self):
+        p = self._pool(nodes=("a", "b"), ips={"a": "1.1.1.1", "b": "1.1.1.1"})
+        calls = self._batch(p, calls=[])
+        probed = []
+        p._exit_ip_via_probe = lambda node: probed.append(node) or "1.1.1.1"
+        p.check_ip_quality()
+        self.assertEqual(["a", "b"], sorted(probed))
+        self.assertEqual([["1.1.1.1"]], calls, "同 IP 两个节点只查一次批量")
+        first_ip_ts = p.node_quality["a"]["ip_ts"]
+        first_info_ts = p.node_quality["a"]["info_ts"]
+        # 第二轮：IP 6h 内、情报 48h 内都命中缓存 → 不发外部请求，时刻不变。
+        probed.clear()
+        p.check_ip_quality()
+        self.assertEqual([], probed, "6h 内复用的出口 IP 不重探")
+        self.assertEqual(1, len(calls), "48h 内复用的 IP 情报不重查")
+        self.assertEqual(first_ip_ts, p.node_quality["a"]["ip_ts"])
+        self.assertEqual(first_info_ts, p.node_quality["a"]["info_ts"])
+        # 出口 IP 缓存过期（6h）但 IP 情报仍新鲜：只重探该节点，不重查情报。
+        p._ipq_cache["node_ip"]["a"]["ts"] = time.time() - m.NODE_IP_TTL - 60
+        p.check_ip_quality()
+        self.assertEqual(["a"], probed)
+        self.assertEqual(1, len(calls), "换新出口 IP 之前的同一 IP 情报仍复用")
+        self.assertGreater(p.node_quality["a"]["ip_ts"], first_ip_ts)
+        self.assertEqual(first_info_ts, p.node_quality["a"]["info_ts"],
+                         "复用旧情报不得把 info_ts 写成刚刚")
+        # IP 情报过期（48h）：才重新查批量。
+        p._ipq_cache["ips"]["1.1.1.1"]["geo_ts"] = time.time() - m.IPQ_TTL - 60
+        p._ipq_cache["ips"]["1.1.1.1"]["ts"] = p._ipq_cache["ips"]["1.1.1.1"]["geo_ts"]
+        p.check_ip_quality()
+        self.assertEqual(2, len(calls))
+
+    def test_failures_do_not_fabricate_and_keep_old_intel_visible(self):
+        p = self._pool(nodes=("n1",))
+        calls = self._batch(p, calls=[])
+        p.check_ip_quality()
+        before = dict(p.node_quality["n1"])
+        # 出口 IP 缓存过期，这一轮重探失败：不编造新 IP/坐标，旧记录原样保留。
+        p._ipq_cache["node_ip"]["n1"]["ts"] = time.time() - m.NODE_IP_TTL - 60
+        p._exit_ip_via_probe = lambda node: None
+        res = p.check_ip_quality()
+        self.assertEqual("fail", res["status"])
+        self.assertEqual(before, p.node_quality["n1"])
+        health = p.ipq_health_view()
+        self.assertEqual("fail", health["geo"]["last_status"])
+        self.assertTrue(health["geo"]["last_fail"]["reason"])
+        # 出口 IP 仍有效，但 IP 情报过期且批量源失败：保留旧情报与旧 info_ts，失败可见。
+        p._exit_ip_via_probe = lambda node: "1.2.3.4"
+        old = p._ipq_cache["ips"]["1.2.3.4"]
+        old["geo_ts"] = time.time() - m.IPQ_TTL - 60
+        old["ts"] = old["geo_ts"]
+        info_before = old["geo_ts"]
+        self._batch(p, err="超时", calls=calls)
+        res = p.check_ip_quality()
+        self.assertIn(res["status"], ("fail", "partial"))
+        self.assertEqual("US", p.node_quality["n1"]["country"])
+        self.assertAlmostEqual(34.0522, p.node_quality["n1"]["lat"], places=4)
+        self.assertEqual(info_before, p.node_quality["n1"]["info_ts"],
+                         "失败沿用旧情报不改写成 now")
+        health = p.ipq_health_view()
+        self.assertIn("超时", health["geo"]["last_fail"]["reason"])
+        # 批量源回了空结果：不编造坐标，旧情报保留，原因可见。
+        self._batch(p, rows={}, calls=calls)
+        p.check_ip_quality()
+        self.assertAlmostEqual(34.0522, p.node_quality["n1"]["lat"], places=4)
+        self.assertIn("没有", p.ipq_health_view()["geo"]["last_fail"]["reason"] +
+                      p.ipq_health_view()["geo"]["last_run"]["reason"])
+
+    def test_budget_and_cap_truncation_are_counted_not_fabricated(self):
+        p = self._pool(nodes=("n1", "n2", "n3"),
+                       ips={"n1": "1.1.1.1", "n2": "2.2.2.2", "n3": "3.3.3.3"})
+        self._batch(p, calls=[])
+        with unittest.mock.patch.object(m, "IPQ_BUDGET_S", 0):
+            res = p.check_ip_quality()
+        self.assertEqual(3, res["skipped_budget"])
+        self.assertEqual(0, res["probed"])
+        self.assertEqual({}, p.node_quality, "预算截断不编造任何记录")
+        self.assertEqual(3, p.ipq_health_view()["geo"]["skipped_budget"])
+        with unittest.mock.patch.object(m, "IPQ_MAX_IPS", 1):
+            res = p.check_ip_quality()
+        self.assertEqual(2, res["skipped_cap"])
+        self.assertEqual(1, len([r for r in p.node_quality.values() if r.get("lat") is not None]),
+                         "上限只允许 1 个 IP 查到情报")
+        self.assertEqual(2, p.ipq_health_view()["geo"]["skipped_cap"])
+
+    def test_no_delay_and_deleted_nodes_are_not_probed_or_left_behind(self):
+        p = self._pool(nodes=("live", "slow"))
+        p.last_delays = {"live": 80, "slow": "x"}
+        p._ipq_cache["node_ip"]["gone"] = {"ip": "9.9.9.9", "ts": time.time()}
+        p.node_quality["gone"] = {"ip": "9.9.9.9", "lat": 1.0, "lon": 2.0,
+                                  "ts": time.time()}
+        probed = []
+        p._exit_ip_via_probe = lambda node: probed.append(node) or "4.4.4.4"
+        batch = self._batch(p, calls=[])
+        p.check_ip_quality()
+        self.assertEqual(["live"], probed, "无延迟节点不探测")
+        self.assertNotIn("slow", p.node_quality, "无延迟节点不新建记录")
+        self.assertNotIn("gone", p.node_quality, "已删节点不残留")
+        self.assertNotIn("gone", p._ipq_cache["node_ip"], "已删节点的 IP 缓存清理")
+        with open(p._ipq_path, encoding="utf-8") as fh:
+            written = json.load(fh)
+        self.assertEqual(["live"], list(written["nodes"]))
+        self.assertEqual(["live"], list(written["node_ip"]))
+        self.assertEqual([["4.4.4.4"]], batch, "只对 live 的出口 IP 外呼")
+
+    def test_old_ipq_json_without_geo_ts_reads_and_reuses(self):
+        p = self._pool(nodes=("old",))
+        now = time.time()
+        with open(p._ipq_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "nodes": {"old": {"ip": "5.5.5.5", "score": 88, "kind": "住宅",
+                                  "country": "DE", "city": "Berlin",
+                                  "lat": 52.52, "lon": 13.405, "ts": now,
+                                  "ip_ts": now, "info_ts": now}},
+                "ips": {"5.5.5.5": {"query": "5.5.5.5", "country": "DE",
+                                    "city": "Berlin", "lat": 52.52, "lon": 13.405,
+                                    "isp": "Old ISP", "ts": now}},
+                "node_ip": {"old": {"ip": "5.5.5.5", "ts": now}},
+            }, fh)
+        p._load_ipq()
+        calls = self._batch(p, calls=[])
+        p.check_ip_quality()
+        self.assertEqual([], calls, "旧格式 ips.ts 仍在 48h 内 → 不重复外呼")
+        rec = p.node_quality["old"]
+        self.assertEqual("DE", rec["country"])
+        self.assertEqual(52.52, rec["lat"])
+        self.assertEqual(88, p._qscore("old"), "纯度记录与分数口径保留")
+        self.assertIsInstance(rec["info_ts"], float)
+        # 旧 ipq.json 里只有国家/城市、lat/lon 是 null 的记录：即使 ts 在 48h 内
+        # 也不算地理缓存命中，必须补查一次拿到真实经纬度（生产升级后补得齐）。
+        p._load_ipq()
+        p._ipq_cache["ips"]["5.5.5.5"]["lat"] = None
+        p._ipq_cache["ips"]["5.5.5.5"]["lon"] = None
+        p.node_quality["old"]["lat"] = None
+        p.node_quality["old"]["lon"] = None
+        calls = self._batch(p, calls=[])
+        p.check_ip_quality()
+        self.assertEqual([["5.5.5.5"]], calls,
+                         "缺经纬度的旧情报要被重新查询，不能一直复用 null")
+        self.assertIsInstance(p.node_quality["old"]["lat"], float)
+
+    def test_refresh_delays_runs_geo_even_when_purity_off(self):
+        p = self._pool()
+        p.ctrl.group_delay.return_value = {"n1": 100, "n2": "x"}
+        calls = self._batch(p)
+        out = p.refresh_delays()
+        self.assertIsNotNone(out.ipq, "纯度关掉时 refresh_delays 仍要触发地理分析")
+        self.assertTrue(out.ipq["geo_enabled"])
+        self.assertEqual(1, len(calls))
+        self.assertEqual("1.2.3.4", p.node_quality["n1"]["ip"])
+        self.assertNotIn("n2", p.node_quality)
+
+    def test_startup_reload_pending_geo_runs_on_next_auto_tick(self):
+        # reload() 置的 _geo_pending：自动测速线程下一拍先跑一次地理分析，
+        # 不需要人工点测速；auto_test_s=0 也覆盖（有盘上旧延迟就能补位置）。
+        p = self._pool()
+        p.settings["auto_test_s"] = 0
+        p._geo_pending = True
+        p._supervise = lambda: None
+        called = []
+        p.check_ip_quality = lambda: called.append("geo") or {"status": "ok"}
+        ticks = []
+
+        class Stop:
+            def wait(self, _timeout):
+                ticks.append(1)
+                return len(ticks) > 1
+
+        p._auto_stop = Stop()
+        p._next_auto = 0.0
+        p._auto_fail = 0
+        p._auto_loop()
+        self.assertEqual(["geo"], called)
+        self.assertFalse(p._geo_pending)
 
 
 class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):
