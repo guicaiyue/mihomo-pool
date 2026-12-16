@@ -9,11 +9,30 @@
 """
 import os
 import re
+import subprocess
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.path.join(ROOT, "server.py")
 README = os.path.join(ROOT, "README.md")
+TOOLS = os.path.join(ROOT, "tools", "baseline_stats.py")
+ARCHITECTURE = os.path.join(ROOT, "docs", "ARCHITECTURE.md")
+REFACTOR_DOCS = (
+    "docs/ARCHITECTURE.md",
+    "docs/adr/0001-state-authority.md",
+    "docs/adr/0002-module-boundaries.md",
+    "docs/adr/0003-command-effect-sqlite.md",
+    "docs/adr/0004-migration-rollback.md",
+    "docs/adr/0005-control-plane.md",
+    "docs/adr/0006-frontend-esm.md",
+    "docs/STATE_MIGRATION_MATRIX.md",
+    "docs/API_CONTRACT.md",
+    "docs/APPROVAL_MATRIX.md",
+    "docs/INTELLIGENCE_DEFAULTS.md",
+    "docs/TEST_PLAN.md",
+    "docs/PR_PLAN.md",
+)
 
 
 def _routes():
@@ -98,6 +117,58 @@ class TestPickContractInPanelSnippet(unittest.TestCase):
             readme = fh.read()
         self.assertIn("不给 `proxy_url`", readme,
                       "README 没写 pick 会拒绝时的行为（不给地址）")
+
+
+class TestRefactorDocs(unittest.TestCase):
+    """M0-1（RFC v2.1）：文档基线要齐全、可发现，且基线脚本只读可复算。
+
+    只做轻量守卫：文档存在且从 ARCHITECTURE 能点进去；markdown 相对链接都能解析；
+    基线脚本退出 0 且两次输出一致。基线数字本身不写死在测试里（以当轮脚本输出为准）。
+    """
+
+    def test_required_docs_exist_and_are_indexed(self):
+        with open(ARCHITECTURE, encoding="utf-8") as fh:
+            architecture = fh.read()
+        missing = []
+        for rel in REFACTOR_DOCS:
+            if not os.path.isfile(os.path.join(ROOT, rel)):
+                missing.append(rel)
+                continue
+            if rel == "docs/ARCHITECTURE.md":
+                continue
+            target = rel[len("docs/"):]
+            if target not in architecture and rel not in architecture:
+                missing.append("%s（ARCHITECTURE 未索引）" % rel)
+        self.assertEqual([], missing, "M0-1 文档缺失或未在 ARCHITECTURE 索引：%s"
+                         % ", ".join(missing))
+
+    def test_baseline_script_is_deterministic(self):
+        cmd = [sys.executable, TOOLS]
+        first = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, first.returncode, first.stderr)
+        second = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, second.returncode, second.stderr)
+        self.assertEqual(first.stdout, second.stdout, "基线脚本输出不确定")
+        for label in ("lines:", "unique /api/v1 paths:", "method+path:",
+                      "total def test_:", "modules:"):
+            self.assertIn(label, first.stdout)
+
+    def test_markdown_relative_links_resolve(self):
+        broken = []
+        for rel in REFACTOR_DOCS:
+            path = os.path.join(ROOT, rel)
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            for link in re.findall(r"\]\(([^)\s]+)\)", text):
+                if link.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                target = link.split("#", 1)[0]
+                if not target:
+                    continue
+                resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
+                if not os.path.exists(resolved):
+                    broken.append("%s -> %s" % (rel, link))
+        self.assertEqual([], broken, "文档里有解析不到的相对链接：%s" % ", ".join(broken))
 
 
 if __name__ == "__main__":
