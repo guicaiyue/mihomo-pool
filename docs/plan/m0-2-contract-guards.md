@@ -93,4 +93,5 @@ mihomopool-dev → pipeline-dev → leader → neat-freak
 - 审批/危险区：未触及。只改测试/测试夹具/测试运行接入/测试文档，未动 `runtime/`/`configs/`/`bin/`/
   `.env`/`deploy/`/`pipeline.conf`/生产或 NAS；不 tag/不发布。
 - 回滚方式：本分支/PR 为可逆测试与文档提交，`git revert <commit>` 即可恢复；不影响运行时与生产。
-- PR：待提交后回填（分支 `test/m0-2-contract-guards`，base `master` `ebb6821`）。
+- PR：<https://github.com/guicaiyue/mihomo-pool/pull/133>（分支 `test/m0-2-contract-guards`，
+  base `master` `ebb6821`）。
