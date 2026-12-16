@@ -1,6 +1,7 @@
 # PR-C 节点级链式配置 + 链式端到端延迟（item 207）
 
 > 分支 `feat/pr-c-node-chain`，从 `master` / `origin/master` `cab9a8b939bec21a94bdcea846fe6d36f3104ecf` 切出。只推 `origin`（`guicaiyue/mihomo-pool`），不碰 `upstream`，不推 `master`。
+> PR：<https://github.com/guicaiyue/mihomo-pool/pull/137>（base `master`，实现提交 `2a03263`）。
 > 任务书：`/home/xirizhi/.orca/bots/mihomo-pool/scratch/pr-c-spec.md`；item 207，RUN `509f61e3-3981-43c8-8389-a9d138b27dd8`，关键交接键 `mihomo-pool:item-207:cab9a8b:fix-merged`。本轮只做 PR-C（item 207），不碰 item 209（PR-D），不 tag、不发布。
 
 ## 加载记录
@@ -125,7 +126,7 @@
 - [x] 5. 面板：操作列测速/链式按钮（保留启停与 6 列）、节点链式块保存/清除/测速/状态/失败原因、延迟格链式标识与 title。
 - [x] 6. 测试先红后绿：`TestNodeChains`、API、面板、契约快照、架构守卫、反向验证并记录。
 - [x] 7. 同步文档与计数：API_CONTRACT、STATE_MIGRATION_MATRIX、README、TEST_PLAN（修正 864→实际数）、ARCHITECTURE、本 plan。
-- [ ] 8. 三条门禁现跑全绿 0 skip（L2 界面回归连跑 ≥3 次）；加载 `neat-freak` 清场；核对加载记录一致；提交推 `origin` 工作分支并附 `mihomopool.check` 事件回执。
+- [x] 8. 三条门禁现跑全绿 0 skip（L2 界面回归连跑 ≥3 次）；加载 `neat-freak` 清场；核对加载记录一致；提交推 `origin` 工作分支并附 `mihomopool.check` 事件回执。
 
 ## 结果（2026-12-17）
 
