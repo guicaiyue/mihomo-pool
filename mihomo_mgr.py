@@ -2840,11 +2840,17 @@ class Pool:
             h["geo"] = g
         return g
 
-    def _ipq_note_skip(self, reason):
-        """一次「根本没跑」的运行（没有可测节点）：不记失败，只记为什么没跑。"""
+    def _ipq_note_skip(self, reason, purity_enabled=True):
+        """一次「根本没跑」的运行（没有可测节点）：不记失败，只记为什么没跑。
+
+        纯度关闭时这只是一次地理路径的 skip：只进 ``geo`` 账本，不动纯度顶层
+        的 ``last_skip``（``ipq_enabled=0`` 不改纯度账本）。
+        """
         h = self._ipq_health_state()
-        h["last_skip"] = {"ts": time.time(), "reason": reason}
-        self._geo_health_state(h)["last_skip"] = {"ts": time.time(), "reason": reason}
+        ts = time.time()
+        if purity_enabled:
+            h["last_skip"] = {"ts": ts, "reason": reason}
+        self._geo_health_state(h)["last_skip"] = {"ts": ts, "reason": reason}
 
     def _ipq_save(self):
         """写 ipq.json，返回值收敛成 ``(saved, write)``（用例池的桩可能什么都不返回）。"""
@@ -2857,7 +2863,6 @@ class Pool:
         """把一轮的结果记进 ``ipq_health``：只有四个源全绿的一轮才清零连续失败。"""
         h = self._ipq_health_state()
         ts = rec["ts"]
-        h["last_run_ts"] = ts
         run = {
             "ts": ts, "status": rec["status"],
             "checked": rec["checked"], "candidates": rec["candidates"],
@@ -2868,20 +2873,24 @@ class Pool:
         }
         if "geo_updated" in rec:
             run["geo_updated"] = rec["geo_updated"]
-        h["last_run"] = run
-        h["sources"] = rec["sources"]
-        h["last_status"] = rec["status"]
-        h["skipped_budget"] = rec["skipped_budget"]
-        h["skipped_cap"] = rec["skipped_cap"]
-        # 真跑过一轮之后，旧的「没有可测节点」不再代表现状。
-        h["last_skip"] = None
-        if rec["status"] == "ok":
-            h["failures"] = 0
-            h["last_ok_ts"] = ts
-        else:
-            h["failures"] = int(h.get("failures") or 0) + 1
-            h["last_fail"] = {"ts": ts, "reason": rec.get("reason") or "",
-                              "source": rec.get("source") or ""}
+        # 纯度关闭时这一轮只跑地理：顶层是纯度账本（last_ok_ts/failures/last_run/
+        # sources/skip…），一律原样保留，只记进 ``geo`` 账本。
+        if rec.get("purity_enabled") is not False:
+            h["last_run_ts"] = ts
+            h["last_run"] = run
+            h["sources"] = rec["sources"]
+            h["last_status"] = rec["status"]
+            h["skipped_budget"] = rec["skipped_budget"]
+            h["skipped_cap"] = rec["skipped_cap"]
+            # 真跑过一轮之后，旧的「没有可测节点」不再代表现状。
+            h["last_skip"] = None
+            if rec["status"] == "ok":
+                h["failures"] = 0
+                h["last_ok_ts"] = ts
+            else:
+                h["failures"] = int(h.get("failures") or 0) + 1
+                h["last_fail"] = {"ts": ts, "reason": rec.get("reason") or "",
+                                  "source": rec.get("source") or ""}
         # 地理路径与纯度同一次运行（或纯度关闭时只跑地理）都更新自己的账本。
         g = self._geo_health_state(h)
         g["last_run_ts"] = ts
@@ -3080,8 +3089,9 @@ class Pool:
                 self._ipq_note_run(rec)
         except Exception:  # noqa: BLE001
             pass
-        self.log("ipq 失败（内部错误，连续 %d 次）：%s"
-                 % (int(self._ipq_health_state().get("failures") or 0), reason))
+        h = self._ipq_health_state()
+        fails = (h if rec.get("purity_enabled") else self._geo_health_state(h)).get("failures") or 0
+        self.log("ipq 失败（内部错误，连续 %d 次）：%s" % (int(fails), reason))
         rec.pop("ts", None)
         return rec
 
@@ -3145,7 +3155,7 @@ class Pool:
             with self._lock:
                 if pruned:
                     saved, write = self._ipq_save()
-                self._ipq_note_skip(reason)
+                self._ipq_note_skip(reason, purity_enabled)
             return {"checked": 0, "enabled": purity_enabled, "geo_enabled": True,
                     "status": "skip", "skipped": "no_nodes", "reason": reason,
                     "ips_saved": bool(saved), "write": write}
@@ -3386,6 +3396,12 @@ class Pool:
                 base = dict(old) if (isinstance(old, dict) and old.get("ip") == ip) else {}
                 rec = dict(base)
                 ip_ent = node_ip_cache.get(node) or {}
+                # 旧纯度记录的新鲜度不能被地理刷新刷新：_qscore 按 info_ts（旧记录
+                # 缺字段时退回 ts）判断分数过没过期，地理只更新位置，不动纯度分。
+                if _num_or_none(base.get("score")) is not None:
+                    info_ts = _num_or_none(base.get("info_ts", base.get("ts")))
+                else:
+                    info_ts = ipq_info_geo_ts(geo_info)
                 rec.update({
                     "ip": ip,
                     "country": country,
@@ -3400,7 +3416,7 @@ class Pool:
                     "ts": now,
                     "ip_ts": (ip_ent.get("ts") if ip_ent.get("ip") == ip
                               and isinstance(ip_ent.get("ts"), (int, float)) else None),
-                    "info_ts": ipq_info_geo_ts(geo_info),
+                    "info_ts": info_ts,
                 })
                 if _num_or_none(rec.get("score")) is None:
                     rec.update({"score": None, "kind": "", "score_parts": 0,

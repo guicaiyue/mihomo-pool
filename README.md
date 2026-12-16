@@ -385,7 +385,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 
 **只要节点这一轮测出整数延迟**（`last_delays` 为整数），就会探测它的真实出口 IP 并查地理位置（国家、城市、经纬度），写进 `runtime/ipq.json` 的 `nodes` / `ips` / `node_ip` 三键与 `/api/v1/nodes` 响应（每行顶层 `ip/country/city/lat/lon/ip_ts/info_ts` 与 `geo/geo_source`），重启后保留：
 
-- **与纯度开关解耦**：这条路径始终运行，`ipq_enabled` **只**控制下面四源纯度评分。生产 `ipq_enabled=0` 时仍会探测出口 IP 与地理位置（只查 ip-api 批量，不调用另外三个纯度源、不算/不改纯度分），旧的纯度记录同 IP 时原样保留。
+- **与纯度开关解耦**：这条路径始终运行，`ipq_enabled` **只**控制下面四源纯度评分。生产 `ipq_enabled=0` 时仍会探测出口 IP 与地理位置（只查 ip-api 批量，不调用另外三个纯度源、不算/不改纯度分），旧的纯度记录同 IP 时原样保留（其纯度新鲜度 `info_ts` 不被地理刷新改成现在，`_qscore` 仍按原情报时刻判过期）；纯度关闭时 `ipq_health` 的顶层纯度账本（`last_ok_ts` / `failures` / `last_run` 等）也不动，只写 `geo` 子视图。
 - **自动触发，不靠人工点**：自动/手动测速（`refresh_delays()`）结束后都会跑；启动/重载后若盘上已有延迟记录，自动测速后台线程下一拍先跑一次地理分析（`auto_test_s=0` 也覆盖）。无延迟/已删节点不分析；已删节点的旧记录会清理，不发外部请求。
 - **按 IP 缓存/复用**：节点→出口 IP 缓存 6h（`NODE_IP_TTL`），IP 情报缓存 48h（`IPQ_TTL`，地理专用查询记 `geo_ts`，旧记录无该字段回退 `ts`）；同一出口 IP 的多个节点共用一份情报并合在一次 ip-api 批量请求里，缓存期内不重复外呼。复用的旧 IP/旧情报不把 `ip_ts`/`info_ts` 写成刚刚；`ts` 仍是这一轮刷新时刻。
 - **失败不编造**：出口 IP 探测失败/超时、ip-api 失败或返回空、预算（`IPQ_BUDGET_S`）或上限（`IPQ_MAX_IPS`）截断时，不写 0/0、不拿地区质心冒充实测；同 IP 旧情报原样保留（旧时刻不变），原因/截断数写进 `status.ipq_health` 的 `geo` 子视图与最近运行摘要，节点页行内说明照抄。
@@ -422,9 +422,9 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 | `geo_enabled` | 出口 IP / 地理分析始终开启（`true`）；与 `enabled` 解耦 |
 | `geo` | 地理子视图：`{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail{ts,age_s,reason,source},last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,ttl_s,ip_ttl_s}`；`last_status` 取 `ok/partial/fail/skip/none` |
 | `ip_ttl_s` | 节点→出口 IP 复用窗口（`NODE_IP_TTL=6h`） |
-| `last_run_ts` / `last_run_age_s` | 最近一次**真跑**的时刻 / 多久前；没跑过是 `null` |
+| `last_run_ts` / `last_run_age_s` | 最近一次**纯度真跑**的时刻 / 多久前；没跑过是 `null`（纯度关闭时只更新 `geo` 子视图，顶层纯度账本不动） |
 | `last_ok_ts` / `last_ok_age_s` | 最近一次**四个源全绿**的时刻 / 多久前；没全绿过是 `null` |
-| `failures` | 连续没全绿的轮数（partial 与 fail 都算；全绿一轮清零） |
+| `failures` | 连续没全绿的轮数（partial 与 fail 都算；全绿一轮清零）；纯度关闭时不变 |
 | `last_fail{ts, age_s, reason, source}` | 最近一次失败：什么时候、为什么、哪个源 |
 | `skipped_budget` / `skipped_cap` | 最近一轮被时间预算（`IPQ_BUDGET_S`）截掉的节点数 / 被数量上限（`IPQ_MAX_IPS`）截掉的 IP 数 |
 | `sources` | 四个源各自 `{ok, asked, answered, failed, reason}`；`asked=0` 的源是**没问过**，`ok` 为 `null`（不知道，不是成功） |

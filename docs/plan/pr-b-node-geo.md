@@ -117,3 +117,27 @@
 ### 回滚
 
 - 仓库内纯代码/测试/文档改动，`git revert` 本 PR 提交即可；`runtime/ipq.json` 仍三顶层结构，旧版本可直接读回；不涉及状态迁移、新状态文件、危险区/生产配置。
+
+## 退回修复（检查第 2 问，2026-12-17 run 7389）
+
+### 问题与修复
+
+- **问题 1（旧纯度新鲜度被地理刷新改新鲜）**：`mihomo_mgr.py` 纯度关闭分支把节点记录的 `info_ts` 写成 `ipq_info_geo_ts(geo_info)`（即 `geo_ts=now`）；`_qscore` 用 `info_ts`（旧记录缺字段退回 `ts`）判过期，于是 3 天前 95 分的过期记录会被地理刷新救活成 95（原来 60）。修复：地理刷新只更新位置；若同 IP 的旧记录带纯度分，`info_ts` 保留旧值（旧格式没有 `info_ts` 的按原 `ts` 语义保留），`_qscore` 结果不变；无纯度分的纯地理记录仍记 `geo_ts` 作为 `info_ts`。
+- **问题 2（纯度关闭时地理运行写顶层纯度账本）**：`_ipq_note_run()` 无条件更新顶层 `last_ok_ts` / `failures` / `last_run` / `last_fail` / `last_status` / `sources` / `last_skip`；`_ipq_note_skip()` 也无条件写顶层 `last_skip`，违背 `ipq_enabled=0` 不改纯度分/账本。修复：仅 `purity_enabled` 为真时更新顶层纯度账本；纯度关闭时所有运行（ok/partial/fail/skip）只写 `ipq_health.geo` 子帐本。内部错误日志的连续失败数按对应账本取。
+
+### 新增用例与反向验证
+
+- `tests/test_mgr.py` `TestNodeGeoDecoupled.test_geo_refresh_keeps_old_purity_freshness`：3 天前 95 分（带 `info_ts` 与旧格式仅 `ts`）地理刷新后 `_qscore` 仍为 60、`info_ts` 不变、位置更新；48h 内新鲜的 95 分仍为 95 且 `info_ts` 不变。
+- `tests/test_mgr.py` `TestNodeGeoDecoupled.test_geo_refresh_does_not_touch_purity_health_ledger`：纯度关闭下地理成功/失败/skip 都不改顶层纯度账本字段，只写 `geo` 账本（成功清 `geo.failures`、失败累加 `geo.failures`、skip 记 `geo.last_skip`）。
+- 反向验证：把 `info_ts` 改回 `ipq_info_geo_ts(geo_info)` → `test_geo_refresh_keeps_old_purity_freshness` 红；把 `_ipq_note_run` 纯度守卫去掉 → `test_geo_refresh_does_not_touch_purity_health_ledger` 红；还原后两条均绿。
+- 文档同步：`README.md`、`docs/API_CONTRACT.md` 说明纯度关闭时顶层纯度账本不动、旧纯度 `info_ts` 不被地理刷新改写。
+
+### 门禁（2026-12-17 当轮现跑）
+
+- `.venv/bin/python tests/run_all.py` → `866/866 passed`，`OK`，0 skip（66.118s；在 864 基础上新增 2 条）。
+- `node tools/ui-audit.mjs` → `52 pass / 0 warn / 0 fail · 14 项检查域`。
+- `node tools/contrast-check.mjs` → `42/42 过 4.5:1`。
+
+### 改动范围
+
+- 只改 `mihomo_mgr.py`、`tests/test_mgr.py`、`README.md`、`docs/API_CONTRACT.md`、本 plan；未动 `runtime/`、`configs/`、`bin/`、`.env`、`pipeline.conf`、危险区/生产，不 tag/不发布。

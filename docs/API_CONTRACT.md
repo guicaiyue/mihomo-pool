@@ -155,4 +155,6 @@
   `ipq_health` 新增 `geo_enabled`、`ip_ttl_s` 与 `geo` 子视图（纯加法；旧字段/旧快照仍成立）。
   `quality` 对「纯度关闭、只采地理」的记录是新形状：带 `ip/country/city/lat/lon/isp/as/
   proxy/hosting/mobile/ts/ip_ts/info_ts`，纯度字段为 `score:null,kind:"",score_parts:0,sources:[]`；
-  同 IP 的旧纯度记录会被保留，旧客户端读到 `quality.lat/lon` 仍可用。
+  同 IP 的旧纯度记录会被保留（其 `info_ts` 不被地理刷新改写），旧客户端读到 `quality.lat/lon` 仍可用；
+  纯度关闭时顶层纯度账本（`last_run_ts/last_ok_ts/failures/last_fail/last_run` 等）保持不变，地理运行只更新
+  `geo` 子视图。

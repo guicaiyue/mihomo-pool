@@ -7124,6 +7124,121 @@ class TestNodeGeoDecoupled(unittest.TestCase):
         self.assertEqual("1.2.3.4", p.node_quality["n1"]["ip"])
         self.assertNotIn("n2", p.node_quality)
 
+    def test_geo_refresh_keeps_old_purity_freshness(self):
+        # 退回修复（第 2 问）：纯度关闭时地理刷新只更新位置，不许把旧纯度记录的
+        # info_ts 改成 geo_ts=now，否则 _qscore 会把过期分当新鲜的（3 天前的 95
+        # 分会从 60 变回 95）；旧格式缺 info_ts 的按 ts 语义保留。
+        p = self._pool(nodes=("expired", "legacy", "fresh"))
+        p.settings["ipq_enabled"] = 0
+        now = time.time()
+        old_info = now - 3 * 86400
+        fresh_info = now - 3600
+        common = {"kind": "住宅", "country": "DE", "city": "Berlin",
+                  "lat": 52.52, "lon": 13.405}
+        p.node_quality = {
+            "expired": dict(common, ip="5.5.5.5", score=95,
+                            ts=old_info, ip_ts=old_info, info_ts=old_info),
+            "legacy": dict(common, ip="6.6.6.6", score=95,
+                           ts=old_info, ip_ts=old_info),
+            "fresh": dict(common, ip="7.7.7.7", score=95,
+                          ts=fresh_info, ip_ts=fresh_info, info_ts=fresh_info),
+        }
+        p._ipq_cache["ips"] = {
+            "5.5.5.5": {"query": "5.5.5.5", "country": "DE", "city": "Berlin",
+                        "lat": 52.52, "lon": 13.405, "isp": "Old", "ts": old_info},
+            "6.6.6.6": {"query": "6.6.6.6", "country": "DE", "city": "Berlin",
+                        "lat": 52.52, "lon": 13.405, "isp": "Old", "ts": old_info},
+            # 有国家/城市但缺经纬度的旧情报：即使 ts 在 48h 内也强制补查地理。
+            "7.7.7.7": {"query": "7.7.7.7", "country": "DE", "city": "Berlin",
+                        "lat": None, "lon": None, "isp": "Old", "ts": fresh_info},
+        }
+        p._ipq_cache["node_ip"] = {
+            "expired": {"ip": "5.5.5.5", "ts": old_info},
+            "legacy": {"ip": "6.6.6.6", "ts": old_info},
+            "fresh": {"ip": "7.7.7.7", "ts": fresh_info},
+        }
+        p._exit_ip_via_probe = lambda node: {
+            "expired": "5.5.5.5", "legacy": "6.6.6.6", "fresh": "7.7.7.7"}[node]
+        calls = self._batch(p, calls=[])
+        res = p.check_ip_quality()
+        self.assertEqual("ok", res["status"])
+        self.assertEqual(1, len(calls), "三个过期 IP 合在一轮批量里查一次")
+        self.assertEqual(["5.5.5.5", "6.6.6.6", "7.7.7.7"], sorted(calls[0]),
+                         "过期/缺经纬度的地理情报这一轮都要补查")
+        # 过期的 95 分仍然过期（60），没被地理刷新救活；info_ts 原样不动。
+        self.assertEqual(60, p._qscore("expired"))
+        self.assertEqual(old_info, p.node_quality["expired"]["info_ts"])
+        self.assertEqual(95, p.node_quality["expired"]["score"],
+                         "纯度分与纯度字段原样保留")
+        self.assertEqual("US", p.node_quality["expired"]["country"],
+                         "地理/位置照常刷新")
+        self.assertAlmostEqual(34.0522, p.node_quality["expired"]["lat"], places=4)
+        # 旧格式没有 info_ts：按旧语义（ts）保留新鲜度，不能被改成 now。
+        self.assertEqual(60, p._qscore("legacy"))
+        self.assertEqual(old_info, p.node_quality["legacy"]["info_ts"])
+        # 48h 内仍新鲜的 95 分保持 95，info_ts 不被改成 geo_ts=now。
+        self.assertEqual(95, p._qscore("fresh"))
+        self.assertEqual(fresh_info, p.node_quality["fresh"]["info_ts"])
+        self.assertAlmostEqual(34.0522, p.node_quality["fresh"]["lat"], places=4)
+
+    def test_geo_refresh_does_not_touch_purity_health_ledger(self):
+        # 退回修复（第 2 问）：纯度关闭时地理运行只写 ipq_health.geo，不改顶层
+        # 纯度账本（last_ok_ts / failures / last_run / last_fail / last_skip…）。
+        p = self._pool(nodes=("n1",))
+        p.settings["ipq_enabled"] = 0
+        now = time.time()
+        old_run = now - 7200
+        old_ok = now - 3 * 86400
+        p.ipq_health = {
+            "last_run_ts": old_run,
+            "last_ok_ts": old_ok,
+            "failures": 2,
+            "last_fail": {"ts": old_run, "reason": "旧失败原因", "source": "ip-api"},
+            "last_status": "fail",
+            "last_run": {"ts": old_run, "status": "fail", "probed": 1,
+                         "quality_updated": False, "reason": "旧失败原因"},
+            "last_skip": {"ts": old_run, "reason": "旧跳过原因"},
+            "sources": {"ip-api": {"ok": False, "asked": 1, "answered": 0,
+                                   "failed": 1, "reason": "旧失败原因"}},
+            "skipped_budget": 5,
+            "skipped_cap": 4,
+        }
+        top_before = json.loads(json.dumps(p.ipq_health))
+        self._batch(p, calls=[])
+        res = p.check_ip_quality()
+        self.assertEqual("ok", res["status"])
+        top = p.ipq_health
+        for key, val in top_before.items():
+            self.assertEqual(val, top[key], "纯度关闭下地理成功不改顶层 %s" % key)
+        g = top["geo"]
+        self.assertEqual("ok", g["last_status"])
+        self.assertEqual(0, g["failures"])
+        self.assertIsNotNone(g["last_ok_ts"])
+        self.assertGreater(g["last_run_ts"], old_run)
+        view = p.ipq_health_view()
+        self.assertEqual(2, view["failures"], "视图顶层仍是旧纯度失败数")
+        self.assertEqual(old_ok, view["last_ok_ts"], "视图顶层 last_ok_ts 不前进")
+        self.assertEqual("ok", view["geo"]["last_status"])
+        # 地理失败：只累 geo.failures，顶层 failures/last_fail/last_status 都不动。
+        p._ipq_cache["node_ip"] = {}
+        p._exit_ip_via_probe = lambda node: None
+        res = p.check_ip_quality()
+        self.assertEqual("fail", res["status"])
+        top = p.ipq_health
+        for key, val in top_before.items():
+            self.assertEqual(val, top[key], "纯度关闭下地理失败不改顶层 %s" % key)
+        self.assertEqual(1, top["geo"]["failures"])
+        self.assertIn("没有探到", top["geo"]["last_fail"]["reason"])
+        # 地理 skip（没有可测节点）：也只进 geo.last_skip，不动顶层 last_skip。
+        p.last_delays = {}
+        res = p.check_ip_quality()
+        self.assertEqual("skip", res["status"])
+        top = p.ipq_health
+        for key, val in top_before.items():
+            self.assertEqual(val, top[key], "纯度关闭下地理 skip 不改顶层 %s" % key)
+        self.assertTrue(top["geo"]["last_skip"] is not None)
+        self.assertIn("没有测出延迟", top["geo"]["last_skip"]["reason"])
+
     def test_startup_reload_pending_geo_runs_on_next_auto_tick(self):
         # reload() 置的 _geo_pending：自动测速线程下一拍先跑一次地理分析，
         # 不需要人工点测速；auto_test_s=0 也覆盖（有盘上旧延迟就能补位置）。
