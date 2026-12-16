@@ -23,10 +23,10 @@
 | `tests/test_systemd.py` | 4 | e2e/部署契约 |
 | `tests/test_contract.py` | 8（M0-2 新增） | contract：33 路由形状/失败码/鉴权/静态边界快照 |
 | `tests/test_architecture.py` | 16（M0-2 新增） | architecture：路由清单/状态文件清单/未来包骨架/gate 只读守卫 |
-| **合计** | **854**（RFC §7 基线 827；M0-1 830；M0-2 当前 854，以当轮输出为准） | `run_all.py` 顺序加载 13 个模块 |
+| **合计** | **854**（RFC §7 基线 827；M0-1 830；M0-2 854；PR-A 面板清理后仍 854，以当轮输出为准） | `run_all.py` 顺序加载 13 个模块 |
 
 M0-1 新增 3 条 `test_docs.py` 文档守卫，M0-2 新增 `tests/test_contract.py`（8 条）与
-`tests/test_architecture.py`（16 条）；当轮门禁用例总数以 `run_all.py` 实际输出为准
+`tests/test_architecture.py`（16 条）；PR-A（item 208/210）把本地节点页 6 条渲染/接线用例改为「页面/函数已移除 + 旧 #local 回落 + 后端边界保留」3 条，并新增节点页精简/计数同源 3 条，总数不变；当轮门禁用例总数以 `run_all.py` 实际输出为准
 （不得写死旧数字；基线 827 仅作 RFC 映射基准）。M0-2 快照夹具：
 `tests/fixtures/api_contract_snapshot.json`、`tests/fixtures/state_files_snapshot.json`。
 

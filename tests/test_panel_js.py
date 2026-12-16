@@ -347,8 +347,8 @@ check(!/0 秒|刚测/.test(noAgeHint), '来源表 hint 给不出时刻时不许�
 
 // ── 设置页门限提示：只写门限真正影响的三处 + 不影响的两处 ──
 const mh = maxMsHint();
-check(mh.includes('可用') && mh.includes('节点页「可用」列'),
-      '门限提示写清「可用」判据（节点页可用列） → ' + mh);
+check(mh.includes('可用') && mh.includes('节点页「状态」列'),
+      '门限提示写清「可用」判据（节点页状态列） → ' + mh);
 check(mh.includes('自动链式取路') && mh.includes('链式推荐'),
       '门限提示写清自动取路与链式推荐默认目标');
 check(mh.includes('端口条目') && mh.includes('不看门限'),
@@ -1421,7 +1421,7 @@ class TestChangeReceipts(unittest.TestCase):
         html = self._html()
         # 这些动作各自拿到 reload 回执或 apply_port_entries 回执，一个都不许漏。
         for name in ("impUrl", "impPath", "restore", "toggleSource",
-                     "removeSource", "bulkToggle", "toggleNode", "syncZones",
+                     "removeSource", "toggleNode", "syncZones",
                      "savePortEntry", "toggleEntry", "removeEntry", "saveSettings"):
             body = panel_function(html, name)
             self.assertIn("changeToastText(", body,
@@ -1508,7 +1508,7 @@ const full = nodesAgeText({delays_age_s: 180, nodes: [
 ]});
 check(full.includes('延迟按 3 分钟前那次测速'), '页头写延迟是哪次测的 → ' + full);
 check(full.includes('出口 IP 最旧 5 小时前测得'), '页头报最旧的那一行的出口 IP 年龄（不是平均） → ' + full);
-check(full.includes('纯度最旧 3 小时前查的'), '页头报最旧的纯度情报年龄 → ' + full);
+check(full.includes('位置情报最旧 3 小时前查的'), '页头报最旧的位置情报年龄 → ' + full);
 
 // 时间不知道就整句不写：0 秒前 = 「刚测的」，比不说更坏。
 const unknown = nodesAgeText({delays_age_s: null, nodes: [{ip: '1.1.1.1'}, {ip: '2.2.2.2'}]});
@@ -1531,20 +1531,27 @@ check(/^<span class="muted" title="[^"]*">—<\\/span>$/.test(ipCellHtml({})),
 check(!ipCellHtml({ip: '1.2.3.4', ip_age_s: 3600}, null).includes('复用'),
       '服务端没给窗口时不要凭空写一个窗口数字');
 
-// ── 纯度：分数来自某条 IP 情报，情报的年龄要能看见 ──
-const q = {score: 92, kind: '住宅', isp: 'Home ISP', country: 'US', city: 'LA'};
-const qOld = qcell(q, 2 * 86400, 172800);
-check(qOld.includes('2 天前查的'), '纯度 title 说清这条情报什么时候查的 → ' + qOld);
-check(qOld.includes('48 小时内复用') || qOld.includes('2 天内复用'),
-      '纯度 title 说清复用窗口 → ' + qOld);
-const qUnknown = qcell(q);
-check(qUnknown.includes('不知道是什么时候查的'), '纯度没有时间时说不知道 → ' + qUnknown);
-check(!/\\d+ 秒前/.test(qUnknown), '纯度不知道时间时不许写「N 秒前」');
-
-// ── 地理：国家/城市也是从那同一份情报来的 ──
-const geo = geoCellHtml({country: '美国', city: '洛杉矶', quality_age_s: 7200}, 172800);
+// ── 地理：国家/城市/经纬度也是从那同一份情报来的 ──
+const geo = geoCellHtml({country: '美国', city: '洛杉矶', quality_age_s: 7200,
+  ip: '5.6.7.8', quality: {lat: 34.0522, lon: -118.2437}}, 172800);
 check(geo.includes('美国 · 洛杉矶'), '地理单元格可见文字不变 → ' + geo);
+check(geo.includes('34.0522, -118.2437'), '位置列显示经纬度 → ' + geo);
+check(geo.includes('出口 IP 5.6.7.8'), '位置列 title 同时给出出口 IP → ' + geo);
+check(geo.includes('纬度 34.0522') && geo.includes('经度 -118.2437'),
+      '位置列 title 写明纬度/经度 → ' + geo);
 check(geo.includes('2 小时前查的'), '地理的 title 说清情报年龄 → ' + geo);
+// 缺经纬度字段：如实写「未定位」，不拿国家质心或节点名编一个坐标。
+const noCoord = geoCellHtml({country: '美国', city: '洛杉矶', quality_age_s: 7200}, 172800);
+check(noCoord.includes('未定位'), '缺经纬度时显示「未定位」 → ' + noCoord);
+check(!/\\d+\\.\\d{4},/.test(noCoord.replace(/<[^>]*>/g, ' ')),
+      '缺经纬度时不许编造坐标 → ' + noCoord);
+const halfCoord = geoCellHtml({country: '美国', city: '洛杉矶',
+  quality: {lat: 34.0522}}, 172800);
+check(halfCoord.includes('未定位') && !/34\\.0522/.test(halfCoord),
+      '只有半个坐标时也按未定位处理，不展示半截坐标 → ' + halfCoord);
+const coordOnly = geoCellHtml({quality: {lat: 1.2345, lon: 2.3456}, quality_age_s: 60}, 172800);
+check(coordOnly.includes('1.2345, 2.3456') && !coordOnly.includes('未定位'),
+      '有经纬度但没有国家/城市时照实显示坐标，不写未定位 → ' + coordOnly);
 check(/^<span class="muted" title="[^"]*">—<\\/span>$/.test(geoCellHtml({}, 172800)),
       '没有地理信息就是「—」（title 要说明原因） → ' + geoCellHtml({}, 172800));
 
@@ -1554,6 +1561,141 @@ if (problems.length) {
 }
 console.log('nodes page numbers: all checks passed');
 """
+
+
+NODES_COUNT_DRIVER = r"""
+const S = sources => ({sources});
+const real = sourcesRealNodeTotal(S([
+  {enabled: true, file_state: 'ok', merged_count: 3},
+  {enabled: false, file_state: 'ok', merged_count: 5},
+  {enabled: true, file_state: 'ok', merged_count: 2},
+]));
+check(real.known === true && real.total === 5,
+      '真实节点数 = 启用且可读来源的 merged_count 合计（禁用来源不算） → ' + JSON.stringify(real));
+const missing = sourcesRealNodeTotal(S([{enabled: true, file_state: 'ok'}]));
+check(missing.known === false, '启用来源缺 merged_count → 未知，不按 0 算');
+const unreadable = sourcesRealNodeTotal(S([
+  {enabled: true, file_state: 'ok', merged_count: 3},
+  {enabled: true, file_state: 'missing', merged_count: 9},
+]));
+check(unreadable.known === false,
+      '有启用来源文件读不到 → 节点数未知，不拿可读来源的和冒充 → ' + JSON.stringify(unreadable));
+const noSrc = sourcesRealNodeTotal(S([]));
+check(noSrc.known === true && noSrc.total === 0 && noSrc.noSources === true,
+      '没有来源 → 明确标记 noSources，而不是拿 0 冒充节点数');
+check(sourcesRealNodeTotal(null).known === false, '没有 sources 回执 → 未知');
+
+const nodes = {nodes: [{name: 'a'}, {name: 'b'}]};
+check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 2, '')
+      === '共 2 行 · 5 个节点',
+      '计数 = 行数（合并后）· 来源页进配置合计（真实节点数）');
+check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 1, '')
+      === '过滤后 1 / 2 行 · 5 个节点',
+      '过滤只影响行数，真实节点数仍按来源页口径');
+const unknown = nodesCountText(nodes, S([{enabled: true, file_state: 'ok'}]), 2, '');
+check(unknown.includes('节点数未知') && !/0 个节点/.test(unknown),
+      '缺 merged_count：写未知，不写 0 → ' + unknown);
+const srcFail = nodesCountText(nodes, null, 2, '来源挂了');
+check(srcFail === '共 2 行 · 节点数没取到：来源挂了',
+      '来源回执失败：写没取到，不沿用旧数/0 → ' + srcFail);
+const empty = nodesCountText({nodes: []}, S([{enabled: true, file_state: 'ok', merged_count: 0}]), 0, '');
+check(empty === '还没有节点', '空列表且来源确实为 0：写还没有节点 → ' + empty);
+const emptyNoSrc = nodesCountText({nodes: []}, S([]), 0, '');
+check(emptyNoSrc.includes('还没有来源'), '没有来源时写还没有来源 → ' + emptyNoSrc);
+const emptyWithReal = nodesCountText({nodes: []}, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 0, '');
+check(emptyWithReal.includes('5 个节点') && !/共 0 行/.test(emptyWithReal),
+      '行空但来源页有数：如实分开写，不写 0 行 → ' + emptyWithReal);
+check(nodesCountText(null, S([]), 0, '').includes('节点列表没取到'),
+      '节点回执缺 nodes 数组：照实说没取到');
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('nodes count: all checks passed');
+"""
+
+
+class TestNodesPageCleanup(unittest.TestCase):
+    """item 210：节点页精简（无批量/导出/勾选/来源下拉/旧列）+ 计数与来源页同源。"""
+
+    def _html(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_removed_controls_and_trimmed_columns(self):
+        html = self._html()
+        for name in ("exportSelected", "bulkToggle", "clearSelection", "syncSelAll",
+                     "toggleSel", "toggleAllNodes"):
+            self.assertNotRegex(html, r"\bfunction\s+%s\s*\(" % name,
+                                "节点页旧函数 %s 没删干净" % name)
+        for needle in ('导出所选配置', '批量禁用', '批量启用', '清空勾选',
+                       'src-filter', 'src-filter-info', 'sel-all', 'node-ck'):
+            self.assertNotIn(needle, html, "节点页还残留已删控件：%s" % needle)
+        self.assertNotRegex(html, r"\bSELECTED\b",
+                            "节点页的 SELECTED 集合没删干净（PE_SELECTED 是端口页的，保留）")
+        head = re.search(r'<tr id="nodes-head">(.*?)</tr>', html, re.S)
+        self.assertIsNotNone(head, "找不到节点表头 #nodes-head")
+        ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
+        self.assertEqual(["节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
+                         "节点页列必须精简为 节点/延迟/出口 IP/地理位置/状态/操作")
+        for old in ("类型", "标签", "最短路径", "纯度", "关键词", "可用"):
+            self.assertNotIn(old, ths, "旧列「%s」还没删" % old)
+        for cls in ("col-type", "col-tags", "col-path", "col-qscore"):
+            self.assertNotIn(cls, html, "旧列 class %s 残留" % cls)
+        for name in ("qcell", "qualityCoverageNote", "pathCell", "tagText"):
+            self.assertNotRegex(html, r"\bfunction\s+%s\s*\(" % name,
+                                "已删列的前端函数 %s 没删干净" % name)
+        self.assertNotIn("TAG_TEXT", html)
+        self.assertIn("geoCellHtml(n,IPQ_TTL,d.ipq_health)", html,
+                      "地理位置列要渲染经纬度（geoCellHtml）")
+        self.assertIn("ipCellHtml(n,IP_TTL,d.ipq_health)", html,
+                      "出口 IP 列照旧显示地址")
+        self.assertIn("availCell(n,max)", html, "状态列照旧只认服务端 availability")
+        self.assertIn("toggleNode(this)", html, "操作列保留行内启停（单节点/同 IP 组走 bulk）")
+
+    def test_nodes_count_matches_sources_page_and_edges(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，节点数口径没法验（没验不算通过）。")
+        html = self._html()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("sourcesRealNodeTotal", "nodesCountText"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + NODES_COUNT_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "节点数口径断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        self.assertIn("nodes count: all checks passed", proc.stdout)
+
+    def test_nodes_count_refreshes_on_load_and_source_changes(self):
+        html = self._html()
+        load_nodes = panel_function(html, "loadNodes")
+        self.assertIn("api('/api/v1/sources')", load_nodes,
+                      "loadNodes 要拉来源回执，节点数与来源页同源")
+        self.assertIn("paintNodesCount(d,src,rows.length,srcErr)", load_nodes,
+                      "节点数要用同一份 nodes/sources 回执画出来")
+        self.assertIn("节点数没取到：", load_nodes,
+                      "首次/刷新失败要写没取到，不能沿用旧数或写 0")
+        self.assertIn("const el=$('#nodes-count');", load_nodes)
+        self.assertNotIn("/api/v1/nodes/export", load_nodes,
+                         "节点页渲染不得再调导出接口")
+        self.assertNotIn("/api/v1/nodes/test", load_nodes,
+                         "节点页渲染不得触发额外测速/IP 分析")
+        load_sources = panel_function(html, "loadSources")
+        self.assertIn("paintNodesCount(NODE_PAYLOAD,d,NODE_SHOWN_ROWS,'')", load_sources,
+                      "导入/刷新来源后要用新来源回执同步节点页计数")
+        self.assertIn("paintNodesCount(NODE_PAYLOAD,null,NODE_SHOWN_ROWS", load_sources,
+                      "来源回执失败时计数要写没取到，不沿用旧数")
+        self.assertIn('id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px">正在读取节点数…</div>',
+                      html, "首次加载先显示「正在读取节点数…」，不写 0")
+        self.assertIn("loadNodes().catch(", html, "进节点页/点刷新要走 loadNodes")
+        self.assertIn("loadSources();loadNodes()", html,
+                      "导入/启停来源等路径要一起刷新来源与节点列表")
 
 
 class TestNodesPageNumbers(unittest.TestCase):
@@ -1574,12 +1716,10 @@ class TestNodesPageNumbers(unittest.TestCase):
         if not node:
             self.skipTest("没有 node，跳过节点页时间断言")
         html = self._index()
-        # qcell 里现在还会说「这个分用了几个源」（item 115），所以它依赖的
-        # qualityCoverageNote 也要一起抽出来——这段用例抽的是面板真在跑的源码。
         funcs = "\n".join(panel_function(html, name) for name in
-                          ("esc", "ageText", "infoAgeNote", "qualityCoverageNote",
+                          ("esc", "ageText", "infoAgeNote", "geoCoords", "geoCoordText",
                            "ipqExportState", "ipqRecoveryText", "ipqRowNote",
-                           "qcell", "ipCellHtml", "geoCellHtml", "nodesAgeText"))
+                           "ipCellHtml", "geoCellHtml", "nodesAgeText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODES_AGE_DRIVER)
             path = fh.name
@@ -1600,8 +1740,10 @@ class TestNodesPageNumbers(unittest.TestCase):
                       "行渲染要用带时间的出口 IP 单元格，并拿同一份 ipq_health 说清空的原因")
         self.assertIn("geoCellHtml(n,IPQ_TTL,d.ipq_health)", html,
                       "行渲染要用地埋单元格，并拿同一份 ipq_health 说清空的原因")
-        self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
-                      "纯度单元格要带上这一行的情报年龄")
+        self.assertIn("function geoCoords(", html,
+                      "经纬度渲染要走 geoCoords（item 206 接入点）")
+        self.assertNotIn("qcell(", html, "节点页不再有纯度列/纯度格")
+        self.assertNotIn(">纯度</th>", html, "节点页不再有纯度列")
         self.assertIn("IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;", html,
                       "出口 IP 的复用窗口来自服务端，别在面板里写死")
         self.assertIn("IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;", html,
@@ -1822,24 +1964,6 @@ check(!/\b0\/4\b/.test(t), '源清单拿不到（部分源）：不许编「0/4 
 // 老服务端没有 ipq_health：说没拿到，不许编一段「一切正常」。
 check(ipqHealthText(null).includes('没拿到'), '没有 ipq_health 时说没拿到');
 
-// ── 纯度格：分数 +（几个源算的） ──
-const cell2 = qcell({score: 92, kind: '住宅', isp: 'X', score_parts: 2,
-                     sources: ['ip-api', 'ipapi.is']}, 60, 172800);
-check(cell2.includes('92'), '纯度格照旧显示分数 → ' + cell2);
-check(cell2.includes('2/4 源'), '纯度格读出「几个源算的」 → ' + cell2);
-check(cell2.includes('2/4 个源') && cell2.includes('ip-api') && cell2.includes('ipapi.is'),
-      'title 说清是哪几个源 → ' + cell2);
-const cell1 = qcell({score: 100, kind: '住宅', score_parts: 1, sources: ['ip-api']},
-                    60, 172800);
-check(cell1.includes('1/4 源'), '1/4 源要一眼看出来 → ' + cell1);
-check(cell1.includes('不是全量判据'), 'title 写明 1/4 源不是全量判据 → ' + cell1);
-const bare = qcell({score: 92, kind: '住宅'}, 60, 172800);
-check(!/\d\/4 源/.test(bare), '没有覆盖度字段时不许编一个数 → ' + bare);
-check(bare.includes('不知道这个分用了几个源'), '没有覆盖度字段时说不知道 → ' + bare);
-const noAge = qcell({score: 92, kind: '住宅', score_parts: 2}, null, 172800);
-check(noAge.includes('不知道是什么时候查的') && !/\d+ 秒前/.test(noAge),
-      '纯度不知道时间时不许写「N 秒前」 → ' + noAge);
-
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
   process.exit(1);
@@ -1862,8 +1986,8 @@ class TestIpqHealthText(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in
                           ("esc", "ageText", "clockText", "nowSec", "processStart",
-                           "statusReceipt", "infoAgeNote", "qualityCoverageNote",
-                           "qcell", "ipqRecoveryText", "ipqHealthText"))
+                           "statusReceipt", "infoAgeNote",
+                           "ipqRecoveryText", "ipqHealthText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IPQ_HEALTH_DRIVER)
             path = fh.name
@@ -1888,10 +2012,9 @@ class TestIpqHealthText(unittest.TestCase):
         self.assertIn("const t=ipqHealthText(d.ipq_health,STATUS);", html,
                       "loadNodes 要把 /api/v1/nodes 的 ipq_health 与 status.process 的"
                       "来源 STATUS 一起传进去")
-        self.assertIn("qcell(n.quality,n.quality_age_s,IPQ_TTL)", html,
-                      "纯度单元格要照旧带上这一行的情报年龄")
-        self.assertIn("IPQ_SRC_TOTAL=hSources", html,
-                      "几个源要来自服务端 ipq_health.sources，别在面板里写死")
+        self.assertNotIn("qcell(", html, "纯度列已删，节点页不再渲染纯度格")
+        self.assertNotIn("IPQ_SRC_TOTAL", html,
+                         "纯度格删掉后不再需要面板侧的源数常量")
 
     def test_routes_expose_the_ipq_receipt(self):
         with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
@@ -2738,190 +2861,91 @@ console.log('ok api samples ' + Object.keys(byPort).length);
                           "%s 要经 refreshAfterPortsChange（一次动作一次握手）" % name)
 
 
-class TestLocalNodePageText(unittest.TestCase):
-    """「本地节点」页：地址离开面板之前先回答「这个口上有没有人在听」。
+class TestLocalPageRemoved(unittest.TestCase):
+    """item 208：面板的本地节点菜单/页面/前端函数已移除，旧 #local 回落默认页不报错。
 
-    2026-12-13（item 89）：这一族剩下最后三个消费者——可复制的 vmess 链接、
-    `/local-node.yaml` 订阅、`/local-merged.yaml` 合并订阅。三处以前都只说地址长
-    什么样：公网 IP 探不到时链接里就是 `add: <服务器公网IP>`（旁边一个「复制」），
-    CF 那个还标着「推荐」，而镜像里根本没装 sing-box（`.dockerignore` 把 `bin`
-    排除了），8443 上从来没有 listener。
-
-    这一组吃**真** `local_view()` 吐出来的 payload（不手搓形状——上一轮刚吃过
-    「用例喂了应用从不产生的形状」的亏），再喂面板真在跑的那几个渲染函数。
+    后端边界保留：GET /api/v1/local、/local-node.yaml、/local-merged.yaml、runtime/local.json
+    与 save_local_node_file 仍在，相关后端测试在 test_mgr.py / test_api.py / test_contract.py
+    里原样保留。这里只钉「面板前端不再有本地节点入口、无死函数/死文案」。
     """
 
-    @staticmethod
-    def _view(cf_up, direct_up, ip="1.2.3.4", age=125):
-        from unittest import mock
+    def _html(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
 
-        sys.path.insert(0, ROOT)
-        import mihomo_mgr as m
-        import server as srv
+    def test_menu_page_and_frontend_functions_are_gone(self):
+        html = self._html()
+        for needle in ('data-p="local"', 'id="p-local"', '本地节点',
+                       'id="local-note"', 'id="snip-clash"', 'id="sub-url"',
+                       'id="merge-url"', 'saveNodeName()', 'updMerge()'):
+            self.assertNotIn(needle, html,
+                             "面板里还残留本地节点菜单/页面/文案：%s" % needle)
+        for name in ("loadLocal", "localNodeText", "localIpText", "localNoteText",
+                     "localRowsOk", "saveNodeName", "updMerge"):
+            self.assertNotRegex(html, r"\bfunction\s+%s\s*\(" % name,
+                                "本地节点页的前端函数 %s 没删干净" % name)
+            self.assertNotIn(name + "(", html,
+                             "面板里还有对已删除函数 %s 的调用" % name)
 
-        socks = []
-
-        def listen():
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", 0))
-            s.listen(8)
-            socks.append(s)
-            return s.getsockname()[1]
-
-        def closed():
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-            s.close()
-            return port
-
-        p = m.Pool.__new__(m.Pool)
-        p.settings = dict(m.DEFAULT_SETTINGS)
-        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
-                   "vless_port": listen() if direct_up else closed(),
-                   "cfws_port": listen() if cf_up else closed(),
-                   "cf_base": "example.live"}
-        p.log = lambda s: None
-        ts = 1_700_000_000.0
-        try:
-            with mock.patch.object(srv, "POOL", p), \
-                    mock.patch.dict(srv.PUBLIC_IP_CACHE, {"ip": ip, "ts": ts}, clear=True), \
-                    mock.patch.object(srv.time, "time", return_value=ts + (age or 0)):
-                return srv.local_view({"Host": "nas.example.live"}), dict(p.local)
-        finally:
-            for s in socks:
-                s.close()
-
-    def _run(self, driver):
+    def test_old_local_hash_falls_back_to_default_page(self):
+        """旧链接 /#local：面板没有 hash 路由，默认页仍是 #p-home.act，不白屏不报错。"""
+        html = self._html()
+        self.assertIn('class="page act" id="p-home"', html,
+                      "默认页必须仍是 #p-home.act（旧 #local 要落到这里）")
+        self.assertNotIn("p-local", html)
+        self.assertNotIn("PAGE_TITLES", html)
+        self.assertNotIn("location.hash==='#local'", html)
         node = shutil.which("node")
         if not node:
-            self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
-        funcs = "\n".join(panel_function(html, name)
-                          for name in ("ageText", "localNodeText", "localIpText",
-                                       "localNoteText", "localRowsOk"))
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
-            fh.write(funcs + "\n" + driver)
-            path = fh.name
-        try:
-            proc = subprocess.run([node, path], capture_output=True, text=True)
-        finally:
-            os.unlink(path)
-        self.assertNotIn("FAIL ", proc.stdout, "本地节点页断言失败：\n%s\n%s"
-                         % (proc.stdout[-2500:], proc.stderr[-2500:]))
-        self.assertEqual(proc.returncode, 0, "本地节点页断言失败：\n%s" % proc.stdout[-2500:])
-
-    def test_addresses_only_when_a_listener_is_up(self):
-        view, _ports = self._view(True, True)
-        driver = DRIVER_HEAD + """
-const L = __VIEW__;
-const cf = localNodeText('cf', L), direct = localNodeText('direct', L);
-check(cf.ok === true && cf.value === L.vmess_urls.cf, 'CF 口在听：给真地址');
-check(cf.note === '', 'CF 口在听：不插 warning');
-check(direct.ok === true && direct.value === L.vmess_urls.direct, '直连口在听：给真地址');
-check(localRowsOk(L) === true, '两个口都在听：订阅可以下载');
-const ip = localIpText(L);
-check(ip.includes('1.2.3.4'), 'IP 行写出公网 IP -> ' + ip);
-check(ip.includes('2 分钟前探的'), 'IP 行说清是哪一刻探的 -> ' + ip);
-check(localNoteText(L) === L.note, '没有缺失节点时，说明就是服务端那句');
-for (const p of problems) console.error('FAIL ' + p);
-process.exit(problems.length ? 1 : 0);
-""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
-        self._run(driver)
-
-    def test_no_listener_means_no_copyable_address(self):
-        view, ports = self._view(False, False)
-        driver = DRIVER_HEAD + """
-const L = __VIEW__;
-const cf = localNodeText('cf', L), direct = localNodeText('direct', L);
-check(cf.ok === false, 'CF 口没人听：不许给地址');
-check(cf.value.startsWith('（没有：'), 'CF 口没人听：说明这里没有地址 -> ' + cf.value);
-check(cf.value.includes(String(__PORTS__.cfws_port)), 'CF 口没人听：说清是哪个口 -> ' + cf.value);
-check(direct.ok === false && direct.value.includes(String(__PORTS__.vless_port)),
-      '直连口没人听：说清是哪个口 -> ' + direct.value);
-check(localRowsOk(L) === false, '一个口都没人听：订阅与复制按钮要停掉');
-const note = localNoteText(L);
-check(note.includes('这次没生成：'), '说明里写清哪些节点没生成 -> ' + note);
-check(note.includes('CF（') && note.includes('直连IP（'), '两种「没有」都在 -> ' + note);
-check((JSON.stringify(L.vmess_urls) + JSON.stringify(L.snippets)).indexOf('vmess://') < 0,
-      '没人听时 payload 里一个 vmess 链接都不该有');
-for (const p of problems) console.error('FAIL ' + p);
-process.exit(problems.length ? 1 : 0);
-""".replace("__VIEW__", json.dumps(view, ensure_ascii=False)) \
-           .replace("__PORTS__", json.dumps(ports))
-        self._run(driver)
-
-    def test_unknown_public_ip_is_said_not_papered_over(self):
-        view, _ports = self._view(True, False, ip="")
-        driver = DRIVER_HEAD + """
-const L = __VIEW__;
-check(!L.vmess_urls.direct, '公网 IP 没探到：直连那一条不生成');
-check(L.public_ip_age_s === null, '不知道是哪次探的就得是 null，不是 0');
-const ip = localIpText(L);
-check(ip.includes('没探到'), 'IP 行说「没探到」，不写 <未知> 当地址 -> ' + ip);
-const direct = localNodeText('direct', L);
-check(direct.ok === false, '直连口不可用');
-check(direct.value.includes('还没探到本机公网 IP'), '原因写明是 IP 没探到 -> ' + direct.value);
-check(JSON.stringify(L).indexOf('<服务器公网IP>') < 0, '占位符不许出现在任何会被复制走的地方');
-for (const p of problems) console.error('FAIL ' + p);
-process.exit(problems.length ? 1 : 0);
-""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
-        self._run(driver)
-
-    def test_panel_never_hands_out_what_the_server_called_unavailable(self):
-        """契约：服务端说 `available=false` 就不许渲染成地址——哪怕地址字符串还在。
-
-        这是「面板不许重写服务端判据」的同一把尺：今天服务端不会给不可用的节点配
-        地址，所以「看地址在不在」和「看 available」跑起来一样；可一旦哪天不一样，
-        偏的那一侧永远是「把地址递出去」。所以这里故意喂一个**矛盾**的 payload
-        （available=false + 地址还在），断言面板站 `available` 这一边。
-        """
-        view, _ports = self._view(True, True)
-        view["nodes"] = [dict(n, available=False, reason="端口被别人占着")
-                          for n in view["nodes"]]
-        driver = DRIVER_HEAD + """
-const L = __VIEW__;
-for (const kind of ['cf', 'direct']) {
-  const t = localNodeText(kind, L);
-  check(t.ok === false, kind + '：服务端说不可用就不许给地址');
-  check(t.value.startsWith('（没有：'), kind + '：写清这里没有地址 -> ' + t.value);
-  check(t.value.indexOf('vmess://') < 0, kind + '：不许把地址渲染出来');
+            self.fail("没有 node，旧 #local 回落没法验（没验不算通过）。")
+        driver = r"""
+const fs = require('fs'), vm = require('vm');
+const html = fs.readFileSync('index.html', 'utf8');
+const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+const code = blocks[blocks.length - 1];
+function el() {
+  return { value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
+    className: '', title: '', dataset: {}, options: [], selectedOptions: [], style: {},
+    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
+    addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
+    closest() { return { classList: { toggle() {} } }; } };
 }
-check(localRowsOk(L) === false, '一个可用节点都没有：订阅/复制要停');
-for (const p of problems) console.error('FAIL ' + p);
-process.exit(problems.length ? 1 : 0);
-""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
-        self._run(driver)
+const document = {
+  querySelector: () => el(), querySelectorAll: () => [], getElementById: () => el(),
+  documentElement: Object.assign(el(), { getAttribute() { return 'auto'; }, setAttribute() {} }),
+  addEventListener() {}, createElement: () => el(), body: el(),
+};
+const context = {
+  document, window: {},
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { search: '', pathname: '/', hash: '#local' },
+  history: { replaceState() {} },
+  fetch: async () => { throw new Error('unexpected fetch'); },
+  setTimeout, clearTimeout, console, URLSearchParams,
+};
+vm.createContext(context);
+vm.runInContext(code, context);
+console.log('old hash ok');
+"""
+        proc = subprocess.run([node, "-"], input=driver, text=True, capture_output=True,
+                              cwd=ROOT)
+        self.assertEqual(0, proc.returncode,
+                         "旧 #local 打开面板时脚本报错：\n%s" % proc.stderr[:1200])
+        self.assertIn("old hash ok", proc.stdout)
 
-    def test_available_node_without_an_address_says_so(self):
-        """服务端说在听却没给地址：那是服务端的 bug，面板不许编一个地址出来。"""
-        view, _ports = self._view(True, True)
-        view["vmess_urls"] = {}
-        driver = DRIVER_HEAD + """
-const L = __VIEW__;
-const t = localNodeText('cf', L);
-check(t.ok === false, '没有地址就不许说可用');
-check(t.value.indexOf('vmess://') < 0, '不许编地址');
-check(t.note.indexOf('服务端') >= 0, '说清是服务端没给地址 -> ' + t.note);
-for (const p of problems) console.error('FAIL ' + p);
-process.exit(problems.length ? 1 : 0);
-""".replace("__VIEW__", json.dumps(view, ensure_ascii=False))
-        self._run(driver)
-
-    def test_load_local_renders_every_node_through_the_plan(self):
-        """接线：`loadLocal` 必须逐条渲染 nodes 并停掉不可用的复制按钮。"""
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
-        self.assertIn("localNodeText(kind,L)", html, "loadLocal 要按服务端的 local_node_plan 渲染")
-        self.assertIn("$('#vmess-'+kind+'-btn').disabled=!t.ok", html,
-                      "不可用的节点必须停掉「复制」——那是这页唯一会骗人的动作")
-        self.assertIn("localRowsOk(L)", html, "订阅下载/复制也要看有没有可用节点")
-        self.assertIn("localNoteText(L)", html, "没生成的节点要在页面上说清为什么")
-        self.assertNotIn("L.vmess_urls.cf||'（CF 域名未学习到", html,
-                         "不许再把「没有」渲染成一个看起来像地址的东西")
-        self.assertNotIn('ip or "<服务器公网IP>"', html, "面板侧不许再有占位符")
+    def test_backend_local_boundary_is_still_covered(self):
+        """边界不变：后端 local 公开下载/身份数据与测试保留，不随面板页删除。"""
+        with open(os.path.join(ROOT, "tests", "test_api.py"), encoding="utf-8") as fh:
+            api_tests = fh.read()
+        self.assertIn("class TestLocalNodeYamlRoute", api_tests)
+        self.assertIn("/local-merged.yaml", api_tests)
+        with open(os.path.join(ROOT, "tests", "test_contract.py"), encoding="utf-8") as fh:
+            contract = fh.read()
+        self.assertIn("GET /api/v1/local", contract)
+        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
+            server = fh.read()
+        self.assertIn('if path == "/api/v1/local":', server)
+        self.assertIn("def save_local_node_file(", server)
 
 
 # ── 状态文件读不出来：面板必须说「这次是按空状态启动的」 ─────────────────────
@@ -4163,8 +4187,7 @@ class TestStateWriteTruth(unittest.TestCase):
         html = self._html()
         for name in ("toggleNode", "savePortEntry", "toggleEntry", "removeEntry",
                      "impUrl", "impPath", "toggleSource", "removeSource",
-                     "refreshSources", "bulkToggle", "restore", "saveSettings",
-                     "saveNodeName", "syncZones"):
+                     "refreshSources", "restore", "saveSettings", "syncZones"):
             body = panel_function(html, name)
             self.assertIn("actionToastText(", body,
                           "%s 的 toast 要用写盘回执（成功/只在内存/失败三种话）" % name)
@@ -4956,6 +4979,7 @@ class TestIpqExportStates(unittest.TestCase):
                           for name in ("esc", "ageText", "clockText", "nowSec",
                                        "processStart", "statusReceipt", "ipqExportState",
                                        "ipqRecoveryText", "ipqRowNote", "ipqHealthText",
+                                       "geoCoords", "geoCoordText",
                                        "ipCellHtml", "geoCellHtml"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + IPQ_EXPORT_STATE_DRIVER)
@@ -5254,6 +5278,7 @@ let click;
 const document={addEventListener:(event,fn)=>{click=fn}};
 ''' + handler + r'''
 const STATUS={}, list={}, $=id=>id==='#src-list'?list:null;
+let NODE_PAYLOAD=null, NODE_SHOWN_ROWS=0;
 let enabled=true, message='', reads=0;
 function toast(msg){message=msg}
 const requests=[];

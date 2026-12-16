@@ -291,10 +291,6 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
    整张表的节奏全乱。正确做法是按重要度隐列，行高始终 44。 */
 @media(max-width:1100px){
   .tbl td.name,.tbl th.name{max-width:200px}
-  .tbl .col-type{display:none}
-}
-@media(max-width:860px){
-  .tbl .col-qscore{display:none}
 }
 .tbl td.act .btn{margin-left:6px}
 /* 「测通」的行内状态：测试中 / 结果都留在这一行，toast 只是并存的一条提示。
@@ -326,11 +322,6 @@ tbody td{
 }
 tbody tr:last-child td{border-bottom:none}
 tbody tr:hover td{background:var(--hover)}
-tbody tr.sel td{background:var(--selected)}
-tbody tr.sel:hover td{background:var(--selected)}
-/* 选中行是 8% 黑底，ink-3(62%) 压上去实测只有 4.43 < 4.5；
-   令牌值是规范字面量不能动，所以在选中行里把次级文字提一档到 ink-2。 */
-tbody tr.sel td.muted,tbody tr.sel .badge.plain,tbody tr.sel td.name span.muted{color:var(--ink-2)}
 tr.node-disabled td{color:var(--ink-3)}
 /* 按语义类划删除线：靠 nth-child(2) 会在来源表上划到「节点数」那一列。 */
 tr.node-disabled td.name{text-decoration:line-through}
@@ -350,10 +341,6 @@ tr.node-disabled td.name{text-decoration:line-through}
    限宽 + 省略号，全文放 title。按本表的老规矩不靠换行解决拥挤——行高始终 44。 */
 .tbl .badge.clip{display:inline-block;max-width:200px;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;line-height:20px;vertical-align:middle}
-
-/* 纯度条：只用灰阶，走 --chart-* */
-.qbar{display:inline-block;width:34px;height:3px;border-radius:999px;background:var(--chart-9);vertical-align:middle;margin-left:8px;overflow:hidden}
-.qbar i{display:block;height:100%;border-radius:999px;background:var(--chart-4)}
 
 pre{
   background:var(--surface-2);border:1px solid var(--line);border-radius:14px;

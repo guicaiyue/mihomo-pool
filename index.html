@@ -54,10 +54,6 @@
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6L18 18M18 6l-1.4 1.4M7.4 16.6L6 18"/></svg>
         <span>设置</span>
       </button>
-      <button data-p="local" title="本地节点">
-        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
-        <span>本地节点</span>
-      </button>
       <button data-p="api" title="API">
         <svg viewBox="0 0 24 24"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg>
         <span>API</span>
@@ -159,7 +155,7 @@
       <div class="page" id="p-nodes">
         <div class="page-head">
           <h1>节点</h1>
-          <div class="sub">延迟、出口 IP、纯度与来源；默认按出口 IP 合并，勾选后可批量启停或拆分配置。要指定中转，请到端口页的「手动链路实测」选择目标和中转节点。</div>
+          <div class="sub">延迟、出口 IP 与地理位置；默认按出口 IP 合并，行内可启用/禁用节点。要指定中转，请到端口页的「手动链路实测」选择目标和中转节点。</div>
         </div>
         <div class="row">
           <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
@@ -172,37 +168,21 @@
             <input type="checkbox" id="only-ok" onchange="loadNodes()"> 只看可用
           </label>
           <button class="btn" onclick="testAll()">测速全部</button>
-          <button class="btn gray" onclick="exportSelected()" title="把勾选的节点拆成一份独立配置文件下载，供其他 pool 使用">导出所选配置</button>
-          <button class="btn gray" onclick="bulkToggle(true)" title="批量禁用勾选的节点">批量禁用</button>
-          <button class="btn gray" onclick="bulkToggle(false)" title="批量启用勾选的节点">批量启用</button>
-          <button class="btn plain" onclick="clearSelection()">清空勾选</button>
         </div>
-        <div class="row">
-          <label style="font-size:12px;color:var(--ink-3);white-space:nowrap">按来源</label>
-          <select id="src-filter" onchange="loadNodes()" style="min-width:200px">
-            <option value="">全部来源</option>
-          </select>
-          <span id="src-filter-info" class="muted" style="font-size:12px"></span>
-        </div>
-        <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px"></div>
+        <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px">正在读取节点数…</div>
         <div id="nodes-age" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
         <div id="nodes-ipq" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
         <div class="tbl scroll" style="max-height:60vh">
           <table>
             <thead><tr id="nodes-head">
-              <th style="width:36px"><input type="checkbox" id="sel-all" onclick="toggleAllNodes(this)" title="全选当前筛选结果"></th>
               <th data-k="name" onclick="setSort('name')" style="cursor:pointer">节点</th>
-              <th class="col-type" data-k="type" onclick="setSort('type')" style="cursor:pointer">类型</th>
               <th data-k="delay_ms" onclick="setSort('delay_ms')" style="cursor:pointer">延迟</th>
               <th data-k="ip" onclick="setSort('ip')" style="cursor:pointer">出口 IP</th>
-              <th class="col-geo" data-k="geo" onclick="setSort('geo')" style="cursor:pointer">地理位置</th>
-              <th class="col-tags" data-k="tags" onclick="setSort('tags')" style="cursor:pointer">标签</th><th class="col-path">最短路径</th>
-              <th class="col-qscore" data-k="qscore" onclick="setSort('qscore')" style="cursor:pointer">纯度</th>
-              <th data-k="match" onclick="setSort('match')" style="cursor:pointer">关键词</th>
-              <th data-k="available" onclick="setSort('available')" style="cursor:pointer">可用</th>
-              <th></th>
+              <th data-k="geo" onclick="setSort('geo')" style="cursor:pointer">地理位置</th>
+              <th data-k="available" onclick="setSort('available')" style="cursor:pointer">状态</th>
+              <th>操作</th>
             </tr></thead>
-            <tbody id="nodes-body"><tr><td colspan="11" class="muted">加载中…</td></tr></tbody>
+            <tbody id="nodes-body"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -220,7 +200,7 @@
             <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
           </div>
           <div class="tbl">
-            <table><thead><tr><th>来源</th><th>节点</th><th title="这条来源的节点里，实际进了合并配置 source.yaml 的个数；差额（内容重复 / 同名 / 缺 type）看本格 title">进配置</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「可用」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
+            <table><thead><tr><th>来源</th><th>节点</th><th title="这条来源的节点里，实际进了合并配置 source.yaml 的个数；差额（内容重复 / 同名 / 缺 type）看本格 title">进配置</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「状态」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
             <tbody id="src-list"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody></table>
           </div>
           <div class="hint" id="src-hint"></div>
@@ -379,9 +359,9 @@
         <div class="box">
           <h3>门限与测速</h3>
           <div class="grid2">
-            <label class="f">本地节点名称（默认=服务器IP，用于 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
+            <label class="f">节点名称（默认=服务器IP，用于 /api/v1/local 与 yaml/订阅里的节点名）<input id="s-nname" placeholder="如：家庭宽带"></label>
             <label class="f"><span>门限 max_ms（延迟上限，毫秒）</span><input type="number" id="s-max" min="50" max="10000" aria-describedby="s-max-hint"><span class="muted" id="s-max-hint" style="font-size:11px;line-height:1.7;font-weight:400"></span></label>
-            <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港；只用于节点页「关键词」列标记，不筛节点、不参与 pick）<input id="s-kw" placeholder="家庭,香港"></label>
+            <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港；只影响 /api/v1/nodes 的 match 标记，不筛节点、不参与 pick）<input id="s-kw" placeholder="家庭,香港"></label>
             <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
             <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
             <label class="f">IP 质量检测（对节点查 ip-api 免费源，纯度高的优先）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
@@ -404,51 +384,13 @@
             random 轮询 / sticky 按账号粘性 / specify 按用户名指定节点 / chain 经 via 中转；四种都不需要额外进程。<br>
             端口只在 configs/ports.conf 的 range（默认 20000-20999）里开，越界保存直接 409，不会悄悄夹回。<br>
             条目存在 runtime/port_entries.json，重载与重启沿用；停用条目只是不生成 listener，配置保留。<br>
-            自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）。<br>
-            门限 max_ms 只管「可用」这一个判据：节点页「可用」列 / 「只看可用」、自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟；<b>端口条目的成员由你在条目里选的节点决定，不看门限</b>；来源页「测出延迟」≠「门限内可用」。<br>
+            自动测速：服务器后台每 auto_test_s 秒测全部节点并更新缓存；节点页「状态」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）。<br>
+            门限 max_ms 只管「可用」这一个判据：节点页「状态」列 / 「只看可用」、自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟；<b>端口条目的成员由你在条目里选的节点决定，不看门限</b>；来源页「测出延迟」≠「门限内可用」。<br>
             节点「超时」是服务器视角：部分机场入口（CDN 类）会拒绝机房 IP 的 TLS 握手（家里住宅 IP 正常），这类节点从服务器永远不通，属来源 IP 选择性，非配置问题。<br>
             纯度分：每轮测速后探测出口 IP 并查 ip-api（免费源），机房 -35、代理 -25、移动 +5。出口 IP 6 小时内复用、IP 情报 48 小时内复用（否则每轮要打 300 次外部接口），所以节点页每一行都记着这两个数各自是什么时候量的——页头写「最旧」，单元格悬停看那一行；不知道时间就写不知道，不会替你当成刚测的。四个源分开记谁挂了：批量源（ip-api）挂了这一轮不会整轮都没，会接着用 48 小时内的旧情报算分，并把这次失败写进概览的「出口 IP / 纯度」与节点页那行——每轮的纯度还带「几个源算出来的」，1/4 源的 100 不是全量判据。<br>
             国家分区：开启后每轮自动测速完按国家重算——延迟 ≤ country_threshold_ms 的节点收进该国分区，超阈值 / 超时 / 禁用移出；国家零节点就删条目、把端口还回去；国家→端口绑定过就复用，没绑定就取范围内最小的空闲端口。自动条目的成员和启停只能由同步改（手写保存/停用/删除会 409），关掉开关会整体清掉。<br>
             后台独立性：自动测速在服务器进程里跑，关闭网页完全不影响；打开面板需先输入 API Token（<code>.env</code> 的 <code>MPOOL_TOKEN</code>）。
           </div>
-        </div>
-      </div>
-
-      <div class="page" id="p-local">
-        <div class="page-head">
-          <h1>本地节点</h1>
-          <div class="sub">把本机当节点用：订阅地址、vmess 链接与合并订阅</div>
-        </div>
-        <div class="box">
-          <h3>一键导入本地节点（出口 = 本机 DIRECT）</h3>
-          <div class="muted" style="font-size:13px" id="local-note"></div>
-          <div class="row" style="margin-top:12px">
-            <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-3)">
-              节点名称
-              <input id="node-name" placeholder="默认=服务器IP" style="width:200px">
-              <button class="btn gray mini" onclick="saveNodeName()">保存名称</button>
-              <span id="nn-msg" class="muted"></span>
-            </label>
-          </div>
-          <div class="row">
-            <a class="btn" id="sub-dl" href="/local-node.yaml" download="local-node.yaml">下载节点 yaml（含 CF + 直连双节点）</a>
-            <span class="muted" style="font-size:12px">或订阅（clash → 配置 → 新建 → URL，可自动更新）：</span>
-          </div>
-          <div class="row"><input id="sub-url" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="sub-url-btn" onclick="copyText($('#sub-url').value)">复制订阅地址</button></div>
-          <div class="row"><input id="vmess-cf" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="vmess-cf-btn" onclick="copyText($('#vmess-cf').value)">复制 vmess:// (CF, 推荐)</button><span class="muted err" id="vmess-cf-note" style="font-size:12px"></span></div>
-          <div class="row" style="margin-bottom:0"><input id="vmess-direct" readonly style="flex:1;min-width:260px"><button class="btn gray mini" id="vmess-direct-btn" onclick="copyText($('#vmess-direct').value)">复制 vmess:// (直连IP)</button><span class="muted" style="font-size:12px">Clash Verge / v2rayN 剪贴板导入</span><span class="muted err" id="vmess-direct-note" style="font-size:12px"></span></div>
-        </div>
-        <div class="box">
-          <h3>合并到你的机场订阅</h3>
-          <div class="row"><input id="merge-url" placeholder="粘贴你的机场订阅 URL（clash yaml 格式）" style="flex:1;min-width:240px" oninput="updMerge()"><a class="btn" id="merge-dl" download="local-merged.yaml">生成并下载合并 yaml</a></div>
-          <div class="row"><input id="merge-sub" readonly style="flex:1;min-width:240px"><button class="btn gray mini" onclick="copyText($('#merge-sub').value)">复制合并订阅地址</button></div>
-          <div class="hint">合并订阅可作为 clash 配置长期使用（自动更新）：保留你订阅的全部节点与分组，并把「CF(推荐)/直连IP」注入名称含 proxy/节点/选择 的手动选择组。测速慢属预期：本平台 CF 通道实测 ~500KB/s，日常浏览可用，大流量请走机场或让平台放行直连端口。</div>
-        </div>
-        <div class="box">
-          <h3>节点参数（手工添加用）</h3>
-          <pre id="snip-clash"></pre>
-          <div class="row" style="margin:12px 0 0"><button class="btn gray mini" onclick="copyText($('#snip-clash').textContent)">复制</button><span class="muted" style="font-size:12px" id="local-ports"></span></div>
-          <div class="hint">端口换服务器部署后自动适配：公网 IP 走 api.ipify.org 探测（缓存 10 分钟）；CF 域名从访问请求的 Host 自动学习；订阅地址按当前访问域名生成。</div>
         </div>
       </div>
 
@@ -518,7 +460,6 @@ async function refreshAll(){
   const p=b?(b.dataset.p||'home'):'home';
   if(p==='nodes'){loadSources();loadNodes().catch(e=>toast('节点列表没取到：'+e.message,1))}
   else if(p==='import'){loadHistory();loadSources()}
-  else if(p==='local'){loadLocal()}
 }
 // 启动：URL 带 ?token= 就直接验（给「一键带 token 的链接」用），验过落本地并从地址栏抹掉；
 // 其次用本地已存的 token 验一次，通过直接进；都不行则留在登录页。
@@ -661,7 +602,6 @@ document.getElementById('nav').addEventListener('click',e=>{
   if(b.dataset.p==='nodes'){loadSources();loadNodes().catch(()=>{});}
   if(b.dataset.p==='import'){loadHistory();loadSources();}
   if(b.dataset.p==='ports'){loadPortNodes().then(()=>loadPortEntries()).catch(()=>{});}
-  if(b.dataset.p==='local')loadLocal();
 });
 let STATUS={};
 // 「可用」只认服务端的 usable（未停用且延迟 ≤ 门限）。ok 是老字段，语义其实是
@@ -1435,14 +1375,13 @@ async function refreshAfterPortsChange(){
 }
 let NSORT={k:'',dir:1};
 let NODE_ROWS=[];
+let NODE_PAYLOAD=null;
+let NODE_SHOWN_ROWS=0;
 // 两套缓存的复用窗口（服务端给；给不出就 null，文案里就不提窗口，绝不自己编一个数）。
 let IP_TTL=null;
 let IPQ_TTL=null;
-// 纯度分一共有几个数据源：服务端 ipq_health.sources 给的清单才是唯一来源
-// （loadNodes 里换算）；没拿到清单时退回 4——这是这条路的固定源数，不随节点变化。
-let IPQ_SRC_TOTAL=4;
 // 节点页页头那句话：这一页的数各自是什么时候的。
-// 延迟 = 某一轮测速（delays_age_s）；出口 IP / 纯度 = 各自的探测时点（逐行给），
+// 延迟 = 某一轮测速（delays_age_s）；出口 IP / 位置情报 = 各自的探测时点（逐行给），
 // 两套缓存都复用，所以「最旧的那一行」才是这一页真正的年龄。
 // 一个时间都不知道就整句不写：写「刚刚」比不写更坏。
 function nodesAgeText(d){
@@ -1457,7 +1396,7 @@ function nodesAgeText(d){
   if(ipAges.length)bits.push('出口 IP 最旧 '+ageText(oldest(ipAges))+'前测得');
   if(ipMissing)bits.push(ipMissing+' 行不知道出口 IP 是哪次测的');
   const qAges=pick('quality_age_s');
-  if(qAges.length)bits.push('纯度最旧 '+ageText(oldest(qAges))+'前查的');
+  if(qAges.length)bits.push('位置情报最旧 '+ageText(oldest(qAges))+'前查的');
   return bits.join(' · ');
 }
 // ── 出口 IP / 纯度这条后台路：这一栏是哪一刻刷的、后来失败了几次、为什么 ──
@@ -1670,37 +1609,13 @@ function ipqHealthText(h,st){
   }
   return parts.join('；');
 }
-const TAG_TEXT={residential:'家宽',hosting:'机房',mobile:'移动',proxy:'代理',tor:'Tor'};
 function nodeNames(n){return (n&&n.names&&n.names.length)?n.names:[(n&&n.name)||'']}
-function tagText(t){return TAG_TEXT[t]||t}
-// 「这个纯度是哪一刻的」：分数来自出口 IP 的 IP 情报，情报 48 小时内复用，
+// 「这份位置情报是哪一刻的」：国家/城市/经纬度来自出口 IP 的 IP 情报，情报 48 小时内复用，
 // 复用来的和刚查的在格子里长得一样。给不出时间就说不知道，别写「刚刚」。
 function infoAgeNote(age,ttl){
   const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
   if(typeof age!=='number')return '这条 IP 的情报不知道是什么时候查的';
   return '这条 IP 的情报是 '+ageText(age)+'前查的'+win;
-}
-// 这个纯度分用了几个源：1 个源算出的 100 与 4 个源的 100 以前在格子里长得一模一样，
-// 可前者不是全量判据（item 115）。分数算法没动，只是把覆盖度一起摆出来。
-function qualityCoverageNote(q){
-  const parts=(q&&typeof q.score_parts==='number')?q.score_parts:null;
-  if(parts===null)return '不知道这个分用了几个源';
-  const total=(typeof IPQ_SRC_TOTAL==='number'&&IPQ_SRC_TOTAL>0)?IPQ_SRC_TOTAL:4;
-  const srcs=(q&&Array.isArray(q.sources)&&q.sources.length)?q.sources.join('、'):'';
-  return '用了 '+parts+'/'+total+' 个源'+(srcs?('（'+srcs+'）'):'')
-    +(parts<total?'：不是全量判据':'');
-}
-function qcell(q,age,ttl){
-  if(!q)return '<span class="muted">—</span>';
-  const cls=q.score>=80?'d-ok':(q.score>=50?'warn':'d-bad');
-  const pct=Math.max(0,Math.min(100,Math.round(q.score)));
-  const parts=(typeof q.score_parts==='number')?q.score_parts:null;
-  const total=(typeof IPQ_SRC_TOTAL==='number'&&IPQ_SRC_TOTAL>0)?IPQ_SRC_TOTAL:4;
-  const cov=(parts===null)?'':('（'+parts+'/'+total+' 源）');
-  const tip=esc(q.kind+' · '+(q.isp||'')+' · '+(q.country||'')+' '+(q.city||'')+((q.kw&&q.kw.length)?(' · 命中:'+q.kw.join(',')):'')
-    +' · '+infoAgeNote(age,ttl)+' · '+qualityCoverageNote(q));
-  return `<span class="${cls}" title="${tip}">${q.score}</span><span class="qbar" title="${tip}"><i style="width:${pct}%"></i></span> <span class="muted" style="font-size:11px">${esc(q.kind)}</span>`
-    +(cov?` <span class="muted" title="${tip}" style="font-size:11px">${esc(cov)}</span>`:'');
 }
 // 出口 IP 单元格：地址本身不带时间，而它是 6 小时内复用来的——对「这条链出口到底落在哪」
 // 就是证据。可见文字只放地址（390 窄屏放不下更多），测量时点进 title。
@@ -1710,26 +1625,40 @@ function ipCellHtml(n,ttl,ipq){
   const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
   return `<span title="${esc(age+win)}">${esc(n.ip)}</span>`;
 }
-// 地理同理：国家/城市是从同一份 IP 情报里来的，不是节点名里猜的。
+// 经纬度只认 /api/v1/nodes 行里已有的实测字段（node_quality 的 lat/lon）；
+// 缺字段就返回 null，不拿国家质心或节点名去编一个坐标。
+function geoCoords(n){
+  const q=(n&&n.quality&&typeof n.quality==='object')?n.quality:null;
+  const lat=(q&&typeof q.lat==='number'&&isFinite(q.lat))?q.lat:null;
+  const lon=(q&&typeof q.lon==='number'&&isFinite(q.lon))?q.lon:null;
+  return (lat===null||lon===null)?null:{lat,lon};
+}
+function geoCoordText(n){
+  const c=geoCoords(n);
+  return c?(c.lat.toFixed(4)+', '+c.lon.toFixed(4)):'';
+}
+// 地理同理：国家/城市/经纬度都是从同一份 IP 情报里来的，不是节点名里猜的。
 function geoCellHtml(n,ttl,ipq){
   const txt=[n.country,n.city].filter(Boolean).join(' · ');
-  if(!txt)return '<span class="muted" title="'
+  const c=geoCoords(n);
+  const coord=c?(c.lat.toFixed(4)+', '+c.lon.toFixed(4)):'';
+  if(!txt&&!c)return '<span class="muted" title="'
     +esc(n.ip
-      ?('出口 IP 已测到（'+n.ip+'），但这条 IP 没有地理情报')
+      ?('出口 IP 已测到（'+n.ip+'），但这条 IP 没有地理/经纬度情报')
       :('地理位置来自出口 IP 的探测结果：'+ipqRowNote(ipq)))+'">—</span>';
-  return `<span title="${esc(txt+' · '+infoAgeNote(n.quality_age_s,ttl))}">${esc(txt)}</span>`;
+  const visible=(txt?esc(txt):'')
+    +(coord?`<div class="muted" style="font-size:11px">${esc(coord)}</div>`
+      :(txt?'<div class="muted" style="font-size:11px">未定位</div>':''));
+  const tipBits=[txt||'', coord?('纬度 '+c.lat.toFixed(4)+' · 经度 '+c.lon.toFixed(4)):'未定位'];
+  if(n.ip)tipBits.push('出口 IP '+n.ip);
+  tipBits.push(infoAgeNote(n.quality_age_s,ttl));
+  return `<span title="${esc(tipBits.filter(Boolean).join(' · '))}">${visible}</span>`;
 }
 // 可用列只认服务端给出的判据：未禁用、延迟存在且 ≤ 门限（`node_availability`）。
 // 这里以前还有一句兜底：拿 available / disabled / tested 三个字段自己拼出 availability,
 // 也就是把同一条判据又抄了一份到面板里。正常回执里它永远走不到，等哪天真走到（老版本、
 // 新端点、缓存回执少了字段）就会用一个不完全相同的规则替服务端下结论。没有判据就说
 // 「未判」，别猜——「判不了」和「可用」是两件事。
-function pathCell(n){
-  const p=n.path||[];
-  if(p.length<=1)return '<span class="muted">直连</span>';
-  const hops=p.slice(1).map(x=>esc(x.split('-').slice(0,2).join('-'))).join(' → ');
-  return `<span class="badge" title="${esc(p.join(' → '))}">经 ${hops}</span>`;
-}
 // 延迟格：数字是测出来的事实，绿/红是**可用性判断**——判断只照抄服务端的
 // `availability`，面板不再按 `delay_ms<=max` 自己算一次。那份「第二实现」会和
 // 服务端在合并行上打脸：组里最快的别名已停用时整行的 `delay_ms` 是那个别名的旧数，
@@ -1765,8 +1694,7 @@ function setSort(k){
   renderNodesHead();loadNodes().catch(()=>{});
 }
 function renderNodesHead(){
-  const map={name:'节点',type:'类型',delay_ms:'延迟',ip:'出口 IP',geo:'地理位置',
-    tags:'标签',qscore:'纯度',match:'关键词',available:'可用'};
+  const map={name:'节点',delay_ms:'延迟',ip:'出口 IP',geo:'地理位置',available:'状态'};
   document.querySelectorAll('#nodes-head th').forEach(th=>{
     const k=th.dataset.k;if(!k)return;
     let t=map[k]||'';
@@ -1775,24 +1703,73 @@ function renderNodesHead(){
   });
 }
 function sortValue(n,k){
-  if(k==='geo')return (n.country||'')+' '+(n.city||'');
-  if(k==='tags')return (n.tags||[]).join(',');
-  if(k==='qscore')return n.quality?Number(n.quality.score):-1;
-  if(k==='match'||k==='available')return !!(k==='match'?n.match:n.available);
+  if(k==='geo')return (n.country||'')+' '+(n.city||'')+' '+geoCoordText(n);
+  if(k==='available')return !!n.available;
   return n[k];
+}
+// 节点页的「真实节点数」与来源页「进配置」合计同源：只数启用且文件可读的来源的
+// merged_count（= 合并配置 source.yaml 里的真实节点数）。任何启用来源缺这个字段
+// 就返回 unknown，由调用方写「未知」，绝不拿 0 冒充。
+function sourcesRealNodeTotal(src){
+  if(!src||!Array.isArray(src.sources))return {known:false,why:'missing'};
+  const rows=src.sources;
+  if(!rows.length)return {known:true,total:0,noSources:true};
+  let total=0,active=0;
+  for(const s of rows){
+    if(!s||s.enabled===false)continue;
+    if(s.file_state&&s.file_state!=='ok')return {known:false,why:'unreadable'};
+    if(typeof s.merged_count!=='number')return {known:false,why:'missing'};
+    total+=s.merged_count;active++;
+  }
+  if(!active)return {known:true,total:0,noSources:false};
+  return {known:true,total:total};
+}
+// 节点页计数文案：N 行 = /api/v1/nodes 返回的（合并后）表格行数；
+// M 个节点 = 来源页「进配置」合计（sourcesRealNodeTotal）。失败/缺字段/空都不写 0。
+function nodesCountText(d,src,shown,srcErr){
+  if(!d||!Array.isArray(d.nodes))return '节点列表没取到（服务端没给节点数组）';
+  const totalRows=d.nodes.length;
+  const filtered=(typeof shown==='number'&&shown!==totalRows);
+  const rowsPart=totalRows
+    ?(filtered?('过滤后 '+shown+' / '+totalRows+' 行'):('共 '+totalRows+' 行'))
+    :'';
+  if(srcErr){
+    const why='节点数没取到：'+srcErr;
+    return (rowsPart?rowsPart+' · ':'')+why;
+  }
+  const real=sourcesRealNodeTotal(src);
+  if(!real.known){
+    const why=real.why==='unreadable'
+      ?'节点数未知（有启用来源文件读不到）'
+      :'节点数未知（来源页没给进配置合计）';
+    return (rowsPart?rowsPart+' · ':'')+why;
+  }
+  if(!totalRows&&real.total===0)
+    return real.noSources?'还没有来源，也还没有节点':'还没有节点';
+  if(!totalRows)return '当前没有可显示的节点行 · 来源页共 '+real.total+' 个节点';
+  if(real.total===0)return rowsPart+' · 来源页没有来源记录';
+  return rowsPart+' · '+real.total+' 个节点';
+}
+function paintNodesCount(d,src,shown,srcErr){
+  const el=$('#nodes-count');
+  if(el)el.textContent=nodesCountText(d,src,shown,srcErr);
 }
 async function loadNodes(){
   const kw=$('#kw').value.trim();
   const dedupe=!$('#dedupe')||$('#dedupe').checked;
   let url='/api/v1/nodes?dedupe='+(dedupe?1:0);
   if(kw)url+='&keywords='+encodeURIComponent(kw);
-  const d=await api(url);
+  let d;
+  try{d=await api(url)}
+  catch(e){
+    const el=$('#nodes-count');
+    if(el)el.textContent='节点数没取到：'+((e&&e.message)||'请求失败');
+    throw e;
+  }
+  let src=null,srcErr='';
+  try{src=await api('/api/v1/sources')}catch(e){srcErr=(e&&e.message)||'请求失败'}
   IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;
   IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;
-  // 源数是服务端 ipq_health.sources 的清单：别在面板里另写一个「4」当第二份判据。
-  const hSources=(d.ipq_health&&d.ipq_health.sources&&typeof d.ipq_health.sources==='object')
-    ?Object.keys(d.ipq_health.sources).length:0;
-  if(hSources>0)IPQ_SRC_TOTAL=hSources;
   const max=STATUS.settings?STATUS.settings.max_ms:500;
   const dedupeNote=$('#dedupe-note');
   if(dedupeNote){
@@ -1800,25 +1777,18 @@ async function loadNodes(){
     dedupeNote.textContent=t;
     dedupeNote.style.display=t?'':'none';
   }
-  // 没设关键词时 keywords_match 对谁都返回真；面板这时显示「—」，
-  // 否则整列都是「命中」，等于给了一个看不出信息的绿灯。
-  const kwActive=(kw||(STATUS.settings&&STATUS.settings.keywords)||'').trim();
   const kws=kw.toLowerCase().split(/[,，]/).map(s=>s.trim()).filter(Boolean);
   // 关键词要匹配合并行里的每个真实节点名，不能只看代表节点。
   let rows=d.nodes.filter(n=>!kws.length||nodeNames(n).some(nm=>kws.some(k=>nm.toLowerCase().includes(k))));
-  const srcSel=$('#src-filter');
-  if(srcSel&&srcSel.value)rows=rows.filter(n=>(n.sources&&n.sources.length?n.sources:[n.source||'']).includes(srcSel.value));
   // 「只看可用」也只用服务端的 `available`（`node_availability` 的唯一结论）。
   // 以前这里有一句按 `delay_ms<=max && !disabled` 重算的兜底——同一条判据的第三份
   // 实现，回执少了字段时它会替服务端把节点判成可用。判不了就不算可用。
   if($('#only-ok')&&$('#only-ok').checked)rows=rows.filter(n=>n.available===true);
-  const info=$('#src-filter-info');
-  if(info)info.textContent=(srcSel&&srcSel.value)?('该来源 '+rows.length+' 行'):'';
   if(NSORT.k){
     rows=[...rows].sort((a,b)=>{
       const x=sortValue(a,NSORT.k),y=sortValue(b,NSORT.k);
       if(typeof x==='boolean'||typeof y==='boolean')return NSORT.dir*((x?1:0)-(y?1:0));
-      if(NSORT.k==='name'||NSORT.k==='type'||NSORT.k==='ip'||NSORT.k==='geo'||NSORT.k==='tags')
+      if(NSORT.k==='name'||NSORT.k==='ip'||NSORT.k==='geo')
         return NSORT.dir*String(x||'').localeCompare(String(y||''));
       if(x==null)return 1;
       if(y==null)return -1;
@@ -1827,13 +1797,13 @@ async function loadNodes(){
   }
   // 不排序时保持服务端顺序：可用 → 纯度 → 延迟，面板不再自己重排。
   NODE_ROWS=rows;
+  NODE_PAYLOAD=d;
+  NODE_SHOWN_ROWS=rows.length;
   renderNodesHead();
-  const realTotal=d.nodes.reduce((s,n)=>s+(n.aliases||1),0);
-  const head=d.nodes.length===realTotal?('共 '+d.nodes.length+' 个节点'):('共 '+d.nodes.length+' 行 · '+realTotal+' 个节点');
-  $('#nodes-count').textContent=rows.length===d.nodes.length?head:('过滤后 '+rows.length+' / '+d.nodes.length+' 行 · '+realTotal+' 个节点');
+  paintNodesCount(d,src,rows.length,srcErr);
   const ageEl=$('#nodes-age');
   if(ageEl){const t=nodesAgeText(d);ageEl.textContent=t;ageEl.style.display=t?'':'none';}
-  // 「纯度这一栏是哪一刻刷的、后来失败了几次」：与其它两套时间分开写一行，
+  // 「出口 IP / 位置情报是哪一刻刷的、后来失败了几次」：与其它两套时间分开写一行，
   // 因为它说的是这条路自己的健康（失败原因 / 预算截断），不是单元格里的年龄。
   const ipqEl=$('#nodes-ipq');
   // /api/v1/nodes 回执不带 status.process；这条路上唯一的起点来源是最近一次
@@ -1842,7 +1812,6 @@ async function loadNodes(){
   if(ipqEl){const t=ipqHealthText(d.ipq_health,STATUS);ipqEl.textContent=t;ipqEl.style.display=t?'':'none';}
   $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
     const names=nodeNames(n);
-    const allSel=names.length>0&&names.every(x=>SELECTED.has(x));
     const alias=n.aliases>1
       ?` <span class="badge plain alias-toggle" data-act="alias" data-i="${idx}" title="${esc(names.join('、'))}">别名 ${n.aliases}</span>`
       :'';
@@ -1852,83 +1821,14 @@ async function loadNodes(){
     const toggleBtn=n.disabled
       ? `<button class="btn mini gray" onclick="toggleNode(this)" data-i="${idx}" data-d="0"${multi?` title="启用该出口 IP 下的 ${names.length} 个节点"`:''}>启用</button>`
       : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
-    const ck=`<input type="checkbox" class="node-ck" data-i="${idx}" ${allSel?'checked':''} onchange="toggleSel(this)">`;
-    const rowCls=[n.disabled?'node-disabled':'',allSel?'sel':''].filter(Boolean).join(' ');
     const geo=geoCellHtml(n,IPQ_TTL,d.ipq_health);
     const ip=ipCellHtml(n,IP_TTL,d.ipq_health);
-    const tags=(n.tags&&n.tags.length)?n.tags.map(t=>`<span class="badge">${esc(tagText(t))}</span>`).join(' '):'<span class="muted">—</span>';
-    const tr=`<tr class="${rowCls}"><td>${ck}</td><td class="name">${nameCell}</td><td class="muted col-type">${esc(n.type)}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td class="col-tags">${tags}</td><td class="col-path">${pathCell(n)}</td><td class="col-qscore">${n.disabled?'—':qcell(n.quality,n.quality_age_s,IPQ_TTL)}</td><td>${n.match&&kwActive?'<span class="badge">命中</span>':'<span class="badge plain">—</span>'}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
+    const tr=`<tr class="${n.disabled?'node-disabled':''}"><td class="name">${nameCell}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
     const detail=multi
-      ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="10" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
+      ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="5" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
       :'';
     return tr+detail;
-  }).join(''):'<tr><td colspan="11" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
-  // 合并行里只勾了一部分别名时，复选框显示半选，避免看起来「全选中了」。
-  document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>{
-    const names=nodeNames(NODE_ROWS[Number(ck.dataset.i)]);
-    const chosen=names.filter(x=>SELECTED.has(x)).length;
-    ck.checked=names.length>0&&chosen===names.length;
-    ck.indeterminate=chosen>0&&chosen<names.length;
-  });
-  syncSelAll();
-}
-// 勾选状态按真实节点名保存，不随筛选变化：筛一遍挑几个、再筛一遍挑几个，
-// 前面的选择不该因为换了关键词就丢掉。合并行勾一次等于勾上组内全部别名。
-// 导出与批量启停用的都是这个集合，绝不把合并行的代表名当成唯一节点。
-let SELECTED=new Set();
-function toggleSel(ck){
-  const names=nodeNames(NODE_ROWS[Number(ck.dataset.i)]);
-  names.forEach(n=>{if(ck.checked)SELECTED.add(n);else SELECTED.delete(n)});
-  ck.indeterminate=false;
-  ck.closest('tr').classList.toggle('sel',ck.checked);
-  syncSelAll();
-}
-function toggleAllNodes(box){
-  document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>{
-    const names=nodeNames(NODE_ROWS[Number(ck.dataset.i)]);
-    ck.checked=box.checked;
-    ck.indeterminate=false;
-    ck.closest('tr').classList.toggle('sel',box.checked);
-    names.forEach(n=>{if(box.checked)SELECTED.add(n);else SELECTED.delete(n)});
-  });
-  syncSelAll();
-}
-function syncSelAll(){
-  const all=[...document.querySelectorAll('#nodes-body .node-ck')];
-  const box=$('#sel-all');
-  if(box){
-    const picked=all.filter(ck=>ck.checked).length;
-    box.checked=all.length>0&&picked===all.length;
-    box.indeterminate=picked>0&&picked<all.length;
-  }
-  const cnt=SELECTED.size;
-  const btn=[...document.querySelectorAll('#p-nodes button')].find(b=>b.textContent.includes('导出所选配置'));
-  if(btn)btn.textContent=cnt?('导出所选配置 ('+cnt+')'):'导出所选配置';
-}
-function clearSelection(){
-  SELECTED.clear();
-  document.querySelectorAll('#nodes-body .node-ck').forEach(ck=>{
-    ck.checked=false;ck.indeterminate=false;ck.closest('tr').classList.remove('sel');
-  });
-  syncSelAll();
-}
-// 导出的是「给别的 pool 用」的独立配置：只含勾选的 proxies + 一个选择组，
-// 不带本 pool 的监听端口和 HUB-* 组，避免导到别处撞端口或指向不存在的节点。
-async function exportSelected(){
-  if(!SELECTED.size)return toast('先勾选要导出的节点',1);
-  const nodes=[...SELECTED];
-  const stamp=new Date().toISOString().slice(0,10);
-  const filename='mihomo-pool-'+stamp+'-'+nodes.length+'nodes';
-  try{
-    const d=await api('/api/v1/nodes/export',{method:'POST',body:JSON.stringify({nodes,filename})});
-    const blob=new Blob([d.content],{type:'application/x-yaml'});
-    const a=document.createElement('a');
-    a.href=URL.createObjectURL(blob);
-    a.download=d.filename||'mihomo-pool-export.yaml';
-    document.body.appendChild(a);a.click();
-    setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},0);
-    toast('已导出 '+d.count+' 个节点 → '+d.filename);
-  }catch(e){toast(e.message,1)}
+  }).join(''):'<tr><td colspan="6" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
 }
 // 行内启停：合并行作用到组内全部真实节点，走 bulk 一次请求、只 reload 一次。
 async function toggleNode(btn){
@@ -2306,7 +2206,7 @@ async function applyChainPlans(only){
 // dropped_members，不再参与）。它既不是门限内「可用」，也不是接口的 alive（成员里有测速
 // 数值的个数）——那两者都在状态列/接口里，别把「3 个成员生效 2 个」读成「2 个能用」。
 function entryRows(list,withAct,emptyText,coreUp,probeUi){
-  const MEMBERS_TIP='生效成员数/条目成员数：还在节点名单里的成员（被删掉的节点记在 dropped_members，不算）。这不是「可用性」——门限内可用看节点页「可用」列，成员有无测速数值看接口的 alive。';
+  const MEMBERS_TIP='生效成员数/条目成员数：还在节点名单里的成员（被删掉的节点记在 dropped_members，不算）。这不是「可用性」——门限内可用看节点页「状态」列，成员有无测速数值看接口的 alive。';
   if(!list.length)return '<tr><td colspan="'+(withAct?6:5)+'" class="muted">'+(emptyText||'还没有端口条目，先在下面建一条')+'</td></tr>';
   return list.map(e=>{
     // 成员格两种口径分开：正常给「生效成员/条目成员」；内核没就绪 / 名单还没建立时
@@ -2976,7 +2876,7 @@ async function impPath(){
 // 2026-12-12 之前这行把「pick 认门限」「端口条目存活统计认门限」两句都写了上去，两件事都不成立：
 // pick() 从 v2 起按端口条目成员选、压根不看门限；端口条目成员也不按延迟筛（item 43/47 的既定设计）。
 function maxMsHint(){
-  return '门限只决定「可用」：未停用且延迟 ≤ 门限 = 节点页「可用」列 / 「只看可用」、'
+  return '门限只决定「可用」：未停用且延迟 ≤ 门限 = 节点页「状态」列 / 「只看可用」、'
     +'自动链式取路（给超时或偏慢节点找中转）、链式推荐的默认目标延迟。'
     +'端口条目的成员由你选的节点决定、不看门限；「有测速数值」≠「可用」。';
 }
@@ -3000,7 +2900,7 @@ function sourceDelayCells(s,maxMs,ageS){
   const when=delayStampTip(ageS);
   const scope=' 个节点；按节点名匹配合并池测速记录（含其他来源的同名节点），不是本来源单独测速。';
   const mTip=measured+scope+'有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」；'+when;
-  const uTip=(usable===null?'':usable+scope)+'未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「可用」列同一判据；'+when;
+  const uTip=(usable===null?'':usable+scope)+'未停用且延迟 ≤ 门限 '+limit+'ms 的节点数，与节点页「状态」列同一判据；'+when;
   // 「测出延迟」不上绿色：64 个有测速结果不等于 64 个能用，绿色只会把误读再放大一次。
   // 来源文件读不到时 measured 是 null：写「—」，不许退回 0（0 会被读成「一个也没测出」）。
   const mMissingTip=(s.file_state&&s.file_state!=='ok')
@@ -3115,7 +3015,7 @@ function sourcesHint(maxMs,ageS){
     ? '两列都按 '+ageText(ageS)+'前那次测速算，不是此刻的事实。'
     : '两列都按上一次测速算，但不知道那次是多久以前（服务端没给测量时刻）。';
   return '「测出延迟」= 有测速结果（拿到延迟数值）的节点数，测速超时的不算；'
-    +'「门限内可用」= 其中未停用且延迟 ≤ '+limit+'ms 的节点数，与节点页「可用」列同一判据。'
+    +'「门限内可用」= 其中未停用且延迟 ≤ '+limit+'ms 的节点数，与节点页「状态」列同一判据。'
     +'「进配置」= 这条来源的节点里实际进了合并配置 source.yaml 的个数，差额（内容重复 / 同名 / 缺 type）看单元格 title。'
     +'来源文件读不到时「节点」与「进配置」都显示「—」而不是 0。'
     +when+'两列都不是「这个来源现在能不能用」的结论。';
@@ -3124,20 +3024,19 @@ function sourcesHint(maxMs,ageS){
 // 合并后的节点在节点页按「[来源] 名称」分组，可整组启停。
 async function loadSources(){
   let d;
-  try{d=await api('/api/v1/sources');}catch(e){$('#src-list').innerHTML=`<tr><td colspan="7" class="err">${esc(e.message)}</td></tr>`;return}
+  try{d=await api('/api/v1/sources');}catch(e){
+    $('#src-list').innerHTML=`<tr><td colspan="7" class="err">${esc(e.message)}</td></tr>`;
+    if(NODE_PAYLOAD)paintNodesCount(NODE_PAYLOAD,null,NODE_SHOWN_ROWS,e.message||'请求失败');
+    return;
+  }
   const list=d.sources||[];
   const maxMs=(STATUS.settings&&STATUS.settings.max_ms)||500;
   // 这批数字是哪次测速的：服务端连数字一起给，别在这里按下发时刻现算。
   const ageS=(typeof d.delays_age_s==='number')?d.delays_age_s:null;
   $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="7" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
   const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs,ageS);
-  // 节点页的来源筛选下拉同步
-  const sel=$('#src-filter');
-  if(sel){
-    const cur=sel.value;
-    sel.innerHTML='<option value="">全部来源</option>'+list.map(s=>`<option value="${esc(s.name||s.id)}">${esc(s.name||s.id)}（${(typeof s.node_count==='number')?s.node_count:'—'}）</option>`).join('');
-    sel.value=cur;
-  }
+  // 节点页的节点数与来源页「进配置」合计同源：来源回执一到就重画（隐藏页也同步）。
+  if(NODE_PAYLOAD)paintNodesCount(NODE_PAYLOAD,d,NODE_SHOWN_ROWS,'');
 }
 async function toggleSource(id,enable){
   try{const d=await api('/api/v1/sources/toggle',{method:'POST',body:JSON.stringify({id,enabled:!!enable})});
@@ -3174,17 +3073,6 @@ async function refreshSources(id){
     toast(changeToastText(actionToastText(label,d),d.reload),
           actionToastBad(d,bad.length||changeToastBad(d.reload))?1:0);
     loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('刷新订阅',{error:e.message}),1)}
-}
-// 批量启用/停用：作用范围是节点页的勾选集合，一次请求一次重载。
-async function bulkToggle(disable){
-  const names=[...SELECTED];
-  if(!names.length){toast('先勾选节点',1);return}
-  if(disable && !confirm('批量禁用 '+names.length+' 个节点？'))return;
-  try{const d=await api('/api/v1/nodes/bulk',{method:'POST',body:JSON.stringify({nodes:names,disabled:!!disable})});
-    // 确认框里已经说过「禁用后不再属于任何端口条目」：那句话的后果就在这份回执里。
-    toast(changeToastText(actionToastText((disable?'已禁用 ':'已启用 ')+d.changed+' 个节点',d),d.reload),
-          actionToastBad(d,changeToastBad(d.reload))?1:0);
-    clearSelection();loadNodes();refresh()}catch(e){toast(actionToastText(disable?'批量停用节点':'批量启用节点',{error:e.message}),1)}
 }
 // 历史版目录的用量：只照抄服务端 history_usage（数字与时刻出自同一次扫描）。
 // 「查过、确实是空」和「读不出来」必须是两句话——count 是 null 时绝不写 0 份。
@@ -3273,76 +3161,6 @@ async function saveSettings(){
     toast(changeToastText(actionToastText(label,d),rec),
           actionToastBad(d,red||(rec&&changeToastBad(rec)))?1:0);
     refresh()}catch(e){toast(actionToastText('保存设置',{error:e.message}),1)}
-}
-// 「本地节点」页是把地址递给别人的地方：可复制的 vmess 链接、下载的订阅、合并订阅——
-// 一离开面板就再没人解释它。所以每个节点先回答「这个口上现在有没有人在听」：有就给
-// 地址，没有就写清是**哪一种**没有（域名没学到 / 没装 sing-box / 没起来 / 内核不在），
-// 并把「复制」停掉——照着一个连不上的地址点复制，是这页唯一会骗人的动作。
-// 服务端 `local_node_plan()` 是唯一判据，这里只渲染，不自己再判一次。
-function localNodeText(kind,L){
-  const nodes=(L&&L.nodes)||[];
-  const node=nodes.find(n=>n&&n.kind===kind);
-  if(!node)return {value:'（面板没给这一条）',note:'',ok:false};
-  // 判据只有服务端的 available 一个：不许拿「地址字符串在不在」当第二份实现——
-  // 那样两个信号哪天不一致，面板就会替服务端下结论（方向永远是「给地址」）。
-  if(!node.available)return {value:'（没有：'+node.reason+'）',note:'⚠ '+node.reason,ok:false};
-  const url=((L&&L.vmess_urls)||{})[kind];
-  if(!url)return {value:'（服务端说这个口在听，却没给地址——刷新一次）',note:'⚠ 服务端没给地址',ok:false};
-  return {value:url,note:'',ok:true};
-}
-function localIpText(L){
-  const ip=(L&&L.public_ip)||'';
-  if(!ip)return 'IP: 没探到（公网 IP 探测失败）';
-  const age=(L&&typeof L.public_ip_age_s==='number')?L.public_ip_age_s:null;
-  return 'IP: '+ip+(age===null?'（不知道是哪次探的）':'（'+ageText(age)+'前探的）');
-}
-function localNoteText(L){
-  const base=(L&&L.note)||'';
-  const missing=((L&&L.nodes)||[]).filter(n=>n&&!n.available);
-  if(!missing.length)return base;
-  return base+' 这次没生成：'+missing.map(n=>n.label+'（'+n.reason+'）').join('；')+'。';
-}
-function localRowsOk(L){
-  return ((L&&L.nodes)||[]).some(n=>n&&n.available);
-}
-async function loadLocal(){
-  try{
-    const d=await api('/api/v1/local');const L=d.local;
-    $('#snip-clash').textContent=L.snippets.clash;
-    $('#sub-url').value=L.subscription_url;
-    for(const kind of ['cf','direct']){
-      const t=localNodeText(kind,L);
-      $('#vmess-'+kind).value=t.value;
-      $('#vmess-'+kind+'-btn').disabled=!t.ok;
-      $('#vmess-'+kind+'-note').textContent=t.note;
-    }
-    // 一个能连上的节点都没有时，订阅地址与下载链接也不给——那份文件里没有节点。
-    const anyOk=localRowsOk(L);
-    $('#sub-url-btn').disabled=!anyOk;
-    if(anyOk){$('#sub-dl').setAttribute('href','/local-node.yaml')}
-    else{$('#sub-dl').removeAttribute('href')}
-    $('#node-name').value=L.node_name||'';
-    $('#local-ports').textContent=localIpText(L)+` · CF端口: ${L.cfws_port} · 直连端口: ${L.vless_port} · mixed: ${L.mixed_port}`;
-    $('#local-note').textContent=localNoteText(L);
-  }catch(e){}
-}
-async function saveNodeName(){
-  try{
-    const d=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#node-name').value})});
-    if(writeReceiptBad(d)){
-      $('#nn-msg').textContent='只在内存里生效，没写进盘；重启后会退回上一份';
-      toast(actionToastText('保存节点名',d),1);
-    }else{
-      $('#nn-msg').textContent='已保存，重新下载/更新订阅生效';
-    }
-    loadLocal();
-  }catch(e){toast(actionToastText('保存节点名',{error:e.message}),1)}
-}
-function updMerge(){
-  const u=$('#merge-url').value.trim();
-  const link='/local-merged.yaml?url='+encodeURIComponent(u);
-  $('#merge-dl').href=link;
-  $('#merge-sub').value=u?location.origin+link:'（先填机场订阅 URL）';
 }
 function copyText(t){navigator.clipboard.writeText(t).then(()=>toast('已复制')).catch(()=>toast('复制失败',1))}
 // 订阅地址的显式动作：只认主行后面那个 url-row（别把整页地址都展开），
@@ -3441,7 +3259,7 @@ curl -X POST "${b}/api/v1/portentries/toggle" -H "X-Token: ${t}" -d '{"port":${p
 curl -X POST "${b}/api/v1/portentries/remove" -H "X-Token: ${t}" -d '{"port":${port}}'
 
 ━━ 出口端口用法（${ip} 是本服务器地址；下面示例用端口 ${port}）━━
-${intro}${warn}# curl 走代理（仅服务器本机/同机服务可用；公网原始端口被平台封锁，家里请用「本地节点」页的 CF 节点）
+${intro}${warn}# curl 走代理（仅服务器本机/同机服务可用；公网原始端口被平台封锁，家里请用本机 CF 节点，/local-node.yaml 公开下载仍保留）
 curl -x http://${ip}:${port} https://api.ipify.org
 # 带账号的条目（sticky / specify）：用 pick 返回的 user:password
 curl -x "http://账号:密码@${ip}:${port}" https://api.ipify.org
