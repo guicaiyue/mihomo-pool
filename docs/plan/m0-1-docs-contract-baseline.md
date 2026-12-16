@@ -116,4 +116,5 @@ API 契约、审批矩阵、控制面智能默认值、827 例测试映射、16 
   `runtime/`/`configs/`/`deploy/`/`pipeline.conf`/`bin/`/`.env`；未 tag/未发布/未碰生产或 NAS。
 - RFC 偏差已记录（见上「基线核对差异」节与 API 契约 §4），未擅自改目标或运行代码。
 - 回滚方式：本分支/PR 为可逆文档提交，`git revert <commit>` 即可恢复；不影响运行时与生产。
-- PR：见交接事件 / PR 链接（分支 `docs/m0-1-contract-baseline`，最终 head 见 PR 当前提交）。
+- PR：<https://github.com/guicaiyue/mihomo-pool/pull/132>（分支 `docs/m0-1-contract-baseline`，
+  base `master` `28b9c07`；最终 head 见 PR 当前提交与交接事件）。
