@@ -21,12 +21,12 @@
 | `tests/test_controller.py` | 9 | contract + e2e（假 controller） |
 | `tests/test_docs.py` | 8（RFC 基线 5；M0-1 新增 3 条） | docs/security |
 | `tests/test_systemd.py` | 4 | e2e/部署契约 |
-| `tests/test_contract.py` | 8（M0-2 新增） | contract：33 路由形状/失败码/鉴权/静态边界快照 |
+| `tests/test_contract.py` | 8（M0-2 新增） | contract：34 路由形状/失败码/鉴权/静态边界快照 |
 | `tests/test_architecture.py` | 16（M0-2 新增） | architecture：路由清单/状态文件清单/未来包骨架/gate 只读守卫 |
-| **合计** | **864**（RFC §7 基线 827；M0-1 830；M0-2 854；PR-A 面板清理后仍 854；PR-B 节点地理新增 10 条，以当轮输出为准） | `run_all.py` 顺序加载 13 个模块 |
+| **合计** | **883**（RFC §7 基线 827；M0-1 830；M0-2 854；PR-A 854；PR-B 节点地理新增 12 条后 866；PR-C 节点级链式新增 17 条后 883；以当轮 `run_all.py` 实际输出为准） | `run_all.py` 顺序加载 13 个模块 |
 
 M0-1 新增 3 条 `test_docs.py` 文档守卫，M0-2 新增 `tests/test_contract.py`（8 条）与
-`tests/test_architecture.py`（16 条）；PR-A（item 208/210）把本地节点页 6 条渲染/接线用例改为「页面/函数已移除 + 旧 #local 回落 + 后端边界保留」3 条，并新增节点页精简/计数同源 3 条，总数不变；PR-B（item 206）新增 `TestNodeGeoDecoupled` 8 条（解耦地理持久化/缓存计次/时刻/失败保留/预算上限/无延迟与已删/旧格式/测速与启动重载触发）与 `TestNodeGeoPanel` 2 条（解耦健康文案/顶层经纬度/globe 实测与估算），当前 864 条；当轮门禁用例总数以 `run_all.py` 实际输出为准
+`tests/test_architecture.py`（16 条）；PR-A（item 208/210）把本地节点页 6 条渲染/接线用例改为「页面/函数已移除 + 旧 #local 回落 + 后端边界保留」3 条，并新增节点页精简/计数同源 3 条，总数不变；PR-B（item 206）新增 `TestNodeGeoDecoupled` 8 条与 `TestNodeGeoPanel` 2 条，PR-B 退回修复再新增 2 条（合计 12 条），修正了此前遗留的 864 写法（PR-B 落地后实测 866 条）；PR-C（item 207）新增 `TestNodeChains` 13 条（配置保存/重启/清除/非法/多跳/写盘与 reload 回滚、端口条目与 `GROUP_PROBE` 生效一致性、显式 via 优先级、内核 `/proxies` 路径读回与失败态、并发 single-flight、删除剪枝/禁用恢复、status/行字段）、`tests/test_api.py` 2 条与 `TestNodeChainPanel` 2 条（合计 17 条），当前 883 条；当轮门禁用例总数以 `run_all.py` 实际输出为准
 （不得写死旧数字；基线 827 仅作 RFC 映射基准）。M0-2 快照夹具：
 `tests/fixtures/api_contract_snapshot.json`、`tests/fixtures/state_files_snapshot.json`。
 
@@ -35,7 +35,7 @@ M0-1 新增 3 条 `test_docs.py` 文档守卫，M0-2 新增 `tests/test_contract
 | 层 | 范围 | 约束/工具 | 目标耗时 |
 | --- | --- | --- | --- |
 | **unit** | `domain` 纯函数/纯逻辑、presenter/format/store、迁移纯逻辑；假时钟、临时 DB；无网络/无子进程 | 可在 `run_fast.py` 单跑；不引用真实 `runtime/`/环境 | 全套 `run_fast.py` **≤3s** |
-| **contract** | 33 路由/34 method+path 快照、鉴权/静态路径、旧导出格式、`status` 冻结字段、旧/新响应差分；进程内 HTTP + 注入 app/假 controller | M0-2 起用 `make_handler(app)` 注入 + 临时目录；保留旧响应快照 | 整体纳入完整门禁 |
+| **contract** | 34 路由/35 method+path 快照、鉴权/静态路径、旧导出格式、`status` 冻结字段、旧/新响应差分；进程内 HTTP + 注入 app/假 controller | M0-2 起用 `make_handler(app)` 注入 + 临时目录；保留旧响应快照 | 整体纳入完整门禁 |
 | **scenario** | 来源 -> 合并 -> 生成 -> reload -> listening -> 保存 -> apply 失败补偿 -> 测速/IPQ -> 调度退避 -> 策略/reconcile/诊断；假 controller/注入时钟/合成订阅；少量真 mihomo 配置校验 | 不依赖真实 NAS/生产；可复现假时钟 | 整体纳入完整门禁 |
 | **architecture** | import DAG/无 import 副作用/`domain` 边界/schema/规模预算/无内联 handler/模块图 | AST/静态扫描 + 临时根 import；≤1s（参考） | 纳入 `run_fast.py` |
 | **e2e / system** | 真内核、Docker/NAS 脚本决策、`listeners-watch` 少量真 CLI、panel smoke、docs/security；允许 CI 件 | 保留真子进程/真内核用例；环境限制需显式豁免（`MPOOL_ALLOW_SKIP=1`）才可跳 | 纳入完整门禁 |
@@ -64,7 +64,7 @@ mock 被测对象或 `|| true` 过关。
 
 ### 3.2 `test_api.py`（94 -> contract + scenario）
 
-- 33 路由的响应/错误/鉴权/静态路径/导入失败/`pick` 409 语义；
+- 34 路由的响应/错误/鉴权/静态路径/导入失败/`pick` 409 语义；
 - `FakePool`（当前 146 个方法）改由 `make_handler(pool)` / app 注入并保留旧响应快照；
 - `/health` 公开、`/api/*` 401、`/api/v1/auth`、`/static/*` 登录前可取与穿越 404、
   `local-node.yaml`/`local-merged.yaml` 边界、`status` 冻结字段（含 `logs`/`auth`/`panel_version`）、
@@ -126,7 +126,8 @@ fold/tracker/输出/URL 纯函数；目标子进程 `32 -> 6-8`，消掉 `sleep(
 - **健康状态机/策略滞回/无候选/unknown/IPQ 缺失**（EWMA、quarantined、dead、滞回 100ms/20%、
   冷却 60s、`degraded` 保留上次）；
 - **diagnose 诊断码与脱敏**（未知≠正常、固定语义、事件/决策脱敏）；
-- **API 快照**（33 路由关键响应/错误/鉴权/静态路径/冻结字段）；
+- **API 快照**（34 路由关键响应/错误/鉴权/静态路径/冻结字段）；
+- **节点级链式（item 207）**：节点页配置/清除并持久化 `runtime/node_chains.json`；自串/循环/超 4 跳/不存在/禁用/provider 拒绝；写盘/reload 失败回滚并进 `state_write`；配置生成注入 `dialer-proxy` 使 random/sticky/specify/`GROUP_PROBE` 走链式；端口条目 chain 模式显式 via 优先、显式 via 尾链与 members/via 语义不变；链式无效条目明确跳过；单节点/全量/自动测速走链式端到端延迟，路径从内核 `/proxies` 读回（缺失/不符/不可用/超时均失败不冒充）；并发 single-flight；禁用/删除节点清理恢复；接口/路由/状态快照与架构守卫同步；
 - **节点地理（item 206）**：有延迟节点出口 IP/国家/城市/经纬度落 `ipq.json` 与 `/api/v1/nodes` 并重启保留；同 IP 复用一次外呼；6h/48h 缓存命中计次与 `ip_ts/info_ts` 不变；失败/超时/预算/上限/零结果不编造、保留旧情报且 `ipq_health.geo` 可见；无延迟/已删节点不请求不残留；旧 `ipq.json` 兼容与缺经纬度补查；`ipq_enabled=0` 地理仍运行且不调用四源；globe 实测/估算/未定位与节点页顶层 `lat/lon`；
 - **architecture**：import/副作用/依赖方向/domain 无 IO/模块规模/函数规模/单入口；
 - **前端模块**：语法（Node 20+26）、import 图存在/无裸模块名/无外网 URL、无内联 `on*=`、

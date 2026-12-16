@@ -155,7 +155,7 @@
       <div class="page" id="p-nodes">
         <div class="page-head">
           <h1>节点</h1>
-          <div class="sub">延迟、出口 IP 与地理位置；默认按出口 IP 合并，行内可启用/禁用节点。要指定中转，请到端口页的「手动链路实测」选择目标和中转节点。</div>
+          <div class="sub">延迟、出口 IP 与地理位置；默认按出口 IP 合并，行内可启用/禁用节点、单节点测速与配置节点链式（目标经中转）。端口页的「手动链路实测」仍可一次性指定中转。</div>
         </div>
         <div class="row">
           <input id="kw" placeholder="关键词过滤（逗号分隔，命中任一即显示）" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadNodes()">
@@ -184,6 +184,25 @@
             </tr></thead>
             <tbody id="nodes-body"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
           </table>
+        </div>
+        <div class="box" id="node-chain-box" style="margin-top:16px">
+          <h3>节点链式</h3>
+          <div class="hint" style="margin-top:0">给节点配置「目标 ← 中转」：保存后该节点的测速与引用它的端口条目都按链式路径出站，路径从内核 /proxies 读回；端口条目的 chain 模式显式 via 优先于落点节点的链式。</div>
+          <div class="row" style="margin:12px 0 0">
+            <label class="f" style="margin:0;min-width:220px;flex:1">目标节点
+              <select id="nc-node" onchange="updateNodeChainStatus()"><option value="">加载节点中…</option></select>
+            </label>
+            <label class="f" style="margin:0;min-width:220px;flex:1">中转节点（via）
+              <select id="nc-via"><option value="">不配置（清除链式）</option></select>
+            </label>
+          </div>
+          <div class="row" style="margin:12px 0 0">
+            <button class="btn" onclick="saveNodeChain()">保存链式</button>
+            <button class="btn gray" onclick="clearNodeChain()">清除链式</button>
+            <button class="btn gray" onclick="testNodeChain()">测速该节点</button>
+            <span id="nc-msg" class="muted" style="font-size:12px"></span>
+          </div>
+          <div id="nc-status" class="hint" style="margin-top:8px">还没有选择节点</div>
         </div>
       </div>
 
@@ -1375,6 +1394,7 @@ async function refreshAfterPortsChange(){
 }
 let NSORT={k:'',dir:1};
 let NODE_ROWS=[];
+let NODE_CHAIN_EDIT='';
 let NODE_PAYLOAD=null;
 let NODE_SHOWN_ROWS=0;
 // 两套缓存的复用窗口（服务端给；给不出就 null，文案里就不提窗口，绝不自己编一个数）。
@@ -1734,6 +1754,19 @@ function geoCellHtml(n,ttl,ipq){
 // 而 `available` 要求组里有未停用且达标的行，于是同一行「100ms 绿着 + 可用列写超时」。
 // 数字与判断分开：有数字就照给，判不了就不上色——颜色本身就是一句结论。
 function delayCellHtml(n){
+  const chain=n&&n.chain;
+  if(chain&&chain.via){
+    const tip=nodeChainStatusText(chain);
+    const cms=(typeof chain.delay_ms==='number')?chain.delay_ms:null;
+    if(chain.error||chain.status==='fail'||chain.status==='invalid'||chain.status==='disabled'){
+      return `<td class="d-bad" title="${esc(tip)}"><span class="badge plain">链式</span> ${cms!=null?esc(cms+'ms'):'失败'}</td>`;
+    }
+    if(cms!=null){
+      const cls=n.availability==='ok'?'d-ok':(n.availability==='timeout'?'d-bad':'muted');
+      return `<td class="${cls}" title="${esc(tip)}"><span class="badge plain">链式</span> ${esc(cms+'ms')}</td>`;
+    }
+    return `<td class="muted" title="${esc(tip)}"><span class="badge plain">链式</span> 未测</td>`;
+  }
   const a=n.availability;
   const ms=(typeof n.delay_ms==='number')?n.delay_ms:null;
   if(a==='disabled')return '<td class="muted" title="该节点已停用：不参与测速与选路">已禁用</td>';
@@ -1746,6 +1779,136 @@ function delayCellHtml(n){
   if(a==='untested')return '<td class="muted" title="这一轮还没测过速">未测</td>';
   if(ms!=null)return '<td class="muted" title="服务端没给可用性判据：这个数字不代表可用">'+ms+'ms</td>';
   return '<td class="muted" title="服务端没给可用性判据">'+(n.tested?'超时':'未测')+'</td>';
+}
+// 节点级链式（item 207）：状态文案只读服务端行里的 chain 字段（路径/来源必须来自
+// 内核 /proxies 读回；失败原因明确写，不把直连成功当链式成功）。
+function chainPathText(chain){
+  const p=(chain&&Array.isArray(chain.path))?chain.path:[];
+  return p.length?p.join(' ← '):'';
+}
+function nodeChainStatusText(chain){
+  if(!chain||!chain.via)return '未配置链式（直连）';
+  const via=chain.via;
+  const p=chainPathText(chain);
+  const src=String(chain.path_source||'');
+  if(src&&src!=='kernel'&&src!=='')return '链式失败：'+(p||('← '+via))+' · '+(chain.error||src);
+  if(chain.effective===false||chain.status==='invalid'||chain.status==='disabled')
+    return '链式不可用：'+via+(chain.error?(' · '+chain.error):'');
+  const parts=[p?('链式 '+p):('链式 ← '+via)];
+  if(src==='kernel')parts.push('路径来自内核');
+  if(typeof chain.delay_ms==='number')parts.push('端到端 '+chain.delay_ms+'ms');
+  else if(chain.status==='fail')parts.push('失败'+(chain.error?('：'+chain.error):''));
+  else if(chain.status==='untested')parts.push('尚未测速');
+  else if(chain.error)parts.push('失败：'+chain.error);
+  return parts.join(' · ');
+}
+function nodeChainTestError(names, chains){
+  const rows=(chains&&typeof chains==='object')?chains:{};
+  for(const nm of (names||[])){
+    const c=rows[nm];
+    if(c&&(c.error||c.status==='fail')){
+      return '链式失败（'+nm+'）：'+(c.error||'没有延迟');
+    }
+  }
+  return '';
+}
+function findNodeChainRow(name){
+  for(const row of (NODE_ROWS||[])){
+    if(nodeNames(row).includes(name))return row;
+  }
+  return null;
+}
+function renderNodeChainOptions(selected){
+  const names=[],disabled={};
+  for(const r of (NODE_ROWS||[])){
+    for(const nm of nodeNames(r)){
+      if(!nm)continue;
+      if(!names.includes(nm)){names.push(nm);disabled[nm]=!!r.disabled}
+    }
+  }
+  const nodeSel=$('#nc-node'), viaSel=$('#nc-via');
+  if(nodeSel){
+    nodeSel.innerHTML='<option value="">选择目标节点</option>'+names.map(nm=>
+      `<option value="${esc(nm)}"${nm===selected?' selected':''}${disabled[nm]?' disabled':''}>${esc(nm)}${disabled[nm]?'（已禁用）':''}</option>`).join('');
+    nodeSel.value=selected||'';
+  }
+  if(viaSel){
+    viaSel.innerHTML='<option value="">不配置（清除链式）</option>'+names.filter(nm=>!disabled[nm]).map(nm=>
+      `<option value="${esc(nm)}">${esc(nm)}</option>`).join('');
+  }
+}
+function updateNodeChainStatus(){
+  const sel=$('#nc-node'); const name=sel?sel.value:'';
+  const row=name?findNodeChainRow(name):null;
+  const st=$('#nc-status');
+  if(st)st.textContent=name?('当前：'+nodeChainStatusText(row?row.chain:null)):'还没有选择节点';
+}
+function openNodeChain(btn){
+  const row=NODE_ROWS[Number(btn.dataset.i)]; if(!row)return;
+  const names=nodeNames(row);
+  const target=names[0]||'';
+  NODE_CHAIN_EDIT=target;
+  renderNodeChainOptions(target);
+  const viaSel=$('#nc-via');
+  if(viaSel&&row.chain&&row.chain.via)viaSel.value=row.chain.via;
+  updateNodeChainStatus();
+  const box=$('#node-chain-box');
+  if(box&&box.scrollIntoView)box.scrollIntoView({block:'start',behavior:'smooth'});
+}
+async function runNodeTest(names, btn){
+  const list=(names||[]).filter(Boolean);
+  if(!list.length){toast('先选择节点',1);return}
+  if(btn)btn.disabled=true;
+  try{
+    const body=list.length>1?{nodes:list}:{node:list[0]};
+    const d=await api('/api/v1/nodes/test',{method:'POST',body:JSON.stringify(body)});
+    const res=d.delays||{};
+    const chainErr=nodeChainTestError(list,d.chains||{});
+    if(chainErr){
+      toast(chainErr,1);
+    }else{
+      const first=list[0], chain=(d.chains||{})[first];
+      const ms=res[first];
+      if(typeof ms==='number'){
+        const text=chain?('链式测速完成：'+first+' '+ms+'ms（路径 '+chainPathText(chain)+'，来源 '+(chain.path_source||'未知')+'）')
+          :('测速完成：'+first+' '+ms+'ms');
+        toast(text,0);
+      }else{
+        toast('测速完成，但没有测出延迟',1);
+      }
+    }
+    loadNodes();refresh();
+  }catch(e){toast(e.message,1)}
+  finally{if(btn)btn.disabled=false}
+}
+function testNodeRow(btn){
+  const row=NODE_ROWS[Number(btn.dataset.i)]; if(!row)return;
+  return runNodeTest(nodeNames(row),btn);
+}
+function testNodeChain(){
+  const sel=$('#nc-node'); const name=sel?sel.value:'';
+  if(!name){toast('先选择目标节点',1);return}
+  return runNodeTest([name],null);
+}
+async function saveNodeChain(){
+  const node=($('#nc-node')&&$('#nc-node').value)||'';
+  const via=($('#nc-via')&&$('#nc-via').value)||'';
+  if(!node){toast('先选择目标节点',1);return}
+  if(!via){return clearNodeChain()}
+  try{
+    const d=await api('/api/v1/nodes/chain',{method:'POST',body:JSON.stringify({node:node,via:via})});
+    toast(actionToastText('已保存链式：'+node+' ← '+via,d),actionToastBad(d,d.reload)?1:0);
+    await loadNodes();refresh();updateNodeChainStatus();
+  }catch(e){toast(actionToastText('保存链式',{error:e.message}),1)}
+}
+async function clearNodeChain(){
+  const node=($('#nc-node')&&$('#nc-node').value)||'';
+  if(!node){toast('先选择目标节点',1);return}
+  try{
+    const d=await api('/api/v1/nodes/chain',{method:'POST',body:JSON.stringify({node:node,via:'',clear:true})});
+    toast(actionToastText('已清除链式',d),actionToastBad(d,d.reload)?1:0);
+    await loadNodes();refresh();updateNodeChainStatus();
+  }catch(e){toast(actionToastText('清除链式',{error:e.message}),1)}
 }
 function availCell(n,max){
   const a=n.availability;
@@ -1890,9 +2053,11 @@ async function loadNodes(){
     const toggleBtn=n.disabled
       ? `<button class="btn mini gray" onclick="toggleNode(this)" data-i="${idx}" data-d="0"${multi?` title="启用该出口 IP 下的 ${names.length} 个节点"`:''}>启用</button>`
       : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
+    const testBtn=`<button class="btn mini gray" onclick="testNodeRow(this)" data-i="${idx}" title="测${n.chain&&n.chain.via?'这条链式路径':'该节点'}的端到端延迟">测速</button>`;
+    const chainBtn=`<button class="btn mini gray" onclick="openNodeChain(this)" data-i="${idx}" title="查看/配置该节点链式（目标 ← 中转）">链式</button>`;
     const geo=geoCellHtml(n,IPQ_TTL,d.ipq_health);
     const ip=ipCellHtml(n,IP_TTL,d.ipq_health);
-    const tr=`<tr class="${n.disabled?'node-disabled':''}"><td class="name">${nameCell}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td>${availCell(n,max)}</td><td class="act">${toggleBtn}</td></tr>`;
+    const tr=`<tr class="${n.disabled?'node-disabled':''}"><td class="name">${nameCell}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td>${availCell(n,max)}</td><td class="act">${testBtn}${chainBtn}${toggleBtn}</td></tr>`;
     const detail=multi
       ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="5" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
       :'';

@@ -248,7 +248,18 @@ class FakePool:
         return {"node": "a", "port": 20001, "user": "", "password": "",
                 "mode": "random", "sticky": False}
 
-    def refresh_delays(self):
+    refresh_nodes_kwargs = None
+
+    def refresh_delays(self, nodes=None):
+        FakePool.refresh_nodes_kwargs = nodes
+        if nodes:
+            out = m.DelayRefresh({n: 123 for n in nodes})
+            out.ipq = None
+            out.chains = {n: {"node": n, "via": "b", "delay_ms": 123,
+                              "status": "ok", "error": "",
+                              "path": [n, "b"], "path_source": "kernel",
+                              "measured_ts": 1700000000.0} for n in nodes}
+            return out
         return {"a": 100}
 
     # 测速回执的两个口径由服务端给：count 是「有键的节点数」（含超时），measured/usable
@@ -256,7 +267,9 @@ class FakePool:
     counts = {"total": 2, "measured": 1, "usable": 1, "max_ms": 500,
               "delays_ts": None, "delays_age_s": None}
 
-    def last_test_counts(self):
+    def last_test_counts(self, names=None):
+        if names is not None:
+            return dict(FakePool.counts, total=len(list(names)))
         return dict(FakePool.counts)
 
     def update_settings(self, patch):
@@ -289,6 +302,32 @@ class FakePool:
     def set_node_disabled_with_report(self, name, disabled):
         self.set_node_disabled(name, disabled)
         return {"disabled": bool(disabled), **FakePool.disable_report}
+
+    chain_kwargs = None
+
+    def set_node_chain(self, node, via):
+        FakePool.chain_kwargs = {"node": node, "via": via}
+        if node not in self.node_list:
+            raise m.PoolError("目标节点不在当前池里: %s" % node)
+        if via and via not in self.node_list:
+            raise m.PoolError("中转节点不在当前池里: %s" % via)
+        if via and via == node:
+            raise ValueError("目标和中转不能是同一个节点")
+        info = {"node": node, "via": via,
+                "path": ([node, via] if via else []),
+                "configured_path": ([node, via] if via else []),
+                "effective": bool(via),
+                "status": "untested" if via else "untested",
+                "error": "", "delay_ms": None, "chain_delay_ms": None,
+                "path_source": "", "measured_ts": None,
+                "hops": 1 if via else 0}
+        return {"node": node, "via": via, "cleared": not bool(via),
+                "chain": info if via else None,
+                "chains": {"configured": 1 if via else 0,
+                           "effective": 1 if via else 0,
+                           "broken": 0,
+                           "chains": [info] if via else []},
+                "saved": True, "write": None, "reload": self.reload()}
 
     def import_source(self, data, name="upload.yaml"):
         if b"broken" in data:
@@ -960,6 +999,57 @@ class TestApi(unittest.TestCase):
                               json.dumps({"target": "缺", "transit": "b"}))
         self.assertEqual(code, 409)
         self.assertIn("目标没有测速值", data.get("error", ""))
+
+    def test_node_chain_route_saves_and_clears_with_readable_errors(self):
+        FakePool.chain_kwargs = None
+        code, data = self.req("/api/v1/nodes/chain", "POST",
+                              json.dumps({"node": "a", "via": "b"}))
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual({"node": "a", "via": "b"}, FakePool.chain_kwargs)
+        self.assertFalse(data["cleared"])
+        self.assertEqual("b", data["chain"]["via"])
+        self.assertTrue(data["saved"])
+        self.assertIn("reload", data)
+        code, data = self.req("/api/v1/nodes/chain", "POST",
+                              json.dumps({"node": "a", "via": "", "clear": True}))
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["cleared"])
+        self.assertIsNone(data["chain"])
+        code, data = self.req("/api/v1/nodes/chain", "POST", json.dumps({"via": "b"}))
+        self.assertEqual(code, 400)
+        self.assertIn("node", data.get("error", ""))
+        code, data = self.req("/api/v1/nodes/chain", "POST",
+                              json.dumps({"node": "a", "via": 1}))
+        self.assertEqual(code, 400)
+        code, data = self.req("/api/v1/nodes/chain", "POST",
+                              json.dumps({"node": "缺", "via": "b"}))
+        self.assertEqual(code, 409)
+        self.assertIn("不在当前池里", data.get("error", ""))
+        code, data = self.req("/api/v1/nodes/chain", "POST",
+                              json.dumps({"node": "a", "via": "a"}))
+        self.assertEqual(code, 400)
+        self.assertIn("同一个", data.get("error", ""))
+
+    def test_nodes_test_accepts_node_and_nodes_filters(self):
+        FakePool.refresh_nodes_kwargs = None
+        code, data = self.req("/api/v1/nodes/test", "POST",
+                              json.dumps({"node": "a"}))
+        self.assertEqual(code, 200, data)
+        self.assertEqual(["a"], FakePool.refresh_nodes_kwargs)
+        self.assertEqual(["a"], data["scope"])
+        self.assertEqual(123, data["delays"]["a"])
+        self.assertEqual("kernel", data["chains"]["a"]["path_source"])
+        code, data = self.req("/api/v1/nodes/test", "POST",
+                              json.dumps({"nodes": ["a", "b"]}))
+        self.assertEqual(code, 200, data)
+        self.assertEqual(["a", "b"], FakePool.refresh_nodes_kwargs)
+        self.assertEqual(["a", "b"], data["scope"])
+        self.assertEqual(2, data["count"])
+        for bad in ({"node": ""}, {"node": 3}, {"nodes": "a"},
+                    {"nodes": ["a", ""]}, {"nodes": []}):
+            code, data = self.req("/api/v1/nodes/test", "POST", json.dumps(bad))
+            self.assertEqual(code, 400, bad)
 
     def test_portentries_toggle_and_remove(self):
         code, data = self.req("/api/v1/portentries/toggle", "POST",

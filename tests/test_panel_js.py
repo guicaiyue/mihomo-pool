@@ -5095,6 +5095,97 @@ console.log('node geo decoupled: all checks passed');
 """
 
 
+NODE_CHAIN_DRIVER = DRIVER_HEAD + """
+const noChain = nodeChainStatusText(null);
+check(noChain.includes('未配置链式'), '未配置说直连 → ' + noChain);
+const ok = nodeChainStatusText({via: 'b', path: ['a', 'b'], effective: true,
+  status: 'ok', path_source: 'kernel', delay_ms: 123, error: ''});
+check(ok.includes('链式 a ← b') && ok.includes('路径来自内核') && ok.includes('端到端 123ms'),
+      '有效链式写清路径/来源/端到端延迟 → ' + ok);
+const bad = nodeChainStatusText({via: 'b', effective: false, status: 'invalid',
+  error: '中转节点已停用：b'});
+check(bad.includes('链式不可用') && bad.includes('已停用'), '无效链式写原因 → ' + bad);
+const mismatch = nodeChainStatusText({via: 'b', path: ['a', 'c'], effective: true,
+  status: 'fail', path_source: 'kernel-mismatch', error: '内核链不是配置的链'});
+check(mismatch.includes('链式失败') && mismatch.includes('内核链不是配置的链'),
+      '内核路径不符写失败原因 → ' + mismatch);
+check(nodeChainTestError(['a'], {a: {status: 'fail', error: '读不到 /proxies'}}).includes('读不到'),
+      '测速回执链式失败要能标红');
+check(nodeChainTestError(['a'], {a: {status: 'ok', error: ''}}) === '',
+      '链式成功不误报');
+const cellOk = delayCellHtml({availability: 'ok', delay_ms: 123,
+  chain: {via: 'b', path: ['a', 'b'], status: 'ok', path_source: 'kernel',
+          delay_ms: 123, error: '', effective: true}});
+check(cellOk.includes('链式') && cellOk.includes('123ms') && cellOk.includes('路径来自内核'),
+      '延迟格标链式且 title 带内核来源 → ' + cellOk);
+const cellBad = delayCellHtml({availability: 'timeout', delay_ms: null,
+  chain: {via: 'b', path: [], status: 'fail', path_source: 'kernel-missing',
+          delay_ms: null, error: '内核 /proxies 读不到预期的 dialer-proxy'}});
+check(cellBad.includes('链式') && cellBad.includes('失败') && cellBad.includes('读不到'),
+      '链式失败不许显示成直连成功 → ' + cellBad);
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('node chain panel: all checks passed');
+"""
+
+
+class TestNodeChainPanel(unittest.TestCase):
+    """item 207 面板：操作列测速/链式、链式状态/失败原因与保存/清除接线。"""
+
+    def _html(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_chain_status_and_delay_cell_render_truthfully(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，链式状态文案没法验（没验不算通过）。")
+        html = self._html()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "esc", "chainPathText", "nodeChainStatusText", "nodeChainTestError",
+            "delayCellHtml"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + NODE_CHAIN_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "链式面板断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        self.assertIn("node chain panel: all checks passed", proc.stdout)
+
+    def test_panel_wires_node_chain_buttons_and_controls(self):
+        html = self._html()
+        head = re.search(r'<tr id="nodes-head">(.*?)</tr>', html, re.S)
+        ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
+        self.assertEqual(["节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
+                         "节点页仍保持 6 列，链式入口加在操作列")
+        for needle in ('onclick="testNodeRow(this)"', 'onclick="openNodeChain(this)"',
+                       'onclick="toggleNode(this)"', 'id="nc-node"', 'id="nc-via"',
+                       'onclick="saveNodeChain()"', 'onclick="clearNodeChain()"',
+                       'id="nc-status"'):
+            self.assertIn(needle, html, "节点链式入口缺 %s" % needle)
+        save = panel_function(html, "saveNodeChain")
+        self.assertIn("/api/v1/nodes/chain", save)
+        self.assertIn("actionToastText(", save)
+        self.assertIn("actionToastBad(", save)
+        clear = panel_function(html, "clearNodeChain")
+        self.assertIn("/api/v1/nodes/chain", clear)
+        self.assertIn("clear", clear)
+        run = panel_function(html, "runNodeTest")
+        self.assertIn("/api/v1/nodes/test", run)
+        self.assertIn("nodes", run)
+        self.assertIn("node", run)
+        opts = panel_function(html, "renderNodeChainOptions")
+        self.assertIn("disabled", opts, "停用节点不进中转下拉")
+        self.assertIn("#nc-via", opts)
+
+
 class TestNodeGeoPanel(unittest.TestCase):
     """item 206：面板适配解耦后的地理健康与顶层经纬度（真跑面板函数）。"""
 

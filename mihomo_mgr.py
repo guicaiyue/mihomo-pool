@@ -189,6 +189,8 @@ CHAIN_PROBE_MAX_HOPS = 4             # 跟随 /proxies 里 dialer-proxy 的最�
 CHAIN_PROBE_MAX_S = 30               # 对外承诺的上限：探活 1 + 两次重载 8 + 8 + /proxies 5 + 测速 8
 # 自动链式最多几跳（含落点）：再多只会更慢，也更容易在某一跳挂掉。
 AUTO_PATH_MAX_HOPS = 3
+# 节点级链式（item 207）最多几跳：与一次性链路实测跟随 dialer-proxy 的上限一致。
+NODE_CHAIN_MAX_HOPS = 4
 
 # chain 条目的三态（面板状态列直接用）：测速不达标只落「慢但可用」，出口路径不变；
 # 「实测不通」只认「测通」明确失败，且结果要在这个秒数内（过期就退回测速口径）。
@@ -923,6 +925,11 @@ class DelayRefresh(dict):
     """
 
     ipq = None
+    chains = None
+
+
+# 假池子（Pool.__new__）第一次并发测速时创建 single-flight 守卫用。
+_POOL_ATTR_LOCK = threading.Lock()
 
 
 class Pool:
@@ -989,6 +996,16 @@ class Pool:
         # 禁用节点：配置里保留、运行时不加载。按名字持久化，重载/重启后沿用。
         self._disabled_path = os.path.join(self.runtime_dir, "disabled_nodes.json")
         self.disabled_nodes = self._load_disabled()
+        # 节点级链式（item 207）：目标 ← 中转。独立状态文件，不混 port_entries 与
+        # chains/probe 临时状态；测速结果只在进程内存，重启后等下一轮重新从内核读路径。
+        self._node_chains_path = os.path.join(self.runtime_dir, "node_chains.json")
+        self.node_chains = self._load_node_chains()
+        self.node_chain_state = None
+        self.chain_delays = {}
+        # 测速 single-flight：同一范围并发共享一轮结果；不同范围/改配置时明确拒绝。
+        self._measure_lock = threading.Lock()
+        self._measure_guard = threading.Lock()
+        self._measure_inflight = None
         self._ipq_cache = {"ips": {}, "node_ip": {}}
         self._load_ipq()
         # 出口 IP / 纯度这条后台路的证据（``status.ipq_health``）：这条路由
@@ -1144,6 +1161,7 @@ class Pool:
         "port_entries.json": "只在内存里生效：重启后会退回上一份端口条目，listener 会按旧表重建",
         "sources.json": "只在内存里生效：重启后来源索引会退回上一份",
         "ipq.json": "重启后要重新探测：出口 IP 与纯度缓存没写进盘",
+        "node_chains.json": "重启后会退回上一份：节点级链式配置只在内存里生效",
         # 写不下这一份不会丢内容（sha/size 随时能重算），丢的是「这份东西什么时候
         # 进来的」：下次启动只能按文件 mtime 说时间、名字退回文件名。
         "source_meta.json": "重启后要重新猜：合并来源的名称与导入时间没写进盘，下次启动按文件 mtime 说时间、名字退回文件名",
@@ -2619,6 +2637,408 @@ class Pool:
                 self._disabled_path, sorted(self.disabled_nodes),
                 ensure_ascii=False, indent=1),
             self.STATE_WRITE_CONSEQUENCE["disabled_nodes.json"])
+
+    # ---- 节点级链式（item 207）：runtime/node_chains.json ----
+    # 目标节点 ← 中转节点（via）。配置持久化，测速结果只在进程内存（chain_delays）；
+    # 不混 port_entries 的 via/members，也不混 chains/probe 的临时状态。
+    @staticmethod
+    def _normalize_chain_record(raw):
+        if isinstance(raw, dict):
+            via = str(raw.get("via") or "").strip()
+            rec = {"via": via}
+            ts = raw.get("updated_ts")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                rec["updated_ts"] = ts
+            return rec
+        if isinstance(raw, str) and raw.strip():
+            return {"via": raw.strip()}
+        return None
+
+    def _load_node_chains(self):
+        data, _err = self._read_state_json(self._node_chains_path)
+        if not isinstance(data, dict):
+            return {}
+        raw = data.get("chains") if isinstance(data.get("chains"), dict) else data
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for target, item in raw.items():
+            target = str(target or "").strip()
+            rec = self._normalize_chain_record(item)
+            if target and rec and rec.get("via"):
+                out[target] = rec
+        return out
+
+    def _save_node_chains(self, chains=None):
+        mapping = self.node_chains if chains is None else chains
+        payload = {"chains": {
+            str(k): {"via": str((v or {}).get("via") or ""),
+                     **({"updated_ts": v.get("updated_ts")}
+                        if isinstance(v, dict) and isinstance(v.get("updated_ts"), (int, float))
+                        else {})}
+            for k, v in sorted((mapping or {}).items())}}
+        return self._persist_state(
+            self._node_chains_path,
+            lambda: self._write_state_json(
+                self._node_chains_path, payload, ensure_ascii=False, indent=2),
+            self.STATE_WRITE_CONSEQUENCE["node_chains.json"])
+
+    def _resolve_node_chain_path(self, node, chains, names, off, proxies=None):
+        """按 chains 算出 node 的完整链路径与错误：``(path, error, kind)``。"""
+        path = [node]
+        seen = {node}
+        cur = node
+        while isinstance(chains, dict) and cur in chains:
+            rec = chains.get(cur) or {}
+            via = str((rec.get("via") if isinstance(rec, dict) else rec) or "").strip()
+            if not via:
+                return [], "链式缺少中转节点（via）", "missing"
+            if via in seen:
+                return [], "链式会成环：%s" % " → ".join(path + [via]), "cycle"
+            if via in off:
+                return [], "中转节点已停用：%s" % via, "disabled"
+            if names is not None and via not in names:
+                return [], "中转节点不在当前池里：%s" % via, "missing"
+            path.append(via)
+            seen.add(via)
+            cur = via
+            if len(path) - 1 > NODE_CHAIN_MAX_HOPS:
+                return [], "链式超过最多 %d 跳" % NODE_CHAIN_MAX_HOPS, "too_long"
+        if proxies is not None:
+            # 需要注入 dialer-proxy 的是链上的非叶子节点；叶子可以是 proxy-providers
+            # 提供的节点（只作为拨号目标被引用，不需要改它的定义）。
+            for name in path[:-1]:
+                if name not in proxies:
+                    return ([], "节点 %s 由 proxy-providers 提供或配置里没有定义，"
+                            "无法注入 dialer-proxy" % name, "no_definition")
+        return path, "", ""
+
+    def _evaluate_node_chains(self, names, doc_proxies=None):
+        """按当前节点名单/禁用名单判定每条节点级链式是否生效，返回 target→状态。"""
+        chains = getattr(self, "node_chains", None)
+        if not isinstance(chains, dict):
+            chains = {}
+        off = set(getattr(self, "disabled_nodes", None) or ())
+        active = set(names) if names else None
+        states = {}
+        for target in chains:
+            rec = chains.get(target) or {}
+            via = str((rec.get("via") if isinstance(rec, dict) else rec) or "").strip()
+            if target in off:
+                states[target] = {
+                    "node": target, "via": via, "path": [], "effective": False,
+                    "status": "disabled", "error": "目标节点已停用", "kind": "disabled"}
+                continue
+            if active is not None and target not in active:
+                states[target] = {
+                    "node": target, "via": via, "path": [], "effective": False,
+                    "status": "invalid", "error": "目标节点不在当前池里", "kind": "missing"}
+                continue
+            path, err, kind = self._resolve_node_chain_path(
+                target, chains, active, off, proxies=doc_proxies)
+            if err:
+                states[target] = {
+                    "node": target, "via": via, "path": [], "effective": False,
+                    "status": "invalid", "error": err, "kind": kind}
+            else:
+                states[target] = {
+                    "node": target, "via": via, "path": path, "effective": True,
+                    "status": "ok", "error": "", "kind": ""}
+        return states
+
+    def _apply_node_chains(self, doc, names):
+        """把节点级链式注入运行配置的 proxy 定义（只改内存里的运行配置 doc）。"""
+        proxies = doc.get("proxies")
+        if not isinstance(proxies, list):
+            proxies = []
+            doc["proxies"] = proxies
+        by_name = {str(p.get("name")): p for p in proxies
+                   if isinstance(p, dict) and p.get("name")}
+        states = self._evaluate_node_chains(names, by_name)
+        for target, st in states.items():
+            if not st.get("effective"):
+                continue
+            path = list(st.get("path") or [])
+            for i in range(len(path) - 1):
+                proxy = by_name.get(path[i])
+                if proxy is None:
+                    st.update({"effective": False, "status": "invalid",
+                               "error": "节点 %s 由 proxy-providers 提供或配置里没有定义，"
+                                        "无法注入 dialer-proxy" % path[i],
+                               "path": [], "kind": "no_definition"})
+                    break
+                proxy["dialer-proxy"] = path[i + 1]
+        self.node_chain_state = states
+        return states
+
+    def _chain_states(self):
+        states = getattr(self, "node_chain_state", None)
+        if isinstance(states, dict):
+            return states
+        states = self._evaluate_node_chains(list(getattr(self, "node_list", None) or []))
+        self.node_chain_state = states
+        return states
+
+    def _explicit_proxy_names_from_source(self):
+        """source.yaml 里显式 proxies 的名字集合；读不到返回 None（不拦）。"""
+        path = getattr(self, "source_path", "")
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            with open(path, "rb") as fh:
+                doc = yaml.safe_load(fh.read().decode("utf-8-sig", "replace"))
+        except Exception:  # noqa: BLE001 - 读不出来交给 reload 报错
+            return None
+        if not isinstance(doc, dict):
+            return None
+        proxies = doc.get("proxies")
+        if not isinstance(proxies, list):
+            return set()
+        return {str(p.get("name")) for p in proxies
+                if isinstance(p, dict) and p.get("name")}
+
+    def _chain_kernel_paths(self, states):
+        """从内核 /proxies 读回每条有效链式的实际 dialer-proxy 链并与配置比对。"""
+        targets = [t for t, s in (states or {}).items() if s.get("effective")]
+        if not targets:
+            return {}
+        try:
+            kernel_proxies = self.ctrl.proxies()
+        except Exception as exc:  # noqa: BLE001 - 读不到 /proxies 是失败态
+            err = "内核不可用：读不到 /proxies（%s）" % str(exc)[:160]
+            return {t: {"ok": False, "path": [], "path_source": "kernel-unavailable",
+                        "error": err, "kernel_dialer": ""} for t in targets}
+        out = {}
+        for target in targets:
+            expected = list((states.get(target) or {}).get("path") or [])[1:]
+            dialers, seen = [], {target}
+            hop = target
+            err = ""
+            for _ in range(NODE_CHAIN_MAX_HOPS + 1):
+                info = kernel_proxies.get(hop) if isinstance(kernel_proxies, dict) else None
+                if not isinstance(info, dict):
+                    if not dialers:
+                        err = "内核 /proxies 里没有 %s" % hop
+                    break
+                dialer = str(info.get("dialer-proxy") or "").strip()
+                if not dialer:
+                    break
+                if dialer in seen:
+                    err = "内核 dialer-proxy 成环：%s → %s" % (hop, dialer)
+                    break
+                seen.add(dialer)
+                dialers.append(dialer)
+                hop = dialer
+            if err:
+                out[target] = {"ok": False, "path": [target] + dialers,
+                               "path_source": "kernel-missing", "error": err,
+                               "kernel_dialer": dialers[0] if dialers else ""}
+            elif not dialers:
+                out[target] = {
+                    "ok": False, "path": [],
+                    "path_source": "kernel-missing",
+                    "error": "内核 /proxies 读不到预期的 dialer-proxy：%s 没有 dialer-proxy"
+                             "（配置没生效）" % target,
+                    "kernel_dialer": ""}
+            elif dialers != expected:
+                out[target] = {
+                    "ok": False, "path": [target] + dialers,
+                    "path_source": "kernel-mismatch",
+                    "error": "内核 dialer-proxy 链是 %s，不是配置的 %s"
+                             % (" → ".join([target] + dialers),
+                                " → ".join([target] + expected)),
+                    "kernel_dialer": dialers[0]}
+            else:
+                out[target] = {"ok": True, "path": [target] + dialers,
+                               "path_source": "kernel", "error": "",
+                               "kernel_dialer": dialers[0]}
+        return out
+
+    def _prune_missing_node_chains(self, names):
+        """删掉已从来源里删除的目标节点链式配置（禁用节点保留为显式无效）。"""
+        chains = getattr(self, "node_chains", None)
+        if not isinstance(chains, dict) or not chains:
+            return []
+        known = set(names or ()) | set(getattr(self, "disabled_nodes", None) or ())
+        removed = sorted(t for t in chains if t not in known)
+        if not removed:
+            return []
+        new = {t: dict(v) for t, v in chains.items() if t in known}
+        saved, _write = self._save_node_chains(new)
+        if not saved:
+            return []
+        self.node_chains = new
+        self.node_chain_state = None
+        delays = getattr(self, "chain_delays", None)
+        if isinstance(delays, dict):
+            for t in removed:
+                delays.pop(t, None)
+        return removed
+
+    def _clear_chain_measurements_for(self, nodes):
+        """清掉指定节点（及链路径经过它们的节点）的旧链式测速证据。"""
+        affected = set(str(n) for n in (nodes or ()) if str(n))
+        if not affected:
+            return
+        try:
+            states = self._chain_states()
+        except Exception:  # noqa: BLE001 - 清理失败不该盖住主操作
+            states = {}
+        for target, st in states.items():
+            if target in affected or affected & set(st.get("path") or []):
+                affected.add(target)
+        delays = getattr(self, "chain_delays", None)
+        if isinstance(delays, dict):
+            for target in affected:
+                delays.pop(target, None)
+        last_delays = getattr(self, "last_delays", None)
+        if isinstance(last_delays, dict) and any(n in last_delays for n in affected):
+            for n in affected:
+                last_delays.pop(n, None)
+            saver = getattr(self, "_save_last_delays", None)
+            if callable(saver):
+                try:
+                    saver(dict(last_delays))
+                except Exception as exc:  # noqa: BLE001 - 写盘失败已记 state_write
+                    self.log("node chain clear last_delays failed: %s" % exc)
+
+    def set_node_chain(self, node, via):
+        """配置/修改/清除一个节点的链式，持久化并 reload；失败回滚。"""
+        node = str(node or "").strip()
+        via = str(via or "").strip()
+        if not node:
+            raise ValueError("缺少节点名（node）")
+        with self._lock:
+            if getattr(self, "_measure_inflight", None) is not None:
+                raise PoolError("测速正在进行中，等这一轮结束再改链式配置")
+            if not getattr(self, "runtime_ok", False):
+                raise PoolError("运行时未就绪：先导入配置并等内核起来")
+            names = list(getattr(self, "node_list", None) or [])
+            off = set(getattr(self, "disabled_nodes", None) or ())
+            active = set(names)
+            if node in off:
+                raise PoolError("目标节点已停用：%s" % node)
+            if node not in active:
+                raise PoolError("目标节点不在当前池里：%s" % node)
+            old = {k: dict(v) for k, v in
+                   (getattr(self, "node_chains", None) or {}).items()}
+            if via:
+                if via == node:
+                    raise ValueError("目标和中转不能是同一个节点")
+                if via in off:
+                    raise PoolError("中转节点已停用：%s" % via)
+                if via not in active:
+                    raise PoolError("中转节点不在当前池里：%s" % via)
+                explicit = self._explicit_proxy_names_from_source()
+                if explicit is not None and (node not in explicit or via not in explicit):
+                    bad = node if node not in explicit else via
+                    raise PoolError(
+                        "配置拒绝：节点 %s 由 proxy-providers 提供或来源里没有定义，"
+                        "无法注入 dialer-proxy" % bad)
+                new = dict(old)
+                new[node] = {"via": via, "updated_ts": time.time()}
+            else:
+                new = {k: v for k, v in old.items() if k != node}
+            if via:
+                # 逐条校验候选配置里的所有链：成环、超 4 跳、链上节点缺失/禁用都拒绝。
+                for target in new:
+                    _path, err, kind = self._resolve_node_chain_path(
+                        target, new, active, off, proxies=None)
+                    if not err:
+                        continue
+                    if kind in ("cycle", "too_long"):
+                        raise ValueError(err)
+                    if kind == "missing" and "缺少" in err:
+                        raise ValueError(err)
+                    raise PoolError(err)
+            try:
+                old_states = self._chain_states()
+            except Exception:  # noqa: BLE001
+                old_states = {}
+            affected = {node}
+            for target, st in (old_states or {}).items():
+                if node in set(st.get("path") or []) or target == node:
+                    affected.add(target)
+            saved, write = self._save_node_chains(new)
+            if not saved:
+                reason = (write or {}).get("reason") or "写盘失败"
+                raise PoolError("链式配置没写进盘（%s）；已回滚，未改内存" % reason)
+            prev_chains, prev_state = self.node_chains, self.node_chain_state
+            self.node_chains = new
+            self.node_chain_state = None
+            self._clear_chain_measurements_for(affected)
+            try:
+                reload_res = self.reload()
+            except Exception as exc:  # noqa: BLE001 - 重载失败必须回滚
+                self.node_chains = prev_chains
+                self.node_chain_state = prev_state
+                self._save_node_chains(prev_chains)
+                raise PoolError("链式配置已回滚：重载失败（%s）" % exc) from None
+            self.node_chain_state = None
+            chain = self._node_chain_row_info(node)
+            return {
+                "node": node, "via": via, "cleared": not bool(via),
+                "chain": chain, "chains": self.node_chains_view(),
+                "saved": True, "write": None, "reload": reload_res,
+            }
+
+    def _node_chain_row_info(self, name):
+        """节点行里的链式字段；没配置返回 None。"""
+        config = getattr(self, "node_chains", None)
+        config = config if isinstance(config, dict) else {}
+        states = self._chain_states()
+        if name not in config and name not in states:
+            return None
+        st = states.get(name) or {}
+        rec = config.get(name) or {}
+        via = str(st.get("via") or
+                  (rec.get("via") if isinstance(rec, dict) else rec) or "").strip()
+        configured_path = list(st.get("path") or [])
+        delays = getattr(self, "chain_delays", None)
+        info = delays.get(name) if isinstance(delays, dict) else None
+        if not isinstance(info, dict):
+            info = {}
+        effective = bool(st.get("effective")) if st else False
+        error = ""
+        if st and not effective:
+            error = str(st.get("error") or "链式配置不可用")
+            status = st.get("status") or "invalid"
+            path, path_source, delay_ms, measured_ts = [], "", None, None
+        elif info:
+            status = str(info.get("status") or ("ok" if isinstance(info.get("delay_ms"), int)
+                                                else "fail"))
+            error = str(info.get("error") or (st.get("error") if st else "") or "")
+            delay_ms = info.get("delay_ms") if isinstance(info.get("delay_ms"), int) else None
+            path = list(info.get("path") or [])
+            path_source = str(info.get("path_source") or "")
+            measured_ts = info.get("measured_ts")
+        else:
+            status = "untested"
+            path = configured_path
+            path_source = ""
+            delay_ms = None
+            measured_ts = None
+        return {
+            "node": name, "via": via, "path": path, "configured_path": configured_path,
+            "effective": effective, "status": status, "error": error,
+            "delay_ms": delay_ms, "chain_delay_ms": delay_ms,
+            "path_source": path_source, "measured_ts": measured_ts,
+            "hops": max(0, len(configured_path) - 1) if configured_path else 0,
+        }
+
+    def node_chains_view(self):
+        config = getattr(self, "node_chains", None)
+        config = config if isinstance(config, dict) else {}
+        states = self._chain_states()
+        names = sorted(set(config) | set(states))
+        rows = []
+        for name in names:
+            row = self._node_chain_row_info(name)
+            if row is not None:
+                rows.append(row)
+        effective = sum(1 for r in rows if r.get("effective"))
+        return {"configured": len(rows), "effective": effective,
+                "broken": len(rows) - effective, "chains": rows}
 
     def set_node_disabled(self, name, disabled):
         """Enable/disable one node and persist it.
@@ -5250,6 +5670,13 @@ class Pool:
           取最小；中转自己若也是链式，就接着拼（深度上限 3，再多只会更慢）。
         - 成环、超深、没有可用中转 → 返回 [name]（直连），让上层按实际情况处理。
         """
+        states = self._chain_states() if getattr(self, "node_chains", None) else {}
+        st = states.get(name)
+        if st:
+            # 节点级链式优先于自动取路；配置无效时也不退回自动/直连。
+            if st.get("effective") and len(st.get("path") or []) > 1:
+                return list(st["path"])
+            return [name]
         _seen = set() if _seen is None else _seen
         settings = getattr(self, "settings", None) or {}
         max_ms = int(settings.get("max_ms") or 500)
@@ -5300,6 +5727,10 @@ class Pool:
         中转 T 自己若也是链式，就先把 T 的链式代理合成好，再让 N 指向它——
         这就是「链式拼链式」：两段各自的最短路径接在一起。
         """
+        states = self._chain_states() if getattr(self, "node_chains", None) else {}
+        if name in states:
+            # 有效节点级链式已注入运行配置的节点定义；无效时也不走自动链式。
+            return name if name in by_name else None
         path = self.resolve_path(name)
         if len(path) <= 1:
             return name if name in by_name else None
@@ -5507,6 +5938,10 @@ class Pool:
         if batch is None:
             batch = self._visible_delays_with_ts()
         names = set(self.node_list if names is None else names)
+        chain_states = (self._chain_states()
+                        if getattr(self, "node_chains", None) else {})
+        chain_bad = {t: str(s.get("error") or "链式配置不可用")
+                     for t, s in chain_states.items() if not s.get("effective")}
         first, last = self.port_range
         plan = []
         skips = {}
@@ -5554,6 +5989,12 @@ class Pool:
                 if via == members[0]:
                     skips[port] = "via 与落点节点相同"
                     continue
+                # 节点级链式对 chain 条目的落点让位（显式 via 优先）；但显式 via
+                # 自己若配置了无效链式，作为尾链同样明确跳过，不静默退直连。
+                if via in chain_bad:
+                    skips[port] = "节点链式不可用: %s（%s）" % (via, chain_bad[via])
+                    skip_kinds[port] = "node_chain_dead"
+                    continue
                 # 只要提示文本：测速口径**不用来**决定 via 的去留（见 _delay_state）。
                 _, landing_hint = self._delay_state(members[0], batch)
                 _, via_hint = self._delay_state(via, batch)
@@ -5561,6 +6002,13 @@ class Pool:
                     hints.append(("landing_slow", "落点" + landing_hint))
                 if via_hint:
                     hints.append(("via_slow", "via " + via_hint))
+            else:
+                bad = [(m, chain_bad[m]) for m in members if m in chain_bad]
+                if bad:
+                    skips[port] = "节点链式不可用: %s" % "；".join(
+                        "%s（%s）" % (m, why) for m, why in bad)
+                    skip_kinds[port] = "node_chain_dead"
+                    continue
             plan.append({
                 "entry": entry,
                 "port": port,
@@ -5605,9 +6053,12 @@ class Pool:
             p for p in proxies
             if not (isinstance(p, dict) and str(p.get("name") or "").startswith(POOL_PREFIX))
         ]
+        self._apply_node_chains(doc, names)
+        chain_states = self._chain_states()
+        chain_bad = {n for n, st in chain_states.items() if not st.get("effective")}
         for g in groups:
             if isinstance(g, dict) and g.get("name") == GROUP_PROBE:
-                g["proxies"] = list(names) + ["DIRECT"]
+                g["proxies"] = [n for n in names if n not in chain_bad] + ["DIRECT"]
         listeners = self._probe_listener() + self._local_listeners()
         # 每个成员节点按它的最短路径换成实际用的代理名（自动链式对使用者透明）。
         by_name = {p.get("name"): p for p in proxies if isinstance(p, dict) and p.get("name")}
@@ -5634,7 +6085,12 @@ class Pool:
                 chained["name"] = chain_name
                 # 落点节点自己也有最短路径时，把这条链接在它后面：
                 # [落点, 自动中转…] + [手写 via] → 最多 AUTO_PATH_MAX_HOPS 跳。
-                path = self.resolve_path(members[0])
+                # 端口条目显式 via 优先于落点节点的节点级链式：落点配了节点级链式
+                # 时也不把落点自己的 via 塞进这条条目的路径。
+                if members[0] in chain_states:
+                    path = [members[0]]
+                else:
+                    path = self.resolve_path(members[0])
                 # 手写 via 一律照拼：测速不达标（超门限 / timeout / 没测过）**不摘它**。
                 # 线上 20004 反证过——两个节点测速都 timeout，实测 3.7s 仍通，出口还是
                 # 落点自己的 IP；摘掉 via 等于把一条能用的链静默换成别的出口路径。
@@ -6102,6 +6558,10 @@ class Pool:
                 names = [n for n in all_names if n not in self.disabled_nodes]
                 if not names:
                     raise ConfigError("所有节点都被禁用，至少启用一个")
+                # 节点级链式：删掉已从来源里消失的目标配置（禁用节点保留为显式无效），
+                # 再交给 _phase2_doc 注入 dialer-proxy。
+                self.node_chain_state = None
+                self._prune_missing_node_chains(names)
                 stats = self._phase2_doc(doc, names)
                 # 第二次加载也走临时文件：条目生成有问题时 mihomo 拒绝的是临时
                 # 文件，runtime/config.yaml 仍是上一份能跑的配置。
@@ -6144,6 +6604,7 @@ class Pool:
                     # （面板 toast、自动化、日志）不该把这批数当成此刻的事实。
                     "delays_ts": stats.get("delays_ts"),
                     "delays_age_s": stats.get("delays_age_s"),
+                    "node_chains": self.node_chains_view(),
                     "removed_inbounds": sorted(removed),
                     "dropped_listeners": dropped_listeners,
                 }
@@ -6762,54 +7223,203 @@ class Pool:
                 proc.kill()
         self.proc = None
 
-    def refresh_delays(self, timeout_ms=None):
-        """全量测速。
+    def refresh_delays(self, timeout_ms=None, nodes=None):
+        """全量 / 指定名单 / 单节点测速（item 207 扩展）。
 
         测速是一次 group_delay 打完 294 个节点，可能要几十秒到几分钟。
         这段**不能**握着全局锁——握着它的时候，保存端口条目、改设置、启停节点
         这些写接口全在排队（2026-12-11 在干净实例上实测：保存条目 2 分钟不返回，
         期间连 /api/v1/status 都连不上）。所以只在读写共享状态时进锁。
+
+        ``nodes`` 为 None = 全量（保持旧行为/旧回执）；给名单 = 只测这些节点（单节点
+        或多节点），回执仍以 {节点: 延迟} 为体。同一范围并发走 single-flight 共享
+        一轮结果；不同范围并发/配置变更遇到正在测速时明确报错，不互相覆盖。
         """
+        if isinstance(nodes, str):
+            nodes = [nodes]
+        scope = None if nodes is None else [
+            str(n).strip() for n in nodes if str(n).strip()]
+        key = () if nodes is None else tuple(scope)
+        guard = getattr(self, "_measure_guard", None)
+        if guard is None:
+            with _POOL_ATTR_LOCK:
+                guard = getattr(self, "_measure_guard", None)
+                if guard is None:
+                    guard = threading.Lock()
+                    self._measure_guard = guard
+        with guard:
+            cur = getattr(self, "_measure_inflight", None)
+            owner = cur is None
+            if owner:
+                entry = {"key": key, "scope": scope,
+                         "event": threading.Event(), "result": None, "error": None}
+                self._measure_inflight = entry
+            elif cur.get("key") == key:
+                entry = cur
+            else:
+                raise PoolError("测速正在进行中（正在测另一批节点），等这一轮结束再试")
+        if not owner:
+            entry["event"].wait()
+            if entry.get("error") is not None:
+                raise entry["error"]
+            src = entry.get("result")
+            out = DelayRefresh(src) if src is not None else DelayRefresh()
+            out.ipq = getattr(src, "ipq", None)
+            out.chains = getattr(src, "chains", None)
+            return out
+        try:
+            out = self._refresh_delays_impl(timeout_ms, scope)
+            entry["result"] = out
+            return out
+        except Exception as exc:
+            entry["error"] = exc
+            raise
+        finally:
+            with guard:
+                if getattr(self, "_measure_inflight", None) is entry:
+                    self._measure_inflight = None
+            entry["event"].set()
+
+    def _refresh_delays_impl(self, timeout_ms, scope):
         with self._lock:
             if not self.runtime_ok:
                 raise PoolError("运行时未就绪，先导入配置")
             url = self.settings["test_url"]
             if timeout_ms is None:
                 timeout_ms = min(3000, max(1000, int(self.settings["max_ms"]) * 3))
-            nodes = list(self.node_list)
-        # HUB-PROBE 组里是全部节点 + DIRECT，用它一次测完，不必给每个节点开端口；锁外测。
-        res = self.ctrl.group_delay(GROUP_PROBE, url, timeout_ms)
-        with self._lock:
-            self.cache.bulk_put({n: res.get(n) for n in self.node_list})
-            snapshot = {}
-            for n in self.node_list:
+            all_names = list(self.node_list)
+            if scope is None:
+                full = True
+                target_names = all_names
+            else:
+                full = False
+                off = set(getattr(self, "disabled_nodes", None) or ())
+                target_names, bad = [], []
+                for n in scope:
+                    if n in off:
+                        bad.append("节点已停用：%s" % n)
+                    elif n not in all_names:
+                        bad.append("节点不在当前池里：%s" % n)
+                    elif n not in target_names:
+                        target_names.append(n)
+                if bad:
+                    raise PoolError("；".join(bad))
+                if not target_names:
+                    raise ValueError("缺少要测速的节点名")
+            states = self._chain_states()
+        # 测速在锁外做：不能握着全局锁等网络。全量走 HUB-PROBE 组；scoped 逐节点
+        # 走 /proxies/<name>/delay（若配置了 dialer-proxy，内核会走链式路径）。
+        raw = {}
+        details = {}
+        if full:
+            res = self.ctrl.group_delay(GROUP_PROBE, url, timeout_ms)
+            res = res if isinstance(res, dict) else {}
+            for n in target_names:
                 v = res.get(n)
-                snapshot[n] = v if isinstance(v, int) else "x"
-            self.last_delays = snapshot
+                raw[n] = v if isinstance(v, int) else None
+        else:
+            for n in target_names:
+                try:
+                    detail = self.ctrl.proxy_delay_detail(n, url, timeout_ms) or {}
+                except Exception as exc:  # noqa: BLE001 - 单节点失败写进回执
+                    detail = {"delay": None, "error": str(exc)}
+                val = detail.get("delay")
+                raw[n] = val if isinstance(val, int) else None
+                details[n] = str(detail.get("error") or "")
+        # 链式节点必须从内核 /proxies 读回真实 dialer-proxy 并和配置比对；不拿请求
+        # 参数/持久配置冒充。没有配置链式时不碰 /proxies（保持旧测试/旧行为）。
+        kernel_paths = self._chain_kernel_paths(states) if states else {}
+        with self._lock:
+            now = time.time()
+            snapshot = {}
+            accepted = {}
+            out = DelayRefresh()
+            chain_delays = dict(getattr(self, "chain_delays", None) or {})
+            cache_map = {}
+            for n in target_names:
+                st = states.get(n)
+                delay = raw.get(n) if isinstance(raw.get(n), int) else None
+                if st:
+                    v = kernel_paths.get(n) or {}
+                    if not st.get("effective"):
+                        val, record = "x", {
+                            "node": n, "via": st.get("via", ""), "delay_ms": None,
+                            "status": "fail",
+                            "error": str(st.get("error") or "链式配置不可用"),
+                            "path": [], "path_source": "invalid", "measured_ts": None}
+                    elif not v.get("ok"):
+                        val, record = "x", {
+                            "node": n, "via": st.get("via", ""), "delay_ms": None,
+                            "status": "fail",
+                            "error": str(v.get("error") or "内核路径校验失败"),
+                            "path": list(v.get("path") or []),
+                            "path_source": str(v.get("path_source") or "kernel-missing"),
+                            "measured_ts": now}
+                    elif delay is None:
+                        why = details.get(n, "") if not full else ""
+                        msg = "链式测速没有延迟（超时）" + ("：%s" % why if why else "")
+                        val, record = "x", {
+                            "node": n, "via": st.get("via", ""), "delay_ms": None,
+                            "status": "fail", "error": msg,
+                            "path": list(v.get("path") or []),
+                            "path_source": "kernel", "measured_ts": now}
+                    else:
+                        val, record = delay, {
+                            "node": n, "via": st.get("via", ""), "delay_ms": delay,
+                            "status": "ok", "error": "",
+                            "path": list(v.get("path") or []),
+                            "path_source": "kernel", "measured_ts": now}
+                    chain_delays[n] = record
+                    snapshot[n] = val
+                    accepted[n] = delay if val != "x" else None
+                    out[n] = val
+                    cache_map[n] = accepted[n]
+                else:
+                    val = delay if delay is not None else "x"
+                    snapshot[n] = val
+                    accepted[n] = delay
+                    cache_map[n] = delay
+                    if full:
+                        if n in res:
+                            out[n] = res.get(n)
+                    else:
+                        out[n] = val
+            if full:
+                self.cache.bulk_put({n: cache_map.get(n) for n in all_names})
+            else:
+                self.cache.bulk_put({n: cache_map.get(n) for n in target_names})
+            if full:
+                self.last_delays = snapshot
+            else:
+                merged = dict(getattr(self, "last_delays", None) or {})
+                merged.update(snapshot)
+                self.last_delays = merged
             # 时间跟着这份内存里的结果走（不是跟着文件走）：这一轮测完就是现在，
             # 写盘失败只是「重启后会退回上一份」，不影响这批数字的年龄。
-            self.last_delays_ts = time.time()
-            self._save_last_delays(snapshot)
+            self.last_delays_ts = now
+            self._save_last_delays(dict(self.last_delays))
+            self.chain_delays = chain_delays
             # 这一轮 ipq 的回执（见 check_ip_quality）：以前它唯一的调用方把它整个丢掉，
             # 于是「这一轮出口 IP / 纯度有没有更新、哪个源挂了」只有 service.log 知道。
             # 挂在 DelayRefresh 的 .ipq 上，{节点: 延迟} 的形状不变（item 115）。
             ipq = None
-            self._geo_pending = False
-            try:
-                # item 206：出口 IP / 地理分析始终随测速触发；ipq_enabled 只决定
-                # check_ip_quality() 里要不要跑四源纯度评分。
-                ipq = self.check_ip_quality()
-            except Exception as exc:
-                # check_ip_quality() 自己已经兜底（源失败进回执、内部错误进
-                # ipq_health 并返回回执）。走到这里说明兜底也坏了：留一行，
-                # **不再把 traceback 折进日志行**（item 115 第 5 条）。
-                self.log("ipq 失败（兜底也出错）：%s: %s"
-                         % (type(exc).__name__, str(exc)[:120]))
-            out = DelayRefresh((n, res[n]) for n in self.node_list if n in res)
+            if full:
+                self._geo_pending = False
+                try:
+                    # item 206：出口 IP / 地理分析始终随测速触发；ipq_enabled 只决定
+                    # check_ip_quality() 里要不要跑四源纯度评分。
+                    ipq = self.check_ip_quality()
+                except Exception as exc:
+                    # check_ip_quality() 自己已经兜底（源失败进回执、内部错误进
+                    # ipq_health 并返回回执）。走到这里说明兜底也坏了：留一行，
+                    # **不再把 traceback 折进日志行**（item 115 第 5 条）。
+                    self.log("ipq 失败（兜底也出错）：%s: %s"
+                             % (type(exc).__name__, str(exc)[:120]))
             out.ipq = ipq
+            out.chains = {n: dict(rec) for n, rec in chain_delays.items()}
             return out
 
-    def last_test_counts(self):
+    def last_test_counts(self, names=None):
         """刚测完那一轮的两个口径：``measured``（拿到延迟数值）与 ``usable``（未停用且达标）。
 
         `/api/v1/nodes/test` 的回执一直是 ``count = len(delays)``——那是**有键**的节点数，
@@ -6820,7 +7430,7 @@ class Pool:
         """
         with self._lock:
             delays = dict(self.last_delays or {})
-            names = list(self.node_list)
+            names = list(self.node_list) if names is None else list(names)
             max_ms = int(self.settings.get("max_ms") or 500)
             measured, usable = auto_test_counts(delays, max_ms, names=names,
                                                disabled=self.disabled_nodes)
@@ -7071,6 +7681,8 @@ class Pool:
         # 各走一套逻辑、同一个出口 IP 被拆成两行。
         names = list(self.node_list) + sorted(disabled - set(self.node_list))
         rows = []
+        chain_states = (self._chain_states()
+                        if getattr(self, "node_chains", None) else {})
         for name in names:
             q = self.node_quality.get(name)
             if not isinstance(q, dict):
@@ -7085,6 +7697,9 @@ class Pool:
             is_disabled = name in disabled
             tested = name in fresh
             source = src_map.get(name, "")
+            chain_row = None
+            if name in chain_states or name in (getattr(self, "node_chains", None) or {}):
+                chain_row = self._node_chain_row_info(name)
             row = {
                 "name": name,
                 "names": [name],
@@ -7120,6 +7735,15 @@ class Pool:
                 "tags": quality_tags(q),
                 # 最短路径：空数组 = 直连；[节点, 中转, …] = 自动链式（端口默认就走它）
                 "path": (lambda p: p if len(p) > 1 else [])(self.resolve_path(name)),
+                # 节点级链式（item 207）：路径/延迟必须来自内核 /proxies 读回；
+                # 未配置为 null，失败时 chain_error / path_source 说明原因。
+                "chain": chain_row,
+                "chain_delay_ms": (chain_row.get("delay_ms") if chain_row else None),
+                "chain_path": (list(chain_row.get("path") or [])
+                               if chain_row and str(chain_row.get("path_source") or "")
+                               .startswith("kernel") else []),
+                "path_source": (chain_row.get("path_source") if chain_row else ""),
+                "chain_error": (chain_row.get("error") if chain_row else ""),
             }
             row["available"], row["availability"] = node_availability(
                 delay, max_ms, is_disabled, tested)
@@ -7183,6 +7807,11 @@ class Pool:
             "ip_ts": best.get("ip_ts"),
             "info_ts": best.get("info_ts"),
             "path": best.get("path", []),
+            "chain": best.get("chain"),
+            "chain_delay_ms": best.get("chain_delay_ms"),
+            "chain_path": list(best.get("chain_path") or []),
+            "path_source": best.get("path_source", ""),
+            "chain_error": best.get("chain_error", ""),
             "delay_ms": min(delays) if delays else None,
             "tested": any(r["tested"] for r in live),
             "quality": best["quality"],
@@ -7395,4 +8024,6 @@ class Pool:
         # status 是 GET，这里绝不轮转（真动手的是 ensure_running 之前与 _supervise 的
         # 60 秒检查）；唯一事实源是 logs_view，面板不自己再算一遍。
         st["logs"] = self.logs_view()
+        # 节点级链式（item 207）：配置了哪些、哪些生效/失效、最近一轮链式测速证据。
+        st["node_chains"] = self.node_chains_view()
         return st

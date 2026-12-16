@@ -1,4 +1,4 @@
-"""M0-2：API 契约快照（33 路径 / 34 method+path）与鉴权/静态边界。
+"""M0-2：API 契约快照（34 路径 / 35 method+path，item 207 新增 nodes/chain）与鉴权/静态边界。
 
 本模块只用进程内 ``server.Handler`` + 复用/扩展 ``test_api.FakePool`` 的夹具，
 不启动生产服务、不依赖本机 ``runtime/``、不访问外网/NAS。外部订阅拉取用
@@ -136,7 +136,9 @@ NODE_ITEM = {
     "ip_age_s": None, "quality_age_s": None, "disabled": False, "source": "s1",
     "sources": ["s1"], "match": True, "ip": "", "score_parts": None,
     "quality_sources": [], "country": "", "city": "", "isp": "", "as": "",
-    "tags": [], "path": [], "available": True, "availability": "ok",
+    "tags": [], "path": [], "chain": None, "chain_delay_ms": None,
+    "chain_path": [], "path_source": "", "chain_error": "",
+    "available": True, "availability": "ok",
 }
 
 PORT_ENTRY_VIEW = {
@@ -253,6 +255,8 @@ class ContractPool(FakePool):
             "panel_version": {"commit": "0" * 12, "date": "", "source": "image",
                               "dirty": False},
             "auth": {"required": True, "weak": False, "reason": "已设置 MPOOL_TOKEN"},
+            "node_chains": {"configured": 0, "effective": 0, "broken": 0,
+                            "chains": []},
         }
 
     def nodes_view(self, keywords="", dedupe=True):
@@ -448,16 +452,51 @@ class ContractPool(FakePool):
                 "zone_sync": self.report.get("zone_sync"),
                 "saved": True, "write": None}
 
-    def last_test_counts(self):
+    def last_test_counts(self, names=None):
         return dict(self.counts)
 
-    def refresh_delays(self):
+    refresh_nodes_kwargs = None
+
+    def refresh_delays(self, nodes=None):
+        ContractPool.refresh_nodes_kwargs = nodes
+        if nodes:
+            out = m.DelayRefresh({n: 123 for n in nodes})
+            out.ipq = None
+            out.chains = {n: {"node": n, "via": "b", "delay_ms": 123,
+                              "status": "ok", "error": "",
+                              "path": [n, "b"], "path_source": "kernel",
+                              "measured_ts": 1700000000.0} for n in nodes}
+            return out
         out = m.DelayRefresh({"a": 100})
         out.ipq = {"checked": 2, "enabled": True, "status": "ok", "probed": 2,
                    "updated": 2, "skipped_budget": 0, "sources": {
                        name: {"ok": True, "asked": 1, "answered": 1, "failed": 0}
                        for name in m.IPQ_SOURCES}}
+        out.chains = {}
         return out
+
+    chain_kwargs = None
+
+    def set_node_chain(self, node, via):
+        ContractPool.chain_kwargs = {"node": node, "via": via}
+        if node not in self.node_list:
+            raise m.PoolError("目标节点不在当前池里: %s" % node)
+        if via and via not in self.node_list:
+            raise m.PoolError("中转节点不在当前池里: %s" % via)
+        if via and via == node:
+            raise ValueError("目标和中转不能是同一个节点")
+        info = {"node": node, "via": via,
+                "path": ([node, via] if via else []),
+                "configured_path": ([node, via] if via else []),
+                "effective": bool(via), "status": "untested", "error": "",
+                "delay_ms": None, "chain_delay_ms": None, "path_source": "",
+                "measured_ts": None, "hops": 1 if via else 0}
+        return {"node": node, "via": via, "cleared": not bool(via),
+                "chain": info if via else None,
+                "chains": {"configured": 1 if via else 0,
+                           "effective": 1 if via else 0, "broken": 0,
+                           "chains": [info] if via else []},
+                "saved": True, "write": None, "reload": self.reload()}
 
     def reload(self):
         listeners = [{"port": 20001, "state": "ok", "note": ""}]
@@ -521,6 +560,8 @@ ROUTE_SPECS = {
     "GET /api/v1/chains/suggest": ("GET", "/api/v1/chains/suggest?limit=5", None, None),
     "GET /api/v1/auth": ("GET", "/api/v1/auth", None, None),
     "POST /api/v1/nodes/test": ("POST", "/api/v1/nodes/test", {}, None),
+    "POST /api/v1/nodes/chain": ("POST", "/api/v1/nodes/chain",
+                                 {"node": "a", "via": "b"}, None),
     "POST /api/v1/nodes/disable": ("POST", "/api/v1/nodes/disable",
                                    {"node": "a", "disabled": True}, None),
     "POST /api/v1/settings": ("POST", "/api/v1/settings",
@@ -701,6 +742,21 @@ class TestApiContract(unittest.TestCase):
             return self._json_resp(self._http("GET", "/api/v1/listeners?budget=abc"))
         if name == "nodes_disable_missing_node_400":
             return self._json_resp(self._http("POST", "/api/v1/nodes/disable", {}))
+        if name == "nodes_chain_missing_node_400":
+            return self._json_resp(self._http("POST", "/api/v1/nodes/chain",
+                                              {"via": "b"}))
+        if name == "nodes_chain_bad_via_400":
+            return self._json_resp(self._http("POST", "/api/v1/nodes/chain",
+                                              {"node": "a", "via": 1}))
+        if name == "nodes_chain_unknown_node_409":
+            return self._json_resp(self._http("POST", "/api/v1/nodes/chain",
+                                              {"node": "nope", "via": "b"}))
+        if name == "nodes_test_bad_node_400":
+            return self._json_resp(self._http("POST", "/api/v1/nodes/test",
+                                              {"node": ""}))
+        if name == "nodes_test_bad_nodes_400":
+            return self._json_resp(self._http("POST", "/api/v1/nodes/test",
+                                              {"nodes": "a"}))
         if name == "nodes_disable_body_not_object_400":
             return self._json_resp(self._http("POST", "/api/v1/nodes/disable", []))
         if name == "nodes_disable_bad_json_400":
@@ -859,6 +915,9 @@ class TestApiContract(unittest.TestCase):
         "nodes_bulk_bad_type_400",
         "nodes_bulk_falsy_non_array_409",
         "nodes_bulk_empty_409",
+        "nodes_chain_bad_via_400",
+        "nodes_chain_missing_node_400",
+        "nodes_chain_unknown_node_409",
         "nodes_disable_bad_json_400",
         "nodes_disable_body_not_object_400",
         "nodes_disable_missing_node_400",
@@ -866,6 +925,8 @@ class TestApiContract(unittest.TestCase):
         "nodes_export_bad_type_400",
         "nodes_export_empty_409",
         "nodes_export_unknown_node_409",
+        "nodes_test_bad_node_400",
+        "nodes_test_bad_nodes_400",
         "non_api_post_404",
         "non_api_unknown_404",
         "pick_no_entry_409",

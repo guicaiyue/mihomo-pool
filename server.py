@@ -769,16 +769,49 @@ class Handler(BaseHTTPRequestHandler):
     def _route_post(self, path, query):
         if path == "/api/v1/nodes/test":
             body = self._json_body()
-            res = POOL.refresh_delays()
+            scoped = []
+            if "node" in body:
+                node = body.get("node")
+                if not isinstance(node, str) or not node.strip():
+                    return self._error(400, "node 需为非空节点名")
+                scoped.append(node.strip())
+            if "nodes" in body:
+                nodes = body.get("nodes")
+                if not isinstance(nodes, list):
+                    return self._error(400, "nodes 需为节点名数组")
+                if not nodes:
+                    return self._error(400, "nodes 不能为空")
+                for item in nodes:
+                    if not isinstance(item, str) or not item.strip():
+                        return self._error(400, "nodes 里每一项都需是非空节点名")
+                    if item.strip() not in scoped:
+                        scoped.append(item.strip())
+            res = POOL.refresh_delays(nodes=scoped) if scoped else POOL.refresh_delays()
             # count 是「有键的节点数」，测速超时也在里面（值记成 "x"）——面板以前把它写成
             # 「成功 N 个」，301 个节点里只有 64 个测出数值时也照样说「成功 301 个」。
             # measured / usable 与概览卡共用 auto_test_counts，随回执一起给。
-            counts = POOL.last_test_counts()
+            counts = POOL.last_test_counts(names=scoped) if scoped else POOL.last_test_counts()
             return self._json(200, {"ok": True, "delays": res, "count": len(res),
                                     # 手动测速那一轮的 ipq 回执（源计数 / 截断 / 出口 IP
                                     # 有没有落盘）：以前它被 refresh_delays() 整个丢掉。
                                     "ipq": getattr(res, "ipq", None),
+                                    "scope": scoped,
+                                    "chains": getattr(res, "chains", None),
                                     **counts})
+        if path == "/api/v1/nodes/chain":
+            body = self._json_body()
+            node = body.get("node")
+            if not isinstance(node, str) or not node.strip():
+                return self._error(400, "缺少 node（目标节点名）")
+            via = body.get("via")
+            if via is None:
+                via = ""
+            elif not isinstance(via, str):
+                return self._error(400, "via 需为中转节点名字符串")
+            if body.get("clear"):
+                via = ""
+            res = POOL.set_node_chain(node.strip(), via.strip())
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/nodes/disable":
             body = self._json_body()
             node = str(body.get("node") or "").strip()

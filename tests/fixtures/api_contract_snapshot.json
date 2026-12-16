@@ -159,6 +159,27 @@
       },
       "status": 409
     },
+    "nodes_chain_bad_via_400": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 400
+    },
+    "nodes_chain_missing_node_400": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 400
+    },
+    "nodes_chain_unknown_node_409": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 409
+    },
     "nodes_disable_bad_json_400": {
       "body": {
         "error": "str",
@@ -207,6 +228,20 @@
         "ok": "bool"
       },
       "status": 409
+    },
+    "nodes_test_bad_node_400": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 400
+    },
+    "nodes_test_bad_nodes_400": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 400
     },
     "non_api_post_404": {
       "body": {
@@ -607,6 +642,7 @@
             "last_ok_age_s": "number",
             "last_ok_ts": "number",
             "last_run": {
+              "geo_updated": "number",
               "probed": "number",
               "quality_updated": "bool"
             },
@@ -681,6 +717,10 @@
             "as": "str",
             "availability": "str",
             "available": "bool",
+            "chain": "any",
+            "chain_delay_ms": "any",
+            "chain_error": "str",
+            "chain_path": [],
             "city": "str",
             "country": "str",
             "delay_ms": "number",
@@ -700,6 +740,7 @@
               "str"
             ],
             "path": [],
+            "path_source": "str",
             "quality": "any",
             "quality_age_s": "any",
             "quality_sources": [],
@@ -950,6 +991,7 @@
               "last_ok_age_s": "number",
               "last_ok_ts": "number",
               "last_run": {
+                "geo_updated": "number",
                 "probed": "number",
                 "quality_updated": "bool"
               },
@@ -1042,6 +1084,12 @@
           },
           "mihomo_pid": "number",
           "mihomo_version": "str",
+          "node_chains": {
+            "broken": "number",
+            "chains": [],
+            "configured": "number",
+            "effective": "number"
+          },
           "node_count": "number",
           "panel_version": {
             "commit": "str",
@@ -1396,6 +1444,85 @@
       },
       "status": 200
     },
+    "POST /api/v1/nodes/chain": {
+      "body": {
+        "chain": {
+          "chain_delay_ms": "any",
+          "configured_path": [
+            "str"
+          ],
+          "delay_ms": "any",
+          "effective": "bool",
+          "error": "str",
+          "hops": "number",
+          "measured_ts": "any",
+          "node": "str",
+          "path": [
+            "str"
+          ],
+          "path_source": "str",
+          "status": "str",
+          "via": "str"
+        },
+        "chains": {
+          "broken": "number",
+          "chains": [
+            {
+              "chain_delay_ms": "any",
+              "configured_path": [
+                "str"
+              ],
+              "delay_ms": "any",
+              "effective": "bool",
+              "error": "str",
+              "hops": "number",
+              "measured_ts": "any",
+              "node": "str",
+              "path": [
+                "str"
+              ],
+              "path_source": "str",
+              "status": "str",
+              "via": "str"
+            }
+          ],
+          "configured": "number",
+          "effective": "number"
+        },
+        "cleared": "bool",
+        "node": "str",
+        "ok": "bool",
+        "reload": {
+          "delays_age_s": "number",
+          "delays_ts": "number",
+          "dropped_listeners": "number",
+          "entry_reasons": {
+            "20001": "str"
+          },
+          "listener_problems": [],
+          "listeners": [
+            {
+              "note": "str",
+              "port": "number",
+              "state": "str"
+            }
+          ],
+          "nodes": "number",
+          "port_entries": "number",
+          "removed_inbounds": [],
+          "skipped_entries": [
+            {
+              "port": "number",
+              "reason": "str"
+            }
+          ]
+        },
+        "saved": "bool",
+        "via": "str",
+        "write": "any"
+      },
+      "status": 200
+    },
     "POST /api/v1/nodes/disable": {
       "body": {
         "disabled": "bool",
@@ -1442,6 +1569,7 @@
     },
     "POST /api/v1/nodes/test": {
       "body": {
+        "chains": {},
         "count": "number",
         "delays": {
           "a": "number"
@@ -1485,6 +1613,7 @@
         "max_ms": "number",
         "measured": "number",
         "ok": "bool",
+        "scope": [],
         "total": "number",
         "usable": "number"
       },
