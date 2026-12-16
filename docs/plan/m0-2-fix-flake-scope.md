@@ -104,4 +104,5 @@ M0-2（PR #133 / merge `ddef0e5`）在干净 clone 验收时发现一条既有�
 - 审批/危险区：未触及。只改测试断言与文档；未动 `runtime/`/`configs/`/`bin/`/`.env`/`deploy/`/
   `pipeline.conf`/生产或 NAS；不 tag、不发布。
 - 回滚方式：本分支/PR 为可逆测试与文档提交，`git revert <commit>` 即可恢复；不影响运行时与生产。
-- PR：开好后补链接。
+- PR：<https://github.com/guicaiyue/mihomo-pool/pull/134>（分支 `fix/m0-2-flake-docs`，
+  base `master` `ddef0e5`）。
