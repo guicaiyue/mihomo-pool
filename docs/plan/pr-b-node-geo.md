@@ -1,6 +1,7 @@
 # PR-B 节点地理（item 206）：有延迟节点出口 IP / 地理 / 经纬度 + 按 IP 缓存
 
 > 分支 `fix/pr-b-node-geo`，从 `master` / `origin/master` `d6cd5cd990a11f86cdc2a612cd24872f185516a4` 切出。只推 `origin`（`guicaiyue/mihomo-pool`），不碰 `upstream`、不推 `master`。
+> PR：<https://github.com/guicaiyue/mihomo-pool/pull/136>（base `master`，实现提交 `dadfe25`）。
 > 任务书：`/home/xirizhi/.orca/bots/mihomo-pool/scratch/pr-b-spec.md`；item 206，RUN `84e21f40-ffa7-4df8-9147-70a9b284a4c0`，关键交接键 `mihomo-pool:item-206:d6cd5cd:fix-merged`。本轮只做 PR-B（item 206），不碰 207/209，不 tag、不发布。
 
 ## 加载记录
