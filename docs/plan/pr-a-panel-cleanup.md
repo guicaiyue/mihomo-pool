@@ -97,5 +97,5 @@
 - 退回修复（run 7372，2026-12-17）：检查指出 `restore()` 只调 `refresh()` 未调 `loadSources()/loadNodes()`，恢复历史后来源列表与节点页计数不同步。已改 `restore()` 成功路径为 `loadHistory();loadSources();loadNodes();refresh()`；在 `TestNodesPageCleanup.test_nodes_count_refreshes_on_load_and_source_changes` 加断言钉住该路径；反向去掉 `loadSources();loadNodes()` 时该用例红（实测 FAIL），恢复后绿。改后三条门禁连跑 3 次全绿：854/854（66.813s / 66.651s / 67.213s，OK）、ui-audit 52 pass / 0 warn / 0 fail、contrast 42/42 过 4.5:1。README 节点页计数段同步写明恢复历史也重取来源/历史/节点。
 - 审批/危险区：未触及；回滚 `git revert <commit>` 即可。
 - 分支：`fix/pr-a-panel-cleanup`（从 `origin/master` `a11604c` 切出，只推 `origin`）。
-- PR：<https://github.com/guicaiyue/mihomo-pool/pull/135>（分支 `fix/pr-a-panel-cleanup`，base `master` `a11604c`，实现提交 `65056b6`）。
+- PR：<https://github.com/guicaiyue/mihomo-pool/pull/135>（分支 `fix/pr-a-panel-cleanup`，base `master` `a11604c`，实现提交 `65056b6`，退回修复提交 `fae0de8`）。
 - 交棒：回执 events 块（type=`mihomopool.check`，附 branch、head sha、PR 链接、plan 路径）。
