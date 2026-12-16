@@ -279,6 +279,12 @@ label.f{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;font-size:
    只能点行内的「显示完整地址」在下一行展开，不许再塞回 title。 */
 .tbl td.url{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tbl td.url .url-btn{display:block;margin:2px 0 0;padding:0 6px}
+/* 来源表的定时刷新列：输入框 + 保存/清空两个小按钮 + 下次执行/上次尝试/结果/错误摘要。
+   摘要可能换行，行高按内容走（只覆盖来源表这一列，不影响其它表的 44 行高）。 */
+.tbl td.cron{white-space:normal;height:auto;padding:8px 12px;max-width:280px}
+.tbl td.cron .cron-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.tbl td.cron .cron-input{width:126px;height:28px;padding:0 8px;font-size:12px}
+.tbl td.cron .cron-meta{margin-top:4px}
 /* 展开的那一行是同一份数据的附属信息，不是新数据行：整行宽度、等宽字体、可换行。 */
 .tbl tr.url-row td{height:auto;padding:8px 12px;white-space:normal;background:var(--surface-2)}
 .url-full{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}

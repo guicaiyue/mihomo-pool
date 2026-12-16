@@ -20,7 +20,7 @@
 | [`docs/adr/0005-control-plane.md`](adr/0005-control-plane.md) | 控制面智能默认值、诊断与脱敏 |
 | [`docs/adr/0006-frontend-esm.md`](adr/0006-frontend-esm.md) | 前端原生 ES modules（无构建） |
 | [`docs/STATE_MIGRATION_MATRIX.md`](STATE_MIGRATION_MATRIX.md) | 文件/来源 → 现状语义 → 权威归属 → 目标存储/导出 → 约束/测试 |
-| [`docs/API_CONTRACT.md`](API_CONTRACT.md) | 34 路径 / 35 method+path、鉴权、冻结字段与契约变更审批 |
+| [`docs/API_CONTRACT.md`](API_CONTRACT.md) | 35 路径 / 36 method+path、鉴权、冻结字段与契约变更审批 |
 | [`docs/APPROVAL_MATRIX.md`](APPROVAL_MATRIX.md) | 主人需拍板的 10 项节点与 `pipeline.conf` danger 对照 |
 | [`docs/INTELLIGENCE_DEFAULTS.md`](INTELLIGENCE_DEFAULTS.md) | 控制面能力开关、参数默认值、诊断码、保留期、opt-in |
 | [`docs/TEST_PLAN.md`](TEST_PLAN.md) | 827 例逐文件映射、五层测试划分、新增测试与门禁目标 |
@@ -121,9 +121,9 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | 模块级函数数 | 26 |
 | ≥100 行 `Pool` 方法数 | 8（`__init__`、`repair_port_entry`、`probe_chain`、`_check_ip_quality`、`rebuild_source`、`_phase2_doc`、`port_entries_view`、`reload`） |
 | `server.py` 行数 | 1047 |
-| `server.py` 唯一 `/api/v1` 路径 / method+path | 34 / 35（13 GET + 22 POST，PR-C item 207 有意新增 `/api/v1/nodes/chain`） |
+| `server.py` 唯一 `/api/v1` 路径 / method+path | 35 / 36（13 GET + 23 POST，PR-D item 209 有意新增 `/api/v1/sources/cron`；PR-C 已新增 `/api/v1/nodes/chain`） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 新增节点级链式后端/接口/面板用例后以当轮 `run_all.py` 输出为准；`tests/run_all.py` 加载 13 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 883；PR-D 新增订阅 cron/调度/diff 24 条后 907（当轮实测）；`tests/run_all.py` 加载 13 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 
@@ -214,8 +214,8 @@ HTTP 可同步等待 job 完成以保持既有同步 API 回执，但**不持状
 
 | 类别 | 成员 | 说明 |
 | --- | --- | --- |
-| 进程态（不迁 DB） | `core_health`、`auto_health`、`ipq_health`、`log_health`、`started_ts`、`_last_probes`（`PROBE_STATE_TTL_S=600`）、`panel_version` 缓存、`runtime_ok`/`last_error` | 重启后语义与“新进程”一致；面板显式标注“本进程” |
-| 持久态（迁 DB） | settings、port_entries、disabled_nodes、last_delays/probe_samples、ipq 三缓存、local 身份/cf_base、secret、sources 索引、source_meta/merged_source、历史索引（如做）、events/decisions/node_health/entry_policy_state | 唯一可变权威在 SQLite；`.prune-state.json` 例外保留文件唯一权威 |
+| 进程态（不迁 DB） | `core_health`、`auto_health`、`ipq_health`、`log_health`、`started_ts`、`_last_probes`（`PROBE_STATE_TTL_S=600`）、`panel_version` 缓存、`runtime_ok`/`last_error`、`_source_refresh_inflight` 单飞表 | 重启后语义与“新进程”一致；面板显式标注“本进程” |
+| 持久态（迁 DB） | settings、port_entries、disabled_nodes、last_delays/probe_samples、ipq 三缓存、local 身份/cf_base、secret、sources 索引（含 item 209 `cron/next_run/last_attempt/last_run/last_status/last_error/last_diff`）、source_meta/merged_source、历史索引（如做）、events/decisions/node_health/entry_policy_state | 唯一可变权威在 SQLite；`.prune-state.json` 例外保留文件唯一权威 |
 | 文件权威/只读输入 | `configs/sources/*.yaml`、`configs/history/*`、`configs/history/.prune-state.json`、`configs/ports.conf` | 内容/输入权威；DB 不替代、不静默重建 |
 | 派生产物 | `configs/source.yaml`、`runtime/config.yaml`、`configs/local-node.yaml` | 可由 DB/内容文件原子重建 |
 
@@ -233,6 +233,8 @@ HTTP 可同步等待 job 完成以保持既有同步 API 回执，但**不持状
 | 内核重启退避 | `10s .. 300s` 指数退避（`SUPERVISE_RETRY_MIN_S/MAX_S`） |
 | 核心日志检查 | `CORE_LOG_CHECK_S = 60` 秒（只 `stat`；超 `CORE_LOG_MAX_BYTES=8MiB` 轮转，保留尾部 1MiB 到 `.1`） |
 | 自动测速周期 | `settings.auto_test_s` 秒；失败退避 `AUTO_RETRY_MIN_S=30` .. `AUTO_RETRY_MAX_S=300` |
+| 订阅 cron 调度 | `_cron_loop` 每 `1s` 唤醒调 `scheduler_tick()`（`scheduler_tick(now=...)` 可注入假时钟同步测试）；5 段本地时区 cron，`next_run` 严格晚于当前时刻；重启重算并跳过停机期间错过的窗口；早于下一窗口不补跑；失败也推进 `next_run` |
+| 来源刷新 single-flight | `refresh_url_sources()` 按来源 id 共享 in-flight 结果；同一来源并发拉取只跑一次；每批成功来源只做一次 `rebuild_source()` + 一次 `reload()`；失败不写来源文件/不重建合并；拉取与分析网络在锁外，不阻塞其它面板请求 |
 | 探测状态 TTL | `PROBE_STATE_TTL_S = 600` 秒（重启清空） |
 | 监听口握手 | `LISTEN_PROBE_BUDGET_S=2.0`（`listeners` 预算夹 0.5–10s）；`LISTEN_SETTLE_S=0.2` ×最多 3 次 |
 | IPQ | `IPQ_TTL=48h`、`NODE_IP_TTL=6h`、`IPQ_BUDGET_S=45`、`IPQ_MAX_IPS=40` |
@@ -245,13 +247,13 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 
 分层、827 例映射与新增测试见 [`docs/TEST_PLAN.md`](TEST_PLAN.md)。M0-2 已落地的守卫：
 
-- 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 34 路径 /
-  35 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
+- 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 35 路径 /
+  36 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
   旧字段只增不改（快照缺失/改型红，新增字段通过）；
-- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 34/35/13/22 并与契约快照
+- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 35/36/13/23 并与契约快照
   和 `docs/API_CONTRACT.md` §3 逐项对照；
-- 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量与
-  `docs/STATE_MIGRATION_MATRIX.md` 必含名字；不依赖真实 `runtime/` 文件；
+- 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量、
+  `docs/STATE_MIGRATION_MATRIX.md` 必含名字与 `sources_json_schedule_fields`（item 209）；不依赖真实 `runtime/` 文件；
 - `pipeline.conf` gate 三条命令未放宽、`tests/run_all.py` 仍把 SKIP 当失败（只读断言）；
 - 未来 `mihomo_pool/` 包骨架：包存在即强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
   `domain` 无 I/O/环境/直接时钟、依赖方向、import 无模块级副作用；旧大文件只记基线快照，

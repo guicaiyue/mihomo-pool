@@ -146,6 +146,7 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **每个来源自动生成一个 `[来源] <名称>` 分组**，外加一个 `汇总出口` 组装全部节点，面板上按组切换即可。
 - **节点启停**：节点页行内「禁用 / 启用」按真实节点名走 `POST /api/v1/nodes/bulk`（合并行作用于该出口 IP 下全部真实节点）；面板已不再有勾选/批量启停/导出/清空勾选入口（item 210），`/api/v1/nodes/bulk` 与 `/api/v1/nodes/export` 路由为 API 兼容保留。停用整个来源（`sources/toggle`）会连同它的分组和规则一起摘掉。
 - **节点级链式（item 207）**：节点页每行操作列新增「测速」「链式」（保留启停，仍 6 列）。在「节点链式」块选目标与中转（目标 ← 中转，支持最多 4 跳）保存后，配置写入 `runtime/node_chains.json` 并在运行配置里给链上节点注入 `dialer-proxy`：该节点的单节点/全量/自动测速都是链式端到端延迟，引用该节点的 random/sticky/specify 端口条目与 `GROUP_PROBE` 也走链式；清除后恢复直连。端口条目 `chain` 模式仍按条目自己的落点+显式 `via`（`members`/`via` 字段语义不变），且**显式 `via` 优先于落点节点的节点级链式**；显式 `via` 自己有节点级链式时作为尾链。链式测速的路径只认内核 `GET /proxies` 读回的 `dialer-proxy`（`path_source=kernel`），读不到/不一致/超时/中转停用或删除/provider 无定义都明确报失败原因，不把直连当链式成功；禁用节点的链式配置保留为显式无效，节点从来源删除时剪掉配置。
+- **订阅 cron 定时刷新 + 节点 diff（item 209）**：URL 订阅来源行可填/保存/清空 5 段 cron（`分 时 日 月 周`，支持 `*`、列表、范围、步长，周几 `0-7` 且 0/7=周日；**按服务器本地时区**；留空/清空=不定时更新；非法保存/导入返回 400 可读原因且不落盘、不改原配置）。到点自动走与手动刷新相同的拉取/转换/合并/reload 路径（每轮只 merge/reload 一次、同来源 single-flight、失败保留上次成功内容并推进 `next_run`、停机错过的窗口不补跑）。刷新时按节点名做 diff：**新增**节点触发出口 IP/地理/经纬度分析（无延迟也分析，复用 item 206 的缓存与同 IP 复用规则），**删除**且已不存在于其他来源/合并池的节点清掉 `ipq.json` / `last_delays.json` / `disabled_nodes.json` / `node_chains.json` 中记录并落盘（不动端口条目与其他来源），**未变**节点不重分析、订阅未变不做无谓分析；来源列表行显示 cron、下次执行、上次尝试/结果/错误与新增/删除/未变/分析摘要。文件挂载/粘贴来源不支持 cron。
 - **停用来源后，指向它的规则自动剔除**。mihomo 遇到未知规则目标会拒绝整份配置，剔规则比改写成 DIRECT 更安全：流量落回末尾 MATCH 继续走代理，不会悄悄变成直连。
 - **节点页筛选**：节点页已移除「按来源」下拉；顶部关键词框过滤当前显示行，「只看可用」按服务端 `available` 过滤。来源管理与启停仍在「导入」页。
 - **合并结果的名字与导入时刻会落盘**（`runtime/source_meta.json`）：面板「来源」那行写的是「合并 N 个来源 · 导入于 …（N 小时前）」，重启（每次上线都会重启）后照原样读回。时间只认两种证据——落盘记录（`ts_source: "record"`）与 `configs/source.yaml` 的 mtime（没有记录时，`ts_source: "file"`）；两者都给不出时刻时 `imported_ts` / `imported_age_s` 是 `null`，面板写「导入时间不明」，**绝不拿启动那一刻冒充**（写 0 会被读成「刚导入的」）。`size` / `sha256` 照旧按当前文件重算，那是内容不是时间。
@@ -153,10 +154,11 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 来源相关接口：
 
 ```
-GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count / 进配置 merged_count / file_state；envelope 带 delays_ts/delays_age_s）
+GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count / 进配置 merged_count / file_state；每行带 cron/next_run/next_run_at/last_attempt/last_run/last_status/last_error/last_diff；envelope 带 delays_ts/delays_age_s 与 timezone）
 POST /api/v1/sources/toggle {"id":"...","enabled":false}   停用/启用来源
 POST /api/v1/sources/remove {"id":"..."}        删除来源（历史版本仍留档）
-POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的）
+POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的；回执带调度字段与 diff/新增节点分析摘要）
+POST /api/v1/sources/cron {"id":"...","cron":"*/30 * * * *"}  设置/清空 URL 来源 cron（cron 空串或 clear:true 清空；非法 400；非 URL 来源 409）
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    启用/禁用节点（面板行内启停走单节点/同 IP 组）
 ```
 
@@ -256,8 +258,9 @@ POST /api/v1/config/import_url {"url":"..."}   按订阅地址导入（叠加为
 POST /api/v1/config/import_path {"path":"..."} 按本机文件路径导入（同样叠加为来源）
 GET  /api/v1/auth                            校验 Token：过了才返回 ok / auth_required / required / weak / reason / 节点数（面板进门用；鉴权结论与 status.auth 同一处）
 GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
-GET  /api/v1/sources                         来源列表（节点数/进配置/测出延迟/门限内可用/文件状态 + delays_ts/age：这批数字是哪次测速的）
+GET  /api/v1/sources                         来源列表（节点数/进配置/测出延迟/门限内可用/文件状态 + cron/next_run/last_* + delays_ts/age：这批数字是哪次测速的 + timezone）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
+POST /api/v1/sources/cron {"id":"...","cron":"* * * * *"}  设置/清空 URL 来源的 cron 定时刷新（空=不定时；非法 400；非 URL 来源 409）
 POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      启用/禁用节点（面板行内启停走单节点/同 IP 组；API 兼容保留）
 POST /api/v1/reload                          重新注入并热重载
 POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复也会新增一份留档）

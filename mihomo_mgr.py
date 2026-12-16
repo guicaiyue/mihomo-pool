@@ -5,6 +5,7 @@
 ``configs/ports.conf`` 的 ``range``（默认 20000-20999）里开，数量不随节点数增长。
 """
 import errno
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -44,6 +45,162 @@ GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
 BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible"}
 DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
+
+# ── 订阅来源 cron 定时刷新（item 209，stdlib 实现） ──────────────────────────
+# 支持 5 段（分 时 日 月 周）：* / 列表 , / 范围 - / 步长 /；周几 0-7（0/7=周日）。
+# 不支持名称（MON/JAN）、秒字段/6 段与 @daily 等快捷语法；按服务器本地时区解释。
+CRON_FIELD_NAMES = ("分钟", "小时", "日", "月", "周")
+CRON_FIELD_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+
+
+def _cron_parse_field(text, name, lo, hi):
+    text = str(text if text is not None else "")
+    if not text:
+        raise ValueError("%s字段不能为空" % name)
+    values = set()
+    for part in text.split(","):
+        if not part:
+            raise ValueError("%s字段有空的列表项：%r" % (name, text))
+        if "/" in part:
+            base, _sep, step_text = part.partition("/")
+            if "/" in step_text or not base or not step_text:
+                raise ValueError("%s字段步长写法不对：%s（应为 值/正整数）" % (name, part))
+            if not re.fullmatch(r"\d+", step_text):
+                raise ValueError("%s字段步长需为正整数：%s" % (name, part))
+            step = int(step_text)
+            if step <= 0:
+                raise ValueError("%s字段步长需大于 0：%s" % (name, part))
+            has_step = True
+        else:
+            base = part
+            step = 1
+            has_step = False
+        if base == "*":
+            start, end = lo, hi
+        elif "-" in base:
+            left, _sep, right = base.partition("-")
+            if (not left or not right or "-" in right
+                    or not re.fullmatch(r"\d+", left)
+                    or not re.fullmatch(r"\d+", right)):
+                raise ValueError("%s字段范围写法不对：%s（应为 起-止 且都是数字）" % (name, part))
+            start, end = int(left), int(right)
+            if start > end:
+                raise ValueError("%s字段范围起点大于终点：%s" % (name, part))
+        else:
+            if not re.fullmatch(r"\d+", base):
+                raise ValueError(
+                    "%s字段含不支持的写法：%s（只支持数字、*、列表、范围、步长；"
+                    "不支持英文名称/秒字段/@daily）" % (name, part))
+            start = int(base)
+            end = hi if has_step else start
+        if not (lo <= start <= hi and lo <= end <= hi):
+            raise ValueError("%s字段超出范围 %d-%d：%s" % (name, lo, hi, part))
+        values.update(range(start, end + 1, step))
+    if not values:
+        raise ValueError("%s字段没有匹配值：%r" % (name, text))
+    return values
+
+
+def parse_cron(expr):
+    """解析 5 段 cron；返回规范化结构，非法抛 ValueError（中文可读原因）。"""
+    if not isinstance(expr, str):
+        raise ValueError("cron 需为字符串（5 段：分 时 日 月 周）")
+    raw = expr.strip()
+    if not raw:
+        raise ValueError("cron 不能为空（不定时更新请留空/清空）")
+    if raw.startswith("@"):
+        raise ValueError("不支持 %s 这类快捷语法，请写 5 段 cron（分 时 日 月 周）" % raw.split()[0])
+    parts = raw.split()
+    if len(parts) != 5:
+        raise ValueError("cron 需为 5 段（分 时 日 月 周），当前是 %d 段" % len(parts))
+    parsed = []
+    for text, name, (lo, hi) in zip(parts, CRON_FIELD_NAMES, CRON_FIELD_RANGES):
+        parsed.append(_cron_parse_field(text, name, lo, hi))
+    weekdays = set(parsed[4])
+    if 7 in weekdays:
+        weekdays.discard(7)
+        weekdays.add(0)
+    if not weekdays:
+        # 只写 7 的情况已被归一成 0；这里兜底避免空集合。
+        weekdays = {0}
+    return {
+        "expr": " ".join(parts),
+        "minutes": sorted(parsed[0]),
+        "hours": sorted(parsed[1]),
+        "days": parsed[2],
+        "months": parsed[3],
+        "weekdays": weekdays,
+        "dom_star": parts[2] == "*",
+        "dow_star": parts[4] == "*",
+    }
+
+
+def normalize_cron(expr):
+    """校验并规范化 cron：空/None → ""；非法抛 ValueError；合法返回 5 段文本。"""
+    if expr is None:
+        return ""
+    if not isinstance(expr, str):
+        raise ValueError("cron 需为字符串（5 段：分 时 日 月 周）")
+    text = expr.strip()
+    if not text:
+        return ""
+    try:
+        return parse_cron(text)["expr"]
+    except ValueError as exc:
+        raise ValueError("cron 表达式无效：%s" % exc) from None
+
+
+def cron_next_run(expr, after_ts):
+    """返回严格晚于 after_ts 的下一个匹配时刻 epoch（服务器本地时区）。"""
+    spec = parse_cron(expr)
+    if isinstance(after_ts, bool) or not isinstance(after_ts, (int, float)):
+        raise ValueError("cron_next_run 需要数字时刻 after_ts")
+    origin = float(after_ts)
+    start = datetime.date(*time.localtime(origin)[:3])
+    # 12 年足以覆盖闰年/星期组合；找不到说明这个表达式在现实中永不匹配（如 2 月 31 日）。
+    for offset in range(0, 366 * 12 + 2):
+        day = start + datetime.timedelta(days=offset)
+        if day.month not in spec["months"]:
+            continue
+        dom_ok = day.day in spec["days"]
+        dow = (day.weekday() + 1) % 7  # cron：0=周日，1=周一…6=周六
+        dow_ok = dow in spec["weekdays"]
+        if spec["dom_star"] and spec["dow_star"]:
+            day_ok = True
+        elif spec["dom_star"]:
+            day_ok = dow_ok
+        elif spec["dow_star"]:
+            day_ok = dom_ok
+        else:
+            day_ok = dom_ok or dow_ok
+        if not day_ok:
+            continue
+        for hour in spec["hours"]:
+            for minute in spec["minutes"]:
+                ts = time.mktime((day.year, day.month, day.day,
+                                  hour, minute, 0, 0, 0, -1))
+                if ts > origin:
+                    return float(ts)
+    raise ValueError("cron 在可预见范围内没有匹配时刻：%s" % spec["expr"])
+
+
+def _epoch_text(ts):
+    """epoch → 服务器本地时区字符串；给不出时刻返回 None（不编 0/假时间）。"""
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _server_timezone_label():
+    """服务器本地时区的可读说明（面板/接口用，不写死 Asia/Shanghai）。"""
+    try:
+        name = time.strftime("%Z") or time.tzname[0] or ""
+    except Exception:  # noqa: BLE001
+        name = ""
+    return ("服务器本地时区（%s）" % name) if name else "服务器本地时区"
 
 # configs/history：每次导入 / 刷新 / 恢复都往这里写一份完整副本，而盘点满之后
 # 先坏的是所有状态写盘（条目、设置都存不进），不是留档本身（item 98）。
@@ -691,6 +848,14 @@ class PoolError(Exception):
     pass
 
 
+class SourceFetchError(PoolError):
+    """拉取/转换订阅失败：消息给人读，convert 保留结构化失败原因（可空）。"""
+
+    def __init__(self, message, convert=None):
+        super().__init__(str(message))
+        self.convert = convert
+
+
 class ConfigError(PoolError):
     pass
 
@@ -915,6 +1080,16 @@ class DelayCache:
         with self._lock:
             self._d.clear()
 
+    def drop(self, names):
+        """删掉指定节点的内存延迟记录（节点已从所有来源删除时用）。"""
+        wanted = set(str(n) for n in (names or ()))
+        if not wanted:
+            return
+        with self._lock:
+            for n in list(self._d):
+                if n in wanted:
+                    self._d.pop(n, None)
+
 
 class DelayRefresh(dict):
     """``refresh_delays()`` 的回执：本体仍是 ``{节点: 延迟}``，ipq 的证据挂在 ``.ipq``。
@@ -971,6 +1146,13 @@ class Pool:
         # 「这次启动读不出来」，这两本账必须分开记，面板也分两条横幅）。
         self.state_write_failures = 0
         self.state_write_last = None
+        # item 209：来源 cron 调度与刷新事务用的锁/时钟/线程（都不碰全局 _lock 做网络）。
+        self._now_fn = time.time
+        self._source_refresh_guard = threading.Lock()
+        self._source_refresh_inflight = {}
+        self._cron_stop = threading.Event()
+        self._cron_thread = None
+        self._ipq_run_lock = threading.Lock()
         self.settings = dict(DEFAULT_SETTINGS)
         self._load_settings()
         self.secret = self._load_secret()
@@ -3461,7 +3643,7 @@ class Pool:
             },
         }
 
-    def check_ip_quality(self):
+    def check_ip_quality(self, scope=None):
         """探测出口 IP 与纯度。
 
         探测本身按节点串行、每个最多 8 秒：294 个节点能把整个流程拖到十几分钟。
@@ -3479,8 +3661,10 @@ class Pool:
         算分，这一轮探到的出口 IP 照样落盘；连兜底都出错也只记一次失败、留一行，
         不再把整轮测速带走。
         """
+        guard = self._ipq_run_guard_obj()
         try:
-            return self._check_ip_quality()
+            with guard:
+                return self._check_ip_quality(scope=scope)
         except Exception as exc:  # noqa: BLE001 - 兜底要留证据，不许让调用方的 except 当唯一知情人
             return self._ipq_internal_failure(exc)
 
@@ -3515,7 +3699,7 @@ class Pool:
         rec.pop("ts", None)
         return rec
 
-    def _check_ip_quality(self):
+    def _check_ip_quality(self, scope=None):
         """探测出口 IP、地理位置，并在 ``ipq_enabled=1`` 时算四源纯度。
 
         item 206 起把两条路解耦：
@@ -3534,11 +3718,11 @@ class Pool:
         探测本身仍按节点串行、每个最多 8 秒，锁不罩探测；只把读状态/写结果放锁里。
         """
         try:
-            return self._check_ip_quality_impl()
+            return self._check_ip_quality_impl(scope=scope)
         except Exception as exc:  # noqa: BLE001 - 兜底要留证据，不许让调用方的 except 当唯一知情人
             return self._ipq_internal_failure(exc)
 
-    def _check_ip_quality_impl(self):
+    def _check_ip_quality_impl(self, scope=None):
         with self._lock:
             purity_enabled = bool(int(self.settings.get("ipq_enabled") or 0))
             ips_cache = self._ipq_cache.setdefault("ips", {})
@@ -3556,8 +3740,14 @@ class Pool:
                 self.node_quality = pruned_quality
                 node_ip_cache = pruned_node_ip
                 self._ipq_cache["node_ip"] = node_ip_cache
-            candidates = [n for n in live_nodes
-                          if isinstance(self.last_delays.get(n), int)]
+            scope_names = None
+            if scope is not None:
+                scope_names = {str(n) for n in scope if str(n)}
+                # 新增节点即便暂无延迟也要分析；只分析 scope 内仍在合并池的节点。
+                candidates = [n for n in live_nodes if n in scope_names]
+            else:
+                candidates = [n for n in live_nodes
+                              if isinstance(self.last_delays.get(n), int)]
             node_ip = {}
             todo = []
             for node in candidates:
@@ -3570,7 +3760,10 @@ class Pool:
             quality_before = dict(self.node_quality or {})
 
         if not candidates:
-            reason = "这一轮没有测出延迟的节点（没有可测的出口 IP）"
+            if scope_names is not None:
+                reason = "这一轮没有需要分析的新增节点（不在合并池或已停用）"
+            else:
+                reason = "这一轮没有测出延迟的节点（没有可测的出口 IP）"
             saved, write = False, None
             with self._lock:
                 if pruned:
@@ -4575,7 +4768,12 @@ class Pool:
         data, _err = self._read_state_json(self.sources_index_path)
         if not isinstance(data, list):
             return []
-        return [s for s in data if isinstance(s, dict) and s.get("id")]
+        now = self._now_ts()
+        out = []
+        for s in data:
+            if isinstance(s, dict) and s.get("id"):
+                out.append(self._normalize_source_record(s, now=now))
+        return out
 
     def _save_sources(self):
         return self._persist_state(
@@ -4583,6 +4781,174 @@ class Pool:
             lambda: self._write_state_json(self.sources_index_path, self.sources,
                                            ensure_ascii=False, indent=2),
             self.MEMORY_ONLY_CONSEQUENCE)
+
+    # ---------- 订阅来源 cron / 运行记录（item 209） ----------
+    SOURCE_SCHEDULE_DEFAULTS = {
+        "cron": "",
+        "next_run": None,
+        "last_attempt": None,
+        "last_run": None,
+        "last_status": "never",
+        "last_error": "",
+        "last_diff": None,
+    }
+    SOURCE_SCHEDULE_STATUSES = ("never", "running", "ok", "failed")
+
+    def _now_ts(self):
+        """调度/刷新用的当前时刻；用例可注入假时钟（`p._now_fn`）。"""
+        fn = getattr(self, "_now_fn", None)
+        if callable(fn):
+            try:
+                return float(fn())
+            except Exception:  # noqa: BLE001 - 假时钟出错退回真实时钟
+                pass
+        return time.time()
+
+    @classmethod
+    def _num_or_none(cls, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return float(value)
+
+    def _normalize_source_record(self, raw, now=None):
+        """旧/坏字段宽容归一：缺字段=未设置/未运行，不编时间；坏 cron 保留原文但 next_run=null。"""
+        out = dict(raw)
+        now = self._now_ts() if now is None else float(now)
+        for key, default in self.SOURCE_SCHEDULE_DEFAULTS.items():
+            out.setdefault(key, default)
+        cron_raw = out.get("cron")
+        cron = cron_raw.strip() if isinstance(cron_raw, str) else ""
+        out["cron"] = cron
+        # 兼容旧/坏记录：时间字段非数字一律 None。
+        for key in ("next_run", "last_attempt", "last_run"):
+            out[key] = self._num_or_none(out.get(key))
+        status = out.get("last_status")
+        if status not in self.SOURCE_SCHEDULE_STATUSES:
+            status = "never"
+        if status == "running":
+            # 上次进程在刷新中途退出：重启后不能永远显示「进行中」。
+            status = "failed"
+            if not out.get("last_error"):
+                out["last_error"] = "上次刷新在重启前未完成"
+        out["last_status"] = status
+        out["last_error"] = str(out.get("last_error") or "")
+        if not isinstance(out.get("last_diff"), dict):
+            out["last_diff"] = None
+        if cron:
+            try:
+                out["cron"] = normalize_cron(cron)
+                out["next_run"] = cron_next_run(out["cron"], now)
+            except ValueError:
+                # 坏表达式：照实保留原值供人修改/清空，不编下一次时间。
+                out["next_run"] = None
+        else:
+            out["next_run"] = None
+        return out
+
+    def _source_schedule_view(self, src):
+        """来源行/回执共用的调度视图字段：空值诚实 None/空，不编 0。"""
+        cron = src.get("cron")
+        cron = cron.strip() if isinstance(cron, str) else ""
+        valid_cron = False
+        if cron:
+            try:
+                parse_cron(cron)
+                valid_cron = True
+            except ValueError:
+                valid_cron = False
+        next_run = self._num_or_none(src.get("next_run")) if valid_cron and cron else None
+        last_attempt = self._num_or_none(src.get("last_attempt"))
+        last_run = self._num_or_none(src.get("last_run"))
+        status = src.get("last_status")
+        if status not in self.SOURCE_SCHEDULE_STATUSES:
+            status = "never"
+        last_diff = src.get("last_diff") if isinstance(src.get("last_diff"), dict) else None
+        return {
+            "cron": cron,
+            "next_run": next_run,
+            "next_run_at": _epoch_text(next_run),
+            "last_attempt": last_attempt,
+            "last_attempt_at": _epoch_text(last_attempt),
+            "last_run": last_run,
+            "last_run_at": _epoch_text(last_run),
+            "last_status": status,
+            "last_error": str(src.get("last_error") or ""),
+            "last_diff": dict(last_diff) if last_diff is not None else None,
+        }
+
+    def _apply_schedule_fields(self, item, src):
+        item.update(self._source_schedule_view(src))
+        return item
+
+    def resume_cron_schedules(self, now=None):
+        """重启恢复：按 cron 重算下一次未来窗口并落盘（错过窗口不补跑）。"""
+        now = self._now_ts() if now is None else float(now)
+        for s in self.sources:
+            norm = self._normalize_source_record(s, now=now)
+            # 原地更新保留对象身份（sources 列表被其它视图/调用方引用）。
+            s.clear()
+            s.update(norm)
+        if self.sources:
+            # 启动时把归一/重算后的值写回盘：下次重启前盘上也是未来窗口，
+            # 且旧 sources.json 缺的调度字段升级后一次补齐。
+            saved, write = self._save_sources()
+            return {"changed": True, "saved": saved, "write": write}
+        return {"changed": False, "saved": True, "write": None}
+
+    def _advance_source_next_run(self, src, now):
+        cron = src.get("cron") if isinstance(src.get("cron"), str) else ""
+        cron = cron.strip()
+        if not cron:
+            src["next_run"] = None
+            return None
+        try:
+            nxt = cron_next_run(cron, float(now))
+        except ValueError:
+            nxt = None
+        src["next_run"] = nxt
+        return nxt
+
+    def set_source_cron(self, source_id, cron, now=None):
+        """设置/清空某条 URL 订阅来源的 cron；非法 400（ValueError），写盘失败回滚内存。"""
+        source_id = str(source_id or "").strip()
+        if not source_id:
+            raise ValueError("缺少 id")
+        target = self._find_source(source_id)
+        if target is None:
+            raise PoolError("来源不存在: %s" % source_id)
+        if not target.get("url"):
+            raise PoolError("只有 URL 订阅来源支持定时刷新（本地文件/粘贴来源请手动导入）")
+        if cron is not None and not isinstance(cron, str):
+            raise ValueError("cron 需为字符串（5 段：分 时 日 月 周）")
+        normalized = normalize_cron(cron)
+        now = self._now_ts() if now is None else float(now)
+        next_run = cron_next_run(normalized, now) if normalized else None
+        old = {key: target.get(key) for key in
+               ("cron", "next_run", "last_status", "last_error", "last_diff",
+                "last_attempt", "last_run")}
+        target["cron"] = normalized
+        target["next_run"] = next_run
+        # 清空只取消定时，不抹掉最近的运行记录（那是历史事实）。
+        if not normalized:
+            target.setdefault("last_status", "never")
+            target.setdefault("last_error", "")
+        saved, write = self._save_sources()
+        if not saved:
+            for key, value in old.items():
+                target[key] = value
+        view = self._source_schedule_view(target)
+        return {"source": self._source_public_dict(target),
+                "cron": view["cron"], "next_run": view["next_run"],
+                "next_run_at": view["next_run_at"],
+                "saved": saved, "write": write}
+
+    def _source_public_dict(self, src):
+        """add/toggle/cron 等动作回执里的来源字典（含调度字段）。"""
+        out = dict(src)
+        self._apply_schedule_fields(out, src)
+        return out
 
     def _source_file(self, source_id):
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(source_id or "")) or "source"
@@ -4930,12 +5296,21 @@ class Pool:
             blob = str(sorted((str(k), str(v)) for k, v in payload.items()))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
-    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True,
+                   cron=None):
         """导入一个配置文件/订阅作为一个来源。
 
         重复导入是「更新」而不是「新增」：先按 URL 命中，再按内容 sha256
         命中。每天刷新的订阅因此只占一条记录，不会越积越多。
         """
+        cron_text = None
+        if cron is not None:
+            cron_text = normalize_cron(cron)
+            if not isinstance(cron, str):
+                raise ValueError("cron 需为字符串（5 段：分 时 日 月 周）")
+            # 空串表示「本次不设置/保留已有」：清空走 set_source_cron。
+            if not cron_text:
+                cron_text = None
         text = data.decode("utf-8-sig", "replace")
         try:
             doc = yaml.safe_load(text)
@@ -4972,6 +5347,13 @@ class Pool:
                 "url": url,
                 "enabled": True,
                 "order": len(self.sources),
+                "cron": "",
+                "next_run": None,
+                "last_attempt": None,
+                "last_run": None,
+                "last_status": "never",
+                "last_error": "",
+                "last_diff": None,
             }
             self.sources.append(target)
         else:
@@ -4979,6 +5361,14 @@ class Pool:
                 target["url"] = url
             if name and name != "upload.yaml":
                 target["name"] = name
+            for key, default in self.SOURCE_SCHEDULE_DEFAULTS.items():
+                target.setdefault(key, default)
+        if cron_text:
+            target["cron"] = cron_text
+            try:
+                target["next_run"] = cron_next_run(cron_text, self._now_ts())
+            except ValueError:
+                target["next_run"] = None
         # 这一条来源的 imported_at 是**导入这一刻**算的（存进 configs/sources.json，
         # 多来源那部分一直是对的）；与合并后的整体时刻是两件事，各自落各自的记录。
         ts, at = self._stamp_now()
@@ -5000,7 +5390,8 @@ class Pool:
         self.log("source %s: %s (%d bytes, %d nodes)" % (action, target["id"], len(data), len(proxies or [])))
         if merge:
             self.rebuild_source()
-        return {"source": dict(target), "action": action, "history": history,
+        return {"source": self._source_public_dict(target), "action": action,
+                "history": history,
                 "name_changed": action == "updated" and previous_name != target.get("name"),
                 "url_changed": action == "updated" and previous_url != target.get("url"),
                 "same_content": same_content, "saved": saved, "write": write}
@@ -5040,7 +5431,7 @@ class Pool:
         self.rebuild_source(candidate=candidate)
         target["enabled"] = candidate["enabled"]
         saved, write = self._save_sources()
-        return {"source": dict(target), "saved": saved, "write": write}
+        return {"source": self._source_public_dict(target), "saved": saved, "write": write}
 
     def sources_view(self):
         """面板用的来源列表（三个计数口径各不相同，别互相替代）。
@@ -5082,6 +5473,7 @@ class Pool:
         out = []
         for s in self.sources:
             item = dict(s)
+            self._apply_schedule_fields(item, s)
             a = audit.get(str(s.get("id") or ""), {})
             state = a.get("file_state") or "unreadable"
             item["file_state"] = state
@@ -5129,10 +5521,637 @@ class Pool:
             out.append(item)
         return {
             "sources": out,
+            "timezone": _server_timezone_label(),
             # 与两份视图同源同刻：时间跟着「正在用的那批数」走，不是跟着文件或此刻走。
             "delays_ts": ts if isinstance(ts, (int, float)) else None,
             "delays_age_s": self._age_since(ts),
         }
+
+    # ---------- URL 订阅刷新事务、cron 调度（item 209） ----------
+    def _default_source_fetch(self, url):
+        """没有注入 fetcher 时的最小拉取：只认直出 Clash 配置的订阅。"""
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "clash.meta/mihomo-pool"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read(10 * 1024 * 1024 + 1)
+        if len(data) > 10 * 1024 * 1024:
+            raise SourceFetchError("配置超过 10MB")
+        if not self.looks_like_clash(data):
+            raise SourceFetchError("这份内容不是 Clash 配置")
+        return {"data": data, "convert": None}
+
+    @staticmethod
+    def _unpack_fetch_result(result):
+        convert = None
+        if isinstance(result, dict):
+            data = result.get("data")
+            convert = result.get("convert")
+        elif isinstance(result, tuple) and len(result) == 2:
+            data, convert = result
+        else:
+            data = result
+        if not isinstance(data, (bytes, bytearray)):
+            raise SourceFetchError("拉取没有返回配置内容")
+        return bytes(data), convert
+
+    @staticmethod
+    def _node_names_from_bytes(data):
+        try:
+            doc = yaml.safe_load(bytes(data).decode("utf-8-sig", "replace"))
+        except yaml.YAMLError:
+            return []
+        if not isinstance(doc, dict):
+            return []
+        return [str(p.get("name")) for p in (doc.get("proxies") or [])
+                if isinstance(p, dict) and p.get("name")]
+
+    @staticmethod
+    def _compact_diff(diff):
+        if not isinstance(diff, dict):
+            return None
+        return {
+            "added_count": int(diff.get("added_count") or 0),
+            "removed_count": int(diff.get("removed_count") or 0),
+            "unchanged_count": int(diff.get("unchanged_count") or 0),
+            "analysis": dict(diff.get("analysis") or {}),
+        }
+
+    def _source_refresh_guard_obj(self):
+        guard = getattr(self, "_source_refresh_guard", None)
+        if guard is not None:
+            return guard
+        with _POOL_ATTR_LOCK:
+            guard = getattr(self, "_source_refresh_guard", None)
+            if guard is None:
+                guard = threading.Lock()
+                self._source_refresh_guard = guard
+        return guard
+
+    def _ipq_run_guard_obj(self):
+        guard = getattr(self, "_ipq_run_lock", None)
+        if guard is not None:
+            return guard
+        with _POOL_ATTR_LOCK:
+            guard = getattr(self, "_ipq_run_lock", None)
+            if guard is None:
+                guard = threading.Lock()
+                self._ipq_run_lock = guard
+        return guard
+
+    def _purge_node_caches(self, names):
+        """删除节点不再存在于任何来源/合并池时，清掉它的持久缓存并落盘。"""
+        wanted = set(str(n) for n in (names or ()) if str(n))
+        if not wanted:
+            return {"removed": [], "ipq": False, "last_delays": False,
+                    "disabled": False, "node_chains": False}
+        out = {"removed": sorted(wanted), "ipq": False, "last_delays": False,
+               "disabled": False, "node_chains": False}
+        with self._lock:
+            quality = getattr(self, "node_quality", None)
+            cache = getattr(self, "_ipq_cache", None)
+            ipq_changed = False
+            if isinstance(quality, dict):
+                for n in wanted:
+                    if n in quality:
+                        quality.pop(n, None)
+                        ipq_changed = True
+            if isinstance(cache, dict):
+                node_ip = cache.get("node_ip")
+                ips_cache = cache.get("ips")
+                if isinstance(node_ip, dict):
+                    removed_ips = set()
+                    for n in wanted:
+                        ent = node_ip.pop(n, None)
+                        ipq_changed = True
+                        if isinstance(ent, dict) and ent.get("ip"):
+                            removed_ips.add(ent["ip"])
+                    if isinstance(ips_cache, dict):
+                        referenced = set()
+                        for v in node_ip.values():
+                            if isinstance(v, dict) and v.get("ip"):
+                                referenced.add(v["ip"])
+                        if isinstance(quality, dict):
+                            for q in quality.values():
+                                if isinstance(q, dict) and q.get("ip"):
+                                    referenced.add(q["ip"])
+                        for ip in removed_ips:
+                            if ip not in referenced and ip in ips_cache:
+                                ips_cache.pop(ip, None)
+                                ipq_changed = True
+                if isinstance(ips_cache, dict):
+                    # 兜底：任何已没有任何节点引用的 IP 情报都不再保留。
+                    referenced = set()
+                    if isinstance(node_ip, dict):
+                        referenced |= {v.get("ip") for v in node_ip.values()
+                                       if isinstance(v, dict) and v.get("ip")}
+                    if isinstance(quality, dict):
+                        referenced |= {q.get("ip") for q in quality.values()
+                                       if isinstance(q, dict) and q.get("ip")}
+                    for ip in [k for k in list(ips_cache.keys()) if k not in referenced]:
+                        ips_cache.pop(ip, None)
+                        ipq_changed = True
+            if ipq_changed and hasattr(self, "_ipq_path"):
+                saver = getattr(self, "_save_ipq", None)
+                if callable(saver):
+                    saved, _write = saver()
+                    out["ipq"] = bool(saved)
+            if isinstance(getattr(self, "last_delays", None), dict):
+                changed = False
+                for n in wanted:
+                    if n in self.last_delays:
+                        self.last_delays.pop(n, None)
+                        changed = True
+                cache_obj = getattr(self, "cache", None)
+                if cache_obj is not None and callable(getattr(cache_obj, "drop", None)):
+                    cache_obj.drop(wanted)
+                if changed:
+                    saver = getattr(self, "_save_last_delays", None)
+                    if callable(saver):
+                        saved, _write = saver(dict(self.last_delays))
+                        out["last_delays"] = bool(saved)
+            disabled = getattr(self, "disabled_nodes", None)
+            if isinstance(disabled, set):
+                hit = {n for n in wanted if n in disabled}
+                if hit:
+                    disabled.difference_update(hit)
+                    saver = getattr(self, "_save_disabled", None)
+                    if callable(saver):
+                        saved, _write = saver()
+                        out["disabled"] = bool(saved)
+            chains = getattr(self, "node_chains", None)
+            if isinstance(chains, dict) and chains:
+                drop = {t for t, rec in chains.items()
+                        if t in wanted
+                        or (isinstance(rec, dict) and rec.get("via") in wanted)}
+                if drop:
+                    new_chains = {t: dict(v) for t, v in chains.items()
+                                  if t not in drop}
+                    saver = getattr(self, "_save_node_chains", None)
+                    saved, _write = (True, None)
+                    if callable(saver):
+                        saved, _write = saver(new_chains)
+                    if saved:
+                        self.node_chains = new_chains
+                        self.node_chain_state = None
+                        chain_delays = getattr(self, "chain_delays", None)
+                        if isinstance(chain_delays, dict):
+                            for t in drop:
+                                chain_delays.pop(t, None)
+                        out["node_chains"] = True
+        return out
+
+    def _refresh_source_batch(self, owners, trigger, now, fetcher):
+        """处理本轮真正拿到所有权的来源：拉取→写来源→合并/reload 一次→清缓存→分析新增。"""
+        results = {}
+        # 先标「进行中」并落盘：拉取/转换可能持续几十秒，面板要看得到正在刷新；
+        # 进程中途被杀时重启会把残留的 running 归一成 failed 并留原因。
+        with self._lock:
+            for src, _entry in owners:
+                src["last_status"] = "running"
+                src["last_error"] = ""
+            saver = getattr(self, "_save_sources", None)
+            if callable(saver):
+                saver()
+        prepared = []
+        for src, entry in owners:
+            sid = str(src.get("id"))
+            try:
+                raw = fetcher(src.get("url"))
+                data, convert = self._unpack_fetch_result(raw)
+            except SourceFetchError as exc:
+                results[sid] = {"id": sid, "ok": False, "error": str(exc)[:200],
+                                "convert": getattr(exc, "convert", None)}
+                continue
+            except Exception as exc:  # noqa: BLE001 - 网络/转换失败是结果，不打断整批
+                results[sid] = {"id": sid, "ok": False,
+                                "error": str(exc)[:200], "convert": None}
+                continue
+            with self._lock:
+                old_doc, old_state, _old_err = self._source_doc_state(src)
+                old_names = (self._source_node_names_from_doc(old_doc)
+                             if old_state == "ok" else [])
+            prepared.append({"src": src, "sid": sid, "data": data,
+                             "convert": convert, "old_names": old_names})
+        reload_res = None
+        reload_error = ""
+        added_all = []
+        removed_candidates = set()
+        success_sids = []
+        old_files = {}
+        old_records = {}
+        old_source_yaml = None
+        old_source_meta = None
+        try:
+            with self._lock:
+                source_path = getattr(self, "source_path", None)
+                if source_path and os.path.exists(source_path):
+                    with open(source_path, "rb") as fh:
+                        old_source_yaml = fh.read()
+                else:
+                    source_path = None
+                meta = getattr(self, "source_meta", None)
+                old_source_meta = dict(meta) if isinstance(meta, dict) else None
+                for p in prepared:
+                    src, sid = p["src"], p["sid"]
+                    try:
+                        old_records[sid] = dict(src)
+                        path = self._source_file(sid)
+                        try:
+                            with open(path, "rb") as fh:
+                                old_files[sid] = fh.read()
+                        except OSError:
+                            old_files[sid] = None
+                        add_res = self.add_source(
+                            p["data"], src.get("name") or "subscription.yaml",
+                            url=src.get("url") or "", source_id=sid, merge=False)
+                        new_names = self._node_names_from_bytes(p["data"])
+                        same_content = bool(add_res.get("same_content"))
+                        if same_content:
+                            added, removed = [], []
+                            unchanged = list(new_names)
+                        else:
+                            old_set, new_set = set(p["old_names"]), set(new_names)
+                            added = [n for n in new_names if n not in old_set]
+                            removed = [n for n in p["old_names"] if n not in new_set]
+                            unchanged = [n for n in new_names if n in old_set]
+                        p["add_res"] = add_res
+                        p["added"] = added
+                        p["removed"] = removed
+                        p["unchanged"] = unchanged
+                        p["same_content"] = same_content
+                        added_all.extend(added)
+                        removed_candidates.update(removed)
+                        success_sids.append(sid)
+                    except Exception as exc:  # noqa: BLE001 - 单来源解析/写盘失败不拖垮其他来源
+                        results[sid] = {"id": sid, "ok": False,
+                                        "error": str(exc)[:200],
+                                        "convert": p.get("convert")}
+                if success_sids:
+                    try:
+                        self.rebuild_source()
+                        reload_res = self.reload()
+                        # 刷新走 scoped 分析新增节点；不让自动线程下一拍对未变节点全量补查。
+                        self._geo_pending = False
+                    except Exception as exc:  # noqa: BLE001
+                        reload_error = str(exc)[:200]
+                        # 失败保留上次成功的来源文件与合并内容。
+                        for sid in success_sids:
+                            path = self._source_file(sid)
+                            data = old_files.get(sid)
+                            try:
+                                if data is None:
+                                    if os.path.exists(path):
+                                        os.remove(path)
+                                else:
+                                    with open(path, "wb") as fh:
+                                        fh.write(data)
+                            except OSError:
+                                pass
+                            old_rec = old_records.get(sid)
+                            live = self._find_source(sid)
+                            if isinstance(old_rec, dict) and isinstance(live, dict):
+                                live.clear()
+                                live.update(old_rec)
+                        if old_source_yaml is not None and source_path:
+                            try:
+                                self._write_state_text(
+                                    source_path,
+                                    old_source_yaml.decode("utf-8-sig", "replace"))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self.source_meta = old_source_meta
+                        added_all = []
+                        removed_candidates = set()
+                # 清理已删节点缓存（仍存在于其他来源/合并池的不清）。
+                if removed_candidates:
+                    still_used = set()
+                    for other in list(self.sources):
+                        doc, state, _err = self._source_doc_state(other)
+                        if state == "ok":
+                            still_used.update(self._source_node_names_from_doc(doc))
+                    still_used.update(getattr(self, "node_list", None) or [])
+                    purge = sorted(n for n in removed_candidates
+                                   if n not in still_used)
+                    if purge:
+                        self._purge_node_caches(purge)
+        except Exception as exc:  # noqa: BLE001 - 最外层兜底，别让 inflight 事件永不置位
+            if not reload_error:
+                reload_error = str(exc)[:200]
+        # 锁外：只分析本次新增且仍在合并池里的节点（暂无延迟也要能拿到 IP/geo）。
+        added_live = []
+        live_names = set(getattr(self, "node_list", None) or [])
+        for n in added_all:
+            if n not in added_live and n in live_names:
+                added_live.append(n)
+        analysis = {"requested": len(added_live), "analyzed": 0, "failed": 0,
+                    "status": "none", "reason": "", "skipped_budget": 0,
+                    "skipped_cap": 0}
+        if added_live and not reload_error:
+            try:
+                ipq_res = self.check_ip_quality(scope=added_live) or {}
+                analyzed = 0
+                quality = getattr(self, "node_quality", {}) or {}
+                for n in added_live:
+                    q = quality.get(n) if isinstance(quality, dict) else None
+                    if isinstance(q, dict) and (
+                            q.get("ip") or q.get("country")
+                            or _num_or_none(q.get("lat")) is not None):
+                        analyzed += 1
+                analysis.update({
+                    "analyzed": analyzed,
+                    "failed": max(0, len(added_live) - analyzed),
+                    "status": str(ipq_res.get("status") or ""),
+                    "reason": str(ipq_res.get("reason") or ""),
+                    "skipped_budget": int(ipq_res.get("skipped_budget") or 0),
+                    "skipped_cap": int(ipq_res.get("skipped_cap") or 0),
+                    "saved": bool(ipq_res.get("ips_saved")),
+                    "write": ipq_res.get("write"),
+                })
+            except Exception as exc:  # noqa: BLE001 - 分析失败不阻塞来源刷新
+                analysis.update({"failed": len(added_live),
+                                 "status": "error",
+                                 "reason": str(exc)[:200]})
+        # 写入运行记录 / 下一次窗口；所有 owner 一次落盘。
+        with self._lock:
+            for p in prepared:
+                src, sid = p["src"], p["sid"]
+                entry_res = results.get(sid)
+                if entry_res is not None:
+                    # 解析/写来源失败：保留旧内容（add_source 校验前不写），记失败并推进。
+                    src["last_attempt"] = now
+                    src["last_status"] = "failed"
+                    src["last_error"] = entry_res.get("error") or "刷新失败"
+                    src["last_diff"] = None
+                    self._advance_source_next_run(src, now)
+                    continue
+                if reload_error:
+                    res = {"id": sid, "ok": True,
+                           "nodes": p["add_res"]["source"].get("nodes"),
+                           "action": p["add_res"]["action"],
+                           "saved": p["add_res"].get("saved", True),
+                           "write": p["add_res"].get("write"),
+                           "convert": p.get("convert")}
+                    # 合并/重载失败按失败记（内容已回滚到上一份）。
+                    src["last_attempt"] = now
+                    src["last_status"] = "failed"
+                    src["last_error"] = "刷新后重载失败: %s" % reload_error
+                    src["last_diff"] = None
+                    self._advance_source_next_run(src, now)
+                    results[sid] = res
+                    continue
+                diff = {
+                    "added": list(p.get("added") or []),
+                    "removed": list(p.get("removed") or []),
+                    "unchanged": len(p.get("unchanged") or []),
+                    "added_count": len(p.get("added") or []),
+                    "removed_count": len(p.get("removed") or []),
+                    "unchanged_count": len(p.get("unchanged") or []),
+                    "analysis": dict(analysis),
+                }
+                res = {
+                    "id": sid, "ok": True,
+                    "nodes": p["add_res"]["source"].get("nodes"),
+                    "action": p["add_res"]["action"],
+                    "saved": p["add_res"].get("saved", True),
+                    "write": p["add_res"].get("write"),
+                    "convert": p.get("convert"),
+                    "same_content": bool(p.get("same_content")),
+                    "diff": diff,
+                }
+                src["last_attempt"] = now
+                src["last_run"] = now
+                src["last_status"] = "ok"
+                src["last_error"] = ""
+                src["last_diff"] = self._compact_diff(diff)
+                self._advance_source_next_run(src, now)
+                results[sid] = res
+            saved, write = self._save_sources()
+            # 失败结果也要把运行记录/调度视图带出去。
+            for p in prepared:
+                sid = p["sid"]
+                src = self._find_source(sid)
+                if src is None:
+                    continue
+                res = results.get(sid)
+                if res is None:
+                    continue
+                res["saved"] = bool(res.get("saved", True) and saved)
+                res["write"] = res.get("write") or write
+                res.update(self._source_schedule_view(src))
+        # 没走到 prepared 的失败（拉取失败）也要更新来源记录。
+        failed_fetch = [r for sid, r in results.items()
+                        if sid not in {p["sid"] for p in prepared}]
+        if failed_fetch:
+            with self._lock:
+                for r in failed_fetch:
+                    src = self._find_source(r["id"])
+                    if src is None:
+                        continue
+                    src["last_attempt"] = now
+                    src["last_status"] = "failed"
+                    src["last_error"] = r.get("error") or "刷新失败"
+                    src["last_diff"] = None
+                    self._advance_source_next_run(src, now)
+                saved2, write2 = self._save_sources()
+                for r in failed_fetch:
+                    src = self._find_source(r["id"])
+                    r["saved"] = bool(saved2)
+                    r["write"] = write2
+                    if src is not None:
+                        r.update(self._source_schedule_view(src))
+        # 汇总（保持既有字段；新增 diff 聚合）。
+        if failed_fetch:
+            saved, write = saved2, write2
+        else:
+            saved = all(r.get("saved", True) for r in results.values()) if results else True
+            write = next((r.get("write") for r in results.values()
+                          if r.get("saved") is False), None)
+        aggregate = {
+            "added_count": sum(len(p.get("added") or []) for p in prepared
+                               if p["sid"] in results and not reload_error),
+            "removed_count": sum(len(p.get("removed") or []) for p in prepared
+                                 if p["sid"] in results and not reload_error),
+            "unchanged_count": sum(len(p.get("unchanged") or []) for p in prepared
+                                   if p["sid"] in results and not reload_error),
+            "analysis": dict(analysis),
+        }
+        if reload_error:
+            return {"ok": False, "error": "刷新后重载失败: %s" % reload_error,
+                    "results": list(results.values()), "reload": None,
+                    "saved": saved, "write": write, "diff": aggregate,
+                    "trigger": trigger}
+        return {"ok": True, "results": list(results.values()), "reload": reload_res,
+                "saved": saved, "write": write, "diff": aggregate,
+                "trigger": trigger}
+
+    def refresh_url_sources(self, source_id=None, trigger="manual", now=None,
+                            fetcher=None, source_ids=None, wait=True):
+        """手动/定时共用的 URL 来源刷新：单飞、每批一次 merge/reload、diff 增量分析。"""
+        now = self._now_ts() if now is None else float(now)
+        fetcher = fetcher or getattr(self, "source_fetcher", None) or self._default_source_fetch
+        if source_ids is not None:
+            wanted = {str(x) for x in source_ids}
+            targets = [s for s in self.sources
+                       if s.get("url") and str(s.get("id")) in wanted]
+        else:
+            targets = [s for s in self.sources if s.get("url")]
+            if source_id:
+                targets = [s for s in targets if s.get("id") == source_id]
+                if not targets:
+                    raise ValueError("该来源没有订阅地址，无法刷新")
+        if not targets:
+            raise ValueError("没有带订阅地址的来源")
+        guard = self._source_refresh_guard_obj()
+        inflight = getattr(self, "_source_refresh_inflight", None)
+        if not isinstance(inflight, dict):
+            with _POOL_ATTR_LOCK:
+                inflight = getattr(self, "_source_refresh_inflight", None)
+                if not isinstance(inflight, dict):
+                    inflight = {}
+                    self._source_refresh_inflight = inflight
+        owners, waiters, skipped = [], [], []
+        with guard:
+            for src in targets:
+                sid = str(src.get("id"))
+                cur = inflight.get(sid)
+                if cur is not None:
+                    if wait:
+                        waiters.append((src, cur))
+                    else:
+                        skipped.append(sid)
+                    continue
+                entry = {"event": threading.Event(), "result": None, "error": None,
+                         "trigger": trigger, "started": now}
+                inflight[sid] = entry
+                owners.append((src, entry))
+        owner_results = {}
+        by_id = {}
+        if owners:
+            try:
+                owner_results = self._refresh_source_batch(
+                    owners, trigger, now, fetcher)
+                batch_results = owner_results.get("results") or []
+                by_id = {r.get("id"): r for r in batch_results
+                         if isinstance(r, dict)}
+            except Exception as exc:  # noqa: BLE001
+                for src, _entry in owners:
+                    sid = str(src.get("id"))
+                    by_id[sid] = {"id": sid, "ok": False, "error": str(exc)[:200],
+                                  "convert": None}
+                owner_results = {"ok": False, "error": str(exc)[:200],
+                                 "results": list(by_id.values()), "reload": None,
+                                 "saved": False, "write": None, "trigger": trigger}
+            finally:
+                for src, entry in owners:
+                    sid = str(src.get("id"))
+                    entry["result"] = by_id.get(sid)
+                    with guard:
+                        if inflight.get(sid) is entry:
+                            inflight.pop(sid, None)
+                    entry["event"].set()
+        waiter_results = {}
+        for src, entry in waiters:
+            entry["event"].wait()
+            if entry.get("error") is not None:
+                waiter_results[str(src.get("id"))] = {
+                    "id": str(src.get("id")), "ok": False,
+                    "error": str(entry["error"])[:200], "convert": None}
+            else:
+                waiter_results[str(src.get("id"))] = entry.get("result")
+        ordered = []
+        for src in targets:
+            sid = str(src.get("id"))
+            if sid in by_id:
+                ordered.append(by_id[sid])
+            elif sid in waiter_results:
+                r = waiter_results[sid]
+                if isinstance(r, dict):
+                    ordered.append(dict(r))
+        if owners:
+            base = owner_results if isinstance(owner_results, dict) else {}
+            payload = {
+                "ok": bool(base.get("ok", True)),
+                "results": ordered,
+                "reload": base.get("reload"),
+                "saved": bool(base.get("saved", True)),
+                "write": base.get("write"),
+                "diff": base.get("diff"),
+                "trigger": trigger,
+            }
+            if base.get("error"):
+                payload["error"] = base["error"]
+            if skipped:
+                payload["skipped_running"] = skipped
+            return payload
+        return {"ok": True, "results": ordered, "reload": None,
+                "saved": True, "write": None,
+                "diff": None, "trigger": trigger,
+                "skipped_running": skipped}
+
+    def scheduler_tick(self, now=None):
+        """调度器一拍：到点来源刷新（失败也推进 next_run，不补跑错过的窗口）。"""
+        now = self._now_ts() if now is None else float(now)
+        due = []
+        for src in list(self.sources):
+            cron = src.get("cron") if isinstance(src.get("cron"), str) else ""
+            cron = cron.strip()
+            if not cron or not src.get("enabled", True):
+                continue
+            try:
+                parse_cron(cron)
+            except ValueError:
+                continue
+            nxt = self._num_or_none(src.get("next_run"))
+            if nxt is None:
+                try:
+                    src["next_run"] = cron_next_run(cron, now)
+                except ValueError:
+                    src["next_run"] = None
+                continue
+            if nxt <= now:
+                due.append(str(src.get("id")))
+        if not due:
+            return {"triggered": [], "results": [], "skipped_running": [], "now": now}
+        try:
+            res = self.refresh_url_sources(
+                trigger="scheduler", now=now,
+                fetcher=getattr(self, "source_fetcher", None) or self._default_source_fetch,
+                source_ids=due, wait=False)
+        except Exception as exc:  # noqa: BLE001 - 调度线程不许被一次失败打死
+            self.log("source cron refresh error: %s" % exc)
+            return {"triggered": due, "results": [], "error": str(exc),
+                    "skipped_running": [], "now": now}
+        return {"triggered": due,
+                "results": res.get("results") or [],
+                "skipped_running": res.get("skipped_running") or [],
+                "diff": res.get("diff"), "now": now}
+
+    def _cron_loop(self):
+        stop = self._cron_stop
+        while not stop.wait(1.0):
+            try:
+                self.scheduler_tick()
+            except Exception as exc:  # noqa: BLE001
+                self.log("source cron scheduler error: %s" % exc)
+
+    def ensure_source_scheduler(self):
+        thread = getattr(self, "_cron_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+        stop = getattr(self, "_cron_stop", None)
+        if stop is None:
+            stop = self._cron_stop = threading.Event()
+        else:
+            stop.clear()
+        thread = threading.Thread(target=self._cron_loop,
+                                  name="source-cron", daemon=True)
+        self._cron_thread = thread
+        thread.start()
+
+    def stop_source_scheduler(self):
+        stop = getattr(self, "_cron_stop", None)
+        if stop is not None:
+            stop.set()
 
     def _source_doc_and_reason(self, src):
         """读一条来源文件：返回 ``(doc, reason)``，读成功时 ``reason`` 是 ``None``。
@@ -6641,6 +7660,15 @@ class Pool:
             self._ensure_sources_migrated()
         except Exception as exc:  # 迁移失败不该拦住启动
             self.log("source migration skipped: %r" % (exc,))
+        # item 209：重启按 cron 继续，忽略停机期间错过的窗口（只跑下一次未来窗口）。
+        try:
+            self.resume_cron_schedules()
+        except Exception as exc:  # noqa: BLE001 - 调度恢复失败不拦住启动
+            self.log("source cron resume skipped: %r" % (exc,))
+        try:
+            self.ensure_source_scheduler()
+        except Exception as exc:  # noqa: BLE001
+            self.log("source cron scheduler not started: %r" % (exc,))
         if self._controller_alive():
             self.log("adopt existing mihomo on %s" % self.controller_addr)
             try:

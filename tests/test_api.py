@@ -340,10 +340,85 @@ class FakePool:
 
     sources = []
 
-    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True,
+                   cron=None):
         if b"broken" in data:
             raise m.ConfigError("YAML 解析失败")
-        return {"source": self.source_meta, "action": "added"}
+        source = dict(self.source_meta)
+        if cron:
+            source["cron"] = m.normalize_cron(cron)
+            source["next_run"] = m.cron_next_run(source["cron"], m.time.time())
+        return {"source": source, "action": "added"}
+
+    def set_source_cron(self, source_id, cron):
+        targets = [s for s in self.sources if s.get("id") == source_id]
+        if not targets:
+            raise m.PoolError("来源不存在: %s" % source_id)
+        src = targets[0]
+        if not src.get("url"):
+            raise m.PoolError("只有 URL 订阅来源支持定时刷新（本地文件/粘贴来源请手动导入）")
+        norm = m.normalize_cron(cron)
+        src["cron"] = norm
+        src["next_run"] = m.cron_next_run(norm, m.time.time()) if norm else None
+        view = {
+            "cron": norm, "next_run": src["next_run"],
+            "next_run_at": m._epoch_text(src["next_run"]),
+            "last_attempt": None, "last_attempt_at": None,
+            "last_run": None, "last_run_at": None,
+            "last_status": "never", "last_error": "", "last_diff": None,
+        }
+        return {"source": dict(src, **view), "cron": view["cron"],
+                "next_run": view["next_run"],
+                "next_run_at": view["next_run_at"],
+                "saved": True, "write": None}
+
+    def refresh_url_sources(self, source_id=None, trigger="manual", fetcher=None,
+                            **kwargs):
+        targets = [s for s in self.sources if s.get("url")]
+        if source_id:
+            targets = [s for s in targets if s.get("id") == source_id]
+            if not targets:
+                raise ValueError("该来源没有订阅地址，无法刷新")
+        if not targets:
+            raise ValueError("没有带订阅地址的来源")
+        src = targets[0]
+        raw = fetcher(src["url"])
+        data = raw.get("data") if isinstance(raw, dict) else raw
+        res = self.add_source(data, src.get("name") or "subscription.yaml",
+                              url=src["url"], source_id=src.get("id"))
+        source = res["source"]
+        schedule = {
+            "cron": source.get("cron", ""),
+            "next_run": source.get("next_run"),
+            "next_run_at": m._epoch_text(source.get("next_run")),
+            "last_attempt": 1700000000.0,
+            "last_attempt_at": "2023-11-14 22:13:20",
+            "last_run": 1700000000.0,
+            "last_run_at": "2023-11-14 22:13:20",
+            "last_status": "ok",
+            "last_error": "",
+            "last_diff": {"added_count": 0, "removed_count": 0,
+                          "unchanged_count": 2,
+                          "analysis": {"requested": 0, "analyzed": 0,
+                                       "failed": 0, "status": "none",
+                                       "reason": "", "skipped_budget": 0,
+                                       "skipped_cap": 0}},
+        }
+        diff = {
+            "added": [], "removed": [], "unchanged": 2,
+            "added_count": 0, "removed_count": 0, "unchanged_count": 2,
+            "analysis": {"requested": 0, "analyzed": 0, "failed": 0,
+                         "status": "none", "reason": "",
+                         "skipped_budget": 0, "skipped_cap": 0},
+        }
+        one = dict(schedule, id=str(src.get("id")), ok=True,
+                   nodes=source.get("nodes", 2),
+                   action=res.get("action", "added"),
+                   saved=res.get("saved", True), write=res.get("write"),
+                   convert=None, same_content=False, diff=diff)
+        return {"ok": True, "results": [one], "reload": self.reload(),
+                "saved": True, "write": None, "diff": diff,
+                "trigger": trigger}
 
     def probe_port_entry(self, port, timeout_s=12, user=None, password=None):
         if int(port) == 20099:
@@ -1359,6 +1434,71 @@ class TestApi(unittest.TestCase):
                 os.unlink(link)
             except FileNotFoundError:
                 pass
+
+    def test_sources_cron_route_success_clear_and_errors(self):
+        old_sources = FakePool.sources
+        FakePool.sources = [{"id": "s1", "name": "sub", "url": "https://x/sub",
+                             "enabled": True, "order": 0},
+                            {"id": "local", "name": "本机", "url": "",
+                             "enabled": True, "order": 1}]
+        try:
+            code, data = self.req(
+                "/api/v1/sources/cron", "POST",
+                json.dumps({"id": "s1", "cron": "*/5 * * * *"}))
+            self.assertEqual(200, code, data)
+            self.assertTrue(data["ok"])
+            self.assertEqual("*/5 * * * *", data["cron"])
+            self.assertGreater(data["next_run"], 0)
+            self.assertTrue(data["next_run_at"])
+            self.assertEqual("*/5 * * * *", data["source"]["cron"])
+            self.assertTrue(data["saved"])
+            self.assertFalse(data.get("write"))
+            # 清空
+            code, data = self.req(
+                "/api/v1/sources/cron", "POST",
+                json.dumps({"id": "s1", "cron": ""}))
+            self.assertEqual(200, code, data)
+            self.assertEqual("", data["cron"])
+            self.assertIsNone(data["next_run"], "清空后不编下一次时间")
+            self.assertIsNone(data["next_run_at"])
+            # 非法 cron：400 可读、不改配置
+            code, data = self.req(
+                "/api/v1/sources/cron", "POST",
+                json.dumps({"id": "s1", "cron": "61 * * * *"}))
+            self.assertEqual(400, code, data)
+            self.assertIn("超出范围", data["error"])
+            self.assertEqual("", FakePool.sources[0]["cron"])
+            # 缺 id / 缺 cron -> 400；未知/本地来源 -> 409
+            code, _ = self.req("/api/v1/sources/cron", "POST", json.dumps({}))
+            self.assertEqual(400, code)
+            code, _ = self.req("/api/v1/sources/cron", "POST",
+                               json.dumps({"id": "s1"}))
+            self.assertEqual(400, code)
+            code, _ = self.req("/api/v1/sources/cron", "POST",
+                               json.dumps({"id": "local", "cron": "* * * * *"}))
+            self.assertEqual(409, code)
+            code, _ = self.req("/api/v1/sources/cron", "POST",
+                               json.dumps({"id": "nope", "cron": "* * * * *"}))
+            self.assertEqual(409, code)
+        finally:
+            FakePool.sources = old_sources
+
+    def test_import_url_invalid_cron_400_without_fetch(self):
+        old_pool = srv.POOL
+        try:
+            srv.POOL = FakePool()
+            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+                code, data = self.req(
+                    "/api/v1/config/import_url", "POST",
+                    json.dumps({"url": "https://sub.example/sub",
+                                "cron": "* * *"}))
+            self.assertEqual(400, code, data)
+            self.assertIn("cron", data["error"])
+            self.assertIn("5 段", data["error"])
+            self.assertEqual([], fetcher.call_args_list,
+                             "非法 cron 必须在拉取前拒绝")
+        finally:
+            srv.POOL = old_pool
 
 
 class TestAuthHonesty(unittest.TestCase):

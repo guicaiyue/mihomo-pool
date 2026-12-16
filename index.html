@@ -219,16 +219,16 @@
             <span class="muted" style="font-size:12px">同一订阅地址或同一份内容重复导入会更新原来源，不会新增重复节点。</span>
           </div>
           <div class="tbl">
-            <table><thead><tr><th>来源</th><th>节点</th><th title="这条来源的节点里，实际进了合并配置 source.yaml 的个数；差额（内容重复 / 同名 / 缺 type）看本格 title">进配置</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「状态」列同一判据">门限内可用</th><th>订阅地址</th><th></th></tr></thead>
-            <tbody id="src-list"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody></table>
+            <table><thead><tr><th>来源</th><th>节点</th><th title="这条来源的节点里，实际进了合并配置 source.yaml 的个数；差额（内容重复 / 同名 / 缺 type）看本格 title">进配置</th><th title="有测速结果（拿到延迟数值）的节点数，含超过门限的；测速超时的不算。这不是「可用」">测出延迟</th><th title="其中未停用且延迟 ≤ 门限 max_ms 的节点数，与节点页「状态」列同一判据">门限内可用</th><th title="URL 订阅的 cron 定时刷新（5 段：分 时 日 月 周，按服务器本地时区）；留空/清空 = 不定时更新；只有 URL 订阅支持">定时刷新</th><th>订阅地址</th><th></th></tr></thead>
+            <tbody id="src-list"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table>
           </div>
           <div class="hint" id="src-hint"></div>
         </div>
         <div class="box">
           <h3>① URL 订阅导入</h3>
-          <div class="row"><input id="imp-url" placeholder="https://.../clash" style="flex:1;min-width:240px"><button class="btn" id="imp-url-btn" onclick="impUrl()">导入并重载</button><span id="imp-url-busy" class="muted" role="status" aria-live="polite" style="font-size:12px"></span></div>
+          <div class="row"><input id="imp-url" placeholder="https://.../clash" style="flex:1;min-width:240px"><input id="imp-cron" placeholder="定时 cron（可空）：分 时 日 月 周，按服务器本地时区" style="flex:1;min-width:240px"><button class="btn" id="imp-url-btn" onclick="impUrl()">导入并重载</button><span id="imp-url-busy" class="muted" role="status" aria-live="polite" style="font-size:12px"></span></div>
           <div class="hint" id="imp-url-receipt" role="status" aria-live="polite"></div>
-          <div class="hint">拉取远端订阅（≤10MB）作为独立来源，与其他来源合并后热重载。同一个地址重复导入是更新，不新增。</div>
+          <div class="hint">拉取远端订阅（≤10MB）作为独立来源，与其他来源合并后热重载。同一个地址重复导入是更新，不新增。cron 可留空（不定时更新），写 5 段（分 时 日 月 周），如 <code>*/30 * * * *</code>，按服务器本地时区计算；非法表达式不会导入。</div>
         </div>
         <div class="box">
           <h3>② 文件挂载（填路径）</h3>
@@ -583,6 +583,8 @@ document.addEventListener('click',async e=>{
   if(act==='src-toggle')await toggleSource(b.dataset.id,b.dataset.en==='1');
   else if(act==='src-remove')removeSource(b.dataset.id,b.dataset.name);
   else if(act==='src-refresh')refreshSources(b.dataset.id);
+  else if(act==='src-cron-save')saveSourceCron(b.dataset.id);
+  else if(act==='src-cron-clear')clearSourceCron(b.dataset.id);
   else if(act==='src-url'){
     toggleFullUrl(b);
     return;
@@ -3035,7 +3037,7 @@ function setImportBusy(busy,kind){
     previous.style.display='none';
     previous.textContent='';
   }
-  ['imp-url','imp-path','imp-url-btn','imp-path-btn'].forEach(id=>{
+  ['imp-url','imp-cron','imp-path','imp-url-btn','imp-path-btn'].forEach(id=>{
     const el=$('#'+id);if(el)el.disabled=!!busy;
   });
   const urlNote=$('#imp-url-busy'),pathNote=$('#imp-path-busy');
@@ -3072,6 +3074,10 @@ function importReceiptText(d){
     if(typeof d.name_changed==='boolean')text+=d.name_changed?'；名称已更新':'；名称未变';
     if(typeof d.url_changed==='boolean')text+=d.url_changed?'；订阅地址已更新':'；订阅地址未变';
   }
+  if(src.cron){
+    text+='；定时 '+src.cron
+      +(src.next_run_at?('（下次 '+src.next_run_at+'）'):'（下次执行时间未知）');
+  }
   return text;
 }
 function importErrorText(e,label){
@@ -3083,7 +3089,10 @@ function importErrorText(e,label){
 async function impUrl(){
   if(IMP_BUSY)return;
   setImportBusy(true,'url');
-  try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify({url:$('#imp-url').value.trim()})});
+  const cronEl=$('#imp-cron');
+  const body={url:$('#imp-url').value.trim()};
+  if(cronEl&&String(cronEl.value||'').trim())body.cron=String(cronEl.value||'').trim();
+  try{const d=await api('/api/v1/config/import_url',{method:'POST',body:JSON.stringify(body)});
     showImportReceipt('url',importReceiptText(d),false);
     toast(changeToastText(actionToastText((d.action==='updated'?'已更新来源：':'已新增来源：')+d.reload.nodes+' 节点',d),d.reload),
           actionToastBad(d,changeToastBad(d.reload))?1:0);
@@ -3234,14 +3243,48 @@ function sourceRowHtml(s,maxMs,ageS){
     ?`<button class="btn mini gray" data-act="src-refresh" data-id="${esc(s.id)}" title="重新拉取这条订阅；内容还是上次那份时服务端会更新同一条来源">重新导入</button>`
     :'';
   const main=`<tr class="${en?'':'node-disabled'}"><td class="name">${esc(s.name||s.id)}${en?'':' <span class="badge off">已停用</span>'}<div class="muted" style="font-size:11px;line-height:1.4">${esc(s.imported_at||'—')}</div>${fileNote?`<div class="err" style="font-size:11px;line-height:1.4">${esc(fileNote)}</div>`:''}</td>`
-    +sourceNodeCell(s)+sourceMergeCell(s)+sourceDelayCells(s,maxMs,ageS)
+    +sourceNodeCell(s)+sourceMergeCell(s)+sourceDelayCells(s,maxMs,ageS)+sourceCronCell(s)
     +`<td class="url">${url}</td>`
     +`<td class="act">${repair}<button class="btn mini gray" data-act="src-toggle" data-id="${esc(s.id)}" data-en="${en?0:1}">${en?'停用':'启用'}</button>`
     +`<button class="btn mini gray" data-act="src-remove" data-id="${esc(s.id)}" data-name="${esc(s.name||s.id)}">删除</button></td></tr>`;
   if(!s.url)return main;
   return main
-    +`<tr class="url-row" hidden><td colspan="7"><div class="url-full"><code>${esc(s.url)}</code>`
+    +`<tr class="url-row" hidden><td colspan="8"><div class="url-full"><code>${esc(s.url)}</code>`
     +`<button class="btn mini gray" data-act="src-url-copy" title="把完整订阅地址复制到剪贴板">复制</button></div></td></tr>`;
+}
+// 来源行的定时刷新格：cron 输入/保存/清空 + 下次执行/上次尝试/结果/错误/diff 摘要。
+// 空值照实写「未设置 / 未运行 / —」，不写 0 或假时刻；本地来源不支持定时。
+function sourceCronCell(s){
+  if(!s||!s.url)
+    return '<td class="cron muted" title="只有 URL 订阅来源支持定时刷新；本地文件/粘贴来源请手动重新导入">—</td>';
+  const id=esc(s.id);
+  const cron=(typeof s.cron==='string')?s.cron:'';
+  const status=s.last_status||'never';
+  const statusText=status==='ok'?'成功':status==='failed'?'失败'
+    :status==='running'?'进行中':'未运行';
+  const nextText=s.next_run_at?('下次 '+s.next_run_at)
+    :(cron?'下次执行时间未知':'未设置定时');
+  const lastText=s.last_attempt_at?('上次尝试 '+s.last_attempt_at):'未运行';
+  const diff=(s.last_diff&&typeof s.last_diff==='object')?s.last_diff:null;
+  let diffText='';
+  if(diff){
+    diffText='新增 '+(diff.added_count||0)+' / 删除 '+(diff.removed_count||0)
+      +' / 未变 '+(diff.unchanged_count||0);
+    const a=(diff.analysis&&typeof diff.analysis==='object')?diff.analysis:{};
+    if(a.requested||a.analyzed||a.failed)
+      diffText+='；分析 '+(a.analyzed||0)+'/'+(a.requested||0)
+        +(a.failed?(' 失败 '+a.failed):'');
+  }
+  const errHtml=s.last_error
+    ?('<div class="err" style="font-size:11px;line-height:1.4">'+esc(s.last_error)+'</div>')
+    :'';
+  return `<td class="cron"><div class="cron-row">`
+    +`<input class="cron-input" id="cron-${id}" data-cron-id="${id}" value="${esc(cron)}" placeholder="分 时 日 月 周" aria-label="来源 ${esc(s.name||s.id)} 的 cron 定时表达式">`
+    +`<button class="btn mini gray" data-act="src-cron-save" data-id="${id}" title="保存这条来源的 cron 定时刷新（5 段：分 时 日 月 周；按服务器本地时区）">保存</button>`
+    +`<button class="btn mini gray" data-act="src-cron-clear" data-id="${id}" title="清空 cron：以后不再自动刷新（只清定时，不删来源）">清空</button></div>`
+    +`<div class="cron-meta muted" style="font-size:11px;line-height:1.5">定时 ${cron?esc(cron):'未设置'} · ${esc(nextText)} · ${esc(lastText)} · ${statusText}</div>`
+    +(diffText?`<div class="cron-meta muted" style="font-size:11px;line-height:1.5">刷新 ${esc(diffText)}</div>`:'')
+    +errHtml+`</td>`;
 }
 function sourcesHint(maxMs,ageS){
   const limit=(typeof maxMs==='number'&&maxMs>0)?maxMs:500;
@@ -3259,7 +3302,7 @@ function sourcesHint(maxMs,ageS){
 async function loadSources(){
   let d;
   try{d=await api('/api/v1/sources');}catch(e){
-    $('#src-list').innerHTML=`<tr><td colspan="7" class="err">${esc(e.message)}</td></tr>`;
+    $('#src-list').innerHTML=`<tr><td colspan="8" class="err">${esc(e.message)}</td></tr>`;
     if(NODE_PAYLOAD)paintNodesCount(NODE_PAYLOAD,null,NODE_SHOWN_ROWS,e.message||'请求失败');
     return;
   }
@@ -3267,7 +3310,7 @@ async function loadSources(){
   const maxMs=(STATUS.settings&&STATUS.settings.max_ms)||500;
   // 这批数字是哪次测速的：服务端连数字一起给，别在这里按下发时刻现算。
   const ageS=(typeof d.delays_age_s==='number')?d.delays_age_s:null;
-  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="7" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
+  $('#src-list').innerHTML=list.length?list.map(s=>sourceRowHtml(s,maxMs,ageS)).join(''):'<tr><td colspan="8" class="muted">还没有来源，用下面的方式导入一个</td></tr>';
   const hint=$('#src-hint');if(hint)hint.textContent=sourcesHint(maxMs,ageS);
   // 节点页的节点数与来源页「进配置」合计同源：来源回执一到就重画（隐藏页也同步）。
   if(NODE_PAYLOAD)paintNodesCount(NODE_PAYLOAD,d,NODE_SHOWN_ROWS,'');
@@ -3300,13 +3343,58 @@ async function refreshSources(id){
       toast('来源拉取完成，但重载失败：'+(d.error||'服务端没给原因')+'（运行中的配置没变）',1);
       loadSources();loadNodes();refresh();return;
     }
-    const label=(bad.length
+    let label=(bad.length
       ?('刷新完成：'+(rs.length-bad.length)+' 个来源，'+bad.length+' 个失败（'+bad[0].id+'：'
         +(bad[0].error||'没给原因')+(bad.length>1?' 等':'')+'）')
       :('刷新完成：'+rs.length+' 个来源'));
+    const firstOk=rs.find(r=>r&&r.ok);
+    if(firstOk&&firstOk.diff){
+      const dff=firstOk.diff;
+      let extra='新增 '+(dff.added_count||0)+' / 删除 '+(dff.removed_count||0)
+        +' / 未变 '+(dff.unchanged_count||0);
+      const a=(dff.analysis&&typeof dff.analysis==='object')?dff.analysis:{};
+      if(a.requested||a.analyzed||a.failed)
+        extra+='；分析 '+(a.analyzed||0)+'/'+(a.requested||0)
+          +(a.failed?(' 失败 '+a.failed):'');
+      label+='（'+extra+'）';
+    }
     toast(changeToastText(actionToastText(label,d),d.reload),
           actionToastBad(d,bad.length||changeToastBad(d.reload))?1:0);
     loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('刷新订阅',{error:e.message}),1)}
+}
+async function saveSourceCron(id){
+  const el=document.getElementById('cron-'+id);
+  const cron=el?String(el.value||'').trim():'';
+  const failLabel=(cron?('保存定时：'+cron):'清空定时');
+  const okLabel=(cron?('已保存定时：'+cron):'已清空定时');
+  try{
+    const d=await api('/api/v1/sources/cron',{method:'POST',body:JSON.stringify({id:id,cron:cron})});
+    if(d.saved===false){
+      toast(actionToastText(failLabel,d),1);
+      loadSources();
+      return;
+    }
+    const when=d.next_run_at?('，下次执行 '+d.next_run_at)
+      :(cron?'，下次执行时间未知':'，不再定时刷新');
+    toast(actionToastText(okLabel+when,d), actionToastBad(d,writeReceiptBad(d))?1:0);
+    loadSources();
+  }catch(e){
+    // 保存失败不把页面显示成已保存：输入保留用户刚才写的值，只给可读错误。
+    toast(actionToastText(failLabel,{error:e.message}),1);
+  }
+}
+async function clearSourceCron(id){
+  try{
+    const d=await api('/api/v1/sources/cron',{method:'POST',body:JSON.stringify({id:id,cron:''})});
+    if(d.saved===false){
+      toast(actionToastText('清空定时',d),1);
+      loadSources();
+      return;
+    }
+    toast(actionToastText('已清空定时：不再自动刷新',d),
+          actionToastBad(d,writeReceiptBad(d))?1:0);
+    loadSources();
+  }catch(e){toast(actionToastText('清空定时',{error:e.message}),1)}
 }
 // 历史版目录的用量：只照抄服务端 history_usage（数字与时刻出自同一次扫描）。
 // 「查过、确实是空」和「读不出来」必须是两句话——count 是 null 时绝不写 0 份。

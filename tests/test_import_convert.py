@@ -349,12 +349,14 @@ class FakePool:
         self.added = []
         self.sources = []
 
-    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True,
+                   cron=None):
         # 照抄真实 add_source 的第一步校验：拿非 Clash 内容进来就该报
         # 「配置根节点必须是映射」。刷新那条用例能变红，靠的就是这条校验。
         if not m.Pool.looks_like_clash(data):
             raise m.ConfigError("配置根节点必须是映射")
-        self.added.append({"data": data, "name": name, "url": url})
+        self.added.append({"data": data, "name": name, "url": url,
+                           "cron": cron})
         return {"source": {"name": name, "size": len(data), "sha256": "x",
                            "imported_at": "t", "nodes": 2}, "action": "added"}
 
@@ -471,6 +473,27 @@ class TestImportUrlReceipts(EnvCase):
         self.assertEqual("unreachable", one["convert"]["reason"])
         self.assertNotIn("SECRET-TOKEN", json.dumps(data, ensure_ascii=False))
         self.assertEqual([], self.pool.added, "转换失败时不该调用 add_source")
+
+    def test_import_url_invalid_cron_is_400_before_fetch(self):
+        # 非法 cron 在拉取前就拒绝：不访问网络、不落盘、不覆盖来源。
+        code, data = self.post("/api/v1/config/import_url", {
+            "url": self.sub.base + "/sub.txt?token=SECRET-TOKEN",
+            "cron": "61 * * * *"})
+        self.assertEqual(400, code)
+        self.assertFalse(data["ok"])
+        self.assertIn("cron", data["error"])
+        self.assertIn("超出范围", data["error"])
+        self.assertEqual([], self.pool.added)
+
+    def test_import_url_valid_cron_is_passed_to_add_source(self):
+        clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
+        self.addCleanup(clash_stub.close)
+        srv.SUBCONVERTER = ""
+        code, data = self.post("/api/v1/config/import_url", {
+            "url": clash_stub.base + "/sub.yaml",
+            "cron": "*/5 * * * *"})
+        self.assertEqual(200, code, data)
+        self.assertEqual("*/5 * * * *", self.pool.added[0]["cron"])
 
 
 if __name__ == "__main__":
