@@ -1696,6 +1696,9 @@ class TestNodesPageCleanup(unittest.TestCase):
         self.assertIn("loadNodes().catch(", html, "进节点页/点刷新要走 loadNodes")
         self.assertIn("loadSources();loadNodes()", html,
                       "导入/启停来源等路径要一起刷新来源与节点列表")
+        restore = panel_function(html, "restore")
+        self.assertIn("loadHistory();loadSources();loadNodes();refresh()", restore,
+                      "恢复历史会改来源与节点数，成功后要刷新历史/来源/节点并重画计数")
 
 
 class TestNodesPageNumbers(unittest.TestCase):

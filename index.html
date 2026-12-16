@@ -3125,7 +3125,7 @@ async function restore(f){
   try{const d=await api('/api/v1/history/restore',{method:'POST',body:JSON.stringify({file:f})});
     toast(changeToastText(actionToastText('已恢复：'+d.reload.nodes+' 节点',d),d.reload),
           actionToastBad(d,changeToastBad(d.reload))?1:0);
-    refresh()}catch(e){toast(actionToastText('恢复历史',{error:e.message}),1)}
+    loadHistory();loadSources();loadNodes();refresh()}catch(e){toast(actionToastText('恢复历史',{error:e.message}),1)}
 }
 // 绑定表按行写 JP=20010：解析坏行不静默丢，交给后端报错（少一条绑定比报错更难查）。
 function bindingsText(b){

@@ -43,7 +43,7 @@
 5. **节点数与来源页同源**：
    - 口径：节点页写 `共 N 行 · M 个节点`。`N` = 当前 `/api/v1/nodes` 返回的（合并后）表格行数；`M` = 真实节点数 = 来源页「进配置」合计，即 `/api/v1/sources` 里所有启用且 `file_state=ok` 的来源的 `merged_count` 之和（`sourcesRealNodeTotal`；任一启用来源缺 `merged_count` 或文件读不到都返回 unknown，不让部分和冒充总数）。按出口 IP 合并只减少行数，不减少真实节点数；禁用节点仍在来源文件/合并配置里，计入真实节点数，与来源页「进配置」一致（与概览卡 `status.node_count` 的「当前启用节点数」口径不同，不混用）。
    - 缺字段/失败/空：`/api/v1/sources` 缺失、启用来源缺 `merged_count` → 写「节点数未知（来源页没给进配置合计）」，不写 0；`/api/v1/sources` 请求失败 → 写「节点数没取到：<原因>」，不沿用旧数冒充；`/api/v1/nodes` 请求失败 → 写「节点数没取到：<原因>」；首次加载显示「正在读取节点数…」；来源列表为空且无行 → 「还没有节点」；行数为 0 但来源页有数 → 如实分开写。
-   - 刷新路径：`loadNodes()` 同时拉 `/api/v1/nodes` 与 `/api/v1/sources` 并调用 `nodesCountText(d, src, shown)`；`loadSources()` 拿到新来源回执后用同一份 `nodesCountText` 重画节点页计数（隐藏页也同步）；进入节点页、点「过滤/测速全部/只看可用/按出口 IP 合并/刷新顶栏」都走 `loadNodes()`；导入/手动刷新订阅/启停删除来源/恢复历史都经 `loadSources()` 更新；后台定时刷新（item 209 落地后）不改面板轮询约定，下次打开/刷新节点页即按同源回执更新。
+   - 刷新路径：`loadNodes()` 同时拉 `/api/v1/nodes` 与 `/api/v1/sources` 并调用 `nodesCountText(d, src, shown)`；`loadSources()` 拿到新来源回执后用同一份 `nodesCountText` 重画节点页计数（隐藏页也同步）；进入节点页、点「过滤/测速全部/只看可用/按出口 IP 合并/刷新顶栏」都走 `loadNodes()`；导入/手动刷新订阅/启停删除来源都经 `loadSources()` 更新，恢复历史成功后调 `loadHistory();loadSources();loadNodes();refresh()`；后台定时刷新（item 209 落地后）不改面板轮询约定，下次打开/刷新节点页即按同源回执更新。
 6. **测试**：
    - `tests/test_panel_js.py`：本地页用例改为「不存在」断言（无 `data-p="local"`、`#p-local`、`loadLocal`/`local*` 函数、无「本地节点」菜单文案、旧 `#local` 落默认页不报错）；节点页断言无四按钮/勾选列/全选/来源下拉/`exportSelected`/`bulkToggle`/`clearSelection`/`SELECTED`，新列集合与经纬度渲染（有值显示、缺字段不编造），`nodesCountText`/`sourcesRealNodeTotal` 与来源页口径一致及首次/失败/空列表/缺字段边界，接线断言（`loadNodes` 拉 sources、`loadSources` 重画计数）；保留并更新 `TestNodesPageNumbers` / `TestIpqHealthText` / `TestIpqExportStates` / `TestChangeReceipts` / `TestStateWriteTruth` / `TestPanelSmokeScripts`，只删被删功能对应断言并补「不存在」断言。
    - `tools/panel-nodes-smoke.mjs`：按新列/新计数/经纬度/无勾选改渲染冒烟；仍真跑 `index.html` 内联脚本。
@@ -67,6 +67,7 @@
 - [x] 7. 门禁三条现跑全绿 0 skip；界面回归连跑 ≥3 次（L2：列/位置字段/计数刷新）。
 - [x] 8. 更新 README / TEST_PLAN / ARCHITECTURE 当前口径与计数；neat-freak 清场。
 - [x] 9. 提交推 `origin` 工作分支，附 `mihomopool.check` 事件回执（branch/head sha/plan/PR 信息）。
+- [x] 10. 退回修复：`restore()` 成功后补 `loadHistory();loadSources();loadNodes();refresh()`，并补断言钉住 restore 路径（反向验证会红）。
 
 ## 验收映射（item 208 / item 210）
 
@@ -79,7 +80,7 @@
 - item 208：删 `data-p="local"` 菜单、`#p-local` 页面、`loadLocal/localNodeText/localIpText/localNoteText/localRowsOk/saveNodeName/updMerge` 与相关文案（含设置页「本地节点名称」、API 示例指向本地页的句子）；`index.html` 已无「本地节点」入口/死函数；旧 `#local` 无 hash 路由、默认 `#p-home.act` 不报错；后端 `/api/v1/local`、`/local-node.yaml`、`/local-merged.yaml`、`runtime/local.json`、`save_local_node_file` 与后端 local 测试保留。
 - item 210：删 4 个按钮、勾选列/全选/`SELECTED`/`exportSelected`/`bulkToggle`/`clearSelection`/`syncSelAll`/`toggleSel`/`toggleAllNodes`、`#src-filter` 与来源筛选；列固定为 节点/延迟/出口 IP/地理位置/状态/操作（6 列），移除类型/标签/最短路径/纯度/关键词列及无消费方函数 `qcell/qualityCoverageNote/pathCell/tagText/TAG_TEXT/IPQ_SRC_TOTAL`；行内启停仍走 `/api/v1/nodes/bulk`（单节点/同 IP 组），后端 export/bulk 路由保留无导出入口。
 - 位置列：`geoCoords(n)` 读 `/api/v1/nodes` 行里已有的 `quality.lat/lon`（实测）；可见文字显示国家 · 城市 + `lat, lon`（4 位小数），`title` 同时写出口 IP、纬度/经度、情报年龄；缺字段/半个坐标显示「未定位」、无地理情报显示「—」，不拿 `geo` 国家质心或节点名编造；item 206 接入点就是保证行里继续带 `quality.lat/lon`（或扩展 `geoCoords`）。概览地球仪未动；渲染只读 `/api/v1/nodes` 与 `/api/v1/sources`，不触发额外 IP 分析。
-- 节点数口径/刷新：`sourcesRealNodeTotal` 汇总启用且 `file_state=ok` 来源的 `merged_count`（与来源页「进配置」同源），任一启用来源缺字段/读不到都返回 unknown；`nodesCountText` 输出 `共 N 行 · M 个节点`（N 合并后行数、M 真实节点数），过滤时写 `过滤后 N / M 行 · K 个节点`；首次「正在读取节点数…」，节点/来源请求失败写「节点数没取到：原因」，缺字段写「节点数未知（…）」，空写「还没有节点」，均不写 0。`loadNodes()` 拉 nodes+sources 并画计数；`loadSources()` 拿到新来源回执后用同一份函数重画（导入/手动刷新/启停删除来源/恢复历史后同步；隐藏页也更新）；进入/刷新节点页、过滤/排序/只看可用/按出口 IP 合并/测速全部都走 `loadNodes()`；后台定时刷新（item 209 落地后）不改面板轮询约定，下次打开/刷新节点页按同源回执更新。
+- 节点数口径/刷新：`sourcesRealNodeTotal` 汇总启用且 `file_state=ok` 来源的 `merged_count`（与来源页「进配置」同源），任一启用来源缺字段/读不到都返回 unknown；`nodesCountText` 输出 `共 N 行 · M 个节点`（N 合并后行数、M 真实节点数），过滤时写 `过滤后 N / M 行 · K 个节点`；首次「正在读取节点数…」，节点/来源请求失败写「节点数没取到：原因」，缺字段写「节点数未知（…）」，空写「还没有节点」，均不写 0。`loadNodes()` 拉 nodes+sources 并画计数；`loadSources()` 拿到新来源回执后用同一份函数重画（导入/手动刷新/启停删除来源后同步；恢复历史成功后调 `loadHistory();loadSources();loadNodes();refresh()`，来源列表、历史列表与节点页计数一起更新；隐藏页也更新）；进入/刷新节点页、过滤/排序/只看可用/按出口 IP 合并/测速全部都走 `loadNodes()`；后台定时刷新（item 209 落地后）不改面板轮询约定，下次打开/刷新节点页按同源回执更新。
 - 反向验证（均恢复后复跑绿）：
   - 恢复 `data-p="local"` 菜单 → `TestLocalPageRemoved.test_menu_page_and_frontend_functions_are_gone` 红；
   - 恢复「导出所选配置」按钮 → `TestNodesPageCleanup.test_removed_controls_and_trimmed_columns` 红；
@@ -87,11 +88,13 @@
   - 恢复旧列「纯度」表头 → 同上红；
   - `geoCoords` 在缺字段时编造 `{lat:0,lon:0}` → `TestNodesPageNumbers.test_cells_and_header_say_when_the_numbers_were_measured` 红；
   - `nodesCountText` 缺字段时写 `0 个节点` → `TestNodesPageCleanup.test_nodes_count_matches_sources_page_and_edges` 红。
+  - `restore()` 退回只调 `refresh()`（去掉 `loadSources();loadNodes()`）→ `TestNodesPageCleanup.test_nodes_count_refreshes_on_load_and_source_changes` 红（run 7372 退回修复时实测）。
 - 门禁（2026-12-17，三条一起现跑，连跑 3 次全绿，0 skip）：
   - 第 1 次：`854/854 passed`（`Ran 854 tests in 67.325s`，`OK`）；ui-audit `52 pass / 0 warn / 0 fail · 14 项检查域`；contrast `42/42 过 4.5:1`；`rc=0`，67s。
   - 第 2 次：`854/854 passed`（66.525s）；ui-audit 52/0/0；contrast 42/42；`rc=0`，67s。
   - 第 3 次：`854/854 passed`（67.704s）；ui-audit 52/0/0；contrast 42/42；`rc=0`，68s。
   - 基线（动手前）：854/854（67.882s）、52 pass / 0 warn / 0 fail、42/42；用例数不变（本地页 6 条改为不存在/回落/边界 3 条，新增节点页清理与计数同源 3 条）。
+- 退回修复（run 7372，2026-12-17）：检查指出 `restore()` 只调 `refresh()` 未调 `loadSources()/loadNodes()`，恢复历史后来源列表与节点页计数不同步。已改 `restore()` 成功路径为 `loadHistory();loadSources();loadNodes();refresh()`；在 `TestNodesPageCleanup.test_nodes_count_refreshes_on_load_and_source_changes` 加断言钉住该路径；反向去掉 `loadSources();loadNodes()` 时该用例红（实测 FAIL），恢复后绿。改后三条门禁连跑 3 次全绿：854/854（66.813s / 66.651s / 67.213s，OK）、ui-audit 52 pass / 0 warn / 0 fail、contrast 42/42 过 4.5:1。README 节点页计数段同步写明恢复历史也重取来源/历史/节点。
 - 审批/危险区：未触及；回滚 `git revert <commit>` 即可。
 - 分支：`fix/pr-a-panel-cleanup`（从 `origin/master` `a11604c` 切出，只推 `origin`）。
 - PR：<https://github.com/guicaiyue/mihomo-pool/pull/135>（分支 `fix/pr-a-panel-cleanup`，base `master` `a11604c`，实现提交 `65056b6`）。
