@@ -94,4 +94,5 @@
   - 基线（动手前）：854/854（67.882s）、52 pass / 0 warn / 0 fail、42/42；用例数不变（本地页 6 条改为不存在/回落/边界 3 条，新增节点页清理与计数同源 3 条）。
 - 审批/危险区：未触及；回滚 `git revert <commit>` 即可。
 - 分支：`fix/pr-a-panel-cleanup`（从 `origin/master` `a11604c` 切出，只推 `origin`）。
-- 提交 / PR / 交棒：见回执 events 块（branch、head sha、PR 链接、plan 路径）。
+- PR：<https://github.com/guicaiyue/mihomo-pool/pull/135>（分支 `fix/pr-a-panel-cleanup`，base `master` `a11604c`，实现提交 `65056b6`）。
+- 交棒：回执 events 块（type=`mihomopool.check`，附 branch、head sha、PR 链接、plan 路径）。
