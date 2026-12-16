@@ -65,7 +65,11 @@ PR 与测试中写清，不造假字段；`unknown`/未查不得冒充健康/成
 ### 5. API 与审批
 
 - 新增只读 `GET /api/v1/diagnose`、`GET /api/v1/decisions`（脱敏）；可选 `/events` 视需要。
-- M2-6 cutover、M3 自动动作默认值启用、生产迁移/旧文件退场按审批矩阵另行请示（见
+- 按主人授权（msg_671dde7a8469）：M2-6 cutover 与最终 release 在全部阶段完成、门禁/契约/场景绿、
+  备份与临时根/复刻目录 round-trip 演练通过、Monorepo 专家独立核验通过后直接推进，不再逐节点等
+  主人审批（M2-6 仍须完成备份/演练/迁移回滚验证，失败 fail-closed 立即报；发布前 release 计划与
+  最终证据发 Monorepo 专家确认）；M3 保持默认 opt-in（`policy` off/shadow、`reconcile` observe、
+  `chain` 手动），无需打开；停写/退场/删旧数据与 danger 区按审批矩阵另行请示（见
   [`docs/APPROVAL_MATRIX.md`](../APPROVAL_MATRIX.md)）。
 
 ## 后果

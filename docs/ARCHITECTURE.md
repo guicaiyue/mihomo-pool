@@ -24,9 +24,10 @@
 | [`docs/APPROVAL_MATRIX.md`](APPROVAL_MATRIX.md) | 主人需拍板的 10 项节点与 `pipeline.conf` danger 对照 |
 | [`docs/INTELLIGENCE_DEFAULTS.md`](INTELLIGENCE_DEFAULTS.md) | 控制面能力开关、参数默认值、诊断码、保留期、opt-in |
 | [`docs/TEST_PLAN.md`](TEST_PLAN.md) | 827 例逐文件映射、五层测试划分、新增测试与门禁目标 |
-| [`docs/PR_PLAN.md`](PR_PLAN.md) | 16 个 PR 的范围、验收、风险与负责环节 |
+| [`docs/PR_PLAN.md`](PR_PLAN.md) | 17 个 PR 的范围、验收、风险与负责环节（RFC 正文 16 为笔误，按 §8 表 17 项为准） |
 | [`docs/plan/m0-1-docs-contract-baseline.md`](plan/m0-1-docs-contract-baseline.md) | M0-1 本轮计划、基线与加载记录 |
 | [`docs/plan/m0-2-contract-guards.md`](plan/m0-2-contract-guards.md) | M0-2 契约快照/架构护栏计划、反向验证与加载记录 |
+| [`docs/plan/m0-2-fix-flake-scope.md`](plan/m0-2-fix-flake-scope.md) | M0-2 补丁：测试抖动修复与 17 PR/授权 gate 文档口径同步计划 |
 
 ## 1. 目标分层与依赖方向
 

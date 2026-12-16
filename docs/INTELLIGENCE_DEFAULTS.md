@@ -129,8 +129,11 @@
 ## 6. 生效条件与审批
 
 - 以上新能力（`diagnose`、`events/decisions`、健康画像、reconcile observe、policy opt-in、
-  chain 建议等）按 PR 计划在 M3-1..M3-3 实现；M3/M2-6 默认动作启用前须主人确认默认值（审批矩阵
-  第 7 项）。
+  chain 建议等）按 PR 计划在 M3-1..M3-3 实现。按主人授权（msg_671dde7a8469）：全部阶段完成、
+  门禁/契约/场景绿、备份与临时根/复刻目录 round-trip 演练通过、Monorepo 专家独立核验通过后，
+  直接推进 M2-6 cutover 与最终 release，不再逐节点等主人审批；M3 保持默认 opt-in（`policy`
+  off/shadow、`reconcile` observe、`chain` 手动），无需打开；若要把默认改为 apply/自动动作启用
+  另按审批矩阵第 7 项报批；停写/退场/删旧数据另行审批，danger 区不动。
 - 在实现前，v1 既有行为/默认值不变；M0-1 只落文档与基线脚本。
 - 保留默认值可调 settings；调整任一默认值须更新本表 + [`docs/STATE_MIGRATION_MATRIX.md`](STATE_MIGRATION_MATRIX.md)
   对应测试，并遵守 opt-in 原则。

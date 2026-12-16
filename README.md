@@ -26,7 +26,8 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 
 下一阶段智能化重构（SQLite 状态权威、Command/Effect、控制面智能、前端 ESM）的文档与契约基线见
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（索引了 6 篇 ADR、状态迁移矩阵、API 契约、审批矩阵、
-默认值、827 例测试映射与 16 PR 计划）；基线数字可用 `python3 tools/baseline_stats.py` 复算。
+默认值、827 例测试映射与 17 PR 计划（RFC 正文 16 为笔误，按 §8 表 17 项为准））；基线数字可用
+`python3 tools/baseline_stats.py` 复算。
 已落地的来源/节点/端口重构历史设计另见 [`docs/v2-redesign.md`](docs/v2-redesign.md)，两者不要混淆。
 
 ## 端口拓扑

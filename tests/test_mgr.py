@@ -5697,12 +5697,20 @@ class TestListenersSweep(unittest.TestCase):
             self.assertEqual(states[foreign_port], m.LISTENER_FOREIGN)
             self.assertEqual(states[none_port], m.LISTENER_NONE,
                              msg=_port_was_stolen_note(none_port))
-            self.assertEqual([row["port"] for row in res["problems"]],
-                             [foreign_port, none_port],
-                             "problems 只圈确凿故障，ok 不算")
+            self.assertEqual(len(res["problems"]), 2, "problems 只圈确凿故障，ok 不算")
+            problems_by_port = {row["port"]: row for row in res["problems"]}
+            self.assertEqual(set(problems_by_port), {foreign_port, none_port},
+                             "problems 的端口集合要正好是别人的口和空口，ok 不算")
+            foreign_row = problems_by_port[foreign_port]
+            self.assertEqual(foreign_row["state"], m.LISTENER_FOREIGN)
+            self.assertIn("别人的服务", foreign_row["note"])
+            none_row = problems_by_port[none_port]
+            self.assertEqual(none_row["state"], m.LISTENER_NONE,
+                             msg=_port_was_stolen_note(none_port))
+            self.assertIn("没有任何进程在监听", none_row["note"],
+                          msg=_port_was_stolen_note(none_port))
             self.assertEqual(res["unchecked"], [])
             self.assertEqual(res["count"], 3)
-            self.assertIn("别人的服务", res["problems"][0]["note"])
 
     def test_a_port_it_could_not_check_is_unchecked_not_healthy(self):
         # 预算完不成 = 没查。让它冒充「已核对」就是这一族问题最初的样子。
