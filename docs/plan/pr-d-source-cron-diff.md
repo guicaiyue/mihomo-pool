@@ -2,6 +2,7 @@
 
 > 事项：item 209，RUN `81d75905-1882-4387-adf0-14477098a72e`，基线 `master` `ccef98b201a9865abd1d94ddff104f62be5eacf8`（PR-C 已合并）。
 > 工作分支：`feat/pr-d-source-cron-diff`（从 `origin/master` 切出；只推 `origin`，不碰 `upstream`/`master`）。
+> PR：<https://github.com/guicaiyue/mihomo-pool/pull/138>（base `master`，实现提交 `a0c8ee2`）。
 > 任务书：`/home/xirizhi/.orca/bots/mihomo-pool/scratch/pr-d-spec.md`。
 
 ## 加载记录
