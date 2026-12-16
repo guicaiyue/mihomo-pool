@@ -123,7 +123,7 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | `server.py` 行数 | 1047 |
 | `server.py` 唯一 `/api/v1` 路径 / method+path | 33 / 34（13 GET + 21 POST） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 新增 `test_contract`/`test_architecture` 后当前 854，以脚本/门禁输出为准；`tests/run_all.py` 加载 13 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 新增 `test_contract`/`test_architecture` 后 854；PR-A 面板清理后仍 854，以脚本/门禁输出为准；`tests/run_all.py` 加载 13 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 

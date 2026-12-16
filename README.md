@@ -144,9 +144,9 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **同一地址或同一内容 = 更新，不是新增**。先按订阅 URL 命中，再按内容 sha256 命中；每天刷新的机场订阅只占一条记录，节点不会重复堆积。
 - **跨来源按内容去重**。指纹取节点除 `name` 外的全部字段，同一个节点换个名字重复导入只保留一份，端口条目里的成员也按名字去重。
 - **每个来源自动生成一个 `[来源] <名称>` 分组**，外加一个 `汇总出口` 组装全部节点，面板上按组切换即可。
-- **批量启停**：面板节点页勾选后「批量禁用 / 批量启用」，一次请求一次重载；停用整个来源（`sources/toggle`）会连同它的分组和规则一起摘掉。
+- **节点启停**：节点页行内「禁用 / 启用」按真实节点名走 `POST /api/v1/nodes/bulk`（合并行作用于该出口 IP 下全部真实节点）；面板已不再有勾选/批量启停/导出/清空勾选入口（item 210），`/api/v1/nodes/bulk` 与 `/api/v1/nodes/export` 路由为 API 兼容保留。停用整个来源（`sources/toggle`）会连同它的分组和规则一起摘掉。
 - **停用来源后，指向它的规则自动剔除**。mihomo 遇到未知规则目标会拒绝整份配置，剔规则比改写成 DIRECT 更安全：流量落回末尾 MATCH 继续走代理，不会悄悄变成直连。
-- **按来源筛选节点**：节点页「按来源」下拉只显示该来源的节点，配合全选即可整组操作。
+- **节点页筛选**：节点页已移除「按来源」下拉；顶部关键词框过滤当前显示行，「只看可用」按服务端 `available` 过滤。来源管理与启停仍在「导入」页。
 - **合并结果的名字与导入时刻会落盘**（`runtime/source_meta.json`）：面板「来源」那行写的是「合并 N 个来源 · 导入于 …（N 小时前）」，重启（每次上线都会重启）后照原样读回。时间只认两种证据——落盘记录（`ts_source: "record"`）与 `configs/source.yaml` 的 mtime（没有记录时，`ts_source: "file"`）；两者都给不出时刻时 `imported_ts` / `imported_age_s` 是 `null`，面板写「导入时间不明」，**绝不拿启动那一刻冒充**（写 0 会被读成「刚导入的」）。`size` / `sha256` 照旧按当前文件重算，那是内容不是时间。
 
 来源相关接口：
@@ -156,7 +156,7 @@ GET  /api/v1/sources                            来源列表（节点数 / 已�
 POST /api/v1/sources/toggle {"id":"...","enabled":false}   停用/启用来源
 POST /api/v1/sources/remove {"id":"..."}        删除来源（历史版本仍留档）
 POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的）
-POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用节点
+POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    启用/禁用节点（面板行内启停走单节点/同 IP 组）
 ```
 
 老部署升级后，启动时会把原有 `configs/source.yaml` 自动收编成一个来源，不用重新导入。
@@ -206,7 +206,7 @@ POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}    批量禁用/启用�
 - `POST /api/v1/chains/probe {"target":"节点A","transit":"节点B"}`：**一次性链路实测**（item 162）——手动指定「目标经中转」，临时下发一条链路给内核、从控制口 `GET /proxies` 读回**真实生效的 `dialer-proxy`** 并测一次延迟，用完删掉临时配置、重载回原配置；**不建端口条目，也不写 `runtime/port_entries.json` / `configs/sources.json`**（用例钉住前后 sha 不变）。请求里目标/中转都必须是当前池里存在且未停用的节点，否则 400；可受理但测不了的四种状态走 409 且原因首句可读：`目标没有测速值`（从没进过任何一轮测速；上一轮记成 timeout 的目标**允许**，链式实测正是要救它）、`中转不可用`（没有数值）、`内核不可用`（运行时未就绪 / 控制口连不上 / 读不到 `/proxies`）、`配置拒绝`（内核没收下临时配置、或目标由 `proxy-providers` 提供没有可复制的字段）。回执 `ok:true` 只表示请求被执行完，链路通没通看 `reachable` / `status`；`latency_ms` 走与 `refresh_delays()` 同一个 `/proxies/<name>/delay` 实现、URL 取设置里的 `test_url`、超时同公式 `min(3000, max(1000, max_ms*3))`；`path` **只来自内核回执**（从临时代理的 `dialer-proxy` 顺链读，最多 4 跳），内核没给就是 `path:null` + `path_source:"kernel-missing"` + `path_note` 明写「内核没给路径」，**绝不拿请求里的中转拼一条**；内核回的拨号与请求不同时按内核写并在 `path_note` 说明。`temp` 回执写明临时代理名、是否下发给内核、临时配置文件删没删、原配置重载回没回（清理失败也照实报 `restore_ok:false`，不盖住测量结果）。一次实测的对外上限是 `max_s:30`（探活 1s + 两次配置重载各 8s + 读 `/proxies` 5s + 测速 HTTP 最长 8s），超时按失败报；面板「端口」页「链式推荐」旁的「手动链路实测」块与每行的「实测这条」都走这条接口，结果留在页面上（通：实测延迟 + 实际路径；不通：原因首行，全文进 `title`），不是 toast。
 - `POST /api/v1/portentries/probe {"port": 20001}`：**测通**——从本机经这条条目真打一次请求（`https://ifconfig.me/ip`），返回实际出口 `ip` 与 `ms`；条目在听不等于能用（成员全超时、链式的 `via` 挂了、凭据配错都一样表现为「端口通」）。sticky / specify 的 listener 要账号密码，不传 `user`/`password` 时后端自动用条目自己的账号（sticky 取第一个已有账号，specify 取 listener 给第一个成员发的用户名），返回里带用了哪个 `user`；random / chain 不带凭据。条目不存在或已停用返回 409。**打之前先问一句这个口上是谁在应答**（与 `GET /api/v1/portentries` 同一个 SOCKS5 握手）：`foreign`（别人的服务占着）/ `none`（没人听，listener 没建成）都说明这条端口根本不存在，直接按故障回（`error` 就是那句人话解释，`listener_state` 带上判据），**不再往别人的服务上发 CONNECT**——以前这一步会把对方的 `400 Bad Request` 报成「这条链不通」，让人去换节点，诊断方向整个错掉；判不了（`unknown`，超时等）照旧真打一次，不拿它拦正常测通。每次结果都记进该条目的 `probe`（最近一次，内存里），返回里带 `listener_state`，并直接决定 `chain` 条目的第三态：新鲜的成功 → `可用`，新鲜的失败 → `实测不通`（600s 内有效，原因里写的是「端口上是谁在应答」而不是一句 `URLError`），过期退回测速口径。面板把这次的结果留在该条目行里（通：出口 IP + 耗时 + 账号；不通：原因首行，全文进 `title`），并在条目未生成 / 已停用 / 内核不可用时禁用「测通」、在 `title` 里写清前提。
 - `POST /api/v1/nodes/disable {"node": ..., "disabled": true}`：**禁用/启用节点**——禁用后该节点从运行配置里剔除：不再是可选出口、也不属于任何端口条目，但配置里保留，随时可重新启用。按名字持久化到 `runtime/disabled_nodes.json`，重载与重启后沿用；`disabled:false` 重新启用。返回 409 表示节点不存在，400 表示缺少 `node`；全部节点被禁用会被拒绝（至少保留一个）。
-- `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按勾选拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按勾选顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板节点页勾选后点「导出所选配置」即下载，文件名带日期与节点数。
+- `POST /api/v1/nodes/export {"nodes": ["节点A", "节点B"], "filename": "..."}`：**按给定名单拆分导出配置**——把选中的节点拆成一份独立 clash 配置（`proxies` + 一个 `PROXY` 选择组 + `MATCH,PROXY`），供**别的 pool** 导入使用。导出内容**不含**本 pool 的入站声明（`listeners` / `port` / `mixed-port` 等）与 `POOL-*` 组，避免导到别处撞端口或指向不存在的节点。节点名按传入名单顺序保留、重复自动去重；名字不存在直接 409（不静默跳过，否则会导出一份「少一个节点」的配置）。源配置只有 `proxy-providers` 时无法按名字拆分，返回 409 并说明原因。面板已无导出入口（item 210）；该接口为 API 兼容保留、可直接调用。
 - 面板「重载配置」= 重新读合并来源、按条目重建全部 listener 并热重载（测速缓存清空）。回执里除了 `nodes` / `port_entries` 还带两类「别让重载成功这句话说谎」的证据：
   - `skipped_entries`（这条为什么没生成）：面板 toast 有条目没生成时写「重载完成：N 节点 / M 个端口条目，另有 K 条没生成（端口：原因）」并标红——否则三条条目没生成两条，用户从 toast 上看是「重载成功」。跳过「已停用」：停用是用户的选择，不是失败。
   - `listeners`：**重载之后逐个端口问一句「这个口上到底是谁在应答」**（与 `GET /api/v1/portentries` / `pick` / 测通同一个 SOCKS5 握手判据），每条是 `{port, state, note}`。`state` 取 `ok` / `foreign` / `none` / `unknown` / `null`（预算用完，这一轮没查——**别读成健康**）。`listener_problems` 只圈 `foreign` 与 `none` 这两类确凿故障。为什么要这一步：reload 是唯一拆掉重建全部 listener 的操作，而「配置被内核收下了」不等于「这个口由本池应答」（端口被占时内核照样回 204，只写一行 `listen err`），重载这一刻恰恰是最可能 bind 失败的时刻。探测在**锁外**做（握手是网络 I/O，占着 `_lock` 会挡住 reload / 测速 / 建条目），失败不抛（加证不是前置条件），第一次问不准时隔 `0.2s` 再问、最多 3 次（重载窗口里 listener 还没起来是正常的，不许报成故障）。面板 toast 因此会写「重载完成：… 但 1 条端口上不是本池在应答（22003：别人的服务占着）」并标红。
@@ -241,10 +241,10 @@ POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
 POST /api/v1/portentries/probe {"port":20001[, "user":账号]} 测通：先问这个口上是谁，再真经它打一次，回出口 IP、耗时与用的账号；不带 user 时 sticky/specify 默认取第一个账号，random 结果明说本条目不区分账号
 POST /api/v1/portentries/repair {"port":20001} 显式重挑一条手写条目里已不在池里的成员（只补缺的；sticky/specify 的账号映射变化逐条进回执与日志；内核没就绪 / 名单没建立时 409——不把「没加载」当成员失效）
-GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；dedupe 默认 1，按出口 IP 合并）
+GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；每行 quality 带实测 lat/lon；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/disable {"node":"名字","disabled":true}  禁用/启用节点（重新启用传 false）
-POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        按勾选拆分导出独立配置（给别的 pool 用）
+POST /api/v1/nodes/export {"nodes":["名字1","名字2"]}        拆分导出独立配置（给别的 pool 用；API 兼容保留，面板无入口）
 GET  /api/v1/status                          运行状态（含 port_range / port_entries / core_alive / last_auto_test / core_health / auto_health / logs / history_usage / state_write / process：started_ts·started_age_s / auth：required·weak·reason；source：name/size/sha256 + imported_ts/imported_at/imported_age_s/ts_source；cache_* 四个口径 + cache_ts/age/stale：usable≠measured）
 GET/POST /api/v1/settings                    max_ms / keywords / ttl_s / test_url / auto_test_s / country_zones / country_threshold_ms / country_bindings（POST 回 zone_sync：改分区设置会当场重算自动条目，没动分区设置时是 null）
 GET  /api/v1/config                          当前来源元信息 + 最近 50 个历史版本（history_usage：份数 / 字节 / 最老一份 / 上限 / 最近一次清理）
@@ -254,7 +254,7 @@ GET  /api/v1/auth                            校验 Token：过了才返回 ok /
 GET  /api/v1/local                           本机节点信息（端口 / uuid / 订阅地址 / vmess 链接 / clash 片段）
 GET  /api/v1/sources                         来源列表（节点数/进配置/测出延迟/门限内可用/文件状态 + delays_ts/age：这批数字是哪次测速的）
 POST /api/v1/sources/toggle | remove | refresh   停用/删除/刷新来源
-POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      批量禁用/启用节点
+POST /api/v1/nodes/bulk {"nodes":[...],"disabled":true}      启用/禁用节点（面板行内启停走单节点/同 IP 组；API 兼容保留）
 POST /api/v1/reload                          重新注入并热重载
 POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复也会新增一份留档）
 ```
@@ -324,16 +324,18 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 
 ## 门限与关键词
 - **门限 `max_ms`（默认 500ms）只管一个判据：「可用」= 未停用且延迟 ≤ 门限。** 它真正影响三处：
-  1. 节点页「可用」列（以及「只看可用」过滤）——判据见 `node_availability()`；
+  1. 节点页「状态」列（以及「只看可用」过滤）——判据见 `node_availability()`；
   2. 自动链式取路（`resolve_path()` / `_ensure_path_proxy()`；v1 文档里的 `_auto_path` 早就不存在了）：直连延迟 ≤ 门限就直连，否则找中转，**中转自己也必须 ≤ 门限**；
   3. 链式推荐（`suggest_chains()`）的默认目标延迟（`target_ms` 没给时取 `max_ms`）：≤ 门限的节点视为「本来就够快，不需要救」。
   **不影响**：端口条目的成员（成员由你在条目里选的节点决定，不按延迟筛——手写条目不看门限是既定设计）、`/api/v1/pick`（v2 起只按条目成员选，没有 `keywords`/`max_ms` 参数）。
 - **「有测速数值」≠「可用」**：测速超时的节点记 `"x"`，没有延迟数值；拿到数值（`delay_ms` 是整数）只说明「测出来了」，其中还有超过门限的那一批。
-- **节点页的「可用」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用」。
+- **节点页的「状态」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用 / 未判」。
   **「延迟」那一列的绿/红也是这句话的结论**，只照抄服务端给的 `availability`（面板不再按 `delay_ms <= max_ms` 自己判一次）：回执少了判据时这一格只给数字、不上色，判不了就不替服务端下结论。
+- **节点页精简后的列**（item 210）：**节点 / 延迟 / 出口 IP / 地理位置（国家 · 城市 + 经纬度）/ 状态 / 操作（行内启用/禁用）**。已移除勾选列、导出/批量启停/清空勾选按钮、按来源下拉，以及类型、标签、最短路径、纯度、关键词列；概览地球仪不动。经纬度取 `/api/v1/nodes` 每行已有的 `quality.lat` / `quality.lon`（实测；缺字段显示「未定位」、无地理情报显示「—」，不拿国家质心或节点名编造），位置列 `title` 同时写出口 IP、经纬度与情报年龄。
+- **节点页计数与来源页同源**：`共 N 行 · M 个节点` 里 N 是当前 `/api/v1/nodes` 合并后的表格行数，M 是来源页「进配置」合计（`/api/v1/sources` 里启用且文件可读来源的 `merged_count` 之和，即真实节点数）；禁用节点仍计入 M，按出口 IP 合并只减行数不减 M。来源回执缺字段写「节点数未知」、请求失败写「节点数没取到」、首次加载写「正在读取节点数…」，都不写 0；导入/刷新/启停来源/恢复历史后经 `loadSources` 重画计数（恢复历史还会重取历史与节点列表），进入/刷新节点页经 `loadNodes` 重取；渲染不触发额外 IP 分析。
 - **来源页两列**：`GET /api/v1/sources` 每条的三个数别混——
   `node_count`（来源里的节点数）、`measured_count`（**有测速结果**：拿到整数延迟的节点数，测速超时的不算）、
-  `usable_count`（其中**未停用且延迟 ≤ `max_ms`** 的节点数，与节点页「可用」列同一判据）。
+  `usable_count`（其中**未停用且延迟 ≤ `max_ms`** 的节点数，与节点页「状态」列同一判据）。
   `alive_count` 是 `measured_count` 的老字段名，只为兼容保留，**不能当可用数读**：
   2026-12-12 的线上快照是 `node_count=307、measured_count=64`（老字段 `alive_count` 同值），同一时刻 `max_ms=500` 下真可用只有 **2**——
   以前这一列就叫「存活」，会被读成「可用 64」。面板现在显示「测出延迟 64 / 门限内可用 2」两列，`title` 各写各的口径。
@@ -341,13 +343,13 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
   **来源页还多两格证据**：`merged_count` 是这条来源里实际进了合并配置 `source.yaml` 的节点数，差额按 `skipped_count` 与 `duplicate_count` / `name_conflict_count` / `invalid_count` 给出，`skip_reason` 是第一条原因（指纹重复 / 同名 / 缺 `type`）；面板「进配置」格写合并数，有差额时再写「少 N」，完整原因在 `title`。
   `file_state` 是来源文件状态：`ok` / `missing`（文件没了）/ `unreadable`（YAML 解析失败、根节点不是映射、`proxies` 不是列表）。**读不到时 `node_count`、`loaded_count`、`measured_count`、`usable_count`、`merged_count`、`skipped_count` 全是 `null`，不是 0**；面板写「—」并给出「来源文件读不到（导入记录还在，N 个是上次的）」与重新导入的修复动作。0 会被读成「文件里没有节点」，与文件没了/读不懂是两件事。
   **订阅地址默认脱敏**：完整 URL 里有 token，默认只显示 `scheme://host/…?***`（路径与 query 掩掉），完整地址只能点行内「显示完整地址」在下一行展开、复制也只从展开块里点；默认视图与任何 `title` 都不放全文。
-- **节点页的「关键词」列**：显示节点名是否命中当前关键词（空关键词时显示「—」），与可用性无关；旧版这一列误叫「门限」。
+- **节点页关键词**：节点页已移除关键词列（item 210）；顶部关键词框过滤当前显示行，`/api/v1/nodes` 仍带 `match` 标记（空关键词时对谁都为真，面板不再显示该列）。
 - **按出口 IP 合并**（默认开）：同一出口 IP 的多个节点名合并成一行，节点列标「别名 N」，悬浮或点开可看全部名字；
-  延迟、代表名与「测没测过」都只从**启用的**别名里取（组内最优），勾选、批量启停与导出仍按真实节点名执行；关掉开关即逐节点视图。
-  **停用的别名不参与**：它早就不在测速名单里（`refresh_delays()` 只测 `node_list`），手里那个延迟是停用之前的数——拿它当整行的延迟，就会出现「延迟 100ms、看着在门限内」而「可用」列说超时（判据要求组里有未停用且达标的行）。整组都停用时仍给组内最优（可用性写 `disabled`，面板那一格写「已禁用」）。
-- **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感；空 = 该列全部显示「—」。目前它只用于节点页「关键词」列的标记，**不筛节点、也不参与 `pick`**（旧版设置页那行没写清这点）。
+  延迟、代表名与「测没测过」都只从**启用的**别名里取（组内最优），行内启停仍按真实节点名执行（合并行作用于组内全部真实节点）；关掉开关即逐节点视图。
+  **停用的别名不参与**：它早就不在测速名单里（`refresh_delays()` 只测 `node_list`），手里那个延迟是停用之前的数——拿它当整行的延迟，就会出现「延迟 100ms、看着在门限内」而「状态」列说超时（判据要求组里有未停用且达标的行）。整组都停用时仍给组内最优（可用性写 `disabled`，状态列写「已停用」）。
+- **关键词**：逗号分隔（中英文逗号都行），**命中任一**即匹配，大小写不敏感。节点页顶部关键词框用于过滤当前显示行；API 的 `match` 标记仍按 `keywords` 计算，**不参与 `pick`**。
 - 缓存 `ttl_s`（默认 30s）内不重复测速；缓存空且开了 refresh 的调用会现场测一次。
-- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，节点页「可用」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
+- **自动测速**：`auto_test_s`（默认 300s，0=关）——服务器后台线程定时测全部节点并更新缓存，节点页「状态」列、自动取路与链式推荐都按这轮的延迟算（测速超时记「超时」，不算可用）；**与网页无关，关掉浏览器照常运行**（概览页可看上次结果）。节点列表里「未测」=本轮还没测过，「超时」=测了但没通过。
 - **「上次测速」那张卡读哪个数**：`GET /api/v1/status` 的 `last_auto_test` 有三个数，别混——
   `usable`（**可用**：未停用且 `delay_ms <= max_ms`）、`measured`（本轮**测出数值**的节点数，测速超时记 `"x"`、不计入）、`total`（节点总数）。
   面板写的是 `上次 HH:MM:SS · <usable>/<total> 可用（<measured> 个测出数值）`。`ok` 是 `measured` 的老名字，只留兼容，**不能当可用数读**：
@@ -391,10 +393,10 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 | StopForumSpam | 滥用出现次数 ×25 扣分 |
 | **ASN/ISP 关键词** | ISP/ORG/ASN 文本命中托管/VPN 关键词（hosting/vps/vpn/cloud/机房/云…）-15 |
 
-纯度 = 拿到的那几路 part 的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认按「可用 → 纯度降序 → 延迟升序」排，同出口 IP 合并成一行并标「别名 N」；标签列由探测结果推出来（家宽/机房互斥，另有移动/代理/Tor）。悬浮 ISP 可看命中关键词。
+纯度 = 拿到的那几路 part 的均值；**探测经内部 HUB-PROBE 组 + 共享探测口逐节点进行，节点不需要独享端口**——所有测速可达的节点（不只端口条目里的）都有纯度分；出口 IP 映射缓存 6h，之后才重新探测。列表默认按「可用 → 纯度降序 → 延迟升序」排，同出口 IP 合并成一行并标「别名 N」；标签由探测结果推出来（家宽/机房互斥，另有移动/代理/Tor），接口仍返回 `tags`（节点页已不显示标签列）。
 
 **一个源的 100 不是全量判据。** 均值只除**拿到的那几路**，所以 1 个源答上来时也能算出 100——以前它与 4 个源的 100 在面板上长得一模一样。现在每条 `node_quality` 记录带 `score_parts`（算分用了几个 part）与 `sources`（哪几个源：`ip-api` / `ipapi.is` / `proxycheck` / `stopforumspam`），
-`GET /api/v1/nodes` 的行里分别以 `score_parts` / `quality_sources` 给出去；面板「纯度」格写 `92（2/4 源）`，`title` 写明是哪几个源、`N/4` 不是全量判据。
+`GET /api/v1/nodes` 的行里分别以 `score_parts` / `quality_sources` 给出去；节点页已移除纯度列（item 210），纯度分仍在接口与选路/排序里使用。
 **分数算法没有改**（`ipq_score()` 一字未动）：这只是把原本就分开算的 1–4 个 part 标上来源。
 
 ### 这条路失败时会说（`ipq_health`）
@@ -421,13 +423,13 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 **时点给不出就是 `null`，绝不写 `0`**（0 读起来是「刚刚」）。每次运行在 `runtime/service.log` 留**一行**（成功 / 部分成功 / 失败 + 各源计数 + 预算与上限截掉多少），不再把 traceback 折进日志行。
 面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。
 关掉时行内空着的出口 IP / 地理位置单元格 `title` 也写「已关闭」与恢复路径（设置 → IP 质量检测 → 开启；下一轮测速才会顺带补出口 IP），不画成「还没测」；开着但这一轮没跑过（`last_run=null` 且 `sources.*.asked=0`）才写「还没跑」。
-一条出口 IP 都没有时（尤其是 ipq 关掉），节点页「按出口 IP 合并」开关旁会写「现在没有出口 IP，按出口合并不会生效」，关闭态并附恢复路径——不然勾选前后都是 23 行，看起来像开关失效。
+一条出口 IP 都没有时（尤其是 ipq 关掉），节点页「按出口 IP 合并」开关旁会写「现在没有出口 IP，按出口合并不会生效」，关闭态并附恢复路径——不然开关前后都是 23 行，看起来像开关失效。
 还有一种是「这个进程还没跑过一轮、但盘上有旧记录」：以前只写「这个进程启动前刷的」，而「启动」没有落点；现在用 `status.process` 分四种形态说，且都不编时间：起点可用 → 「早于 14:32 这次启动（3 小时前）刷的」；**空回执 `{}`（`STATUS` 初值 = 面板还没取到过 `/status`，这是面板自己的缺失，不是服务端的毛病）**→ 「面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）」；`started_ts` 为 `null` → 「服务端不知道这次进程是哪一刻起的」；回执有别的键但没有 `process` 字段（老服务端）→ 「这个服务端没给进程起点」。判据是「这份回执是不是空的 / 有没有取到过」，不能只判 `st == null`——真界面传的是 `STATUS` 的初值 `{}`。节点页这条路由 `loadNodes()` 渲染，`/api/v1/nodes` 回执不带 `process`，所以显式把最近一次 `/status` 的 `STATUS` 传进 `ipqHealthText()`（`Pool` 构造只发生一次，起点不会变）。
 
 **这些数各自是什么时候量的**（两套缓存各有窗口：出口 IP 6h、IP 情报 48h）——复用是省外部请求的设计，
 但复用来的和刚探的在格子里长得一样，而这一页正是拿来挑节点、勾进端口条目、判断「这条链出口落在哪」的。
-所以节点页头部（`#nodes-age`）写「延迟按 N 分钟前那次测速 · 出口 IP 最旧 X 前测得 · 纯度最旧 X 前查的」，
-每行的出口 IP / 地理 / 纯度 `title` 写这一行自己的时点；`GET /api/v1/nodes` 的回执里
+所以节点页头部（`#nodes-age`）写「延迟按 N 分钟前那次测速 · 出口 IP 最旧 X 前测得 · 位置情报最旧 X 前查的」，
+每行的出口 IP / 地理（含经纬度） `title` 写这一行自己的时点；`GET /api/v1/nodes` 的回执里
 `delays_ts`/`delays_age_s` 是**表里这批延迟**的时刻（与列表同源：ttl 内的结果缓存，不是 `last_delays_ts`），
 行里的 `ip_age_s`/`quality_age_s` 是那条出口 IP / 那份情报的年龄，`ip_ttl_s`/`ipq_ttl_s` 是两套窗口本身。
 **给不出时点就是 `null`，面板说「不知道是哪次测的」，绝不写 `0`（=「刚测的」）。**
@@ -445,7 +447,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 
 ## 把本服务器当节点用
 
-面板「本地节点」tab / `GET /api/v1/local` 提供 yaml 下载、订阅地址与 vmess 链接，最多**两个节点**：
+面板的「本地节点」页面已移除（item 208）；后端 `GET /api/v1/local` 与 `/local-node.yaml`、`/local-merged.yaml` 公开下载、`runtime/local.json` 身份数据保留，仍提供 yaml 下载、订阅地址与 vmess 链接，最多**两个节点**：
 
 | 节点 | 链路 | 什么算「能生成」 |
 |---|---|---|
@@ -492,7 +494,7 @@ CF 域名自学习：开一次面板即自动记录。共享出口退场后，�
 | `tools/ui-audit.mjs` | 交付前自查：圆角/字号白名单、令牌三块一致性、禁用色、卡片不投影、单色图表、暗色勾选可辨 |
 | `tools/contrast-check.mjs` | 对比度实测（WCAG 公式，逐 token 解析），状态 chip 在普通行与选中行两种底上各量一次 |
 | `tools/listeners-watch.py` | 上线核对 / 监控：问「每个端口上现在是谁在应答」，一次核对或一直看着（只用标准库，退出码是契约） |
-| `tools/panel-nodes-smoke.mjs` | 节点页渲染冒烟：最小 DOM 跑 `index.html` 的脚本，验列头、合并行、勾选真实节点名、每列的测得时刻 |
+| `tools/panel-nodes-smoke.mjs` | 节点页渲染冒烟：最小 DOM 跑 `index.html` 的脚本，验精简列头、合并行、经纬度、来源页同源计数与失败/空/缺字段边界 |
 | `tools/panel-zones-smoke.mjs` | 端口页渲染冒烟：手写条目表 / 国家分区表 / 绑定解析与保存 |
 | `tools/panel-freshness-smoke.mjs` | 整页时刻冒烟：取到 / 这次没取到 / 从没取到 / Token 失效 四条路，以及「定时器只重画那行字」 |
 | `tools/panel-auth-smoke.mjs` | 鉴权链路冒烟：最小 DOM 跑面板脚本，验 no-token / 示例 token / 真 token / 需鉴权四条路 |
