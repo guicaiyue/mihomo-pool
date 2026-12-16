@@ -2,7 +2,7 @@
 
 > 基线 `master` `28b9c07`。本契约以 `server.py` 的路由与 `mihomo_mgr.py` 的响应形状逐条核对；
 > M0-1 不改任何路由/响应/鉴权，M0-2 起用快照冻结。`tools/baseline_stats.py` 在当前基线复算：
-> **34 条唯一 `/api/v1` 路径、35 个 method+path（13 GET + 22 POST，共用 `/api/v1/settings`）**。
+> **35 条唯一 `/api/v1` 路径、36 个 method+path（13 GET + 23 POST，共用 `/api/v1/settings`）**。
 
 ## 1. 通用约定
 
@@ -64,7 +64,7 @@
 | GET | `/local-node.yaml` | 公开（下载边界） | 无 | 200 `application/octet-stream` 附件；把订阅文本写入 `configs/local-node.yaml` 并下载 | 一个能连上的节点都没有 -> `LocalNodeUnavailable` -> 409，不写盘 |
 | GET | `/local-merged.yaml?url=<订阅地址>` | 公开（下载边界） | query `url` 必须 `http(s)://` | 200 附件合并后的本地节点订阅（Clash UA 拉取，带上限 `MAX_IMPORT_BYTES=10MB`） | 缺/非法 url -> 400；拉取失败 -> 502；超过 10MB -> 400 |
 
-## 3. `/api/v1` 路由总表（34 路径 / 35 method+path）
+## 3. `/api/v1` 路由总表（35 路径 / 36 method+path）
 
 > 除标注外全部在鉴权后；所有成功响应都含 `"ok": true`（除非该业务自身返回 `ok:false`）。
 
@@ -82,11 +82,11 @@
 | 8 | `GET /api/v1/settings` | 无 | `{"ok":true,"settings":{11 键原始值}}` | `ipq_ipapi_key` 保持原文返回（v1 契约，不擅自脱敏） |
 | 9 | `GET /api/v1/local` | 无（依赖 `Host`/`X-Forwarded-Proto`） | `{"ok":true,"local":{mixed_port,vless_port,cfws_port,uuid,node_name,public_ip,public_ip_ts,public_ip_age_s,domain,subscription_url,vmess_urls,snippets,nodes,note}}` | 解析不了公网 IP 时给空串/`null`，不编 0 |
 | 10 | `GET /api/v1/config` | 无 | `{"ok":true,"source":source_meta_view(),"runtime_ok":bool,"last_error":str,"history":[files],"history_usage":{...}}` | 只读；最近 50 个历史（`HISTORY_LIST_LIMIT=50`）；不触发清理 |
-| 11 | `GET /api/v1/sources` | 无 | `{"ok":true, **sources_view()}`；来源列表 + 节点数/进配置/测出延迟/门限内可用/文件状态 + `delays_ts/delays_age_s` | 只读 |
+| 11 | `GET /api/v1/sources` | 无 | `{"ok":true, **sources_view()}`；来源列表 + 节点数/进配置/测出延迟/门限内可用/文件状态 + `cron/next_run/next_run_at/last_attempt/last_attempt_at/last_run/last_run_at/last_status/last_error/last_diff` + `delays_ts/delays_age_s` + `timezone`（空值诚实 null/空；旧记录缺字段宽容） | 只读 |
 | 12 | `GET /api/v1/chains/suggest` | `?limit=N`（可选，默认 10；非数字按 10） | `{"ok":true, **suggest_chains(limit)}`；含 `alive,transits_used,needing,skipped_no_geo,no_candidates,not_improved,shown,targets[{...}],candidates_min,candidates_max` 等 | 只读；估算只作排序，真实值需 `chains/probe`；最多前 3 中转受 `TRANSIT_POOL=20` 池约束 |
 | 13 | `GET /api/v1/auth` | 需要 token（校验通过才到路由） | `{"ok":true,"auth_required":bool,"nodes":int,"required":bool,"weak":bool,"reason":str}` | token 错/缺 -> 401；`auth_required` 为旧字段保留；结论与 `status.auth` 同一 `auth_state()` |
 
-### 3.2 POST（22 条）
+### 3.2 POST（23 条）
 
 | # | 方法+路径 | 请求体/字段 | 成功响应关键字段 | 错误/语义 |
 | --- | --- | --- | --- | --- |
@@ -103,15 +103,16 @@
 | 11 | `POST /api/v1/zones/sync` | 无必需字段（忽略 body） | `{"ok":true,"enabled","zones":<int>,"threshold_ms","removed":[...],"ports":{country:port},"applied":{...},"saved":bool,"write":...}` | 关闭状态只清自动条目（`zones:0`）；失败时回执可含 `ok:false,error` 并写 `last_error`（`ZONE_ERR_PREFIX`），回滚条目与绑定 |
 | 12 | `POST /api/v1/zones/preview` | `{"threshold_ms":<可选 int>}`（缺省用设置阈值） | `{"ok":true,"threshold_ms","enabled","zones":[...],"entries":<int>,"ports":{...}}` | 阈值需 50–10000，非法 -> 409；**零写入**（不动 entries/settings/bindings、不 apply） |
 | 13 | `POST /api/v1/reload` | 无必需字段 | `{"ok":true, **reload_res}`；含 `nodes,port_entries,skipped_entries,listeners,listener_problems,entry_reasons,delays_ts,delays_age_s,...` | 重新读合并来源、按条目重建 listener 并热重载；重载失败保留上一份可跑配置并返回错误（409/500 按异常类型） |
-| 14 | `POST /api/v1/config/import_url` | `{"url":"http(s)://..."}` | `{"ok":true, **res, "reload":{...}, "convert":null}`（来源新增/更新回执 + reload） | URL 非 http(s) -> 400；拉取失败 -> 400；>10MB -> 400；非 Clash 且转换失败 -> 400 `{"ok":false,"error":_convert_hint,"convert":{reason,detail,...}}`；JSON/body 错误 -> 400 |
+| 14 | `POST /api/v1/config/import_url` | `{"url":"http(s)://...","cron":<可选 5 段表达式>}` | `{"ok":true, **res, "reload":{...}, "convert":null}`（来源新增/更新回执 + reload；`source` 含调度字段） | URL 非 http(s) -> 400；非法或语法合法但永不匹配（如 `0 0 31 2 *`）的 cron 在拉取前 -> 400 可读且不拉取/不落盘/不覆盖；拉取失败 -> 400；>10MB -> 400；非 Clash 且转换失败 -> 400 `{"ok":false,"error":_convert_hint,"convert":{reason,detail,...}}`；JSON/body 错误 -> 400；刷新/重导入更新已有来源时保留已有 cron/调度字段 |
 | 15 | `POST /api/v1/config/import_path` | `{"path":"<本机文件路径>"}` | `{"ok":true, **res, "reload":{...}}` | 文件不存在/非 Clash/超过 10MB -> 400；解析/保存失败按 PoolError 409 或 500 |
 | 16 | `POST /api/v1/sources/remove` | `{"id":<str>}` | `{"ok":true, **res, "reload":{...}}` | 来源不存在等 -> 409 |
 | 17 | `POST /api/v1/sources/toggle` | `{"id":<str>,"enabled":<bool,默认 true>}` | `{"ok":true, **res, "reload":{...}}` | 来源不存在等 -> 409 |
-| 18 | `POST /api/v1/sources/refresh` | `{"id":<可选 str>}` | `{"ok":true,"results":[{id,ok,nodes?,action?,saved,write,convert?}],"reload":{...}\|null,"saved":bool,"write":...}` | 只刷新有 URL 的来源；指定 id 无 URL/没有任何可刷新来源 -> 400；单条失败在 `results[].ok=false`+`error`，刷新后重载失败 -> 200 `ok:false,error,results` |
+| 18 | `POST /api/v1/sources/refresh` | `{"id":<可选 str>}` | `{"ok":true,"results":[{id,ok,nodes?,action?,saved,write,convert?,cron,next_run,next_run_at,last_attempt,last_attempt_at,last_run,last_run_at,last_status,last_error,diff?,same_content?}],"reload":{...}\|null,"saved":bool,"write":...,"diff":{added_count,removed_count,unchanged_count,analysis{requested,analyzed,failed,status,reason,skipped_budget,skipped_cap}},"trigger":"manual"}` | 只刷新有 URL 的来源；指定 id 无 URL/没有任何可刷新来源 -> 400；单条失败在 `results[].ok=false`+`error`，刷新后重载失败 -> 200 `ok:false,error,results`；失败保留旧来源/合并内容并推进 `next_run`；单来源单飞、每批合并/reload 一次；diff 新增/删除/未变与新增节点分析摘要（item 209）；多来源同批刷新时每来源 `diff.analysis` 只统计该来源本次新增（未变来源 requested=0/status=none），顶层 `diff.analysis` 保持整批聚合 |
 | 19 | `POST /api/v1/nodes/bulk` | `{"nodes":[...],"disabled":<bool,默认 true>}` | `{"ok":true, **res, "reload":{...}}` | `nodes` 非数组 -> 400；未知节点/全禁用 -> 409 |
 | 20 | `POST /api/v1/nodes/export` | `{"nodes":[...],"filename":<可选 str>}` | `{"ok":true, **res}`；含 `filename,content,count`（导出独立 Clash 配置，`proxies`+`PROXY`+`MATCH,PROXY`，不含 listeners/`POOL-*` 组） | `nodes` 非数组 -> 400；名字不存在/仅 proxy-providers 无法拆分 -> 409 |
 | 21 | `POST /api/v1/history/restore` | `{"file":<str>}`（只取 basename，限定 `configs/history/`） | `{"ok":true, **res, "reload":{...}}` | 历史文件不存在 -> 400；恢复本身新增一份留档语义保留 |
 | 22 | `POST /api/v1/nodes/chain` | `{"node":<目标>,"via":<中转>}` 配置/修改；`{"node":<目标>,"via":"","clear":true}` 或 `via` 空清除 | `{"ok":true,"node","via","cleared","chain":{...}\|null,"chains":{...},"saved":true,"write":null,"reload":{...}}` | 缺 `node`/`via` 类型错/目标=中转/成环/超 4 跳 -> 400；目标/中转不存在或停用、由 proxy-providers 提供无定义、写盘/reload 失败（回滚） -> 409；写盘失败记入 `state_write`；成功后 reload 生效 |
+| 23 | `POST /api/v1/sources/cron` | `{"id":<来源 id>,"cron":<5 段表达式或空串>}`（或 `{"id":...,"clear":true}`） | `{"ok":true,"source":{...含 cron/next_run/last_attempt/last_run/last_status/last_error/last_diff...},"cron","next_run","next_run_at","saved":bool,"write":...}` | 缺 `id`/缺 `cron`/非字符串 -> 400；非法或永不匹配的 cron -> 400 可读原因且不落盘不改原配置；来源不存在/非 URL 来源 -> 409（本地文件/粘贴来源不支持 cron）；写盘失败回滚内存并回 `saved:false`/`write`（item 209） |
 
 ## 4. 现状核对记录（M0-1 实测，不改方案目标）
 
@@ -132,8 +133,8 @@
   `/local-merged.yaml`、`/health`、`/`、`/index.html`、`/static/*` 登录前可取；公开下载/静态边界按实际。
 - 新增只读端点 `/api/v1/diagnose`、`/api/v1/decisions` 目前**不存在**（M3-3 实现），不纳入当前
   33 路径统计，也不得在 M0-2 快照中伪造。
-- **M0-2 快照落点（2026-12-17；item 207 起更新为 34 路径 / 35 method+path）**：`tests/test_contract.py` 用进程内 `server.Handler` +
-  `FakePool` 夹具 + 临时根目录冻结 34 路径 / 35 method+path 的关键成功字段存在性与类型、
+- **M0-2 快照落点（2026-12-17；item 209 起更新为 35 路径 / 36 method+path）**：`tests/test_contract.py` 用进程内 `server.Handler` +
+  `FakePool` 夹具 + 临时根目录冻结 35 路径 / 36 method+path 的关键成功字段存在性与类型、
   关键失败码、鉴权边界与 `/static/*`、`/local-*.yaml` 公开下载边界；快照文件为
   `tests/fixtures/api_contract_snapshot.json`。形状匹配只要求快照里的旧键存在且类型匹配，
   响应新增字段不失败（只允许加法）；旧键缺失/改型会红。`tests/test_architecture.py` 的
@@ -166,3 +167,11 @@
   `GET /api/v1/status` 新增 `node_chains`。配置链式会写入运行配置的 `dialer-proxy`，所有引用该节点的端口条目/
   `GROUP_PROBE` 走链式；端口条目 `chain` 模式显式 `via` 优先于落点节点级链式；链式测速路径只认内核
   `/proxies` 读回的 `dialer-proxy`（`path_source=kernel`），失败态明确报错不静默退直连。旧字段/旧语义全部保留。
+- **item 209（PR-D 订阅 cron + 节点 diff）**：新增 `POST /api/v1/sources/cron`，路由计数由 34 路径 / 35 method+path
+  有意更新为 **35 路径 / 36 method+path（13 GET + 23 POST）**。`GET /api/v1/sources` 顶层新增 `timezone`，每行新增
+  `cron/next_run/next_run_at/last_attempt/last_attempt_at/last_run/last_run_at/last_status/last_error/last_diff`
+  （空值诚实 `null`/`""`，旧记录缺字段宽容读成未设置/未运行）；`POST /api/v1/config/import_url` 可选 `cron`
+  （拉取前校验语法与可调度性，非法/永不匹配 400 不拉取不落盘）；`POST /api/v1/sources/refresh` 每项新增调度字段与 `diff`（含该来源 `analysis`，顶层为整批聚合），
+  顶层新增 `diff`；`POST /api/v1/sources/cron` 见 §3.2 #23。`configs/sources.json`
+  新增同名字段，旧格式宽容；状态迁移矩阵与快照同步。`ipq.json` / `last_delays.json` /
+  `disabled_nodes.json` / `node_chains.json` 仍是既有文件，刷新 diff 删除节点时清理对应记录（不放宽旧守卫）。

@@ -1,4 +1,4 @@
-"""M0-2：API 契约快照（34 路径 / 35 method+path，item 207 新增 nodes/chain）与鉴权/静态边界。
+"""M0-2：API 契约快照（35 路径 / 36 method+path，item 209 新增 sources/cron）与鉴权/静态边界。
 
 本模块只用进程内 ``server.Handler`` + 复用/扩展 ``test_api.FakePool`` 的夹具，
 不启动生产服务、不依赖本机 ``runtime/``、不访问外网/NAS。外部订阅拉取用
@@ -164,6 +164,11 @@ SOURCE_ITEM = {
     "id": "s1", "name": "sub", "url": "https://sub.example.test/sub.yaml",
     "enabled": True, "order": 0, "sha256": "a" * 64, "sha256_short": "a" * 16,
     "size": 128, "imported_at": "2023-11-14 22:13:20", "nodes": 2,
+    "cron": "*/5 * * * *", "next_run": 1700000060.0,
+    "next_run_at": "2023-11-14 22:14:20",
+    "last_attempt": None, "last_attempt_at": None,
+    "last_run": None, "last_run_at": None,
+    "last_status": "never", "last_error": "", "last_diff": None,
     "file_state": "ok", "file_error": "", "node_count": 2, "loaded_count": 2,
     "measured_count": 2, "alive_count": 2, "usable_count": 2, "tested": True,
     "merged_count": 2, "skipped_count": 0, "duplicate_count": 0,
@@ -334,7 +339,7 @@ class ContractPool(FakePool):
 
     def sources_view(self):
         return {"sources": [dict(SOURCE_ITEM)], "delays_ts": 1700000000.0,
-                "delays_age_s": 30}
+                "delays_age_s": 30, "timezone": m._server_timezone_label()}
 
     def local_node_plan(self, public_ip, domain=""):
         ip = str(public_ip or "").strip()
@@ -509,10 +514,17 @@ class ContractPool(FakePool):
             "listeners": listeners, "listener_problems": [],
         }
 
-    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True):
+    def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True,
+                   cron=None):
         if b"broken" in data:
             raise m.ConfigError("YAML 解析失败")
-        source = dict(self.source_meta, name=name, nodes=2)
+        norm = m.normalize_cron(cron) if cron else ""
+        source = dict(self.source_meta, name=name, nodes=2,
+                      cron=norm, next_run=1700000060.0 if norm else None,
+                      next_run_at="2023-11-14 22:14:20" if norm else None,
+                      last_attempt=None, last_attempt_at=None,
+                      last_run=None, last_run_at=None,
+                      last_status="never", last_error="", last_diff=None)
         return {"source": source, "action": "added", "saved": True, "write": None}
 
 
@@ -595,6 +607,8 @@ ROUTE_SPECS = {
         "id": "s1", "enabled": False}, None),
     "POST /api/v1/sources/refresh": ("POST", "/api/v1/sources/refresh", {},
                                      "url_clash"),
+    "POST /api/v1/sources/cron": ("POST", "/api/v1/sources/cron",
+                                  {"id": "s1", "cron": "*/5 * * * *"}, None),
     "POST /api/v1/nodes/bulk": ("POST", "/api/v1/nodes/bulk", {
         "nodes": ["a", "b"], "disabled": True}, None),
     "POST /api/v1/nodes/export": ("POST", "/api/v1/nodes/export", {
@@ -822,6 +836,14 @@ class TestApiContract(unittest.TestCase):
         if name == "sources_refresh_no_sources_400":
             srv.POOL = NoSourcesPool()
             return self._json_resp(self._http("POST", "/api/v1/sources/refresh", {}))
+        if name == "sources_cron_invalid_400":
+            return self._json_resp(self._http(
+                "POST", "/api/v1/sources/cron",
+                {"id": "s1", "cron": "61 * * * *"}))
+        if name == "sources_cron_unknown_409":
+            return self._json_resp(self._http(
+                "POST", "/api/v1/sources/cron",
+                {"id": "nope", "cron": "* * * * *"}))
         if name == "nodes_bulk_bad_type_400":
             return self._json_resp(self._http("POST", "/api/v1/nodes/bulk",
                                               {"nodes": "x"}))
@@ -944,6 +966,8 @@ class TestApiContract(unittest.TestCase):
         "settings_value_error_400",
         "sources_refresh_no_sources_400",
         "sources_refresh_no_url_400",
+        "sources_cron_invalid_400",
+        "sources_cron_unknown_409",
         "sources_remove_unknown_409",
         "sources_toggle_unknown_409",
         "status_runtime_error_500",

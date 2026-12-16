@@ -100,5 +100,14 @@
     "source_meta.json",
     "sources.json"
   ],
-  "scale_exceptions": {}
+  "scale_exceptions": {},
+  "sources_json_schedule_fields": [
+    "cron",
+    "next_run",
+    "last_attempt",
+    "last_run",
+    "last_status",
+    "last_error",
+    "last_diff"
+  ]
 }

@@ -571,7 +571,7 @@ class TestSourcePageText(unittest.TestCase):
                           for name in ("esc", "ageText", "delayStampTip", "maxMsHint",
                                        "sourceDelayCells", "maskUrl", "sourceNodeCell",
                                        "sourceMergeCell", "sourceFileNote",
-                                       "sourceRowHtml", "sourcesHint"))
+                                       "sourceRowHtml", "sourceCronCell", "sourcesHint"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_DRIVER)
             path = fh.name
@@ -591,11 +591,12 @@ class TestSourcePageText(unittest.TestCase):
         # <thead> 自己也以 <th 开头，所以只从 <tr> 之后开始扫 <th>，别把 <thead> 当列头。
         row = re.search(r"<tr>(.*?)</tr>", head.group(0), re.S).group(1)
         ths = re.findall(r"<th[^>]*>(.*?)</th>", row, re.S)
-        self.assertEqual(["来源", "节点", "进配置", "测出延迟", "门限内可用", "订阅地址", ""], ths,
-                         "来源表列头 = 来源/节点/进配置/测出延迟/门限内可用/订阅地址/动作")
+        self.assertEqual(["来源", "节点", "进配置", "测出延迟", "门限内可用", "定时刷新",
+                          "订阅地址", ""], ths,
+                         "来源表列头 = 来源/节点/进配置/测出延迟/门限内可用/定时刷新/订阅地址/动作")
         self.assertNotIn("存活", head.group(0), "来源表列头不许再出现「存活」")
         # 列头六列，空态与错误行的 colspan 必须一起改（少一格表格会错位）。
-        self.assertIn('id="src-list"><tr><td colspan="7"', html)
+        self.assertIn('id="src-list"><tr><td colspan="8"', html)
         self.assertNotIn('<th>存活</th>', html)
 
     def test_panel_wires_the_new_texts(self):
@@ -4417,6 +4418,7 @@ class TestSourceUrlMasking(unittest.TestCase):
                           for name in ("esc", "ageText", "delayStampTip",
                                        "sourceDelayCells", "maskUrl", "sourceNodeCell",
                                        "sourceMergeCell", "sourceFileNote", "sourceRowHtml",
+                                       "sourceCronCell",
                                        "toggleFullUrl", "copyFullUrl"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + SOURCE_URL_MASK_DRIVER)
@@ -5494,7 +5496,8 @@ class TestSourceTruth(unittest.TestCase):
         html = self._index()
         funcs = "\n".join(panel_function(html, name) for name in (
             "esc", "ageText", "delayStampTip", "sourceDelayCells", "sourceNodeCell",
-            "sourceMergeCell", "sourceFileNote", "sourceRowHtml", "loadSources",
+            "sourceMergeCell", "sourceFileNote", "sourceRowHtml", "sourceCronCell",
+            "loadSources",
             "toggleSource", "writeReceiptProblems", "writeReceiptText", "actionToastText"))
         start = html.index("document.addEventListener('click',async e=>{")
         handler = html[start:html.index("\n});", start)+4]
@@ -5547,7 +5550,7 @@ async function api(path,opt){
                           for name in ("esc", "ageText", "delayStampTip",
                                        "sourceDelayCells", "maskUrl", "sourceNodeCell",
                                        "sourceMergeCell", "sourceFileNote",
-                                       "sourceRowHtml", "sourcesHint",
+                                       "sourceRowHtml", "sourceCronCell", "sourcesHint",
                                        "changeSkipped", "changeListenerProblems",
                                        "changeNotApplied", "writeReceiptProblems",
                                        "writeReceiptText", "writeReceiptBad",
@@ -5692,3 +5695,162 @@ class TestGlobeWiring(unittest.TestCase):
             proc = subprocess.run([node, "--check", os.path.join(ROOT, rel)],
                                   capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, "%s 语法错误：\n%s" % (rel, proc.stderr[:800]))
+
+
+# ── item 209：来源页/导入页的 cron 定时刷新、下次执行与刷新回执 ───────────────
+SOURCE_CRON_DRIVER = DRIVER_HEAD + r"""
+const set = {id:'clash', name:'clash', url:'https://sub.example/x',
+  cron:'*/5 * * * *', next_run_at:'2026-12-17 12:05:00',
+  last_attempt_at:'2026-12-17 12:00:00', last_status:'ok', last_error:'',
+  last_diff:{added_count:2, removed_count:1, unchanged_count:5,
+             analysis:{requested:2, analyzed:1, failed:1}}};
+const html = sourceCronCell(set);
+check(html.includes('id="cron-clash"'), '来源行有 cron 输入框 → ' + html.slice(0,200));
+check(html.includes('value="*/5 * * * *"'), '输入框回显当前 cron');
+check(html.includes('data-act="src-cron-save"') && html.includes('data-act="src-cron-clear"'),
+      '有保存与清空按钮');
+check(html.includes('下次 2026-12-17 12:05:00'), '展示下次执行时间');
+check(html.includes('上次尝试 2026-12-17 12:00:00'), '展示上次尝试时间');
+check(html.includes('成功'), '展示上次结果');
+check(html.includes('新增 2 / 删除 1 / 未变 5'), '展示刷新 diff 数量');
+check(html.includes('分析 1/2 失败 1'), '展示分析触发/失败摘要');
+
+const empty = sourceCronCell({id:'a', name:'a', url:'https://sub.example/a',
+  cron:'', next_run_at:null, last_attempt_at:null, last_status:'never',
+  last_error:'', last_diff:null});
+check(empty.includes('未设置') && empty.includes('未运行') && empty.includes('未设置定时'),
+      '空 cron/未运行照实写，不编假时刻 → ' + empty);
+check(!/0 秒|1970|刚刚/.test(empty), '空值不写 0 秒/1970/刚刚');
+check(!empty.includes('下次执行时间未知'), '未设置 cron 时不说「未知」，直接说未设置');
+
+const failed = sourceCronCell({id:'b', name:'b', url:'https://sub.example/b',
+  cron:'0 * * * *', next_run_at:null, last_attempt_at:null,
+  last_status:'failed', last_error:'连接超时', last_diff:null});
+check(failed.includes('下次执行时间未知'), '有 cron 但无 next_run 时诚实说未知 → ' + failed);
+check(failed.includes('失败') && failed.includes('连接超时'), '失败原因可读显示');
+check(!/0 秒|1970/.test(failed), '失败态不编时间');
+
+const local = sourceCronCell({id:'local', name:'本地', url:''});
+check(local.includes('—') && !local.includes('src-cron-save'),
+      '本地来源不支持定时，显示「—」不给保存按钮 → ' + local);
+
+const running = sourceCronCell({id:'c', name:'c', url:'https://x/c',
+  cron:'* * * * *', next_run_at:'2026-12-17 12:01:00', last_status:'running',
+  last_attempt_at:null, last_error:'', last_diff:null});
+check(running.includes('进行中'), '进行中状态可读');
+"""
+
+SOURCE_CRON_WIRE_DRIVER = r"""
+const assert = require('node:assert/strict');
+let E = {};
+function document_get(id){ return E[id] || null; }
+const document = {getElementById: document_get};
+let toastMsg = '', toastBad = false;
+function toast(m, b){ toastMsg = String(m); toastBad = !!b; }
+let loads = 0;
+function loadSources(){ loads += 1; }
+let calls = [], mode = 'ok';
+async function api(path, opt){
+  const body = JSON.parse(opt.body);
+  calls.push({path, body});
+  if (mode === 'throw') throw new Error('cron 表达式无效：分钟字段超出范围 0-59：61');
+  if (mode === 'warn') return {ok:true, cron:body.cron, next_run:null, saved:false,
+    write:{file:'sources.json', reason:'OSError: 只读',
+           consequence:'只在内存里生效：重启后会退回上一份', age_s:1}};
+  if (body.cron === '') return {ok:true, cron:'', next_run:null, next_run_at:null,
+    saved:true, write:null};
+  return {ok:true, cron:body.cron, next_run:1797141000,
+    next_run_at:'2026-12-17 12:05:00', saved:true, write:null};
+}
+(async () => {
+  E['cron-clash'] = {value: '*/5 * * * *'};
+  await saveSourceCron('clash');
+  assert.equal(calls[0].path, '/api/v1/sources/cron');
+  assert.deepEqual(calls[0].body, {id:'clash', cron:'*/5 * * * *'});
+  assert(toastMsg.includes('已保存定时') && toastMsg.includes('下次执行 2026-12-17 12:05:00'),
+         '保存成功 toast 展示 cron 与下次执行 → ' + toastMsg);
+  assert.equal(toastBad, false);
+  assert.equal(loads, 1, '保存成功后重拉来源列表');
+
+  // 非法 cron：可读错误、标红、不重画成已保存
+  mode = 'throw';
+  await saveSourceCron('clash');
+  assert(toastMsg.includes('超出范围') && toastBad === true,
+         '非法 cron 显示可读错误并标红 → ' + toastMsg);
+  assert(!toastMsg.includes('已保存定时'), '失败不许说已保存 → ' + toastMsg);
+  assert.equal(loads, 1, '保存失败不刷新成已保存状态');
+
+  // 写盘失败：saved:false 也当失败处理，带后果说明并重拉服务端状态
+  mode = 'warn';
+  await saveSourceCron('clash');
+  assert(toastMsg.includes('没写进盘') && toastBad === true,
+         '写盘失败要说清并在内存生效的后果 → ' + toastMsg);
+  assert.equal(loads, 2);
+
+  // 清空：空 cron 发出去，toast 说明不再自动刷新
+  mode = 'ok';
+  await clearSourceCron('clash');
+  assert.deepEqual(calls[calls.length - 1].body, {id:'clash', cron:''});
+  assert(toastMsg.includes('已清空定时') && toastMsg.includes('不再自动刷新'),
+         '清空成功说清不再自动刷新 → ' + toastMsg);
+  assert.equal(loads, 3);
+  console.log('source cron wire: all checks passed');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class TestSourceCronPanel(unittest.TestCase):
+    """item 209：来源页 cron 输入/展示/错误与导入表单 cron 接线。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_source_cron_cell_and_wiring(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源页 cron 断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name)
+                          for name in ("esc", "sourceCronCell"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + SOURCE_CRON_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "来源页 cron 文案断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        # 接线：行渲染确实调用 sourceCronCell，点击委托接住保存/清空，导入表单带 cron。
+        row = panel_function(html, "sourceRowHtml")
+        self.assertIn("sourceCronCell(s)", row, "来源行必须渲染定时刷新格")
+        self.assertIn("act==='src-cron-save'", html)
+        self.assertIn("act==='src-cron-clear'", html)
+        self.assertIn("saveSourceCron(b.dataset.id)", html)
+        self.assertIn("clearSourceCron(b.dataset.id)", html)
+        self.assertIn('id="imp-cron"', html, "导入 URL 表单要有可选 cron 输入")
+        imp = panel_function(html, "impUrl")
+        self.assertIn("body.cron", imp, "导入 URL 时把 cron 一起发给服务端")
+        self.assertIn("/api/v1/sources/cron", panel_function(html, "saveSourceCron"))
+        self.assertIn("/api/v1/sources/cron", panel_function(html, "clearSourceCron"))
+        refresh = panel_function(html, "refreshSources")
+        self.assertIn("firstOk.diff", refresh, "刷新回执要展示 diff/分析摘要")
+        self.assertIn("added_count", refresh)
+
+    def test_save_and_clear_cron_wire_errors_and_receipts(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过来源页 cron 保存/错误断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "esc", "writeReceiptProblems", "writeReceiptText", "writeReceiptBad",
+            "actionToastText", "actionToastBad", "saveSourceCron", "clearSourceCron"))
+        script = funcs + SOURCE_CRON_WIRE_DRIVER
+        proc = subprocess.run([node, "-"], input=script, text=True,
+                              capture_output=True)
+        self.assertEqual(proc.returncode, 0,
+                         "来源页 cron 保存/错误断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))

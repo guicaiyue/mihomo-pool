@@ -250,6 +250,30 @@ def _convert_or_explain(data, url):
     return done("ok", content=out)
 
 
+def _fetch_source_for_pool(url):
+    """Pool 刷新来源时的拉取+转换（手动与 cron 共用；不含第三次网络实现）。"""
+    try:
+        req = urllib.request.Request(url, headers=FETCH_HEADERS)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read(MAX_IMPORT_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise mgr_mod.SourceFetchError(
+            "订阅拉取失败：HTTP %s（%s）" % (exc.code, _scrub(url, url))) from None
+    except Exception as exc:  # noqa: BLE001 - 网络错误一律给可读原因
+        raise mgr_mod.SourceFetchError(
+            "订阅拉取失败：%s" % _scrub(str(exc), url)) from None
+    if len(data) > MAX_IMPORT_BYTES:
+        raise mgr_mod.SourceFetchError("配置超过 10MB")
+    if not mgr_mod.Pool.looks_like_clash(data):
+        data, convert = _convert_or_explain(data, url)
+        if convert is not None:
+            raise mgr_mod.SourceFetchError(_convert_hint(convert),
+                                           convert=convert)
+        if not mgr_mod.Pool.looks_like_clash(data):
+            raise mgr_mod.SourceFetchError("这份内容不是 Clash 配置")
+    return {"data": data, "convert": None}
+
+
 def panel_version():
     """Identify the panel build, not the mihomo core.
 
@@ -326,6 +350,7 @@ POOL = mgr_mod.Pool(
     history_max_files=ENV.get("MPOOL_HISTORY_MAX_FILES"),
     history_max_bytes=ENV.get("MPOOL_HISTORY_MAX_BYTES"),
 )
+POOL.source_fetcher = _fetch_source_for_pool
 
 
 PUBLIC_IP_CACHE = {"ip": "", "ts": 0.0}
@@ -919,26 +944,36 @@ class Handler(BaseHTTPRequestHandler):
             url = str(body.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
                 return self._error(400, "URL 需为 http(s)")
+            cron = body.get("cron")
+            if cron is not None:
+                if not isinstance(cron, str):
+                    return self._error(400, "cron 需为字符串（5 段：分 时 日 月 周）")
+                try:
+                    cron = mgr_mod.normalize_cron(cron)
+                    if cron:
+                        # 语法合法但永不匹配（如 0 0 31 2 *）同样在拉取前拒绝，
+                        # 否则会落盘成 cron 有值而 next_run 为空。
+                        mgr_mod.cron_next_run(cron, time.time())
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                if not cron:
+                    cron = None
             try:
-                req = urllib.request.Request(url, headers=FETCH_HEADERS)
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = resp.read(MAX_IMPORT_BYTES + 1)
-            except urllib.error.HTTPError as exc:
-                return self._error(400, "订阅拉取失败：HTTP %s（%s）" % (exc.code, url))
-            except Exception as exc:  # noqa: BLE001 - 网络错误一律给可读原因
-                return self._error(400, "订阅拉取失败：%s" % exc)
-            if len(data) > MAX_IMPORT_BYTES:
-                return self._error(400, "配置超过 10MB")
-            name = os.path.basename(urllib.parse.urlsplit(url).path) or "subscription.yaml"
-            if not mgr_mod.Pool.looks_like_clash(data):
-                data, convert = _convert_or_explain(data, url)
-                if convert is not None:
+                fetched = _fetch_source_for_pool(url)
+            except mgr_mod.SourceFetchError as exc:
+                if getattr(exc, "convert", None) is not None:
                     # 失败回执带结构化原因：面板仍然只显示 error（它已经会弹 e.message），
                     # 但脚本/日志能看清这次卡在哪一步。
                     return self._json(400, {"ok": False,
-                                            "error": _convert_hint(convert),
-                                            "convert": convert})
-            res = POOL.add_source(data, name, url=url)
+                                            "error": str(exc),
+                                            "convert": exc.convert})
+                return self._error(400, str(exc))
+            data = fetched["data"]
+            name = os.path.basename(urllib.parse.urlsplit(url).path) or "subscription.yaml"
+            if cron:
+                res = POOL.add_source(data, name, url=url, cron=cron)
+            else:
+                res = POOL.add_source(data, name, url=url)
             reload_res = POOL.reload()
             # 成功路径固定带 convert: null；失败转成时是同形 object，别混两种形态。
             return self._json(200, {"ok": True, **res, "reload": reload_res,
@@ -972,6 +1007,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/sources/refresh":
             body = self._json_body()
             return self._refresh_sources(body.get("id"))
+        if path == "/api/v1/sources/cron":
+            body = self._json_body()
+            source_id = str(body.get("id") or "").strip()
+            if not source_id:
+                return self._error(400, "缺少 id")
+            if "cron" not in body and not body.get("clear"):
+                return self._error(400, "缺少 cron（清空请传空字符串或 clear:true）")
+            cron = "" if body.get("clear") else body.get("cron")
+            if cron is None:
+                cron = ""
+            if not isinstance(cron, str):
+                return self._error(400, "cron 需为字符串（5 段：分 时 日 月 周）")
+            res = POOL.set_source_cron(source_id, cron)
+            return self._json(200, {"ok": True, **res})
         if path == "/api/v1/nodes/bulk":
             body = self._json_body()
             names = body.get("nodes") or []
@@ -1007,6 +1056,14 @@ class Handler(BaseHTTPRequestHandler):
         只刷新有 URL 的来源；没有 URL 的（上传文件/粘贴文本）保持原样，
         它们的更新方式就是重新导入。
         """
+        fn = getattr(POOL, "refresh_url_sources", None)
+        if callable(fn):
+            try:
+                res = fn(source_id, trigger="manual",
+                         fetcher=_fetch_source_for_pool)
+            except ValueError as exc:
+                return self._error(400, str(exc))
+            return self._json(200, res)
         targets = [s for s in POOL.sources if s.get("url")]
         if source_id:
             targets = [s for s in targets if s.get("id") == source_id]
@@ -1066,6 +1123,10 @@ def main():
         except Exception as exc:
             log("sing-box startup failed: %r" % exc)
     threading.Thread(target=_up, name="startup", daemon=True).start()
+    try:
+        POOL.ensure_source_scheduler()
+    except Exception as exc:
+        log("source cron scheduler not started: %r" % exc)
     threading.Thread(target=save_local_node_file, name="localnode", daemon=True).start()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     log("mihomo-pool serving on %s:%d (controller %s, ports %d-%d)"

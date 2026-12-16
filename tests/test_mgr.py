@@ -9346,3 +9346,631 @@ class TestStateWriteFailures(unittest.TestCase):
         self.assertEqual(st["state_write"]["failures"], 1)
         self.assertEqual(st["state_write"]["last"]["file"], "disabled_nodes.json")
         self.assertIsInstance(st["state_write"]["last"]["age_s"], int)
+
+
+# ── item 209：订阅 cron 定时刷新 + 节点 diff 增量分析/缓存清理 ────────────────
+class TestCronExpression(unittest.TestCase):
+    """cron 解析/校验/next_run：stdlib 5 段、本地时区、非法可读、0/7 周日。"""
+
+    def test_parse_valid_forms_and_normalize(self):
+        for expr in ("* * * * *", "*/5 * * * *", "1-10/2 0 1,15 * 1-5",
+                     "0,30 9-17 * * 0", "0 0 * * 7", "5/10 * * * *"):
+            spec = m.parse_cron(expr)
+            self.assertEqual(expr.split(), spec["expr"].split(), expr)
+        self.assertEqual("*/5 * * * *", m.normalize_cron("  */5   * * * * "))
+        self.assertEqual("", m.normalize_cron(""))
+        self.assertEqual("", m.normalize_cron(None))
+        spec = m.parse_cron("0 0 * * 7")
+        self.assertEqual({0}, spec["weekdays"], "周几 7 归一为周日 0")
+        self.assertEqual({0}, m.parse_cron("0 0 * * 0")["weekdays"])
+
+    def test_parse_invalid_reasons_are_readable(self):
+        cases = {
+            "* * *": "5 段",
+            "* * * * * *": "5 段",
+            "61 * * * *": "超出范围",
+            "* 24 * * *": "超出范围",
+            "* * 0 * *": "超出范围",
+            "* * * 13 *": "超出范围",
+            "* * * * 8": "超出范围",
+            "*/0 * * * *": "大于 0",
+            "*/x * * * *": "正整数",
+            "1,,2 * * * *": "空的列表项",
+            "MON * * * *": "不支持",
+            "@daily": "快捷语法",
+            "5-1 * * * *": "起点大于终点",
+            "1/ * * * *": "步长写法",
+        }
+        for expr, needle in cases.items():
+            with self.subTest(expr=expr):
+                with self.assertRaises(ValueError) as ctx:
+                    m.normalize_cron(expr)
+                self.assertIn(needle, str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            m.parse_cron("")
+        self.assertIn("不能为空", str(ctx.exception))
+
+    def test_next_run_boundaries_and_local_time(self):
+        # 当前分钟匹配也不立刻补跑：严格晚于 after_ts 的下一分钟/下一窗口。
+        noon = time.mktime((2026, 12, 31, 12, 0, 0, 0, 0, -1))
+        self.assertEqual(
+            time.mktime((2027, 1, 1, 12, 0, 0, 0, 0, -1)),
+            m.cron_next_run("0 12 * * *", noon),
+            "12:00:00 整点匹配也要等下一次")
+        self.assertEqual(
+            noon,
+            m.cron_next_run("0 12 * * *", noon - 1))
+        # 跨年/跨月 + 步长
+        nxt = m.cron_next_run("*/5 * * * *", noon + 59)
+        self.assertEqual((2026, 12, 31, 12, 5, 0),
+                         tuple(time.localtime(nxt)[:6]))
+        nxt2 = m.cron_next_run("0 0 1 1 *", noon)
+        self.assertEqual((2027, 1, 1, 0, 0, 0),
+                         tuple(time.localtime(nxt2)[:6]))
+        # 周几 0/7 等价；用本地时间构造一个已知周日。
+        import datetime
+        sunday = datetime.date(2026, 12, 20)
+        self.assertEqual(6, sunday.weekday(), "2026-12-20 是周日（Python 周一=0）")
+        base = time.mktime((sunday.year, sunday.month, sunday.day,
+                            10, 0, 0, 0, 0, -1))
+        a = m.cron_next_run("30 9 * * 0", base)
+        b = m.cron_next_run("30 9 * * 7", base)
+        self.assertEqual(a, b)
+        # 周日 10:00 之后下一次是下周日 9:30
+        expected_day = sunday + datetime.timedelta(days=7)
+        self.assertEqual((expected_day.year, expected_day.month,
+                          expected_day.day, 9, 30, 0),
+                         tuple(time.localtime(a)[:6]))
+
+    def test_impossible_date_raises(self):
+        with self.assertRaises(ValueError) as ctx:
+            m.cron_next_run("0 0 31 2 *", time.time())
+        self.assertIn("没有匹配时刻", str(ctx.exception))
+
+    def test_weekday_and_dom_or_semantics(self):
+        # 日与周都受限按 Vixie cron 取或：每月 1 号或每周一 00:00 都匹配。
+        import datetime
+        base = time.mktime((2026, 12, 20, 10, 0, 0, 0, 0, -1))  # 周日
+        nxt = m.cron_next_run("0 0 1 * 1", base)
+        dt = datetime.date(*time.localtime(nxt)[:3])
+        self.assertTrue(dt.day == 1 or dt.weekday() == 0,
+                        "2026-12-21 是周一，应命中；%s" % dt)
+
+
+class TestSourceScheduleAndScheduler(unittest.TestCase):
+    """来源 cron 字段持久化、重启恢复、调度触发、失败保留旧内容、single-flight。"""
+
+    @staticmethod
+    def _cfg(*names, prefix="s"):
+        return ("proxies:\n" + "".join(
+            "  - {name: %s, type: ss, server: %s.example.com, port: 443,"
+            " cipher: aes-128-gcm, password: p}\n" % (n, prefix + str(i))
+            for i, n in enumerate(names)
+        ) + "rules:\n  - MATCH,DIRECT\n").encode()
+
+    def _pool(self, d, delays=None):
+        logs = []
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                   log=logs.append)
+        p.logs = logs
+        p.settings["auto_test_s"] = 0
+        p.settings["ipq_enabled"] = 0
+        p._ensure_autotest = lambda: None
+        p._listeners_report = lambda ports: []
+        p.ctrl = _NodeChainKernel([], delays=delays or {})
+        p._fetch_calls = []
+        p._probe_calls = []
+        p._batch_calls = []
+        p._geo = {}
+        p._exit_ip_via_probe = lambda node: (
+            p._probe_calls.append(node) or p._geo.get(node))
+
+        def fake_batch(ips):
+            p._batch_calls.append(list(ips))
+            return ({ip: {"query": ip, "country": "US", "city": "LA",
+                          "lat": 34.0, "lon": -118.0, "isp": "Home",
+                          "as": "AS1"} for ip in ips}, None)
+
+        p._ipq_query = fake_batch
+        return p
+
+    def _source(self, p, names, name="sub.yaml", url="https://sub.example/sub",
+                prefix="s"):
+        r = p.add_source(self._cfg(*names, prefix=prefix), name, url=url)
+        p.reload()
+        return p._find_source(r["source"]["id"])
+
+    def test_old_sources_file_missing_schedule_fields_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            os.makedirs(os.path.dirname(p.sources_index_path), exist_ok=True)
+            with open(p.sources_index_path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "old", "name": "old", "url": "https://x/sub",
+                            "enabled": True, "order": 0, "nodes": 0}], fh)
+            p.sources = p._load_sources()
+            view = p.sources_view()
+            self.assertEqual("", view["sources"][0]["cron"])
+            self.assertIsNone(view["sources"][0]["next_run"])
+            self.assertIsNone(view["sources"][0]["next_run_at"])
+            self.assertIsNone(view["sources"][0]["last_attempt"])
+            self.assertIsNone(view["sources"][0]["last_run"])
+            self.assertEqual("never", view["sources"][0]["last_status"])
+            self.assertEqual("", view["sources"][0]["last_error"])
+            self.assertIsNone(view["sources"][0]["last_diff"])
+            self.assertIn("服务器本地时区", view["timezone"])
+
+    def test_set_clear_invalid_cron_and_write_failure_rollback(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self._source(p, ["a"])
+            sid = p.sources[0]["id"]
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            res = p.set_source_cron(sid, "*/5 * * * *")
+            self.assertTrue(res["saved"])
+            self.assertEqual("*/5 * * * *", res["cron"])
+            self.assertEqual(m.cron_next_run("*/5 * * * *", now), res["next_run"])
+            self.assertGreater(res["next_run"], now)
+            with open(p.sources_index_path, encoding="utf-8") as fh:
+                disk = json.load(fh)
+            self.assertEqual("*/5 * * * *", disk[0]["cron"])
+            self.assertEqual(res["next_run"], disk[0]["next_run"])
+            # 非法：400 可读、不落盘、不改原配置
+            before = open(p.sources_index_path, "rb").read()
+            with self.assertRaises(ValueError) as ctx:
+                p.set_source_cron(sid, "61 * * * *")
+            self.assertIn("超出范围", str(ctx.exception))
+            self.assertEqual(before, open(p.sources_index_path, "rb").read())
+            self.assertEqual("*/5 * * * *", p.sources[0]["cron"])
+            # 清空 = 不定时，next_run 变 null（保留最近记录事实）
+            cleared = p.set_source_cron(sid, "")
+            self.assertEqual("", cleared["cron"])
+            self.assertIsNone(cleared["next_run"])
+            self.assertIsNone(p.sources_view()["sources"][0]["next_run"])
+            # 写盘失败：回滚内存并带 saved:false/write
+            real = m.Pool._write_state_json
+
+            def fail(path, data, **kw):
+                if os.path.basename(path) == "sources.json":
+                    raise OSError(errno.ENOSPC, "No space left")
+                return real(path, data, **kw)
+
+            with unittest.mock.patch.object(m.Pool, "_write_state_json",
+                                           side_effect=fail):
+                bad = p.set_source_cron(sid, "0 * * * *")
+            self.assertFalse(bad["saved"])
+            self.assertEqual(bad["write"]["file"], "sources.json")
+            self.assertEqual("", p.sources[0]["cron"], "写盘失败回滚内存")
+            self.assertIn("sources.json", p.state_write_view()["last"]["file"])
+
+    def test_local_source_and_unknown_source_cron_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("a"), "local.yaml")
+            local_id = p.sources[0]["id"]
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_source_cron(local_id, "* * * * *")
+            self.assertIn("只有 URL 订阅来源", str(ctx.exception))
+            with self.assertRaises(m.PoolError):
+                p.set_source_cron("nope", "* * * * *")
+
+    def test_restart_resume_skips_missed_window_and_no_catchup(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["keep"])
+            sid = src["id"]
+            # 持久化一个过去窗口 + 上次进程停在 running
+            src["cron"] = "* * * * *"
+            src["next_run"] = 1_000_000_000.0
+            src["last_status"] = "running"
+            src["last_error"] = ""
+            p._save_sources()
+            # 新进程：加载后 next_run 被重算到 now 之后；resume 落盘
+            p2 = self._pool(d)
+            fixed_now = 2_000_000_030.0
+            p2._now_fn = lambda: fixed_now
+            p2.sources = p2._load_sources()
+            src2 = p2.sources[0]
+            self.assertNotEqual("running", src2["last_status"])
+            self.assertEqual("failed", src2["last_status"])
+            self.assertTrue(src2["last_error"])
+            self.assertGreater(src2["next_run"], fixed_now)
+            self.assertLessEqual(src2["next_run"], fixed_now + 60)
+            self.assertEqual(m.cron_next_run("* * * * *", fixed_now),
+                             src2["next_run"])
+            resumed = p2.resume_cron_schedules(now=fixed_now)
+            self.assertTrue(resumed["changed"])
+            calls = []
+            p2.source_fetcher = lambda url: calls.append(url) or {"data": self._cfg("keep")}
+            # 到点前不触发：错过的那一窗不补跑
+            tick = p2.scheduler_tick(now=fixed_now)
+            self.assertEqual([], tick["triggered"])
+            self.assertEqual([], calls)
+            with open(p2.sources_index_path, encoding="utf-8") as fh:
+                disk = json.load(fh)
+            self.assertEqual(src2["next_run"], disk[0]["next_run"])
+
+    def test_scheduler_triggers_at_due_and_advances_next_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["a"])
+            sid = src["id"]
+            t0 = 2_000_000_000.0
+            p._now_fn = lambda: t0
+            p.set_source_cron(sid, "* * * * *")
+            due = p.sources[0]["next_run"]
+            p.source_fetcher = lambda url: (
+                p._fetch_calls.append(url) or {"data": self._cfg("a")})
+            self.assertEqual([], p.scheduler_tick(now=due - 1)["triggered"],
+                             "未到点不执行")
+            tick = p.scheduler_tick(now=due)
+            self.assertEqual([sid], tick["triggered"])
+            self.assertEqual(1, len(p._fetch_calls))
+            self.assertEqual("ok", p.sources[0]["last_status"])
+            self.assertEqual(due, p.sources[0]["last_attempt"])
+            self.assertEqual(due, p.sources[0]["last_run"])
+            self.assertEqual("", p.sources[0]["last_error"])
+            self.assertGreater(p.sources[0]["next_run"], due)
+            self.assertEqual(m.cron_next_run("* * * * *", due),
+                             p.sources[0]["next_run"])
+            # 回执/视图字段齐
+            r = tick["results"][0]
+            for key in ("cron", "next_run", "last_attempt", "last_run",
+                        "last_status", "last_error", "diff"):
+                self.assertIn(key, r)
+            self.assertEqual("ok", r["last_status"])
+
+    def test_scheduler_failure_keeps_old_content_and_advances(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["a"])
+            sid = src["id"]
+            t0 = 2_000_000_000.0
+            p._now_fn = lambda: t0
+            p.set_source_cron(sid, "* * * * *")
+            due = p.sources[0]["next_run"]
+            old_file = open(p._source_file(sid), "rb").read()
+            old_merged = open(p.source_path, "rb").read()
+            p.source_fetcher = lambda url: (_ for _ in ()).throw(
+                RuntimeError("connection refused"))
+            tick = p.scheduler_tick(now=due)
+            self.assertEqual([sid], tick["triggered"])
+            self.assertEqual(old_file, open(p._source_file(sid), "rb").read(),
+                             "失败保留上次成功来源文件")
+            self.assertEqual(old_merged, open(p.source_path, "rb").read(),
+                             "失败保留上次合并内容")
+            self.assertEqual("failed", p.sources[0]["last_status"])
+            self.assertIn("connection refused", p.sources[0]["last_error"])
+            self.assertEqual(due, p.sources[0]["last_attempt"])
+            self.assertIsNone(p.sources[0]["last_run"])
+            self.assertIsNone(p.sources[0]["last_diff"])
+            self.assertEqual(m.cron_next_run("* * * * *", due),
+                             p.sources[0]["next_run"],
+                             "失败后 next_run 推进到下一次")
+            # 下一次窗口之前不重试风暴
+            before = len(p._fetch_calls)
+            self.assertEqual([], p.scheduler_tick(now=due + 1)["triggered"])
+            self.assertEqual(before, len(p._fetch_calls))
+            # 恢复成功
+            p.source_fetcher = lambda url: (p._fetch_calls.append(url)
+                                            or {"data": self._cfg("a")})
+            ok_tick = p.scheduler_tick(now=p.sources[0]["next_run"])
+            self.assertEqual([sid], ok_tick["triggered"])
+            self.assertEqual("ok", p.sources[0]["last_status"])
+            self.assertEqual("", p.sources[0]["last_error"])
+            self.assertEqual(p.sources[0]["next_run"] - 60,
+                             p.sources[0]["last_run"])
+
+    def test_same_source_single_flight_shares_one_fetch(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["a"])
+            sid = src["id"]
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_fetch(url):
+                p._fetch_calls.append(url)
+                entered.set()
+                release.wait(timeout=5)
+                return {"data": self._cfg("a")}
+
+            p.source_fetcher = slow_fetch
+            out = []
+            errors = []
+
+            def worker():
+                try:
+                    out.append(p.refresh_url_sources(sid, trigger="manual"))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual("running", p.sources[0]["last_status"],
+                             "拉取期间 last_status 如实标进行中")
+            with open(p.sources_index_path, encoding="utf-8") as fh:
+                self.assertEqual("running", json.load(fh)[0]["last_status"])
+            t2 = threading.Thread(target=worker)
+            t2.start()
+            time.sleep(0.1)
+            release.set()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual([], errors)
+            self.assertEqual(1, len(p._fetch_calls), "同一来源并发只拉取一次")
+            self.assertEqual(2, len(out))
+            self.assertTrue(all(r["results"][0]["ok"] for r in out))
+
+    def test_refresh_merges_and_reloads_once_and_does_not_block_other_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self._source(p, ["a"])
+            p.source_fetcher = lambda url: {"data": self._cfg("a", "b")}
+            with unittest.mock.patch.object(p, "rebuild_source",
+                                            wraps=p.rebuild_source) as rb, \
+                    unittest.mock.patch.object(p, "reload",
+                                               wraps=p.reload) as rl:
+                res = p.refresh_url_sources(trigger="manual")
+            self.assertTrue(res["ok"])
+            self.assertEqual(1, rb.call_count, "每轮刷新只合并一次")
+            self.assertEqual(1, rl.call_count, "每轮刷新只 reload 一次")
+            self.assertEqual(1, len(res["results"]))
+            self.assertEqual(1, res["results"][0]["diff"]["added_count"])
+
+    def test_diff_analyzes_only_new_purges_removed_and_keeps_other_sources(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            # 来源 A 初始 keep/drop；来源 B 初始 other
+            src_a = self._source(p, ["keep", "drop"], prefix="a")
+            src_b = self._source(p, ["other"], name="other.yaml",
+                                 url="https://sub.example/other", prefix="b")
+            self.assertEqual({"keep", "drop", "other"}, set(p.node_list))
+            # 预置缓存：keep/drop/other 都有出口 IP 与地理位置，drop 还有延迟/禁用/链式
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._geo.update({"keep": "1.1.1.1", "drop": "2.2.2.2",
+                           "other": "3.3.3.3"})
+            p.last_delays = {"keep": 100, "drop": 120, "other": 150}
+            p.last_delays_ts = now
+            p._save_last_delays(dict(p.last_delays))
+            p._ipq_cache["node_ip"] = {
+                "keep": {"ip": "1.1.1.1", "ts": now},
+                "drop": {"ip": "2.2.2.2", "ts": now},
+                "other": {"ip": "3.3.3.3", "ts": now},
+            }
+            p._ipq_cache["ips"] = {
+                ip: {"query": ip, "country": "US", "city": "LA",
+                     "lat": 34.0, "lon": -118.0, "geo_ts": now, "ts": now}
+                for ip in ("1.1.1.1", "2.2.2.2", "3.3.3.3")}
+            p.node_quality = {
+                name: {"ip": ip, "country": "US", "city": "LA",
+                       "lat": 34.0, "lon": -118.0, "ts": now,
+                       "ip_ts": now, "info_ts": now}
+                for name, ip in (("keep", "1.1.1.1"), ("drop", "2.2.2.2"),
+                                 ("other", "3.3.3.3"))}
+            p._save_ipq()
+            p.disabled_nodes = {"drop"}
+            p._save_disabled()
+            p.node_chains = {"drop": {"via": "keep", "updated_ts": now},
+                             "keep": {"via": "other", "updated_ts": now}}
+            p._save_node_chains()
+            p.port_entries = [{"port": 22001, "name": "条目", "mode": "random",
+                               "members": ["drop", "keep"], "users": {},
+                               "via": "drop", "note": "", "enabled": True,
+                               "auto_country": ""}]
+            p._save_port_entries()
+            entries_before = open(p._entries_path, "rb").read()
+            # 新节点 new1 暂无延迟、new2 与 keep 同 IP 复用；drop 删除，keep 未变
+            p._geo["new1"] = "1.1.1.1"
+            p._geo["new2"] = "4.4.4.4"
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("keep", "new1", "new2", prefix="a")}
+            # 重置延迟记录：new1/new2 没有延迟，验证无延迟也能分析
+            res = p.refresh_url_sources(src_a["id"], trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            one = res["results"][0]
+            self.assertTrue(one["ok"], one)
+            self.assertEqual(["new1", "new2"], one["diff"]["added"])
+            self.assertEqual(["drop"], one["diff"]["removed"])
+            self.assertEqual(1, one["diff"]["unchanged"])
+            self.assertEqual(2, one["diff"]["analysis"]["requested"])
+            self.assertEqual(2, one["diff"]["analysis"]["analyzed"])
+            self.assertEqual(0, one["diff"]["analysis"]["failed"])
+            self.assertEqual(["new1", "new2"], sorted(p._probe_calls),
+                             "只探测新增节点；未变的 keep/other 与已删 drop 不重探")
+            # new1 与 keep 同 IP 应复用已缓存情报；new2 新 IP 才批量查一次
+            self.assertEqual([["4.4.4.4"]], p._batch_calls)
+            self.assertEqual("1.1.1.1", p.node_quality["new1"]["ip"])
+            self.assertEqual("4.4.4.4", p.node_quality["new2"]["ip"])
+            # 合并配置进新节点，不含 drop；其他来源 other 仍在
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = __import__("yaml").safe_load(fh)
+            names = {x["name"] for x in doc["proxies"]}
+            self.assertIn("new1", names)
+            self.assertIn("new2", names)
+            self.assertIn("other", names)
+            self.assertNotIn("drop", names)
+            # 落盘文件不含 drop；keep 的链接配置保留；其他来源 other 的缓存保留
+            with open(p._ipq_path, encoding="utf-8") as fh:
+                ipq = json.load(fh)
+            self.assertNotIn("drop", ipq["nodes"])
+            self.assertNotIn("drop", ipq["node_ip"])
+            self.assertNotIn("2.2.2.2", ipq["ips"])
+            self.assertIn("other", ipq["nodes"])
+            self.assertIn("3.3.3.3", ipq["ips"])
+            with open(p._last_delays_path(), encoding="utf-8") as fh:
+                delays_disk = json.load(fh)
+            self.assertNotIn("drop", delays_disk)
+            self.assertIn("keep", delays_disk)
+            self.assertIn("other", delays_disk)
+            with open(p._disabled_path, encoding="utf-8") as fh:
+                self.assertNotIn("drop", json.load(fh))
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                chains = json.load(fh)["chains"]
+            self.assertNotIn("drop", chains)
+            self.assertIn("keep", chains)
+            self.assertEqual(entries_before, open(p._entries_path, "rb").read(),
+                             "端口条目不受影响（不重写 members/via）")
+            self.assertNotIn("drop", p.node_list)
+
+    def test_removed_node_still_in_other_source_keeps_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src_a = self._source(p, ["shared", "onlya"], prefix="a")
+            self._source(p, ["shared"], name="b.yaml",
+                         url="https://sub.example/b", prefix="shared")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._ipq_cache["node_ip"] = {
+                "shared": {"ip": "5.5.5.5", "ts": now},
+                "onlya": {"ip": "6.6.6.6", "ts": now}}
+            p._ipq_cache["ips"] = {
+                "5.5.5.5": {"query": "5.5.5.5", "geo_ts": now, "ts": now},
+                "6.6.6.6": {"query": "6.6.6.6", "geo_ts": now, "ts": now}}
+            p.node_quality = {"shared": {"ip": "5.5.5.5"},
+                              "onlya": {"ip": "6.6.6.6"}}
+            p._save_ipq()
+            p.source_fetcher = lambda url: {"data": self._cfg("fresh", prefix="a")}
+            res = p.refresh_url_sources(src_a["id"], trigger="manual", now=now)
+            self.assertTrue(res["results"][0]["ok"])
+            with open(p._ipq_path, encoding="utf-8") as fh:
+                ipq = json.load(fh)
+            self.assertIn("shared", ipq["nodes"], "仍在其他来源的节点不清")
+            self.assertNotIn("onlya", ipq["nodes"])
+            self.assertIn("5.5.5.5", ipq["ips"])
+            self.assertNotIn("6.6.6.6", ipq["ips"])
+
+    def test_same_content_refresh_does_not_analyze_or_probe(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src = self._source(p, ["keep"], prefix="a")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("keep", prefix="a")}
+            res = p.refresh_url_sources(src["id"], trigger="manual", now=now)
+            one = res["results"][0]
+            self.assertTrue(one["same_content"])
+            self.assertEqual(0, one["diff"]["added_count"])
+            self.assertEqual(0, one["diff"]["removed_count"])
+            self.assertEqual(1, one["diff"]["unchanged_count"])
+            self.assertEqual(0, one["diff"]["analysis"]["requested"])
+            self.assertEqual([], p._probe_calls)
+            self.assertEqual([], p._batch_calls)
+            self.assertEqual("none", one["diff"]["analysis"]["status"])
+
+    def test_new_node_analysis_failure_is_visible_not_fabricated(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src = self._source(p, ["keep"], prefix="a")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._exit_ip_via_probe = lambda node: None
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("keep", "new", prefix="a")}
+            res = p.refresh_url_sources(src["id"], trigger="manual", now=now)
+            self.assertTrue(res["ok"])
+            one = res["results"][0]
+            self.assertTrue(one["ok"], "分析失败不阻塞来源刷新")
+            self.assertEqual(1, one["diff"]["analysis"]["requested"])
+            self.assertEqual(0, one["diff"]["analysis"]["analyzed"])
+            self.assertEqual(1, one["diff"]["analysis"]["failed"])
+            self.assertNotIn("new", p.node_quality)
+
+    def test_multi_source_refresh_analysis_is_per_source_and_top_is_aggregate(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src_a = self._source(p, ["a-keep"], name="a.yaml",
+                                 url="https://sub.example/a", prefix="a")
+            src_b = self._source(p, ["b-keep"], name="b.yaml",
+                                 url="https://sub.example/b", prefix="b")
+            src_c = self._source(p, ["c-keep"], name="c.yaml",
+                                 url="https://sub.example/c", prefix="c")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._geo.update({"a-new": "1.1.1.1", "b-new": "2.2.2.2"})
+            updates = {
+                src_a["url"]: self._cfg("a-keep", "a-new", prefix="a"),
+                src_b["url"]: self._cfg("b-keep", "b-new", prefix="b"),
+                src_c["url"]: self._cfg("c-keep", prefix="c"),
+            }
+            p.source_fetcher = lambda url: {"data": updates[url]}
+            res = p.refresh_url_sources(trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            by_id = {r["id"]: r for r in res["results"]}
+            a = by_id[src_a["id"]]["diff"]
+            b = by_id[src_b["id"]]["diff"]
+            c = by_id[src_c["id"]]["diff"]
+            self.assertEqual(1, a["added_count"])
+            self.assertEqual(1, a["analysis"]["requested"])
+            self.assertEqual(1, a["analysis"]["analyzed"])
+            self.assertEqual(0, a["analysis"]["failed"])
+            self.assertEqual("ok", a["analysis"]["status"])
+            self.assertEqual(1, b["added_count"])
+            self.assertEqual(1, b["analysis"]["requested"])
+            self.assertEqual(1, b["analysis"]["analyzed"])
+            self.assertEqual(0, b["analysis"]["failed"])
+            self.assertEqual("ok", b["analysis"]["status"])
+            self.assertEqual(0, c["added_count"])
+            self.assertEqual(0, c["analysis"]["requested"])
+            self.assertEqual(0, c["analysis"]["analyzed"])
+            self.assertEqual(0, c["analysis"]["failed"])
+            self.assertEqual("none", c["analysis"]["status"])
+            self.assertEqual("", c["analysis"]["reason"])
+            # 顶层保持整批聚合。
+            self.assertEqual(2, res["diff"]["added_count"])
+            self.assertEqual(2, res["diff"]["analysis"]["requested"])
+            self.assertEqual(2, res["diff"]["analysis"]["analyzed"])
+            self.assertEqual(0, res["diff"]["analysis"]["failed"])
+            # last_diff 也按来源持久化，未变来源不是整批的 2/2。
+            self.assertEqual(1, p._find_source(src_a["id"])["last_diff"]["analysis"]["requested"])
+            self.assertEqual(1, p._find_source(src_b["id"])["last_diff"]["analysis"]["requested"])
+            self.assertEqual(0, p._find_source(src_c["id"])["last_diff"]["analysis"]["requested"])
+
+    def test_multi_source_partial_analysis_failure_is_attributed_per_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={})
+            src_a = self._source(p, ["a-keep"], name="a.yaml",
+                                 url="https://sub.example/a", prefix="a")
+            src_b = self._source(p, ["b-keep"], name="b.yaml",
+                                 url="https://sub.example/b", prefix="b")
+            now = 2_000_000_000.0
+            p._now_fn = lambda: now
+            p._geo.update({"a-new": "1.1.1.1"})  # b-new 探测失败
+            updates = {
+                src_a["url"]: self._cfg("a-keep", "a-new", prefix="a"),
+                src_b["url"]: self._cfg("b-keep", "b-new", prefix="b"),
+            }
+            p.source_fetcher = lambda url: {"data": updates[url]}
+            res = p.refresh_url_sources(trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            by_id = {r["id"]: r for r in res["results"]}
+            a = by_id[src_a["id"]]["diff"]["analysis"]
+            b = by_id[src_b["id"]]["diff"]["analysis"]
+            self.assertEqual((1, 1, 0, "ok"),
+                             (a["requested"], a["analyzed"], a["failed"], a["status"]))
+            self.assertEqual((1, 0, 1, "fail"),
+                             (b["requested"], b["analyzed"], b["failed"], b["status"]))
+            self.assertTrue(b["reason"])
+            top = res["diff"]["analysis"]
+            self.assertEqual((2, 1, 1),
+                             (top["requested"], top["analyzed"], top["failed"]))
+            self.assertEqual("partial", top["status"])
+
+    def test_add_source_rejects_unschedulable_cron_without_side_effect(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            with self.assertRaises(ValueError) as ctx:
+                p.add_source(self._cfg("a"), "sub.yaml",
+                             url="https://sub.example/sub", cron="0 0 31 2 *")
+            self.assertIn("没有匹配时刻", str(ctx.exception))
+            self.assertEqual([], p.sources, "永不匹配的 cron 不新增来源")
+            yaml_files = ([f for f in os.listdir(p.sources_dir) if f.endswith(".yaml")]
+                          if os.path.isdir(p.sources_dir) else [])
+            self.assertEqual([], yaml_files)
+
+
+if __name__ == "__main__":
+    unittest.main()

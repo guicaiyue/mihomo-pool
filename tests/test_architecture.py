@@ -1,7 +1,8 @@
 """M0-2：路由/状态文件守卫与未来包架构测试骨架。
 
 当前可立即生效的只读约束：
-- `server.py` 路由清单 = 34 唯一路径 / 35 method+path（13 GET + 22 POST），
+- `server.py` 路由清单 = 35 唯一路径 / 36 method+path（13 GET + 23 POST，item 209 新增
+  `POST /api/v1/sources/cron`），
   与契约快照和 `docs/API_CONTRACT.md` §3 逐项一致；
 - 状态/内容/派生文件名常量与快照一致，文档迁移矩阵包含全部名字；
 - `pipeline.conf` 的 gate 仍是三条命令且未放宽；
@@ -261,13 +262,13 @@ class TestRouteManifestGuard(unittest.TestCase):
         all_paths, by_method = collect_routes()
         get_paths = by_method["GET"]
         post_paths = by_method["POST"]
-        self.assertEqual(34, len(all_paths),
+        self.assertEqual(35, len(all_paths),
                          "唯一 /api/v1 路径数变了：%s" % ", ".join(sorted(all_paths)))
-        self.assertEqual(35, len(get_paths) + len(post_paths),
+        self.assertEqual(36, len(get_paths) + len(post_paths),
                          "method+path 数变了：GET=%d POST=%d" % (len(get_paths), len(post_paths)))
         self.assertEqual(13, len(get_paths),
                          "GET 路由数变了：%s" % ", ".join(sorted(get_paths)))
-        self.assertEqual(22, len(post_paths),
+        self.assertEqual(23, len(post_paths),
                          "POST 路由数变了：%s" % ", ".join(sorted(post_paths)))
         self.assertEqual({"/api/v1/settings"}, get_paths & post_paths,
                          "共用路径应只有 /api/v1/settings")
@@ -334,6 +335,25 @@ class TestStateFileManifestGuard(unittest.TestCase):
         self.assertEqual([], missing,
                          "docs/STATE_MIGRATION_MATRIX.md 缺少这些文件名：%s"
                          % ", ".join(missing))
+
+    def test_sources_schedule_fields_are_documented_and_code_backed(self):
+        snap = _load_json(ARCH_SNAPSHOT)
+        fields = snap.get("sources_json_schedule_fields")
+        self.assertIsInstance(fields, list)
+        self.assertEqual(
+            {"cron", "next_run", "last_attempt", "last_run",
+             "last_status", "last_error", "last_diff"},
+            set(fields),
+            "configs/sources.json 的 item 209 调度字段快照被改动")
+        with open(MATRIX_DOC, encoding="utf-8") as fh:
+            doc = fh.read()
+        with open(os.path.join(ROOT, "mihomo_mgr.py"), encoding="utf-8") as fh:
+            code = fh.read()
+        for field in fields:
+            self.assertIn(field, doc,
+                          "STATE_MIGRATION_MATRIX 未记录 sources.json 字段 %s" % field)
+            self.assertIn('"%s"' % field, code,
+                          "mihomo_mgr.py 代码里找不到 sources.json 字段 %s" % field)
 
     def test_planned_m2_files_are_documented_not_required_on_disk(self):
         snap = _load_json(ARCH_SNAPSHOT)

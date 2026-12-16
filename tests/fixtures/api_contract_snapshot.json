@@ -348,6 +348,20 @@
       },
       "status": 400
     },
+    "sources_cron_invalid_400": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 400
+    },
+    "sources_cron_unknown_409": {
+      "body": {
+        "error": "str",
+        "ok": "bool"
+      },
+      "status": 409
+    },
     "sources_refresh_no_sources_400": {
       "body": {
         "error": "str",
@@ -880,6 +894,7 @@
         "sources": [
           {
             "alive_count": "number",
+            "cron": "str",
             "duplicate_count": "number",
             "enabled": "bool",
             "file_error": "str",
@@ -887,11 +902,20 @@
             "id": "str",
             "imported_at": "str",
             "invalid_count": "number",
+            "last_attempt": "any",
+            "last_attempt_at": "any",
+            "last_diff": "any",
+            "last_error": "str",
+            "last_run": "any",
+            "last_run_at": "any",
+            "last_status": "str",
             "loaded_count": "number",
             "measured_count": "number",
             "merged_count": "number",
             "name": "str",
             "name_conflict_count": "number",
+            "next_run": "number",
+            "next_run_at": "str",
             "node_count": "number",
             "nodes": "number",
             "order": "number",
@@ -905,7 +929,8 @@
             "url": "str",
             "usable_count": "number"
           }
-        ]
+        ],
+        "timezone": "str"
       },
       "status": 200
     },
@@ -1309,10 +1334,20 @@
         },
         "saved": "bool",
         "source": {
+          "cron": "str",
           "imported_age_s": "number",
           "imported_at": "str",
           "imported_ts": "number",
+          "last_attempt": "any",
+          "last_attempt_at": "any",
+          "last_diff": "any",
+          "last_error": "str",
+          "last_run": "any",
+          "last_run_at": "any",
+          "last_status": "str",
           "name": "str",
+          "next_run": "any",
+          "next_run_at": "any",
           "nodes": "number",
           "sha256": "str",
           "size": "number",
@@ -1354,10 +1389,20 @@
         },
         "saved": "bool",
         "source": {
+          "cron": "str",
           "imported_age_s": "number",
           "imported_at": "str",
           "imported_ts": "number",
+          "last_attempt": "any",
+          "last_attempt_at": "any",
+          "last_diff": "any",
+          "last_error": "str",
+          "last_run": "any",
+          "last_run_at": "any",
+          "last_status": "str",
           "name": "str",
+          "next_run": "any",
+          "next_run_at": "any",
           "nodes": "number",
           "sha256": "str",
           "size": "number",
@@ -1398,10 +1443,20 @@
         },
         "saved": "bool",
         "source": {
+          "cron": "str",
           "imported_age_s": "number",
           "imported_at": "str",
           "imported_ts": "number",
+          "last_attempt": "any",
+          "last_attempt_at": "any",
+          "last_diff": "any",
+          "last_error": "str",
+          "last_run": "any",
+          "last_run_at": "any",
+          "last_status": "str",
           "name": "str",
+          "next_run": "any",
+          "next_run_at": "any",
           "nodes": "number",
           "sha256": "str",
           "size": "number",
@@ -1787,8 +1842,73 @@
       },
       "status": 200
     },
+    "POST /api/v1/sources/cron": {
+      "body": {
+        "cron": "str",
+        "next_run": "number",
+        "next_run_at": "str",
+        "ok": "bool",
+        "saved": "bool",
+        "source": {
+          "alive_count": "number",
+          "cron": "str",
+          "duplicate_count": "number",
+          "enabled": "bool",
+          "file_error": "str",
+          "file_state": "str",
+          "id": "str",
+          "imported_at": "str",
+          "invalid_count": "number",
+          "last_attempt": "any",
+          "last_attempt_at": "any",
+          "last_diff": "any",
+          "last_error": "str",
+          "last_run": "any",
+          "last_run_at": "any",
+          "last_status": "str",
+          "loaded_count": "number",
+          "measured_count": "number",
+          "merged_count": "number",
+          "name": "str",
+          "name_conflict_count": "number",
+          "next_run": "number",
+          "next_run_at": "str",
+          "node_count": "number",
+          "nodes": "number",
+          "order": "number",
+          "other_source_duplicate_count": "number",
+          "sha256": "str",
+          "sha256_short": "str",
+          "size": "number",
+          "skip_reason": "str",
+          "skipped_count": "number",
+          "tested": "bool",
+          "url": "str",
+          "usable_count": "number"
+        },
+        "write": "any"
+      },
+      "status": 200
+    },
     "POST /api/v1/sources/refresh": {
       "body": {
+        "diff": {
+          "added": [],
+          "added_count": "number",
+          "analysis": {
+            "analyzed": "number",
+            "failed": "number",
+            "reason": "str",
+            "requested": "number",
+            "skipped_budget": "number",
+            "skipped_cap": "number",
+            "status": "str"
+          },
+          "removed": [],
+          "removed_count": "number",
+          "unchanged": "number",
+          "unchanged_count": "number"
+        },
         "ok": "bool",
         "reload": {
           "delays_age_s": "number",
@@ -1819,14 +1939,56 @@
           {
             "action": "str",
             "convert": "any",
+            "cron": "str",
+            "diff": {
+              "added": [],
+              "added_count": "number",
+              "analysis": {
+                "analyzed": "number",
+                "failed": "number",
+                "reason": "str",
+                "requested": "number",
+                "skipped_budget": "number",
+                "skipped_cap": "number",
+                "status": "str"
+              },
+              "removed": [],
+              "removed_count": "number",
+              "unchanged": "number",
+              "unchanged_count": "number"
+            },
             "id": "str",
+            "last_attempt": "number",
+            "last_attempt_at": "str",
+            "last_diff": {
+              "added_count": "number",
+              "analysis": {
+                "analyzed": "number",
+                "failed": "number",
+                "reason": "str",
+                "requested": "number",
+                "skipped_budget": "number",
+                "skipped_cap": "number",
+                "status": "str"
+              },
+              "removed_count": "number",
+              "unchanged_count": "number"
+            },
+            "last_error": "str",
+            "last_run": "number",
+            "last_run_at": "str",
+            "last_status": "str",
+            "next_run": "any",
+            "next_run_at": "any",
             "nodes": "number",
             "ok": "bool",
+            "same_content": "bool",
             "saved": "bool",
             "write": "any"
           }
         ],
         "saved": "bool",
+        "trigger": "str",
         "write": "any"
       },
       "status": 200
