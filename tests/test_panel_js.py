@@ -5003,6 +5003,138 @@ class TestIpqExportStates(unittest.TestCase):
                       "节点页地理位置空单元格要拿到同一份 ipq_health")
 
 
+# ── item 206：出口 IP / 地理与纯度开关解耦 + 顶层实测经纬度 ──
+NODE_GEO_DRIVER = r"""
+const SRC = {
+  'ip-api': {ok: true, asked: 2, answered: 2, failed: 0, reason: ''},
+  'ipapi.is': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+  'proxycheck': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+  'stopforumspam': {ok: null, asked: 0, answered: 0, failed: 0, reason: ''},
+};
+const GEO_OK = {
+  enabled: true, last_run_ts: 100, last_run_age_s: 120,
+  last_ok_ts: 100, last_ok_age_s: 120, failures: 0,
+  last_fail: {ts: null, age_s: null, reason: '', source: ''},
+  last_status: 'ok',
+  last_run: {probed: 2, quality_updated: false, geo_updated: 2},
+  last_skip: null, skipped_budget: 0, skipped_cap: 0,
+  has_data: true, records: 2, ttl_s: 172800, ip_ttl_s: 21600,
+};
+const H_OK = {
+  enabled: false, geo_enabled: true, has_data: true, quality_records: 2,
+  last_status: 'ok', last_run_ts: 100, last_run_age_s: 120,
+  last_run: {probed: 2, quality_updated: false},
+  last_fail: {ts: null, age_s: null, reason: '', source: ''},
+  last_skip: null, skipped_budget: 0, skipped_cap: 0,
+  sources: SRC, auto_test_s: 1800, geo: GEO_OK,
+};
+// 纯度关掉不再等于「出口 IP / 地理位置不会更新」。
+const okText = ipqHealthText(H_OK, {});
+check(okText.includes('纯度检测已关闭'), '纯度关闭要明说 → ' + okText);
+check(okText.includes('出口 IP / 地理位置') && okText.includes('更新'),
+      '说明出口 IP / 地理位置仍会更新 → ' + okText);
+check(!okText.includes('不会更新'), '不许再把地理画成关掉 → ' + okText);
+check(ipqExportState(H_OK) === 'ok', '地理健康为 ok 时导出态是 ok → ' + ipqExportState(H_OK));
+const okRow = ipqRowNote(H_OK);
+check(!okRow.includes('已关闭'), '行内说明不再说 IP 质量检测已关闭 → ' + okRow);
+check(okRow.includes('探到 2 个出口 IP') || okRow.includes('没探到'),
+      '行内说明用地理回执的探测数 → ' + okRow);
+
+const GEO_FAIL = Object.assign({}, GEO_OK, {
+  last_status: 'fail', failures: 2, last_ok_ts: null, last_ok_age_s: null,
+  last_run: {probed: 0, quality_updated: false, geo_updated: 0},
+  last_fail: {ts: 100, age_s: 120, reason: 'ip-api 批量失败：超时', source: 'ip-api'},
+});
+const H_FAIL = Object.assign({}, H_OK, {
+  last_status: 'fail', last_run_ts: 100, last_run_age_s: 120,
+  last_fail: GEO_FAIL.last_fail, geo: GEO_FAIL, auto_test_s: 0,
+});
+const failText = ipqHealthText(H_FAIL, {});
+check(failText.includes('失败') && failText.includes('超时'),
+      '地理失败原因要可见 → ' + failText);
+check(failText.includes('旧的位置记录保留着'), '失败保留旧记录要说出来 → ' + failText);
+check(failText.includes('只有手动测速才会重试'), '自动测速关着时说清重试方式 → ' + failText);
+check(ipqExportState(H_FAIL) === 'failed', '地理失败导出态 failed');
+check(ipqRowNote(H_FAIL).includes('超时'), '行内说明照抄地理失败原因');
+
+const GEO_NEVER = Object.assign({}, GEO_OK, {
+  last_run_ts: null, last_run_age_s: null, last_ok_ts: null, last_ok_age_s: null,
+  last_status: 'none', last_run: null, has_data: false, records: 0,
+});
+const H_NEVER = Object.assign({}, H_OK, {
+  last_run_ts: null, last_run_age_s: null, last_status: 'none', last_run: null,
+  has_data: false, quality_records: 0, geo: GEO_NEVER,
+});
+const neverText = ipqHealthText(H_NEVER, {});
+check(neverText.includes('还没跑过'), '地理没跑过照实说 → ' + neverText);
+check(ipqExportState(H_NEVER) === 'not_run', '地理没跑过导出态 not_run');
+const dedupeOk = dedupeNoteText({nodes: [{name: 'a', ip: ''}], ipq_health: H_OK});
+check(!dedupeOk.includes('IP 质量检测已关闭'), '纯度关闭不再解释为合并失效原因 → ' + dedupeOk);
+const dedupeFail = dedupeNoteText({nodes: [{name: 'a', ip: ''}], ipq_health: H_FAIL});
+check(dedupeFail.includes('超时'), '合并说明带地理失败原因 → ' + dedupeFail);
+
+// 经纬度：顶层 lat/lon 优先（item 206），缺则回退旧 quality；缺字段不编造。
+const c1 = geoCoords({lat: 1.5, lon: 2.5, quality: {lat: 9, lon: 9}});
+check(c1 && c1.lat === 1.5 && c1.lon === 2.5, '顶层 lat/lon 优先 → ' + JSON.stringify(c1));
+const c2 = geoCoords({quality: {lat: 3, lon: 4}});
+check(c2 && c2.lat === 3 && c2.lon === 4, '旧 quality 字段仍兼容');
+check(geoCoords({lat: 1.5}) === null, '只有半个顶层坐标返回 null');
+check(geoCoords({}) === null, '没有坐标返回 null，不编 0/0');
+const gcell = geoCellHtml({lat: 1.5, lon: 2.5, country: 'US', city: 'LA',
+  quality_age_s: 60, ip: '1.2.3.4'}, 172800);
+check(gcell.includes('1.5000, 2.5000'), '位置列用顶层经纬度 → ' + gcell);
+const gmiss = geoCellHtml({country: 'US', city: 'LA', quality_age_s: 60}, 172800);
+check(gmiss.includes('未定位'), '缺经纬度仍写未定位');
+check(gmiss.includes('没有可用的经纬度情报'), '未定位给出原因 → ' + gmiss);
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('node geo decoupled: all checks passed');
+"""
+
+
+class TestNodeGeoPanel(unittest.TestCase):
+    """item 206：面板适配解耦后的地理健康与顶层经纬度（真跑面板函数）。"""
+
+    def _index(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_decoupled_health_and_top_level_coords(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过节点地理文案断言")
+        html = self._index()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "esc", "ageText", "clockText", "nowSec", "processStart",
+            "statusReceipt", "geoHealth", "ipqExportState", "ipqRecoveryText",
+            "ipqRowNote", "ipqHealthText", "dedupeNoteText", "geoCoords",
+            "geoCoordText", "infoAgeNote", "ipCellHtml", "geoCellHtml"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(funcs + DRIVER_HEAD + NODE_GEO_DRIVER)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "节点地理解耦断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+    def test_globe_prefers_measured_and_labels_estimates(self):
+        src = open(os.path.join(ROOT, "static", "globe.js"), encoding="utf-8").read()
+        self.assertIn("n.lat", src, "地球仪优先读顶层实测 lat")
+        self.assertIn("n.lon", src, "地球仪优先读顶层实测 lon")
+        self.assertIn("geo_source === 'measured'", src,
+                      "地球仪要区分实测与地区估算")
+        self.assertIn("按地区估算", src, "估算节点单独标出，不混进实测")
+        self.assertIn("未定位", src, "缺坐标的节点保留未定位")
+        self.assertIn("positionOf", src, "坐标来源收在一处判据里")
+
+
 # ── item 160：导入请求期间的进行中态、回执与失败留存（真跑 impUrl/impPath）──
 IMPORT_FEEDBACK_DRIVER = r"""
 let IMP_BUSY = false;

@@ -132,6 +132,7 @@ def _fake_urlopen_fail(req, timeout=None):
 NODE_ITEM = {
     "name": "a", "names": ["a"], "aliases": 1, "geo": None, "geo_source": "",
     "type": "ss", "delay_ms": 100, "tested": True, "quality": None,
+    "lat": None, "lon": None, "ip_ts": None, "info_ts": None,
     "ip_age_s": None, "quality_age_s": None, "disabled": False, "source": "s1",
     "sources": ["s1"], "match": True, "ip": "", "score_parts": None,
     "quality_sources": [], "country": "", "city": "", "isp": "", "as": "",
@@ -269,6 +270,22 @@ class ContractPool(FakePool):
                                "reason": ""} for name in m.IPQ_SOURCES},
             "has_data": True, "quality_records": 2, "auto_test_s": 300,
             "budget_s": m.IPQ_BUDGET_S, "max_ips": m.IPQ_MAX_IPS, "ttl_s": m.IPQ_TTL,
+            "ip_ttl_s": m.NODE_IP_TTL, "geo_enabled": True,
+            "geo": {
+                "enabled": True,
+                "last_run_ts": 1700000000.0, "last_run_age_s": 30,
+                "last_ok_ts": 1700000000.0, "last_ok_age_s": 30,
+                "failures": 0,
+                "last_fail": {"ts": None, "age_s": None, "reason": "",
+                              "source": ""},
+                "last_status": "ok",
+                "last_run": {"probed": 2, "quality_updated": True,
+                             "geo_updated": 2},
+                "last_skip": None,
+                "skipped_budget": 0, "skipped_cap": 0,
+                "has_data": True, "records": 2,
+                "ttl_s": m.IPQ_TTL, "ip_ttl_s": m.NODE_IP_TTL,
+            },
         }
 
     def port_entries_view(self):

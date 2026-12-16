@@ -67,6 +67,7 @@ const fixture = {
   nodes: [
     { name: 'fast', names: ['fast', 'slow'], aliases: 2, type: 'ss', delay_ms: 100,
       tested: true, quality: { score: 90, kind: '住宅', lat: 52.3676, lon: 4.9041 },
+      lat: 52.3676, lon: 4.9041,
       disabled: false, source: 'clash', sources: ['clash'], match: true, ip: '1.2.3.4',
       country: 'NL', city: 'Amsterdam', isp: 'X', as: 'AS1', tags: ['residential'],
       ip_age_s: 3600, quality_age_s: 7200,

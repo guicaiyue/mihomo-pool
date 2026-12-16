@@ -16,7 +16,7 @@
 | `runtime/port_entries.json` | `{entries:[{port,name,mode,members,users,via,note,enabled[,auto_country]}]}`；`_normalize_entry` 容错/去重/排序/mode 白名单（`random|sticky|specify|chain`）/`auto_country` 只认已知国家码；端口越界/占用校验；保存/apply 失败恢复 | **SQLite** | `port_entries`（原字段 + `users_json`，或等价映射）；`policy_json` 新增可空；`created_at`/`updated_at` 迁移回填 null 或 mtime 并注明“非真实历史” | 旧 API 条目键集合保持不变（新增键只在有新语义时出现或走契约版本）；自动条目只有同步维护、手写 409、无节点删条目释放绑定/端口等既有契约不弱化；保存/apply 失败恢复旧 entries 再保存；端口占用检查（新建/停用→启用）保留 |
 | `runtime/disabled_nodes.json` | 节点名 JSON 数组，与来源是否仍存在无关；`_load_disabled`/`_save_disabled`；读坏留证据 | **SQLite** | `node_overrides`（节点名 PK、`disabled`、`reason`、`updated_at`）或等价 `disabled_nodes` 集合；导出回数组 | 节点暂不在名单时禁用记录仍保留；批量启停+reload 回执兼容；至少保留一个节点的既有校验不弱化；坏文件证据 |
 | `runtime/last_delays.json` | `{node: int(ms) \| "x"}`；无时间戳，批次时间取**文件 mtime**（`last_delays_ts`）；`"x"` = 测过无值，不是 0/NULL；保存失败不抛、记录 | **SQLite** | `node_health` + `probe_samples`（`delays_ts`/批次时间、`"x"` 语义保留） | **导出时若延迟未变化不重写文件或用 `os.utime` 固定 mtime 为测量时间**，避免旧镜像把旧结果当刚测；`"x"`/陈旧/无时间戳（None 不写 0）回归用例；保存失败不使主操作失败 |
-| `runtime/ipq.json` | 三顶层：`nodes`（节点画像 16 字段，含 `score_parts`/`sources` 旧记录补标注）、`ips`（IP 情报缓存）、`node_ip`（节点→IP+ts）；TTL `NODE_IP_TTL=6h`、`IPQ_TTL=48h`；本机约 88/234/258 条 | **SQLite** | `node_health.ipq_json` + `ip_cache(ip, data_json, updated_at)` + `node_ip(node_name, ip, ts)`（或等价的完整 ipq_cache 表）；导出重建三键 | 不能丢 `ips`/`node_ip` 与 TTL；`ipq_health` 为进程态保持并说明；不把 IPQ 关闭/无数据当失败；旧记录 `info_ts` 缺失回退 `ts`/中性 60 语义保留；测试 TTL/过期/缺数据/三键导出 |
+| `runtime/ipq.json` | 三顶层：`nodes`（节点画像，纯度记录含 `score_parts`/`sources`；item 206 起纯度关闭时也可有只含 `ip/country/city/lat/lon/isp/as/ts/ip_ts/info_ts` 的地理记录，`score:null,score_parts:0,sources:[]`）、`ips`（IP 情报缓存；旧记录只有 `ts`，地理专用查询记 `geo_ts`）、`node_ip`（节点→IP+ts）；TTL `NODE_IP_TTL=6h`、`IPQ_TTL=48h`；不新增文件名 | **SQLite** | `node_health.ipq_json` + `ip_cache(ip, data_json, updated_at)` + `node_ip(node_name, ip, ts)`（或等价的完整 ipq_cache 表）；导出重建三键 | 不能丢 `ips`/`node_ip` 与 TTL；`ipq_health` 为进程态保持并说明；纯度关闭只停止四源评分、出口 IP/地理仍更新，不把关闭/无数据当失败；旧记录 `info_ts` 缺失回退 `ts`/中性 60 语义保留，旧 `ips` 缺 `geo_ts` 回退 `ts`，旧记录缺经纬度不当作地理缓存命中；测试 TTL/过期/缺数据/三键导出/旧格式兼容 |
 | `configs/sources.json` | 列表；字段 `id,name,url?,enabled,order,sha256,sha256_short,size,imported_at,nodes`（`sha256_short=sha256[:16]` 派生但输出一致；`imported_at` 字符串） | **SQLite** | `sources` 表保留字段语义（id/name/kind/location/url/enabled/order/sha256/sha256_short/size/imported_at/nodes_count/last_refresh_*/last_error/doc_path）；`sha256_short` 派生但输出一致；`imported_at` 原字符串保留 | 来源 id 稳定；URL/文件导入差异；API `/sources` 字段逐项快照；来源行/刷新/删除/重复导入/旧单 source 迁移差分测试；索引写失败 `saved:false`/`write` 兼容 |
 | `configs/sources/*.yaml` | 本地导入/上传的订阅原文（无 URL 可重取，含 proxy-groups/rules/rule-providers/proxy-providers）；`_source_file` 按 id 安全化命名 | **内容权威文件（保留，不迁 DB blob）** | 文件系统；DB 只存索引/元数据/指纹与解析节点目录（`doc_path` 指向文件） | **不是 SQLite 派生物**（方案 A，不选 blob 方案 B）；保留以便离线重启/回滚；文件缺失/被外部修改时保留行并报读不到，不静默清空或删行；hash 变化走显式 refresh/reindex 并记事件，不做静默恢复；重新导入/重写 `source.yaml` 后 reload 测试 |
 | `configs/history/*`、`configs/history/.prune-state.json` | 历史恢复直接读盘；`.prune-state.json` 存上次清理元数据（`ts/pruned/pruned_bytes/failed/reason`）；文件名 `YYYYmmdd-HHMMSS-<safe>[-seq]`；默认上限 50 份/不限字节；写失败不使导入失败，清理失败不影响导入 | **内容权威文件**（SQLite 可记索引） | **`.prune-state.json` 与历史文件同目录保留文件为唯一权威**（原子写）；DB 只可选记索引，不双写；若要迁入 DB 须导出并明确旧镜像回读语义；不假设能从 DB 重建历史 | 历史写失败不使导入失败（`written:false`/`write_error`/`reason` 语义保留）；清理失败不影响导入；清理并发锁测试；`_prune` 绝不删刚写的一份；`.prune-state.json` 不随 DB 重建 |
@@ -53,7 +53,9 @@
 - **旧 `last_delays.json`**：值只接受 int 或 `"x"`；其它类型按既有宽容语义处理并有测试；mtime 缺失
   （`os.path.getmtime` 失败）-> `last_delays_ts=None`（不写 0）。
 - **旧 `ipq.json`**：三键缺失任一按空缓存；`nodes` 中旧记录无 `score_parts`/`sources` 按
-  `ipq_record_sources` 补标注；`ips`/`node_ip` 原样保留。
+  `ipq_record_sources` 补标注（没有 `score` 的新地理记录已有 `score_parts:0,sources:[]`，
+  不补成 1/4 源）；`ips`/`node_ip` 原样保留；旧 `ips` 无 `geo_ts` 时地理新鲜度回退 `ts`，
+  只有 country/city、`lat/lon=null` 的旧情报不算地理缓存命中，下一轮补查。
 - **旧 `sources.json`**：缺 `url`/额外键宽容；索引存在但某 `configs/sources/<id>.yaml` 缺失 ->
   保留行并报读不到；hash 变化走显式 refresh/reindex（不静默恢复）。
 - **迁移失败**：单事务回滚 + 保留备份/证据 + fail-closed，不以空状态启动。
@@ -98,8 +100,9 @@ M2-1/M2-6 必须用 sanitize 旧状态 fixture + 临时根目录做完整 round-
   可用数值”，不是 0/NULL；导出保持不重写/固定 mtime，读取时缺失时间给 `None`（不编 0）。
 - **`secret` 非 JSON**：文件只存 32 字符纯文本；导出/原子写保持非 JSON；旧镜像回滚必须拿到同一值；
   权限 0600；禁止轮换/重建（审批矩阵第 3 项）。
-- **`ipq` 三键/TTL**：`nodes` / `ips` / `node_ip`；`NODE_IP_TTL=6h`、`IPQ_TTL=48h`；关闭 IPQ
-  或无数据视为未知/不判失败；`ipq_health` 进程态不迁 DB。
+- **`ipq` 三键/TTL**：`nodes` / `ips` / `node_ip`；`NODE_IP_TTL=6h`、`IPQ_TTL=48h`；关闭
+  纯度（`ipq_enabled=0`）或无数据视为未知/不判失败，且仅停止四源纯度评分，节点出口 IP/
+  地理子路径仍运行并落同一份三键文件；`ipq_health` 进程态不迁 DB（新增 `geo` 子视图同在进程态）。
 - **`probe_samples` 保留默认**：每节点最近 **200 条**且最近 **7 天**；总行数上限 **500,000**；
   低优先级清理任务与上限测试；上限可调 settings，默认值见
   [`docs/INTELLIGENCE_DEFAULTS.md`](INTELLIGENCE_DEFAULTS.md)。

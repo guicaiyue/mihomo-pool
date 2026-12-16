@@ -593,7 +593,35 @@
           "budget_s": "number",
           "enabled": "bool",
           "failures": "number",
+          "geo": {
+            "enabled": "bool",
+            "failures": "number",
+            "has_data": "bool",
+            "ip_ttl_s": "number",
+            "last_fail": {
+              "age_s": "any",
+              "reason": "str",
+              "source": "str",
+              "ts": "any"
+            },
+            "last_ok_age_s": "number",
+            "last_ok_ts": "number",
+            "last_run": {
+              "probed": "number",
+              "quality_updated": "bool"
+            },
+            "last_run_age_s": "number",
+            "last_run_ts": "number",
+            "last_skip": "any",
+            "last_status": "str",
+            "records": "number",
+            "skipped_budget": "number",
+            "skipped_cap": "number",
+            "ttl_s": "number"
+          },
+          "geo_enabled": "bool",
           "has_data": "bool",
+          "ip_ttl_s": "number",
           "last_fail": {
             "age_s": "any",
             "reason": "str",
@@ -659,9 +687,13 @@
             "disabled": "bool",
             "geo": "any",
             "geo_source": "str",
+            "info_ts": "any",
             "ip": "str",
             "ip_age_s": "any",
+            "ip_ts": "any",
             "isp": "str",
+            "lat": "any",
+            "lon": "any",
             "match": "bool",
             "name": "str",
             "names": [
@@ -904,7 +936,35 @@
             "budget_s": "number",
             "enabled": "bool",
             "failures": "number",
+            "geo": {
+              "enabled": "bool",
+              "failures": "number",
+              "has_data": "bool",
+              "ip_ttl_s": "number",
+              "last_fail": {
+                "age_s": "any",
+                "reason": "str",
+                "source": "str",
+                "ts": "any"
+              },
+              "last_ok_age_s": "number",
+              "last_ok_ts": "number",
+              "last_run": {
+                "probed": "number",
+                "quality_updated": "bool"
+              },
+              "last_run_age_s": "number",
+              "last_run_ts": "number",
+              "last_skip": "any",
+              "last_status": "str",
+              "records": "number",
+              "skipped_budget": "number",
+              "skipped_cap": "number",
+              "ttl_s": "number"
+            },
+            "geo_enabled": "bool",
             "has_data": "bool",
+            "ip_ttl_s": "number",
             "last_fail": {
               "age_s": "any",
               "reason": "str",
