@@ -26,6 +26,7 @@
 | [`docs/TEST_PLAN.md`](TEST_PLAN.md) | 827 例逐文件映射、五层测试划分、新增测试与门禁目标 |
 | [`docs/PR_PLAN.md`](PR_PLAN.md) | 16 个 PR 的范围、验收、风险与负责环节 |
 | [`docs/plan/m0-1-docs-contract-baseline.md`](plan/m0-1-docs-contract-baseline.md) | M0-1 本轮计划、基线与加载记录 |
+| [`docs/plan/m0-2-contract-guards.md`](plan/m0-2-contract-guards.md) | M0-2 契约快照/架构护栏计划、反向验证与加载记录 |
 
 ## 1. 目标分层与依赖方向
 
@@ -121,7 +122,7 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | `server.py` 行数 | 1047 |
 | `server.py` 唯一 `/api/v1` 路径 / method+path | 33 / 34（13 GET + 21 POST） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 新增 3 条 `test_docs` 文档守卫后当前为 830，以脚本/门禁输出为准；`tests/run_all.py` 加载 11 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 新增 `test_contract`/`test_architecture` 后当前 854，以脚本/门禁输出为准；`tests/run_all.py` 加载 13 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 
@@ -241,7 +242,21 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 
 ## 4. 测试与守卫（摘要）
 
-分层、827 例映射与新增测试见 [`docs/TEST_PLAN.md`](TEST_PLAN.md)。M0-2 起新增架构守卫：
+分层、827 例映射与新增测试见 [`docs/TEST_PLAN.md`](TEST_PLAN.md)。M0-2 已落地的守卫：
+
+- 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 33 路径 /
+  34 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
+  旧字段只增不改（快照缺失/改型红，新增字段通过）；
+- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 33/34/13/21 并与契约快照
+  和 `docs/API_CONTRACT.md` §3 逐项对照；
+- 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量与
+  `docs/STATE_MIGRATION_MATRIX.md` 必含名字；不依赖真实 `runtime/` 文件；
+- `pipeline.conf` gate 三条命令未放宽、`tests/run_all.py` 仍把 SKIP 当失败（只读断言）；
+- 未来 `mihomo_pool/` 包骨架：包存在即强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
+  `domain` 无 I/O/环境/直接时钟、依赖方向、import 无模块级副作用；旧大文件只记基线快照，
+  不冻结成永久上限。
+
+后续阶段的架构约束（M1/M2 继续沿用这些守卫）：
 
 - 依赖方向：`domain` 不 import `app/adapters/runtime/web`；`web` 不直接 import `store`/`mihomo` 具体实现；
 - import 副作用：在临时根目录 import 全部模块，断言未新建/写入 `runtime`、未起线程、未联网；
