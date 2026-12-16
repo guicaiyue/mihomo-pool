@@ -128,3 +128,21 @@
   它们一起快照（`auth` 字段与 `/api/v1/auth` 同一 `auth_state()` 结论）。
 - 新增只读端点 `/api/v1/diagnose`、`/api/v1/decisions` 目前**不存在**（M3-3 实现），不纳入当前
   33 路径统计，也不得在 M0-2 快照中伪造。
+- **M0-2 快照落点（2026-12-17）**：`tests/test_contract.py` 用进程内 `server.Handler` +
+  `FakePool` 夹具 + 临时根目录冻结 33 路径 / 34 method+path 的关键成功字段存在性与类型、
+  关键失败码、鉴权边界与 `/static/*`、`/local-*.yaml` 公开下载边界；快照文件为
+  `tests/fixtures/api_contract_snapshot.json`。形状匹配只要求快照里的旧键存在且类型匹配，
+  响应新增字段不失败（只允许加法）；旧键缺失/改型会红。`tests/test_architecture.py` 的
+  路由守卫把 `server.py` AST 路由与快照及本文 §3 路由表逐项对照，状态文件清单守卫与
+  `docs/STATE_MIGRATION_MATRIX.md` 对照。
+- **M0-2 现状核对（按当前实际行为冻结，不改生产代码/契约目标）**：
+  - `GET /api/v1/portentries`：条目视图实际字段含 `bind_note`，**不含** `listen_note`
+    （`listen_note` 在分区 `zones` 行上）；快照按实际字段冻结。
+  - `POST /api/v1/nodes/bulk`：路由实现为 `body.get("nodes") or []`，所以 `nodes` 为假值非数组
+    （如 `""`、`{}`、`0`）时会被当成空数组并走 `PoolError` → **409**；真值非数组（如 `"x"`）才
+    返回 **400**。本文 §3.2 原写「`nodes` 非数组 → 400」，M0-2 快照同时冻结了这两种实际
+    行为（`nodes_bulk_bad_type_400` / `nodes_bulk_falsy_non_array_409`），未改生产代码。
+  - `GET /api/v1/listeners`：`unchecked` 与 `listener_unknown` 实际是端口号数组（`[int]`），
+    不是对象数组；`problems` 是 listener 对象数组（`{port,state,note}`）；快照按实际类型冻结。
+  - `GET /api/v1/chains/suggest`：实际响应在本文列出的字段之外还带 `max_ms`、`delays_ts`、
+    `delays_age_s`（只加字段，不改变旧字段语义）。

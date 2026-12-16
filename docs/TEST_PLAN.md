@@ -1,7 +1,8 @@
-# mihomo-pool 测试计划与 827 例映射（RFC v2.1 §7）
+# mihomo-pool 测试计划与用例映射（RFC v2.1 §7）
 
 > M0-1 文档基线，基线 `master` `28b9c07`。数字由 `tools/baseline_stats.py` 在当前 checkout
-> 复算；M0-1 只增文档守卫（`tests/test_docs.py`），不删/弱化任何既有测试。
+> 复算；M0-1 只增文档守卫（`tests/test_docs.py`），M0-2 新增契约快照与架构/状态守卫
+> （`tests/test_contract.py`、`tests/test_architecture.py`），不删/弱化任何既有测试。
 
 ## 1. 基线（`28b9c07`）
 
@@ -18,12 +19,16 @@
 | `tests/test_portpool.py` | 14 | architecture/测试基础设施 |
 | `tests/test_env.py` | 10 | contract/config |
 | `tests/test_controller.py` | 9 | contract + e2e（假 controller） |
-| `tests/test_docs.py` | 5（RFC 基线；M0-1 新增 3 条后为 8） | docs/security |
+| `tests/test_docs.py` | 8（RFC 基线 5；M0-1 新增 3 条） | docs/security |
 | `tests/test_systemd.py` | 4 | e2e/部署契约 |
-| **合计** | **827**（RFC §7 基线；M0-1 新增 3 条后当前为 830） | `run_all.py` 顺序加载 11 个模块 |
+| `tests/test_contract.py` | 8（M0-2 新增） | contract：33 路由形状/失败码/鉴权/静态边界快照 |
+| `tests/test_architecture.py` | 16（M0-2 新增） | architecture：路由清单/状态文件清单/未来包骨架/gate 只读守卫 |
+| **合计** | **854**（RFC §7 基线 827；M0-1 830；M0-2 当前 854，以当轮输出为准） | `run_all.py` 顺序加载 13 个模块 |
 
-M0-1 新增了 3 条 `test_docs.py` 文档守卫用例（当前脚本复算 830），故当轮门禁用例总数以
-`run_all.py` 实际输出为准（不得写死旧数字；基线 827 仅作 RFC 映射基准）。
+M0-1 新增 3 条 `test_docs.py` 文档守卫，M0-2 新增 `tests/test_contract.py`（8 条）与
+`tests/test_architecture.py`（16 条）；当轮门禁用例总数以 `run_all.py` 实际输出为准
+（不得写死旧数字；基线 827 仅作 RFC 映射基准）。M0-2 快照夹具：
+`tests/fixtures/api_contract_snapshot.json`、`tests/fixtures/state_files_snapshot.json`。
 
 ## 2. 五层测试划分
 
