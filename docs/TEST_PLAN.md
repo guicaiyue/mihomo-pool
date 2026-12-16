@@ -1,0 +1,151 @@
+# mihomo-pool 测试计划与 827 例映射（RFC v2.1 §7）
+
+> M0-1 文档基线，基线 `master` `28b9c07`。数字由 `tools/baseline_stats.py` 在当前 checkout
+> 复算；M0-1 只增文档守卫（`tests/test_docs.py`），不删/弱化任何既有测试。
+
+## 1. 基线（`28b9c07`）
+
+`python3 tools/baseline_stats.py` 输出：
+
+| 测试文件 | `def test_` 数 | 主要层次（目标） |
+| --- | ---: | --- |
+| `tests/test_mgr.py` | 431 | unit + scenario + contract |
+| `tests/test_panel_js.py` | 106 | unit + architecture + e2e（panel smoke） |
+| `tests/test_api.py` | 94 | contract + scenario |
+| `tests/test_listeners_watch.py` | 70 | unit + scenario + e2e |
+| `tests/test_docker.py` | 69 | e2e / architecture（部署/安全契约） |
+| `tests/test_import_convert.py` | 15 | contract + e2e |
+| `tests/test_portpool.py` | 14 | architecture/测试基础设施 |
+| `tests/test_env.py` | 10 | contract/config |
+| `tests/test_controller.py` | 9 | contract + e2e（假 controller） |
+| `tests/test_docs.py` | 5（RFC 基线；M0-1 新增 3 条后为 8） | docs/security |
+| `tests/test_systemd.py` | 4 | e2e/部署契约 |
+| **合计** | **827**（RFC §7 基线；M0-1 新增 3 条后当前为 830） | `run_all.py` 顺序加载 11 个模块 |
+
+M0-1 新增了 3 条 `test_docs.py` 文档守卫用例（当前脚本复算 830），故当轮门禁用例总数以
+`run_all.py` 实际输出为准（不得写死旧数字；基线 827 仅作 RFC 映射基准）。
+
+## 2. 五层测试划分
+
+| 层 | 范围 | 约束/工具 | 目标耗时 |
+| --- | --- | --- | --- |
+| **unit** | `domain` 纯函数/纯逻辑、presenter/format/store、迁移纯逻辑；假时钟、临时 DB；无网络/无子进程 | 可在 `run_fast.py` 单跑；不引用真实 `runtime/`/环境 | 全套 `run_fast.py` **≤3s** |
+| **contract** | 33 路由/34 method+path 快照、鉴权/静态路径、旧导出格式、`status` 冻结字段、旧/新响应差分；进程内 HTTP + 注入 app/假 controller | M0-2 起用 `make_handler(app)` 注入 + 临时目录；保留旧响应快照 | 整体纳入完整门禁 |
+| **scenario** | 来源 -> 合并 -> 生成 -> reload -> listening -> 保存 -> apply 失败补偿 -> 测速/IPQ -> 调度退避 -> 策略/reconcile/诊断；假 controller/注入时钟/合成订阅；少量真 mihomo 配置校验 | 不依赖真实 NAS/生产；可复现假时钟 | 整体纳入完整门禁 |
+| **architecture** | import DAG/无 import 副作用/`domain` 边界/schema/规模预算/无内联 handler/模块图 | AST/静态扫描 + 临时根 import；≤1s（参考） | 纳入 `run_fast.py` |
+| **e2e / system** | 真内核、Docker/NAS 脚本决策、`listeners-watch` 少量真 CLI、panel smoke、docs/security；允许 CI 件 | 保留真子进程/真内核用例；环境限制需显式豁免（`MPOOL_ALLOW_SKIP=1`）才可跳 | 纳入完整门禁 |
+
+分层原则：`unittest` 默认跳过算通过是不允许的，`run_all.py` 继续把 **SKIP 当失败**（除非显式
+`MPOOL_ALLOW_SKIP=1` 且回执说明未验项）。M1 去 import 副作用后，各测试使用
+`tempfile.TemporaryDirectory` 独立根；M5 之后才评估并行（先优化热点）。
+
+## 3. 827 例逐文件映射与不可丢用例
+
+原则：**删一例须有等价更强替代**，每个 PR 列出旧用例 -> 新用例映射；不得以加 `.skip`、删断言、
+mock 被测对象或 `|| true` 过关。
+
+### 3.1 `test_mgr.py`（431 -> unit + scenario + contract）
+
+必须保留/等价更强替代的点名项：
+
+- 状态写失败/记录点/唯一记录点（`state_write_failures`/`state_write_last`/`state_write` 投影与后果句）；
+- 原子写（tmp+fsync+replace）、`local.json` 半写/坏文件挪 `.broken-<ts>` 证据、`secret` 空文件处理；
+- `last_delays.json` 保存失败不抛、mtime/`"x"` 语义；
+- 历史写失败不使导入失败、清理并发锁、`_prune` 不删刚写的一份；
+- 旧来源迁移（`_ensure_sources_migrated` 等）、来源 id 稳定/重复导入；
+- 无候选/IPQ health 全字段、持久状态 sha 不变（配置快照）；
+- 端口条目模型/占用/自动分区/apply 失败恢复、国家分区同步/预览零写入、链式探测/建议；
+- 内核看护/自动测速/日志轮转/缓存新鲜度/IPQ 新鲜度/进程起点等现有证据口径。
+
+### 3.2 `test_api.py`（94 -> contract + scenario）
+
+- 33 路由的响应/错误/鉴权/静态路径/导入失败/`pick` 409 语义；
+- `FakePool`（当前 146 个方法）改由 `make_handler(pool)` / app 注入并保留旧响应快照；
+- `/health` 公开、`/api/*` 401、`/api/v1/auth`、`/static/*` 登录前可取与穿越 404、
+  `local-node.yaml`/`local-merged.yaml` 边界、`status` 冻结字段（含 `logs`/`auth`/`panel_version`）、
+  `settings.ipq_ipapi_key` 原文返回、`portentries` 条目键集合、`sources` 字段；
+- `TestDesignGuards`（`ui-audit`/`contrast-check`）与面板版本来源（image/git/mtime）继续保留。
+
+### 3.3 `test_import_convert.py`（15 -> contract/e2e）
+
+- 真 HTTP 桩/代理 opener 隔离坑保留（本机转换器不读环境代理、远端走环境代理）；
+- 4 种转换失败原因/回执形状、`import_url` 失败分支保留；
+- profile 后缩短等待，但**不纯 mock 丢失败分支**。
+
+### 3.4 `test_listeners_watch.py`（70 -> unit + scenario + 少量 e2e）
+
+必须保留：404/非 JSON/连不上/代理环境/预算超时/状态变化只说一次/`unknown` vs `skipped` 与
+fold/tracker/输出/URL 纯函数；目标子进程 `32 -> 6-8`，消掉 `sleep(1.2)`/`sleep(6.0)`（注入时钟；
+真本地 HTTP 保留）；退出码是契约。
+
+### 3.5 `test_panel_js.py`（106 -> unit + architecture + e2e）
+
+- 当前 47 个测试函数与 176 处 HTML wiring 断言逐类迁到纯函数/模板/渲染输出（强度不降）；
+- auth/members/nodes/zones/freshness 场景全保留；
+- 5 个 panel smoke（nodes/zones/freshness/auth/members）合并为单入口多场景
+  （`tools/panel-tests.mjs`），43 次 node 子进程 -> **1 次**；
+- `TestGlobeWiring` 契约保留（`land.js`/`globe.js` 仍 classic 与加载顺序）；
+- `ui-audit.mjs` 覆盖 `static/js/**/*.js`；`test_docs.py` 的 `index.html` 片段断言迁到模板/渲染
+  输出，强度不降。
+
+### 3.6 `test_docker.py`（69 -> e2e/architecture）
+
+- 安全/部署契约一项不删：Dockerfile/entrypoint/compose/NAS compose/NAS README/workflows/
+  tag-push-deploy/smoke 判据/镜像 revision label/`.dockerignore` 等；
+- M0-1 不改任何部署件；M4 前端拆分不得破坏静态资源/镜像冒烟契约。
+
+### 3.7 保留类小套件
+
+- `test_env.py`（10）：`.env` 覆盖优先级/controller 默认端口等保留；
+- `test_systemd.py`（4）：unit 前台运行/安装绝对路径/脚本语法/start-stop 走 systemd 保留；
+- `test_controller.py`（9）：控制口假 HTTP 开关/错误语义保留；
+- `test_portpool.py`（14）：端口段锁/跨 checkout 派生/单进程/释放/debug 保留；
+- `test_docs.py`（5 + M0-1 新增）：路由覆盖 README、zone 表列、badge clip、pick 409 提示保留；
+  M0-1 新增文档存在性/基线脚本确定性/文档链接完整性轻量断言；迁移后 `index.html` 断言迁模板，
+  README/部署文档断言保留。
+
+## 4. 新增测试清单（按 PR 计划落地）
+
+- **迁移输入形状穷举**：空/缺键/半写/损坏/旧 wrapper/未知 schema/旧 `secret`/旧 `ipq`/旧
+  `last_delays`；
+- **round-trip**：`secret`（非 JSON）、`local` 六键、`last_delays` mtime/`"x"`、`source_meta`
+  （`ts_source` 三态）、`ipq` 三键/TTL、`.prune-state` 文件唯一权威；
+- **回滚期间旧文件更新检测**（manifest/hash/mtime）与**回滚后再升级**策略；
+- **导出崩溃点一致性**：每个旧文件写完但 manifest 未写、manifest 写前/写后、正常导出后再启动
+  不误判、pending/outbox 重启重试、旧文件缺失/多出/被删；
+- **`probe_samples` 保留上限/清理**（200/7 天/500,000）与 `events`/`decisions` 保留期；
+- **SQLite 锁/磁盘错/只读/WAL checkpoint/并发命令**、DB 提交失败/导出失败/只读卷；
+- **settings + zones 原子性 / apply 失败补偿**（跨表同事务或补偿）；
+- **legacy export 失败重试**与 dirty/outbox 上报；
+- **调度假时钟/退避/风暴/single-flight**（auto test / supervise / reconcile vs reload）；
+- **健康状态机/策略滞回/无候选/unknown/IPQ 缺失**（EWMA、quarantined、dead、滞回 100ms/20%、
+  冷却 60s、`degraded` 保留上次）；
+- **diagnose 诊断码与脱敏**（未知≠正常、固定语义、事件/决策脱敏）；
+- **API 快照**（33 路由关键响应/错误/鉴权/静态路径/冻结字段）；
+- **architecture**：import/副作用/依赖方向/domain 无 IO/模块规模/函数规模/单入口；
+- **前端模块**：语法（Node 20+26）、import 图存在/无裸模块名/无外网 URL、无内联 `on*=`、
+  MIME、路径穿越、登录前静态 JS 可取、auth smoke ESM 登录/刷新/401。
+
+## 5. 门禁与耗时目标
+
+- **门禁入口**：仓库根 `pipeline.conf` 的 `gate` 一条命令跑全部层：
+  `.venv/bin/python tests/run_all.py && node tools/ui-audit.mjs && node tools/contrast-check.mjs`；
+  三条缺一不算绿；用例数/检查项/对比度组数以当轮输出为准，不写死数字。
+- **SKIP 仍失败**：`run_all.py` 把跳过用例逐条列出并退出 1，只有显式 `MPOOL_ALLOW_SKIP=1` 可豁免
+  （回执须写明未验项）。
+- **耗时目标**（参考机器记录中位数与规格）：
+  - 完整门禁目标 **≤25s**（参考机器中位数/规格），**15s 为理想目标不作硬门禁**；
+  - 去重热点参考：panel 43 次 node 子进程（15.4s -> 1.5s 目标，M4-2 目标 ≤2s）、listeners
+    32 子进程 + `sleep`（19.1s -> 4s 目标）、import_convert 7.7s、docker 6.0s、mgr 11.8s；
+  - 新增 `tests/run_fast.py`（unit+architecture）目标 **≤3s**，非合并判据；
+  - `run_all.py` 支持 `--list-layers`/按层过滤（默认全跑）、保留失败摘要；JSON/JUnit 可选；
+  - 并行仅 M5 后可选（先优化热点），不得靠删测试换时间。
+- **反作弊/不变量**：断言只许增；确需改断言在 plan 逐条说明原因并给等价更强替代；不得删断言/
+  加 `|| true`/`exit 0`/注释检查；每次 PR 门禁 + 契约快照绿；合并前检查轮独立复跑。
+
+## 6. 验证与验收（M0-1 本轮）
+
+- 三条门禁现跑全绿、0 skip；用例数与检查项以当轮输出为准；
+- 新增 `tests/test_docs.py` 轻量断言：M0-1 文档齐全、`tools/baseline_stats.py` 可运行且确定性、
+  文档内相对链接可达；保留既有 5 条断言；
+- 不改运行代码/测试行为（除 `test_docs.py` 新增文档守卫）；不碰危险区/生产；不 tag。

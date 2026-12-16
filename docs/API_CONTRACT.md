@@ -1,0 +1,130 @@
+# mihomo-pool API 契约（RFC v2.1 / M0-1 基线）
+
+> 基线 `master` `28b9c07`。本契约以 `server.py` 的路由与 `mihomo_mgr.py` 的响应形状逐条核对；
+> M0-1 不改任何路由/响应/鉴权，M0-2 起用快照冻结。`tools/baseline_stats.py` 在当前基线复算：
+> **33 条唯一 `/api/v1` 路径、34 个 method+path（13 GET + 21 POST，共用 `/api/v1/settings`）**。
+
+## 1. 通用约定
+
+### 1.1 鉴权与公开边界
+
+- `MPOOL_TOKEN` 为空：不鉴权（`auth_state` 报 `required:false, weak:true`），所有请求放行。
+- `MPOOL_TOKEN` 非空：**所有 `/api/*` 请求**（含 `/api/v1/auth`）需要 token，支持三选一：
+  `Authorization: Bearer <token>`、`X-Token: <token>`、`?token=<token>`；未通过或缺失返回
+  `401 {"ok":false,"error":"token 无效"}`。
+  `MPOOL_TOKEN` 为 `.env.example` 公开示例值（`changeme`，大小写不敏感）时仍校验，但
+  `auth_state` 报 `required:true, weak:true` 并给原因。
+- 登录前可取/公开边界（不经过 `/api/` 鉴权）：
+  - `GET /`、`GET /index.html`：面板 HTML；
+  - `GET /health`：健康探针（公开）；
+  - `GET /static/*`：静态资源（字体/css/js/svg/png）；用 `realpath` 限制在 `static/` 内，越界/扩展名
+    不在白名单/文件不存在一律 404；字体长缓存，其余 `no-cache`；
+  - `GET /local-node.yaml` 与 `GET /local-merged.yaml?url=...`：订阅下载边界（见 §2），
+    与现有客户端地址契约绑定，不因未登录改变。
+- 其他非 `/api/` 路径 404；`/api/*` 在鉴权后未匹配路由 404。
+
+### 1.2 错误语义
+
+- 统一错误体：`{"ok": false, "error": "<文本>"}`（`/api/v1/config/import_url` 转换失败额外带
+  `ok:false,error,convert`）。
+- 映射：`PoolError -> 409`、`ValueError -> 400`、其他异常 -> `500`（记录日志）。
+- 路由内显式校验：缺字段/参数非法/JSON 解析失败/请求体非对象/body 过大 -> `400`；
+  特定外部拉取失败在 `import_url` 为 400，`/local-merged.yaml` 拉取失败为 502。
+- `pool_error` 的 409 典型语义：端口越界/被占用、条目/模式/成员非法、自动条目手写 409、
+  `pick` 口上 `foreign`/`none` 拒绝给 `proxy_url`、链式实测不可受理条件、节点不存在等。
+- `GET /api/v1/pick`（及 `assign`）传 `keywords` 或 `max_ms` 非空 -> 400（v2 不再支持旧参数）。
+
+### 1.3 契约演进规则
+
+- **只允许加法**：新增可选字段/只读端点可以；旧字段语义不可改变。
+- 以下属于**必须主人批准的契约变更**（见 [`docs/APPROVAL_MATRIX.md`](APPROVAL_MATRIX.md) 第 5/6 项）：
+  鉴权/公开路径边界（`MPOOL_TOKEN`、`/health`、`local-node.yaml`/`local-merged.yaml`、静态资源）、
+  `settings.ipq_ipapi_key` 脱敏或不再原文返回、`status.state_write/state_errors/state_history`
+  结构变化、既有响应加必现键/删键/改语义、`/api/*` 错误语义、启动命令/部署件变更。
+- **冻结的旧字段**（M0-2 快照需冻结，M0-1 只记录）：
+  - `GET /api/v1/status` 的 `status` 下：`settings`、`state_write`、`state_errors`、
+    `state_history`、`core_health`、`auto_health`、`ipq_health`、`process`、`port_range`、
+    `panel_version`，以及当前基线实际存在的 `logs`（内核日志健康；RFC §6.1 写作 `log_health`，
+    见 §4 现状核对记录）、`history_usage`、`source`、`cache_*`、`runtime_ok`、`core_alive` 等；
+  - `settings` 的 11 键与 `settings.ipq_ipapi_key` 原文返回；
+  - `portentries` 条目的键集合（`port/name/mode/members/users/via/note/enabled/auto_country` 及
+    视图追加字段）；
+  - `sources` 字段（`id/name/url/enabled/order/sha256/sha256_short/size/imported_at/nodes` 等）；
+  - `pick` 的 409 语义（口上 `foreign`/`none` 时不给 `proxy_url`）。
+- **新增只读端点**（M3-3 实现，不进 M0-1）：`GET /api/v1/diagnose`、`GET /api/v1/decisions`
+  （脱敏）；可选 `/events` 视需要。均为纯读、无副作用、无额外探测。
+
+## 2. 非 `/api` 路由（公开/下载边界）
+
+| 方法 | 路径 | 鉴权 | 请求 | 成功响应 | 错误/约束 |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/`、`/index.html` | 公开 | 无 | 200 `text/html; charset=utf-8`（`index.html`） | — |
+| GET | `/health` | 公开 | 无 | 200 `{"ok":true,"runtime_ok":<bool>,"nodes":<int>,"ts":<epoch>}`；`runtime_ok` 反映内核此刻是否应答 | 仅进程/内核健康，不因单条 listener 被占而失败 |
+| GET | `/static/<path>` | 公开（登录前可取） | 路径 | 200 静态文件；按后缀设置 MIME（`.woff2/.woff/.css/.js/.svg/.png`）；字体长缓存、其余 no-cache | 越界/符号链接逃逸/非白名单后缀/文件不存在 -> 404 |
+| GET | `/local-node.yaml` | 公开（下载边界） | 无 | 200 `application/octet-stream` 附件；把订阅文本写入 `configs/local-node.yaml` 并下载 | 一个能连上的节点都没有 -> `LocalNodeUnavailable` -> 409，不写盘 |
+| GET | `/local-merged.yaml?url=<订阅地址>` | 公开（下载边界） | query `url` 必须 `http(s)://` | 200 附件合并后的本地节点订阅（Clash UA 拉取，带上限 `MAX_IMPORT_BYTES=10MB`） | 缺/非法 url -> 400；拉取失败 -> 502；超过 10MB -> 400 |
+
+## 3. `/api/v1` 路由总表（33 路径 / 34 method+path）
+
+> 除标注外全部在鉴权后；所有成功响应都含 `"ok": true`（除非该业务自身返回 `ok:false`）。
+
+### 3.1 GET（13 条）
+
+| # | 方法+路径 | 请求/查询 | 成功响应关键字段 | 错误/语义 |
+| --- | --- | --- | --- | --- |
+| 1 | `GET /api/v1/status` | 无 | `{"ok":true,"status":{...}}`；`status` 含 `runtime_ok,core_alive,last_error,mihomo_pid,controller,port_range{first,last,source},last_auto_test,node_count,port_entries,settings,source,cache_fresh,cache_measured,cache_usable,cache_ts,cache_age_s,cache_stale,mihomo_version,state_errors,state_history,history_usage,state_write,process,core_health,auto_health,ipq_health,logs,panel_version,auth{required,weak,reason}}` | 只读；`panel_version`/`auth` 由路由层补齐；冻结字段见 §1.3 |
+| 2 | `GET /api/v1/nodes` | `?keywords=<str>&dedupe=1\|0`（默认 `dedupe=1`） | `{"ok":true,"nodes":[...],"delays_ts":...,"delays_age_s":...,"ipq_health":{...},"ip_ttl_s":NODE_IP_TTL,"ipq_ttl_s":IPQ_TTL}` | 只读；`dedupe=1` 按出口 IP 合并；`available` 表示门限内可用 |
+| 3 | `GET /api/v1/portentries` | 无 | `{"ok":true, **port_entries_view()}`；含 `range{first,last,source}`, `entries`（每条 `port,name,mode,members,users,via,note,enabled,auto_country` + 视图字段 `alive,members_active,dropped_members,listener_ok,listener_state,listen_note,skip_reason,state/state_label,probe,...`）, `zones`, `delays_ts/delays_age_s` | 只读；单独此处 `zones` 带 `listener_state`（同一轮探测证据）；一轮只握手一次 |
+| 4 | `GET /api/v1/listeners` | `?budget=<秒>`（可选，夹 0.5–10s） | `{"ok":true, ...listeners_view()}`；含 `core_up`, `listener_ok`（仅确认 `ok`；内核未应答为 `null`）, `listener_unknown`（列表）, `unchecked`（列表/`null` 状态）, `problems`（仅 `foreign/none`）, `listeners[{port,state,note}]`, `skipped[{port,kind,reason}]`, `budget_s` | 只读、不落盘、不 reload、不缓存；非数字 budget -> 400；`core_up:false` 时全部 `null` 进 `unchecked` |
+| 5 | `GET /api/v1/zones` | 无 | `{"ok":true, **zones_view()}`；含 `enabled`, `threshold_ms`, `bindings`, `delays_ts/delays_age_s`, `zones[{code,label,members,total,threshold_ms,port,active,listener_state,listen_note}]`（单独调用无 listener 证据，后两字段为 `null`/`""`） | 只读 |
+| 6 | `GET /api/v1/pick` | `?port=<端口>&key=<账号>`；`keywords`/`max_ms` 非空 -> 400 | `{"ok":true,"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据 `http://user:pass@host:port` | 409：无可用条目/端口不存在、端口条目不可用、口上 `foreign`/`none`（不给 `proxy_url`）、sticky 无账号/账号非法、运行时未就绪等；`unknown` 不拦截 |
+| 7 | `GET /api/v1/assign` | 同 `pick`（旧兼容名） | 同 `pick` 参数和返回 | 同 `pick` |
+| 8 | `GET /api/v1/settings` | 无 | `{"ok":true,"settings":{11 键原始值}}` | `ipq_ipapi_key` 保持原文返回（v1 契约，不擅自脱敏） |
+| 9 | `GET /api/v1/local` | 无（依赖 `Host`/`X-Forwarded-Proto`） | `{"ok":true,"local":{mixed_port,vless_port,cfws_port,uuid,node_name,public_ip,public_ip_ts,public_ip_age_s,domain,subscription_url,vmess_urls,snippets,nodes,note}}` | 解析不了公网 IP 时给空串/`null`，不编 0 |
+| 10 | `GET /api/v1/config` | 无 | `{"ok":true,"source":source_meta_view(),"runtime_ok":bool,"last_error":str,"history":[files],"history_usage":{...}}` | 只读；最近 50 个历史（`HISTORY_LIST_LIMIT=50`）；不触发清理 |
+| 11 | `GET /api/v1/sources` | 无 | `{"ok":true, **sources_view()}`；来源列表 + 节点数/进配置/测出延迟/门限内可用/文件状态 + `delays_ts/delays_age_s` | 只读 |
+| 12 | `GET /api/v1/chains/suggest` | `?limit=N`（可选，默认 10；非数字按 10） | `{"ok":true, **suggest_chains(limit)}`；含 `alive,transits_used,needing,skipped_no_geo,no_candidates,not_improved,shown,targets[{...}],candidates_min,candidates_max` 等 | 只读；估算只作排序，真实值需 `chains/probe`；最多前 3 中转受 `TRANSIT_POOL=20` 池约束 |
+| 13 | `GET /api/v1/auth` | 需要 token（校验通过才到路由） | `{"ok":true,"auth_required":bool,"nodes":int,"required":bool,"weak":bool,"reason":str}` | token 错/缺 -> 401；`auth_required` 为旧字段保留；结论与 `status.auth` 同一 `auth_state()` |
+
+### 3.2 POST（21 条）
+
+| # | 方法+路径 | 请求体/字段 | 成功响应关键字段 | 错误/语义 |
+| --- | --- | --- | --- | --- |
+| 1 | `POST /api/v1/nodes/test` | `{}`（忽略其他字段） | `{"ok":true,"delays":{node:ms\|"x"},"count":len,"ipq":{...},"total","measured","usable","max_ms","delays_ts","delays_age_s"}` | 立即全量测速；`count` 是有键数（含超时 `"x"`），`measured`/`usable` 分开口径；内部失败映射 409/500 |
+| 2 | `POST /api/v1/nodes/disable` | `{"node":<str>,"disabled":<bool,默认 true>}` | `{"ok":true,"node","disabled","reload":{...},"saved":bool,"write":...}` | 缺 `node` -> 400；节点不存在/全禁用等 -> 409；重载失败回滚启用状态 |
+| 3 | `POST /api/v1/settings` | settings 覆盖键（同 11 键，含 `country_bindings`） | `{"ok":true,"settings":{...},"zone_sync":<null\|{...}>,"saved":bool,"write":...}` | 校验失败（阈值/绑定/端口范围等）`PoolError` -> 409、非法值 `ValueError` -> 400；改分区设置会当场同步自动条目，`zone_sync` 说明结果；未动分区为 `null` |
+| 4 | `POST /api/v1/portentries/save` | 条目 patch：`port,name,mode,members,users,via,note,enabled`（端口为身份） | `{"ok":true, **res}`（含条目/apply/saved/write 等） | 端口越界/被宿主占用（新建或停用→启用）/模式非法/成员不存在/自动条目手写 -> 409；保存/apply 失败恢复旧 entries 再保存；非法端口值 -> 400 |
+| 5 | `POST /api/v1/chains/apply` | `{"plans":[...],"name_prefix":"链式","try_each":true}` 或 `{"pairs":[{"target","transit"}],"name_prefix":...}` | `{"ok":true, **res}`（建链式条目结果；后续用 `portentries/probe` 实测） | `plans`/`pairs` 至少一个，否则 400；成员/端口等非法 -> 409 |
+| 6 | `POST /api/v1/chains/probe` | `{"target":<str>,"transit":<str>}` | `{"ok":true, **res}`；含 `reachable,status,latency_ms,path,path_source,path_note,temp,max_s,...`；`ok:true` 仅表示请求执行完，通不通看 `reachable/status` | 缺 target/transit -> 400；目标/中转不存在或停用 -> 400；无法受理条件（目标无测速值/中转不可用/内核不可用/配置拒绝）-> 409；不建条目、不写 port_entries/sources.json |
+| 7 | `POST /api/v1/portentries/probe` | `{"port":<int>,"user":<可选>,"password":<可选>}` | `{"ok":true, **res}`；含 `ip,ms,user,listener_state,...`（结果记入该条目内存 `probe`） | 条目不存在/已停用/`listener_state` 为 `foreign`/`none` 等 -> 409；缺端口等 -> 400 |
+| 8 | `POST /api/v1/portentries/remove` | `{"port":<int>}` | `{"ok":true, **res}` | 条目不存在/自动条目等 -> 409；非法端口 -> 400 |
+| 9 | `POST /api/v1/portentries/toggle` | `{"port":<int>,"enabled":<bool,默认 true>}` | `{"ok":true, **res}` | 停用→启用先检查端口占用，占用 -> 409 且保持停用不写盘；自动条目手写 -> 409 |
+| 10 | `POST /api/v1/portentries/repair` | `{"port":<int>}` | `{"ok":true, **res}`（只补缺的成员，sticky/specify 账号映射变化逐条回执） | 内核未就绪/名单未建立 -> 409（不把“没加载”当成员失效）；无候选等 -> 409 |
+| 11 | `POST /api/v1/zones/sync` | 无必需字段（忽略 body） | `{"ok":true,"enabled","zones":<int>,"threshold_ms","removed":[...],"ports":{country:port},"applied":{...},"saved":bool,"write":...}` | 关闭状态只清自动条目（`zones:0`）；失败时回执可含 `ok:false,error` 并写 `last_error`（`ZONE_ERR_PREFIX`），回滚条目与绑定 |
+| 12 | `POST /api/v1/zones/preview` | `{"threshold_ms":<可选 int>}`（缺省用设置阈值） | `{"ok":true,"threshold_ms","enabled","zones":[...],"entries":<int>,"ports":{...}}` | 阈值需 50–10000，非法 -> 409；**零写入**（不动 entries/settings/bindings、不 apply） |
+| 13 | `POST /api/v1/reload` | 无必需字段 | `{"ok":true, **reload_res}`；含 `nodes,port_entries,skipped_entries,listeners,listener_problems,entry_reasons,delays_ts,delays_age_s,...` | 重新读合并来源、按条目重建 listener 并热重载；重载失败保留上一份可跑配置并返回错误（409/500 按异常类型） |
+| 14 | `POST /api/v1/config/import_url` | `{"url":"http(s)://..."}` | `{"ok":true, **res, "reload":{...}, "convert":null}`（来源新增/更新回执 + reload） | URL 非 http(s) -> 400；拉取失败 -> 400；>10MB -> 400；非 Clash 且转换失败 -> 400 `{"ok":false,"error":_convert_hint,"convert":{reason,detail,...}}`；JSON/body 错误 -> 400 |
+| 15 | `POST /api/v1/config/import_path` | `{"path":"<本机文件路径>"}` | `{"ok":true, **res, "reload":{...}}` | 文件不存在/非 Clash/超过 10MB -> 400；解析/保存失败按 PoolError 409 或 500 |
+| 16 | `POST /api/v1/sources/remove` | `{"id":<str>}` | `{"ok":true, **res, "reload":{...}}` | 来源不存在等 -> 409 |
+| 17 | `POST /api/v1/sources/toggle` | `{"id":<str>,"enabled":<bool,默认 true>}` | `{"ok":true, **res, "reload":{...}}` | 来源不存在等 -> 409 |
+| 18 | `POST /api/v1/sources/refresh` | `{"id":<可选 str>}` | `{"ok":true,"results":[{id,ok,nodes?,action?,saved,write,convert?}],"reload":{...}\|null,"saved":bool,"write":...}` | 只刷新有 URL 的来源；指定 id 无 URL/没有任何可刷新来源 -> 400；单条失败在 `results[].ok=false`+`error`，刷新后重载失败 -> 200 `ok:false,error,results` |
+| 19 | `POST /api/v1/nodes/bulk` | `{"nodes":[...],"disabled":<bool,默认 true>}` | `{"ok":true, **res, "reload":{...}}` | `nodes` 非数组 -> 400；未知节点/全禁用 -> 409 |
+| 20 | `POST /api/v1/nodes/export` | `{"nodes":[...],"filename":<可选 str>}` | `{"ok":true, **res}`；含 `filename,content,count`（导出独立 Clash 配置，`proxies`+`PROXY`+`MATCH,PROXY`，不含 listeners/`POOL-*` 组） | `nodes` 非数组 -> 400；名字不存在/仅 proxy-providers 无法拆分 -> 409 |
+| 21 | `POST /api/v1/history/restore` | `{"file":<str>}`（只取 basename，限定 `configs/history/`） | `{"ok":true, **res, "reload":{...}}` | 历史文件不存在 -> 400；恢复本身新增一份留档语义保留 |
+
+## 4. 现状核对记录（M0-1 实测，不改方案目标）
+
+- `tools/baseline_stats.py` 在 `28b9c07` 上输出：`server.py` 1047 行；`/api/v1` 唯一路径 33；
+  GET 13 + POST 21 = 34 method+path；共用路径 `/api/v1/settings`。与 RFC §0/§6.1 一致。
+- **命名偏差（记录，不改运行代码）**：RFC §6.1 冻结字段清单写 `status` 的 `log_health`，当前
+  `mihomo_mgr.py::Pool.status()` 实际下发的键是 **`logs`**（`st["logs"] = self.logs_view()`，
+  `logs_view()` 内含 `mihomo.{...}` 日志健康字段）；`log_health` 是内部进程态字典名。M0-2 冻结
+  快照应以当前实际响应（`logs`）为准，若要让字段名对齐 RFC 需作为契约变更请主人批准。
+- **`/api/v1/auth`**：当前实现中它也在 `_authed` 之后（鉴权失败 401），不是免鉴权端点；RFC 表述
+  “`/api/*` 未鉴权 401；`/api/v1/auth`” 指该路由用于校验/返回鉴权结论，不是公开路由。
+- **公开下载边界**：`/local-node.yaml`、`/local-merged.yaml` 实际在鉴权检查前返回（与客户端既有
+  地址契约一致）；`/health`、`/`、`/index.html`、`/static/*` 同为登录前可取。
+- **`status.auth`** 与 `panel_version` 是路由层补齐字段（在 `Pool.status()` 之外）；冻结时需连同
+  它们一起快照（`auth` 字段与 `/api/v1/auth` 同一 `auth_state()` 结论）。
+- 新增只读端点 `/api/v1/diagnose`、`/api/v1/decisions` 目前**不存在**（M3-3 实现），不纳入当前
+  33 路径统计，也不得在 M0-2 快照中伪造。

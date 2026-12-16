@@ -22,6 +22,13 @@ curl -s -H "Authorization: Bearer $MPOOL_TOKEN" http://<面板地址>/api/v1/sta
 
 `commit` 应该等于 `.env` 里 `MPOOL_TAG` 的**前 12 位**；对不上就是镜像与 `.env` 不是同一版。
 
+## 架构与重构文档（RFC v2.1 / M0-1）
+
+下一阶段智能化重构（SQLite 状态权威、Command/Effect、控制面智能、前端 ESM）的文档与契约基线见
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（索引了 6 篇 ADR、状态迁移矩阵、API 契约、审批矩阵、
+默认值、827 例测试映射与 16 PR 计划）；基线数字可用 `python3 tools/baseline_stats.py` 复算。
+已落地的来源/节点/端口重构历史设计另见 [`docs/v2-redesign.md`](docs/v2-redesign.md)，两者不要混淆。
+
 ## 端口拓扑
 
 | 端口 | 用途 |
