@@ -1,7 +1,7 @@
 """M0-2：路由/状态文件守卫与未来包架构测试骨架。
 
 当前可立即生效的只读约束：
-- `server.py` 路由清单 = 33 唯一路径 / 34 method+path（13 GET + 21 POST），
+- `server.py` 路由清单 = 34 唯一路径 / 35 method+path（13 GET + 22 POST），
   与契约快照和 `docs/API_CONTRACT.md` §3 逐项一致；
 - 状态/内容/派生文件名常量与快照一致，文档迁移矩阵包含全部名字；
 - `pipeline.conf` 的 gate 仍是三条命令且未放宽；
@@ -261,13 +261,13 @@ class TestRouteManifestGuard(unittest.TestCase):
         all_paths, by_method = collect_routes()
         get_paths = by_method["GET"]
         post_paths = by_method["POST"]
-        self.assertEqual(33, len(all_paths),
+        self.assertEqual(34, len(all_paths),
                          "唯一 /api/v1 路径数变了：%s" % ", ".join(sorted(all_paths)))
-        self.assertEqual(34, len(get_paths) + len(post_paths),
+        self.assertEqual(35, len(get_paths) + len(post_paths),
                          "method+path 数变了：GET=%d POST=%d" % (len(get_paths), len(post_paths)))
         self.assertEqual(13, len(get_paths),
                          "GET 路由数变了：%s" % ", ".join(sorted(get_paths)))
-        self.assertEqual(21, len(post_paths),
+        self.assertEqual(22, len(post_paths),
                          "POST 路由数变了：%s" % ", ".join(sorted(post_paths)))
         self.assertEqual({"/api/v1/settings"}, get_paths & post_paths,
                          "共用路径应只有 /api/v1/settings")

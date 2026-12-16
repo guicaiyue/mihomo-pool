@@ -4040,6 +4040,547 @@ class TestChainSuggest(unittest.TestCase):
         self.assertEqual(len(res["failed"]), 1)
 
 
+class _NodeChainKernel:
+    """假内核：按下发的配置读回 /proxies 的 dialer-proxy，能验路径与失败态。"""
+
+    def __init__(self, nodes, delays=None, dialer_override=None,
+                 proxies_down=False, load_fail=False, block_event=None):
+        self.nodes_list = list(nodes)
+        self.delays = dict(delays if delays is not None
+                           else {n: 50 for n in nodes})
+        self.dialer_override = dialer_override
+        self.proxies_down = proxies_down
+        self.load_fail = load_fail
+        self.block_event = block_event
+        self.entered = threading.Event()
+        self.last_doc = None
+        self.loaded = []
+        self.group_calls = 0
+        self.proxy_calls = []
+
+    def version(self, timeout=None):
+        return {"version": "v1.19.33"}
+
+    def load_config(self, path, timeout=None):
+        if self.load_fail:
+            raise m.ControllerError("kernel reload failed")
+        import yaml
+        self.loaded.append(path)
+        with open(path, encoding="utf-8") as fh:
+            self.last_doc = yaml.safe_load(fh) or {}
+
+    def nodes(self):
+        out = {}
+        for p in (self.last_doc or {}).get("proxies") or []:
+            if isinstance(p, dict) and p.get("name"):
+                name = str(p.get("name"))
+                if name.startswith(("POOL-", "HUB-")):
+                    continue
+                out[name] = {"type": p.get("type", "ss")}
+        return out or {n: {"type": "ss"} for n in self.nodes_list}
+
+    def proxies(self):
+        if self.proxies_down:
+            raise m.ControllerError("controller GET /proxies 失败: Connection refused")
+        out = {}
+        for p in (self.last_doc or {}).get("proxies") or []:
+            if not isinstance(p, dict) or not p.get("name"):
+                continue
+            name = str(p.get("name"))
+            dialer = p.get("dialer-proxy")
+            if self.dialer_override is not None:
+                if callable(self.dialer_override):
+                    dialer = self.dialer_override(name, dialer)
+                else:
+                    dialer = self.dialer_override
+            info = {"type": p.get("type", "ss")}
+            if dialer:
+                info["dialer-proxy"] = str(dialer)
+            out[name] = info
+        return out
+
+    def group_delay(self, group, url, timeout_ms):
+        self.group_calls += 1
+        self.entered.set()
+        if self.block_event is not None:
+            self.block_event.wait(timeout=10)
+        return {n: self.delays.get(n, "x") for n in self.nodes_list}
+
+    def proxy_delay_detail(self, name, url, timeout_ms):
+        self.proxy_calls.append(name)
+        val = self.delays.get(name)
+        if isinstance(val, int):
+            return {"delay": val, "error": ""}
+        return {"delay": None, "error": "timeout"}
+
+
+class TestNodeChains(unittest.TestCase):
+    """item 207：节点级链式配置、生效一致性与内核路径读回。"""
+
+    @staticmethod
+    def _make_runtime_pool(d, nodes=("a", "b", "c"), chains=None,
+                           entries=None, delays=None, disabled=()):
+        import yaml
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                   log=lambda s: None)
+        p.settings["auto_test_s"] = 0
+        p._ensure_autotest = lambda: None
+        p._listeners_report = lambda ports: []
+        p.ctrl = _NodeChainKernel(nodes, delays=delays)
+        p.node_list = list(nodes)
+        p.disabled_nodes = set(disabled)
+        p.port_entries = [dict(e) for e in (entries or [])]
+        p.node_chains = {k: dict(v) for k, v in (chains or {}).items()}
+        doc = {
+            "proxies": [{"name": n, "type": "ss", "server": "%s.example.com" % n,
+                         "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+                        for n in nodes],
+            "proxy-groups": [{"name": "PROXY", "type": "select",
+                              "proxies": list(nodes)}],
+            "rules": ["MATCH,PROXY"],
+        }
+        with open(p.source_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(doc, fh)
+        p.runtime_ok = True
+        p.reload()
+        return p
+
+    @staticmethod
+    def _gen_pool(nodes=("a", "b", "c", "d"), entries=None, chains=None,
+                  disabled=()):
+        p = m.Pool.__new__(m.Pool)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.node_list = list(nodes)
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 18443, "cf_base": ""}
+        p.disabled_nodes = set(disabled)
+        p.port_entries = [dict(e) for e in (entries or [])]
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = {}
+        p.last_delays_ts = None
+        p.node_quality = {}
+        p.node_chains = {k: dict(v) for k, v in (chains or {}).items()}
+        p.node_chain_state = None
+        p.chain_delays = {}
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.log = lambda s: None
+        p._lock = threading.RLock()
+        p.cache = m.DelayCache()
+        p._auto_stop = threading.Event()
+        p._auto_thread = None
+        p._next_auto = 0.0
+        return p
+
+    @staticmethod
+    def _doc(names=("a", "b", "c", "d")):
+        proxies = [
+            {"name": n, "type": "ss", "server": "%s.example.com" % n,
+             "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+            for n in names
+        ]
+        return {
+            "proxies": proxies,
+            "proxy-groups": [{"name": "PROXY", "type": "select",
+                              "proxies": list(names)}],
+            "rules": ["MATCH,PROXY"],
+        }
+
+    @staticmethod
+    def _entry(port, mode="random", members=("a",), **kw):
+        entry = {"port": port, "name": "e%d" % port, "mode": mode,
+                 "members": list(members), "users": {}, "via": "", "note": "",
+                 "enabled": True}
+        entry.update(kw)
+        return entry
+
+    def test_save_modify_clear_and_restart_persist_injected_dialer(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d)
+            res = p.set_node_chain("a", "b")
+            self.assertEqual("b", res["via"])
+            self.assertFalse(res["cleared"])
+            self.assertTrue(res["saved"])
+            self.assertEqual("b", res["chain"]["via"])
+            self.assertTrue(res["chain"]["effective"])
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                disk = json.load(fh)
+            self.assertEqual("b", disk["chains"]["a"]["via"])
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            by_name = {x["name"]: x for x in doc["proxies"]}
+            self.assertEqual("b", by_name["a"].get("dialer-proxy"))
+            self.assertNotIn("dialer-proxy", by_name["b"])
+            # 重启后配置仍在
+            p2 = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                        log=lambda s: None)
+            p2.settings["auto_test_s"] = 0
+            p2._ensure_autotest = lambda: None
+            p2._listeners_report = lambda ports: []
+            p2.ctrl = _NodeChainKernel(("a", "b", "c"))
+            p2.reload()
+            self.assertEqual("b", p2.node_chains["a"]["via"])
+            with open(p2.runtime_path, encoding="utf-8") as fh:
+                doc2 = yaml.safe_load(fh)
+            self.assertEqual("b", {x["name"]: x for x in doc2["proxies"]}["a"]
+                             .get("dialer-proxy"))
+            # 修改
+            res = p.set_node_chain("a", "c")
+            self.assertEqual("c", res["chain"]["via"])
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc3 = yaml.safe_load(fh)
+            self.assertEqual("c", {x["name"]: x for x in doc3["proxies"]}["a"]
+                             .get("dialer-proxy"))
+            # 清除
+            res = p.set_node_chain("a", "")
+            self.assertTrue(res["cleared"])
+            self.assertIsNone(res["chain"])
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                self.assertEqual({}, json.load(fh)["chains"])
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc4 = yaml.safe_load(fh)
+            self.assertNotIn("dialer-proxy",
+                             {x["name"]: x for x in doc4["proxies"]}["a"])
+
+    def test_multi_hop_chain_generates_nested_dialer_proxy(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d)
+            p.set_node_chain("b", "c")
+            p.set_node_chain("a", "b")
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            by_name = {x["name"]: x for x in doc["proxies"]}
+            self.assertEqual("b", by_name["a"].get("dialer-proxy"))
+            self.assertEqual("c", by_name["b"].get("dialer-proxy"))
+            row = {r["name"]: r for r in p.nodes_view()}
+            self.assertEqual(["a", "b", "c"], row["a"]["chain"]["configured_path"])
+            self.assertEqual(2, row["a"]["chain"]["hops"])
+
+    def test_invalid_parameters_cycles_and_provider_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d, nodes=("a", "b", "c", "d", "e", "f"))
+            with self.assertRaises(ValueError):
+                p.set_node_chain("", "b")
+            with self.assertRaises(ValueError) as ctx:
+                p.set_node_chain("a", "a")
+            self.assertIn("同一个", str(ctx.exception))
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("nope", "b")
+            self.assertIn("不在当前池里", str(ctx.exception))
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "nope")
+            self.assertIn("不在当前池里", str(ctx.exception))
+            p.disabled_nodes.add("c")
+            p.node_list.remove("c")
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "c")
+            self.assertIn("已停用", str(ctx.exception))
+            p.set_node_chain("a", "b")
+            with self.assertRaises(ValueError) as ctx:
+                p.set_node_chain("b", "a")
+            self.assertIn("成环", str(ctx.exception))
+            # 最多 4 跳：a←b←c←d←e 允许（4 跳），再加 f 拒绝
+            p.disabled_nodes.clear()
+            p.node_list = ["a", "b", "c", "d", "e", "f"]
+            p.set_node_chain("a", "b")
+            p.set_node_chain("b", "c")
+            p.set_node_chain("c", "d")
+            p.set_node_chain("d", "e")
+            with self.assertRaises(ValueError) as ctx:
+                p.set_node_chain("e", "f")
+            self.assertIn("超过", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d, nodes=("a", "b"))
+            # 来源里只定义 b，a 模拟 provider 节点
+            import yaml
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            doc["proxies"] = [x for x in doc["proxies"] if x["name"] == "b"]
+            doc["proxy-providers"] = {"p": {"type": "http", "url": "http://x"}}
+            with open(p.source_path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(doc, fh)
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "b")
+            self.assertIn("proxy-providers", str(ctx.exception))
+
+    def test_write_failure_rolls_back_memory_disk_and_is_visible(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d)
+            p.set_node_chain("a", "b")
+            orig = p._write_state_json
+
+            def boom(path, data, **kw):
+                if str(path).endswith("node_chains.json"):
+                    raise OSError("disk full")
+                return orig(path, data, **kw)
+
+            p._write_state_json = boom
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "c")
+            self.assertIn("没写进盘", str(ctx.exception))
+            self.assertIn("回滚", str(ctx.exception))
+            self.assertEqual("b", p.node_chains["a"]["via"])
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                self.assertEqual("b", json.load(fh)["chains"]["a"]["via"])
+            sw = p.state_write_view()
+            self.assertGreaterEqual(sw["failures"], 1)
+            self.assertEqual("node_chains.json", sw["last"]["file"])
+            self.assertIn("重启后", sw["last"]["consequence"])
+            # runtime config 仍按旧配置生成
+            import yaml
+            with open(p.runtime_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            self.assertEqual("b", {x["name"]: x for x in doc["proxies"]}["a"]
+                             .get("dialer-proxy"))
+
+    def test_reload_failure_rolls_back_persisted_chain(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d)
+            p.set_node_chain("a", "b")
+            p.ctrl.load_fail = True
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "c")
+            self.assertIn("回滚", str(ctx.exception))
+            self.assertIn("重载失败", str(ctx.exception))
+            self.assertEqual("b", p.node_chains["a"]["via"])
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                self.assertEqual("b", json.load(fh)["chains"]["a"]["via"])
+
+    def test_generation_injects_chain_for_all_entry_modes_and_probe_group(self):
+        p = self._gen_pool(
+            entries=[
+                self._entry(20001, "random", ["a", "d"]),
+                self._entry(20002, "sticky", ["a"],
+                            users={"acct": "a"}),
+                self._entry(20003, "specify", ["a"]),
+                self._entry(20004, "chain", ["a"], via="d"),
+            ],
+            chains={"a": {"via": "b"}, "b": {"via": "c"}},
+        )
+        doc = self._doc()
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a", "b", "c", "d"])
+        by_name = {x["name"]: x for x in doc["proxies"]}
+        self.assertEqual("b", by_name["a"].get("dialer-proxy"))
+        self.assertEqual("c", by_name["b"].get("dialer-proxy"))
+        self.assertNotIn("dialer-proxy", by_name["d"])
+        groups = {g["name"]: g for g in doc["proxy-groups"]}
+        self.assertIn("a", groups["POOL-20001"]["proxies"])
+        self.assertIn("a", groups["POOL-20002"]["proxies"])
+        self.assertIn("IN-USER", " ".join(doc["rules"]))
+        chain = by_name["POOL-20004-CHAIN"]
+        self.assertEqual("d", chain.get("dialer-proxy"),
+                         "端口条目 chain 模式显式 via 优先于落点节点链式")
+        self.assertEqual([chain["name"], "DIRECT"],
+                         groups["POOL-20004"]["proxies"])
+        self.assertIn("a", groups[m.GROUP_PROBE]["proxies"])
+        self.assertEqual(4, stats["port_entries"])
+
+    def test_invalid_chain_skips_entries_and_probe_group_but_explicit_via_wins(self):
+        p = self._gen_pool(
+            entries=[
+                self._entry(20001, "random", ["a", "d"]),
+                self._entry(20002, "random", ["d"]),
+                self._entry(20003, "chain", ["a"], via="d"),
+            ],
+            chains={"a": {"via": "b"}},
+            disabled=("b",),
+        )
+        doc = self._doc()
+        p._phase1_doc(doc)
+        stats = p._phase2_doc(doc, ["a", "c", "d"])
+        groups = {g["name"]: g for g in doc["proxy-groups"]}
+        self.assertNotIn("a", groups[m.GROUP_PROBE]["proxies"])
+        self.assertIn("d", groups[m.GROUP_PROBE]["proxies"])
+        skipped = {x["port"]: x["reason"] for x in stats["skipped_entries"]}
+        self.assertIn("节点链式不可用", skipped[20001])
+        self.assertNotIn(20002, skipped)
+        self.assertIn("POOL-20003-CHAIN", {x["name"] for x in doc["proxies"]})
+        by_name = {x["name"]: x for x in doc["proxies"]}
+        self.assertEqual("d", by_name["POOL-20003-CHAIN"].get("dialer-proxy"))
+        self.assertNotIn("dialer-proxy", by_name["a"])
+
+    def test_refresh_measures_chain_end_to_end_and_reads_kernel_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(
+                d, nodes=("a", "b", "c"),
+                delays={"a": 321, "b": 50, "c": 70})
+            p.set_node_chain("a", "b")
+            out = p.refresh_delays()
+            self.assertEqual(321, out["a"])
+            self.assertEqual(50, out["b"])
+            self.assertEqual(1, p.ctrl.group_calls)
+            rec = p.chain_delays["a"]
+            self.assertEqual("ok", rec["status"])
+            self.assertEqual(321, rec["delay_ms"])
+            self.assertEqual(["a", "b"], rec["path"])
+            self.assertEqual("kernel", rec["path_source"])
+            rows = {r["name"]: r for r in p.nodes_view()}
+            self.assertEqual(321, rows["a"]["chain_delay_ms"])
+            self.assertEqual(["a", "b"], rows["a"]["chain_path"])
+            self.assertEqual("kernel", rows["a"]["path_source"])
+            self.assertEqual("", rows["a"]["chain_error"])
+            self.assertIsNone(rows["b"]["chain"])
+            self.assertEqual(50, rows["b"]["delay_ms"])
+            # 单节点测速走 /proxies/<name>/delay，只更新请求节点
+            p.ctrl.delays["a"] = 222
+            out2 = p.refresh_delays(nodes=["a"])
+            self.assertEqual(222, out2["a"])
+            self.assertEqual(["a"], p.ctrl.proxy_calls)
+            self.assertEqual(50, p.last_delays["b"])
+            counts = p.last_test_counts(names=["a"])
+            self.assertEqual(1, counts["total"])
+            self.assertEqual(1, counts["measured"])
+            view = p.node_chains_view()
+            self.assertEqual(1, view["configured"])
+            self.assertEqual(1, view["effective"])
+            self.assertEqual(0, view["broken"])
+
+    def test_kernel_path_missing_or_mismatch_or_unavailable_is_chain_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(
+                d, nodes=("a", "b"), delays={"a": 321, "b": 50})
+            p.set_node_chain("a", "b")
+            p.ctrl.dialer_override = lambda name, dialer: None
+            out = p.refresh_delays()
+            self.assertEqual("x", out["a"], "内核没给 dialer-proxy 时不许把直连成功当链式成功")
+            rec = p.chain_delays["a"]
+            self.assertEqual("fail", rec["status"])
+            self.assertIsNone(rec["delay_ms"])
+            self.assertEqual("kernel-missing", rec["path_source"])
+            self.assertIn("dialer-proxy", rec["error"])
+            self.assertIsNone({r["name"]: r for r in p.nodes_view()}["a"]
+                              ["delay_ms"],
+                              "链式失败不能显示成直连延迟")
+            p.ctrl.dialer_override = lambda name, dialer: "c" if name == "a" else dialer
+            out2 = p.refresh_delays()
+            self.assertEqual("x", out2["a"])
+            rec2 = p.chain_delays["a"]
+            self.assertEqual("kernel-mismatch", rec2["path_source"])
+            self.assertIn("不是配置的", rec2["error"])
+            p.ctrl.dialer_override = None
+            p.ctrl.proxies_down = True
+            out3 = p.refresh_delays()
+            self.assertEqual("x", out3["a"])
+            rec3 = p.chain_delays["a"]
+            self.assertEqual("kernel-unavailable", rec3["path_source"])
+            self.assertIn("内核不可用", rec3["error"])
+
+    def test_chain_timeout_is_failure_and_disabled_via_recovers(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(
+                d, nodes=("a", "b"), delays={"a": None, "b": 50})
+            p.set_node_chain("a", "b")
+            out = p.refresh_delays(nodes=["a"])
+            self.assertEqual("x", out["a"])
+            rec = p.chain_delays["a"]
+            self.assertEqual("fail", rec["status"])
+            self.assertIsNone(rec["delay_ms"])
+            self.assertIn("没有延迟", rec["error"])
+            # 禁用中转：配置保留但显式无效，不测直连当成功
+            p.disabled_nodes.add("b")
+            p.node_list = ["a"]
+            p.reload()
+            self.assertFalse(p.node_chain_state["a"]["effective"])
+            self.assertIn("已停用", p.node_chain_state["a"]["error"])
+            out2 = p.refresh_delays()
+            self.assertEqual("x", out2["a"])
+            self.assertIn("已停用", p.chain_delays["a"]["error"])
+            # 恢复启用：自动恢复链式
+            p.disabled_nodes.discard("b")
+            p.reload()
+            self.assertTrue(p.node_chain_state["a"]["effective"])
+            p.ctrl.delays["a"] = 180
+            out3 = p.refresh_delays()
+            self.assertEqual(180, out3["a"])
+            self.assertEqual("kernel", p.chain_delays["a"]["path_source"])
+
+    def test_deleted_target_chain_is_pruned(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(
+                d, nodes=("a", "b", "c"),
+                chains={"a": {"via": "b"}, "c": {"via": "b"}})
+            import yaml
+            with open(p.source_path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+            doc["proxies"] = [x for x in doc["proxies"] if x["name"] != "a"]
+            doc["proxy-groups"] = [{"name": "PROXY", "type": "select",
+                                    "proxies": ["b", "c"]}]
+            with open(p.source_path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(doc, fh)
+            p.reload()
+            self.assertNotIn("a", p.node_chains)
+            self.assertIn("c", p.node_chains)
+            with open(p._node_chains_path, encoding="utf-8") as fh:
+                disk = json.load(fh)["chains"]
+            self.assertNotIn("a", disk)
+            self.assertIn("c", disk)
+
+    def test_single_flight_shares_same_scope_and_rejects_conflicts(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._gen_pool(nodes=("a", "b"))
+            p.runtime_dir = d
+            p.runtime_ok = True
+            p.ctrl = _NodeChainKernel(("a", "b"), delays={"a": 100, "b": 200},
+                                      block_event=threading.Event())
+            p.check_ip_quality = lambda: {"ok": True}
+            results = []
+            errors = []
+
+            def run():
+                try:
+                    results.append(p.refresh_delays())
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run)
+            t1.start()
+            self.assertTrue(p.ctrl.entered.wait(timeout=5))
+            t2 = threading.Thread(target=run)
+            t2.start()
+            time.sleep(0.05)
+            with self.assertRaises(m.PoolError) as ctx:
+                p.refresh_delays(nodes=["a"])
+            self.assertIn("正在进行中", str(ctx.exception))
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "b")
+            self.assertIn("正在进行中", str(ctx.exception))
+            p.ctrl.block_event.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertEqual([], errors)
+            self.assertEqual(1, p.ctrl.group_calls, "并发同范围只测一轮")
+            self.assertEqual(2, len(results))
+            self.assertEqual({"a": 100, "b": 200}, dict(results[0]))
+            self.assertEqual({"a": 100, "b": 200}, dict(results[1]))
+            self.assertEqual({"ok": True}, results[1].ipq)
+
+    def test_status_and_node_rows_carry_chain_view(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._make_runtime_pool(d, nodes=("a", "b"))
+            p.set_node_chain("a", "b")
+            st = p.status()
+            self.assertIn("node_chains", st)
+            self.assertEqual(1, st["node_chains"]["configured"])
+            self.assertEqual(1, st["node_chains"]["effective"])
+            row = {r["name"]: r for r in p.nodes_view()}["a"]
+            self.assertEqual("b", row["chain"]["via"])
+            self.assertEqual("untested", row["chain"]["status"])
+            self.assertIsNone(row["chain_delay_ms"])
+
+
 class _ChainProbeCtrl:
     """假内核：按下发路径读回临时配置，像真 mihomo 一样回 /proxies 的 dialer-proxy。
 

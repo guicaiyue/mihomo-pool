@@ -2,7 +2,7 @@
 
 > 基线 `master` `28b9c07`。本契约以 `server.py` 的路由与 `mihomo_mgr.py` 的响应形状逐条核对；
 > M0-1 不改任何路由/响应/鉴权，M0-2 起用快照冻结。`tools/baseline_stats.py` 在当前基线复算：
-> **33 条唯一 `/api/v1` 路径、34 个 method+path（13 GET + 21 POST，共用 `/api/v1/settings`）**。
+> **34 条唯一 `/api/v1` 路径、35 个 method+path（13 GET + 22 POST，共用 `/api/v1/settings`）**。
 
 ## 1. 通用约定
 
@@ -64,7 +64,7 @@
 | GET | `/local-node.yaml` | 公开（下载边界） | 无 | 200 `application/octet-stream` 附件；把订阅文本写入 `configs/local-node.yaml` 并下载 | 一个能连上的节点都没有 -> `LocalNodeUnavailable` -> 409，不写盘 |
 | GET | `/local-merged.yaml?url=<订阅地址>` | 公开（下载边界） | query `url` 必须 `http(s)://` | 200 附件合并后的本地节点订阅（Clash UA 拉取，带上限 `MAX_IMPORT_BYTES=10MB`） | 缺/非法 url -> 400；拉取失败 -> 502；超过 10MB -> 400 |
 
-## 3. `/api/v1` 路由总表（33 路径 / 34 method+path）
+## 3. `/api/v1` 路由总表（34 路径 / 35 method+path）
 
 > 除标注外全部在鉴权后；所有成功响应都含 `"ok": true`（除非该业务自身返回 `ok:false`）。
 
@@ -72,8 +72,8 @@
 
 | # | 方法+路径 | 请求/查询 | 成功响应关键字段 | 错误/语义 |
 | --- | --- | --- | --- | --- |
-| 1 | `GET /api/v1/status` | 无 | `{"ok":true,"status":{...}}`；`status` 含 `runtime_ok,core_alive,last_error,mihomo_pid,controller,port_range{first,last,source},last_auto_test,node_count,port_entries,settings,source,cache_fresh,cache_measured,cache_usable,cache_ts,cache_age_s,cache_stale,mihomo_version,state_errors,state_history,history_usage,state_write,process,core_health,auto_health,ipq_health,logs,panel_version,auth{required,weak,reason}}`；`ipq_health` 除旧纯度字段外新增 `geo_enabled:true`、`ip_ttl_s` 与 `geo{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail,last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,ttl_s,ip_ttl_s}` | 只读；`panel_version`/`auth` 由路由层补齐；冻结字段见 §1.3 |
-| 2 | `GET /api/v1/nodes` | `?keywords=<str>&dedupe=1\|0`（默认 `dedupe=1`） | `{"ok":true,"nodes":[...],"delays_ts":...,"delays_age_s":...,"ipq_health":{...},"ip_ttl_s":NODE_IP_TTL,"ipq_ttl_s":IPQ_TTL}`；每行保留旧字段并新增顶层 `lat/lon/ip_ts/info_ts`（`lat/lon` 仅实测数值、缺为 `null`；`ip_ts/info_ts` 数值或 `null`；合并行同样带出） | 只读；`dedupe=1` 按出口 IP 合并；`available` 表示门限内可用；`geo`/`geo_source` 语义不变（实测优先、否则地区质心 `region:XX`） |
+| 1 | `GET /api/v1/status` | 无 | `{"ok":true,"status":{...}}`；`status` 含 `runtime_ok,core_alive,last_error,mihomo_pid,controller,port_range{first,last,source},last_auto_test,node_count,port_entries,settings,source,cache_fresh,cache_measured,cache_usable,cache_ts,cache_age_s,cache_stale,mihomo_version,state_errors,state_history,history_usage,state_write,process,core_health,auto_health,ipq_health,logs,panel_version,auth{required,weak,reason}}`；`ipq_health` 除旧纯度字段外新增 `geo_enabled:true`、`ip_ttl_s` 与 `geo{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail,last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,ttl_s,ip_ttl_s}`；新增 `node_chains{configured,effective,broken,chains[]}`（链式配置/生效/最近测速概要） | 只读；`panel_version`/`auth` 由路由层补齐；冻结字段见 §1.3 |
+| 2 | `GET /api/v1/nodes` | `?keywords=<str>&dedupe=1\|0`（默认 `dedupe=1`） | `{"ok":true,"nodes":[...],"delays_ts":...,"delays_age_s":...,"ipq_health":{...},"ip_ttl_s":NODE_IP_TTL,"ipq_ttl_s":IPQ_TTL}`；每行保留旧字段并新增顶层 `lat/lon/ip_ts/info_ts`（`lat/lon` 仅实测数值、缺为 `null`；`ip_ts/info_ts` 数值或 `null`；合并行同样带出）与节点级链式字段 `chain{via,path,configured_path,effective,status,error,delay_ms,path_source,measured_ts,hops}`（未配置为 `null`）、`chain_delay_ms`、`chain_path`（内核 `/proxies` 读回路径）、`path_source`、`chain_error` | 只读；`dedupe=1` 按出口 IP 合并；`available` 表示门限内可用；`geo`/`geo_source` 语义不变（实测优先、否则地区质心 `region:XX`）；链式路径来自内核 `/proxies`，失败时明确 `chain_error` 不把直连当成功 |
 | 3 | `GET /api/v1/portentries` | 无 | `{"ok":true, **port_entries_view()}`；含 `range{first,last,source}`, `entries`（每条 `port,name,mode,members,users,via,note,enabled,auto_country` + 视图字段 `alive,members_active,dropped_members,listener_ok,listener_state,listen_note,skip_reason,state/state_label,probe,...`）, `zones`, `delays_ts/delays_age_s` | 只读；单独此处 `zones` 带 `listener_state`（同一轮探测证据）；一轮只握手一次 |
 | 4 | `GET /api/v1/listeners` | `?budget=<秒>`（可选，夹 0.5–10s） | `{"ok":true, ...listeners_view()}`；含 `core_up`, `listener_ok`（仅确认 `ok`；内核未应答为 `null`）, `listener_unknown`（列表）, `unchecked`（列表/`null` 状态）, `problems`（仅 `foreign/none`）, `listeners[{port,state,note}]`, `skipped[{port,kind,reason}]`, `budget_s` | 只读、不落盘、不 reload、不缓存；非数字 budget -> 400；`core_up:false` 时全部 `null` 进 `unchecked` |
 | 5 | `GET /api/v1/zones` | 无 | `{"ok":true, **zones_view()}`；含 `enabled`, `threshold_ms`, `bindings`, `delays_ts/delays_age_s`, `zones[{code,label,members,total,threshold_ms,port,active,listener_state,listen_note}]`（单独调用无 listener 证据，后两字段为 `null`/`""`） | 只读 |
@@ -86,11 +86,11 @@
 | 12 | `GET /api/v1/chains/suggest` | `?limit=N`（可选，默认 10；非数字按 10） | `{"ok":true, **suggest_chains(limit)}`；含 `alive,transits_used,needing,skipped_no_geo,no_candidates,not_improved,shown,targets[{...}],candidates_min,candidates_max` 等 | 只读；估算只作排序，真实值需 `chains/probe`；最多前 3 中转受 `TRANSIT_POOL=20` 池约束 |
 | 13 | `GET /api/v1/auth` | 需要 token（校验通过才到路由） | `{"ok":true,"auth_required":bool,"nodes":int,"required":bool,"weak":bool,"reason":str}` | token 错/缺 -> 401；`auth_required` 为旧字段保留；结论与 `status.auth` 同一 `auth_state()` |
 
-### 3.2 POST（21 条）
+### 3.2 POST（22 条）
 
 | # | 方法+路径 | 请求体/字段 | 成功响应关键字段 | 错误/语义 |
 | --- | --- | --- | --- | --- |
-| 1 | `POST /api/v1/nodes/test` | `{}`（忽略其他字段） | `{"ok":true,"delays":{node:ms\|"x"},"count":len,"ipq":{...},"total","measured","usable","max_ms","delays_ts","delays_age_s"}` | 立即全量测速；`count` 是有键数（含超时 `"x"`），`measured`/`usable` 分开口径；内部失败映射 409/500 |
+| 1 | `POST /api/v1/nodes/test` | `{}`、`{"node":"<名>"}` 或 `{"nodes":["<名>",...]}`（可选单节点/名单过滤） | `{"ok":true,"delays":{node:ms\|"x"},"count":len,"ipq":{...},"total","measured","usable","max_ms","delays_ts","delays_age_s","scope":[...],"chains":{...}}` | 立即全量（`{}`）或指定节点测速；`count` 是有键数（含超时 `"x"`），`measured`/`usable` 分开口径；`scope` 为本轮请求名单、`chains` 为链式测速/内核路径证据；非法/空名单 400，未知/停用节点 409；同一范围并发 single-flight，不同范围并发/配置变更 409；内部失败映射 409/500 |
 | 2 | `POST /api/v1/nodes/disable` | `{"node":<str>,"disabled":<bool,默认 true>}` | `{"ok":true,"node","disabled","reload":{...},"saved":bool,"write":...}` | 缺 `node` -> 400；节点不存在/全禁用等 -> 409；重载失败回滚启用状态 |
 | 3 | `POST /api/v1/settings` | settings 覆盖键（同 11 键，含 `country_bindings`） | `{"ok":true,"settings":{...},"zone_sync":<null\|{...}>,"saved":bool,"write":...}` | 校验失败（阈值/绑定/端口范围等）`PoolError` -> 409、非法值 `ValueError` -> 400；改分区设置会当场同步自动条目，`zone_sync` 说明结果；未动分区为 `null` |
 | 4 | `POST /api/v1/portentries/save` | 条目 patch：`port,name,mode,members,users,via,note,enabled`（端口为身份） | `{"ok":true, **res}`（含条目/apply/saved/write 等） | 端口越界/被宿主占用（新建或停用→启用）/模式非法/成员不存在/自动条目手写 -> 409；保存/apply 失败恢复旧 entries 再保存；非法端口值 -> 400 |
@@ -111,6 +111,7 @@
 | 19 | `POST /api/v1/nodes/bulk` | `{"nodes":[...],"disabled":<bool,默认 true>}` | `{"ok":true, **res, "reload":{...}}` | `nodes` 非数组 -> 400；未知节点/全禁用 -> 409 |
 | 20 | `POST /api/v1/nodes/export` | `{"nodes":[...],"filename":<可选 str>}` | `{"ok":true, **res}`；含 `filename,content,count`（导出独立 Clash 配置，`proxies`+`PROXY`+`MATCH,PROXY`，不含 listeners/`POOL-*` 组） | `nodes` 非数组 -> 400；名字不存在/仅 proxy-providers 无法拆分 -> 409 |
 | 21 | `POST /api/v1/history/restore` | `{"file":<str>}`（只取 basename，限定 `configs/history/`） | `{"ok":true, **res, "reload":{...}}` | 历史文件不存在 -> 400；恢复本身新增一份留档语义保留 |
+| 22 | `POST /api/v1/nodes/chain` | `{"node":<目标>,"via":<中转>}` 配置/修改；`{"node":<目标>,"via":"","clear":true}` 或 `via` 空清除 | `{"ok":true,"node","via","cleared","chain":{...}\|null,"chains":{...},"saved":true,"write":null,"reload":{...}}` | 缺 `node`/`via` 类型错/目标=中转/成环/超 4 跳 -> 400；目标/中转不存在或停用、由 proxy-providers 提供无定义、写盘/reload 失败（回滚） -> 409；写盘失败记入 `state_write`；成功后 reload 生效 |
 
 ## 4. 现状核对记录（M0-1 实测，不改方案目标）
 
@@ -131,8 +132,8 @@
   `/local-merged.yaml`、`/health`、`/`、`/index.html`、`/static/*` 登录前可取；公开下载/静态边界按实际。
 - 新增只读端点 `/api/v1/diagnose`、`/api/v1/decisions` 目前**不存在**（M3-3 实现），不纳入当前
   33 路径统计，也不得在 M0-2 快照中伪造。
-- **M0-2 快照落点（2026-12-17）**：`tests/test_contract.py` 用进程内 `server.Handler` +
-  `FakePool` 夹具 + 临时根目录冻结 33 路径 / 34 method+path 的关键成功字段存在性与类型、
+- **M0-2 快照落点（2026-12-17；item 207 起更新为 34 路径 / 35 method+path）**：`tests/test_contract.py` 用进程内 `server.Handler` +
+  `FakePool` 夹具 + 临时根目录冻结 34 路径 / 35 method+path 的关键成功字段存在性与类型、
   关键失败码、鉴权边界与 `/static/*`、`/local-*.yaml` 公开下载边界；快照文件为
   `tests/fixtures/api_contract_snapshot.json`。形状匹配只要求快照里的旧键存在且类型匹配，
   响应新增字段不失败（只允许加法）；旧键缺失/改型会红。`tests/test_architecture.py` 的
@@ -158,3 +159,10 @@
   同 IP 的旧纯度记录会被保留（其 `info_ts` 不被地理刷新改写），旧客户端读到 `quality.lat/lon` 仍可用；
   纯度关闭时顶层纯度账本（`last_run_ts/last_ok_ts/failures/last_fail/last_run` 等）保持不变，地理运行只更新
   `geo` 子视图。
+- **item 207（PR-C 节点级链式）**：新增 `POST /api/v1/nodes/chain`（路由计数由 33 路径 / 34 method+path
+  有意更新为 **34 路径 / 35 method+path（13 GET + 22 POST）**）与状态文件 `runtime/node_chains.json`
+  （`{"chains": {目标: {"via": 中转, "updated_ts": ...}}}`）；`POST /api/v1/nodes/test` 支持 `node`/`nodes`
+  过滤并新增 `scope`/`chains`；`GET /api/v1/nodes` 行新增 `chain/chain_delay_ms/chain_path/path_source/chain_error`；
+  `GET /api/v1/status` 新增 `node_chains`。配置链式会写入运行配置的 `dialer-proxy`，所有引用该节点的端口条目/
+  `GROUP_PROBE` 走链式；端口条目 `chain` 模式显式 `via` 优先于落点节点级链式；链式测速路径只认内核
+  `/proxies` 读回的 `dialer-proxy`（`path_source=kernel`），失败态明确报错不静默退直连。旧字段/旧语义全部保留。

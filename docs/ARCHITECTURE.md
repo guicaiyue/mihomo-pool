@@ -20,7 +20,7 @@
 | [`docs/adr/0005-control-plane.md`](adr/0005-control-plane.md) | 控制面智能默认值、诊断与脱敏 |
 | [`docs/adr/0006-frontend-esm.md`](adr/0006-frontend-esm.md) | 前端原生 ES modules（无构建） |
 | [`docs/STATE_MIGRATION_MATRIX.md`](STATE_MIGRATION_MATRIX.md) | 文件/来源 → 现状语义 → 权威归属 → 目标存储/导出 → 约束/测试 |
-| [`docs/API_CONTRACT.md`](API_CONTRACT.md) | 33 路径 / 34 method+path、鉴权、冻结字段与契约变更审批 |
+| [`docs/API_CONTRACT.md`](API_CONTRACT.md) | 34 路径 / 35 method+path、鉴权、冻结字段与契约变更审批 |
 | [`docs/APPROVAL_MATRIX.md`](APPROVAL_MATRIX.md) | 主人需拍板的 10 项节点与 `pipeline.conf` danger 对照 |
 | [`docs/INTELLIGENCE_DEFAULTS.md`](INTELLIGENCE_DEFAULTS.md) | 控制面能力开关、参数默认值、诊断码、保留期、opt-in |
 | [`docs/TEST_PLAN.md`](TEST_PLAN.md) | 827 例逐文件映射、五层测试划分、新增测试与门禁目标 |
@@ -121,9 +121,9 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | 模块级函数数 | 26 |
 | ≥100 行 `Pool` 方法数 | 8（`__init__`、`repair_port_entry`、`probe_chain`、`_check_ip_quality`、`rebuild_source`、`_phase2_doc`、`port_entries_view`、`reload`） |
 | `server.py` 行数 | 1047 |
-| `server.py` 唯一 `/api/v1` 路径 / method+path | 33 / 34（13 GET + 21 POST） |
+| `server.py` 唯一 `/api/v1` 路径 / method+path | 34 / 35（13 GET + 22 POST，PR-C item 207 有意新增 `/api/v1/nodes/chain`） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 新增 `test_contract`/`test_architecture` 后 854；PR-A 面板清理后仍 854，以脚本/门禁输出为准；`tests/run_all.py` 加载 13 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 新增节点级链式后端/接口/面板用例后以当轮 `run_all.py` 输出为准；`tests/run_all.py` 加载 13 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 
@@ -245,10 +245,10 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 
 分层、827 例映射与新增测试见 [`docs/TEST_PLAN.md`](TEST_PLAN.md)。M0-2 已落地的守卫：
 
-- 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 33 路径 /
-  34 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
+- 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 34 路径 /
+  35 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
   旧字段只增不改（快照缺失/改型红，新增字段通过）；
-- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 33/34/13/21 并与契约快照
+- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 34/35/13/22 并与契约快照
   和 `docs/API_CONTRACT.md` §3 逐项对照；
 - 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量与
   `docs/STATE_MIGRATION_MATRIX.md` 必含名字；不依赖真实 `runtime/` 文件；

@@ -21,6 +21,9 @@
 | `country_threshold_ms` | `1000` | 国家分区阈值（50–10000 校验） |
 | `country_bindings` | `{}` | 国家→端口绑定；写入整体替换成新 dict，不原地改默认值 |
 
+> item 207（PR-C 节点级链式）不新增 `DEFAULT_SETTINGS` 键：节点链式是显式用户配置
+> （`runtime/node_chains.json`），未配置节点保持直连；测速/端口条目/`GROUP_PROBE` 走同一份生效链。
+
 ## 2. 能力开关默认表（RFC §5）
 
 | 能力 | 默认 | 备注 |
