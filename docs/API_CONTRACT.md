@@ -126,6 +126,9 @@
   地址契约一致）；`/health`、`/`、`/index.html`、`/static/*` 同为登录前可取。
 - **`status.auth`** 与 `panel_version` 是路由层补齐字段（在 `Pool.status()` 之外）；冻结时需连同
   它们一起快照（`auth` 字段与 `/api/v1/auth` 同一 `auth_state()` 结论）。
+- **口径确认（Monorepo 专家 2026-12-17）**：冻结实际响应键 `status.logs`（不改名 `log_health`，
+  后者仅内部进程态名）；`/api/v1/auth` 在 `_authed` 后（token 缺失/错误 401）；`/local-node.yaml`、
+  `/local-merged.yaml`、`/health`、`/`、`/index.html`、`/static/*` 登录前可取；公开下载/静态边界按实际。
 - 新增只读端点 `/api/v1/diagnose`、`/api/v1/decisions` 目前**不存在**（M3-3 实现），不纳入当前
   33 路径统计，也不得在 M0-2 快照中伪造。
 - **M0-2 快照落点（2026-12-17）**：`tests/test_contract.py` 用进程内 `server.Handler` +

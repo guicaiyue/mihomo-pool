@@ -81,8 +81,9 @@ M2-1/M2-6 必须用 sanitize 旧状态 fixture + 临时根目录做完整 round-
 1. **启动先看 pending/outbox**：若 `export_pending`/待办存在，先从 DB 重试导出直到完成；此时**不**
    进入“回滚期间旧镜像写过”的重导入路径。
 2. 只有 `export_pending=0` 且 manifest 完整时，旧文件 hash 与 manifest 不一致才视为回滚期间旧镜像
-   写过：备份当前 DB -> 按主人批准的策略处理；**推荐默认**：以旧 JSON 为准重新导入并写事件；
-   任何解码/校验失败 fail-closed 交人工（M2-6 前需主人确认）。
+   写过：备份当前 DB -> 按既定回滚后再升级策略处理（见 ADR 0004；随 M2-6 迁移/回滚方案演练并经
+   Monorepo 专家独立核验）；**推荐默认**：以旧 JSON 为准重新导入并写事件；任何解码/校验失败
+   fail-closed 立即报。
 3. **导出顺序**：逐个旧文件 tmp+fsync+`os.replace`，**最后**落盘
    `runtime/legacy-export-manifest.json`；DB 命令提交记录 `export_generation`/`export_pending`，
    导出成功后确认 generation 并清 pending。
@@ -109,6 +110,9 @@ M2-1/M2-6 必须用 sanitize 旧状态 fixture + 临时根目录做完整 round-
 
 ## 6. 危险区与审批提示
 
-迁移动到生产数据文件/旧镜像回滚/停写写穿/删旧文件分别需主人批准；生产首次建库/迁移/备份/回滚
-在 release 时批准（见 [`docs/APPROVAL_MATRIX.md`](APPROVAL_MATRIX.md)）。开发轮不碰 NAS/生产，
+按主人授权（msg_671dde7a8469）：全部阶段完成、门禁/契约/场景验收绿、备份与临时根/复刻目录
+round-trip 演练通过、并经 Monorepo 专家独立核验通过后，直接推进 M2-6 cutover 与最终 release，
+不再逐节点等主人审批；M2-6 仍须完成备份/演练/迁移回滚验证（失败 fail-closed 立即报），发布前
+release 计划与最终证据发 Monorepo 专家确认。`legacy_export` 保留写穿至少一个稳定观察周期、不删
+旧状态数据文件；停写/退场/删旧数据仍需另行审批；danger 区不动。开发轮不碰 NAS/生产，
 `runtime/`、`configs/`、`bin/`、`.env` 不进提交。
