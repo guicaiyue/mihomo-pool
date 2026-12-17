@@ -22,6 +22,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -32,8 +33,9 @@ for _p in (ROOT_DIR, TESTS_DIR):
         sys.path.insert(0, _p)
 
 import mihomo_mgr as m  # noqa: E402
-import server as srv  # noqa: E402
+from mihomo_pool.adapters.web.handler import make_handler  # noqa: E402
 from test_api import FakePool  # noqa: E402
+from tests.webfixture import make_app, make_config  # noqa: E402
 
 SNAPSHOT_PATH = os.path.join(TESTS_DIR, "fixtures", "api_contract_snapshot.json")
 CLASH_YAML = (
@@ -656,21 +658,16 @@ def prepare_root(root):
 class TestApiContract(unittest.TestCase):
     httpd = None
     port = None
-    _patches = []
 
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.root = cls._tmp.name
         prepare_root(cls.root)
-        cls._patches = [
-            mock.patch.object(srv, "ROOT", cls.root),
-            mock.patch.object(srv, "TOKEN", "testtoken"),
-            mock.patch.object(srv, "SUBCONVERTER", ""),
-        ]
-        for p in cls._patches:
-            p.start()
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.config = make_config(cls.root, token="testtoken", subconverter="")
+        cls.app = make_app(ContractPool(), cls.config, log=lambda s: None)
+        cls.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(cls.app, cls.config))
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 
@@ -678,16 +675,14 @@ class TestApiContract(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
-        for p in reversed(cls._patches):
-            p.stop()
         cls._tmp.cleanup()
 
     def setUp(self):
-        srv.POOL = ContractPool()
-        srv.TOKEN = "testtoken"
-        srv.SUBCONVERTER = ""
-        p1 = mock.patch.object(srv, "public_ip", lambda: "1.2.3.4")
-        p2 = mock.patch.object(srv, "public_ip_info", lambda: {
+        self.app.pool = ContractPool()
+        self.config.token = "testtoken"
+        self.config.subconverter = ""
+        p1 = mock.patch.object(self.app, "public_ip", lambda: "1.2.3.4")
+        p2 = mock.patch.object(self.app, "public_ip_info", lambda: {
             "ip": "1.2.3.4", "ts": 1700000000.0, "age_s": 120})
         p1.start()
         p2.start()
@@ -698,7 +693,7 @@ class TestApiContract(unittest.TestCase):
             p.stop()
 
     def _reset_pool(self):
-        srv.POOL = ContractPool()
+        self.app.pool = ContractPool()
 
     def _http(self, method, path, body=None, token="testtoken", headers=None):
         header_map = {"Host": "127.0.0.1:%d" % self.port}
@@ -734,18 +729,18 @@ class TestApiContract(unittest.TestCase):
         method, path, body, patch_kind = ROUTE_SPECS[key]
         body = self._route_body(key, body)
         if patch_kind == "url_clash":
-            with mock.patch.object(srv.urllib.request, "urlopen", _fake_urlopen_clash):
+            with mock.patch.object(urllib.request, "urlopen", _fake_urlopen_clash):
                 return self._http(method, path, body)
         return self._http(method, path, body)
 
     def _invoke_failure(self, name):
         """每个失败场景返回 (status, parsed_json_or_None)。"""
-        old_pool = srv.POOL
+        old_pool = self.app.pool
         try:
             return self._failure_call(name)
         finally:
-            if srv.POOL is not old_pool:
-                srv.POOL = old_pool
+            if self.app.pool is not old_pool:
+                self.app.pool = old_pool
 
     def _failure_call(self, name):
         if name == "pick_rejects_keywords_400":
@@ -759,7 +754,7 @@ class TestApiContract(unittest.TestCase):
         if name == "assign_unknown_port_409":
             return self._json_resp(self._http("GET", "/api/v1/assign?port=20099"))
         if name == "pick_no_entry_409":
-            srv.POOL = NoEntryPool()
+            self.app.pool = NoEntryPool()
             return self._json_resp(self._http("GET", "/api/v1/pick"))
         if name == "listeners_bad_budget_400":
             return self._json_resp(self._http("GET", "/api/v1/listeners?budget=abc"))
@@ -790,13 +785,13 @@ class TestApiContract(unittest.TestCase):
         if name == "settings_pool_error_409":
             return self._json_resp(self._http("POST", "/api/v1/settings", {"max_ms": 1}))
         if name == "settings_value_error_400":
-            srv.POOL = ValueErrorPool()
+            self.app.pool = ValueErrorPool()
             return self._json_resp(self._http("POST", "/api/v1/settings", {"keywords": "x"}))
         if name == "status_runtime_error_500":
-            srv.POOL = ErrorPool()
+            self.app.pool = ErrorPool()
             return self._json_resp(self._http("GET", "/api/v1/status"))
         if name == "reload_runtime_error_500":
-            srv.POOL = ErrorPool()
+            self.app.pool = ErrorPool()
             return self._json_resp(self._http("POST", "/api/v1/reload"))
         if name == "portentries_save_out_of_range_409":
             return self._json_resp(self._http("POST", "/api/v1/portentries/save", {
@@ -843,7 +838,7 @@ class TestApiContract(unittest.TestCase):
             return self._json_resp(self._http("POST", "/api/v1/sources/refresh",
                                               {"id": "nope"}))
         if name == "sources_refresh_no_sources_400":
-            srv.POOL = NoSourcesPool()
+            self.app.pool = NoSourcesPool()
             return self._json_resp(self._http("POST", "/api/v1/sources/refresh", {}))
         if name == "sources_cron_invalid_400":
             return self._json_resp(self._http(
@@ -875,8 +870,8 @@ class TestApiContract(unittest.TestCase):
             return self._json_resp(self._http("POST", "/api/v1/config/import_url",
                                               {"url": "ftp://x"}))
         if name == "config_import_url_convert_failed_400":
-            with mock.patch.object(srv.urllib.request, "urlopen", _fake_urlopen_html), \
-                    mock.patch.object(srv, "SUBCONVERTER", ""):
+            with mock.patch.object(urllib.request, "urlopen", _fake_urlopen_html), \
+                    mock.patch.object(self.config, "subconverter", ""):
                 return self._json_resp(self._http("POST", "/api/v1/config/import_url",
                                                   {"url": "https://sub.example.test/bad"}))
         if name == "config_import_path_missing_400":
@@ -906,16 +901,16 @@ class TestApiContract(unittest.TestCase):
         if name == "local_merged_missing_url_400":
             return self._json_resp(self._http("GET", "/local-merged.yaml", token=None))
         if name == "local_merged_fetch_fail_502":
-            with mock.patch.object(srv.urllib.request, "urlopen", _fake_urlopen_fail):
+            with mock.patch.object(urllib.request, "urlopen", _fake_urlopen_fail):
                 return self._json_resp(self._http(
                     "GET", "/local-merged.yaml?url=https://x.test/sub", token=None))
         if name == "local_merged_too_big_400":
-            with mock.patch.object(srv.urllib.request, "urlopen", _fake_urlopen_merged), \
-                    mock.patch.object(srv, "MAX_IMPORT_BYTES", 5):
+            with mock.patch.object(urllib.request, "urlopen", _fake_urlopen_merged), \
+                    mock.patch.object(self.config, "max_import_bytes", 5):
                 return self._json_resp(self._http(
                     "GET", "/local-merged.yaml?url=https://x.test/sub", token=None))
         if name == "local_node_unavailable_409":
-            srv.POOL = UnavailablePool()
+            self.app.pool = UnavailablePool()
             return self._json_resp(self._http("GET", "/local-node.yaml", token=None))
         self.fail("未知失败场景 %s" % name)
 
@@ -997,7 +992,7 @@ class TestApiContract(unittest.TestCase):
         if key == "GET /local-node.yaml":
             return self._http("GET", "/local-node.yaml", token=None)
         if key == "GET /local-merged.yaml":
-            with mock.patch.object(srv.urllib.request, "urlopen", _fake_urlopen_merged):
+            with mock.patch.object(urllib.request, "urlopen", _fake_urlopen_merged):
                 return self._http("GET", "/local-merged.yaml?url=https://sub.example.test/x",
                                   token=None)
         self.fail("未知公共路径 %s" % key)
@@ -1143,7 +1138,7 @@ class TestApiContract(unittest.TestCase):
             assertion_shape(self, self._json(raw), entry["body"], "static404:%s" % path)
 
     def test_auth_boundary_empty_token_allows_everything(self):
-        with mock.patch.object(srv, "TOKEN", ""):
+        with mock.patch.object(self.config, "token", ""):
             for key in ("GET /api/v1/auth", "POST /api/v1/settings"):
                 self._reset_pool()
                 status, _headers, _raw = self._invoke_route(key)
@@ -1197,7 +1192,7 @@ class TestApiContract(unittest.TestCase):
 
     def test_pick_conflict_never_hands_out_proxy_url(self):
         self._reset_pool()
-        srv.POOL = NoEntryPool()
+        self.app.pool = NoEntryPool()
         status, headers, raw = self._http("GET", "/api/v1/pick")
         self.assertEqual(status, 409)
         data = self._json(raw)
@@ -1206,7 +1201,7 @@ class TestApiContract(unittest.TestCase):
 
     def test_public_boundaries_are_served_before_auth(self):
         # /local-node.yaml 与 /local-merged.yaml 是既有客户端下载边界，不因 token 改变。
-        with mock.patch.object(srv, "TOKEN", "testtoken"):
+        with mock.patch.object(self.config, "token", "testtoken"):
             self._reset_pool()
             status, headers, raw = self._http("GET", "/local-node.yaml", token=None)
             self.assertEqual(status, 200)

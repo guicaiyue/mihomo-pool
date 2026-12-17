@@ -1,0 +1,1 @@
+"""mihomo-pool application package."""

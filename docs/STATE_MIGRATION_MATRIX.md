@@ -28,7 +28,7 @@
 | `runtime/port_assignments.json` | 32 项，代码已无引用（遗留文件） | **遗留文件** | 不迁移、保留不动、文档标注 | 不删除；删除需单独审批；迁移不得把它当活跃状态 |
 | `runtime/legacy-export-manifest.json` | 现状不存在；M2-1/M2-6 过渡写穿导出的 manifest | **派生产物/过渡一致性文件**（随导出最后落盘） | 记录各旧文件 hash/大小/导出时间、`export_generation`/导出时间；**manifest 自身不计入 hash 列表，但纳入备份和文件清单** | manifest 最后落盘；崩溃点/缺失/多出/被删/回滚再升级测试；与 `export_pending`/outbox 配合（见 §4） |
 | `runtime/cache.db`、geo 库（`geoip.metadb`/`geosite.dat`）、`sing-box-config.json`、`sing-box.log`、`mihomo.log`、`service.log`、`subconverter.log` | 运行生成/缓存/日志/内核 BoltDB；`cache.db` 是 mihomo BoltDB；日志有轮转约定（`mihomo.log` 8MiB -> 保留尾部 1MiB 到 `.1`） | **非面板状态** | 留在 `runtime`，不迁 DB；新库命名 `runtime/state.sqlite3` 避开 `cache.db`；geo 不碰 | 日志轮转/容量契约保留；不把运行缓存当面板状态迁移；迁移不得覆盖/清理这些文件 |
-| 旧并发/损坏痕迹（`.portpool-claims/`、`.run-all-import.lock`、`*.tmp`、`*.broken-*`） | 并发/损坏处理痕迹；`.portpool-claims/` 测试端口段锁；`.run-all-import.lock` 测试 import 串行；`*.broken-<ts>` 坏状态证据 | **过渡/证据** | 单写者后不再需要；损坏/迁移失败用备份目录 + 事件显式记录 | 保留既有“不丢证据”原则；测试目录锁/坏文件挪走语义；M5 收口后再决定是否退场（需审批） |
+| 旧并发/损坏痕迹（`.portpool-claims/`、`.run-all-import.lock`、`*.tmp`、`*.broken-*`） | 并发/损坏处理痕迹；`.portpool-claims/` 测试端口段锁；`.run-all-import.lock` 旧测试 import 串行（M1-1 去 import 副作用后不再生成）；`*.broken-<ts>` 坏状态证据 | **过渡/证据** | 单写者后不再需要；损坏/迁移失败用备份目录 + 事件显式记录 | 保留既有“不丢证据”原则；测试目录锁/坏文件挪走语义；M5 收口后再决定是否退场（需审批） |
 
 **内容/状态权威总结**：SQLite 拥有**可变控制状态、索引、元数据、审计/决策、画像**；
 `configs/sources/*.yaml`、`configs/history/*`（含 `.prune-state.json`）、`configs/ports.conf` 是

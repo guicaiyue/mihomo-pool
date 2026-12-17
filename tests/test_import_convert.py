@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -18,8 +19,10 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import server as srv
 import mihomo_mgr as m
+from mihomo_pool.adapters.sources import fetch as fetch_mod
+from mihomo_pool.adapters.web.handler import make_handler
+from tests.webfixture import make_app, make_config
 
 
 SUB_URL = "https://sub.example.test/path?token=SECRET-TOKEN"
@@ -134,21 +137,24 @@ class EnvCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
 
+class _NullPool:
+    pass
+
+
 class ConvertCase(EnvCase):
     def setUp(self):
         self.use_env()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.logs = []
-        self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
-        self._patch_log.start()
-        self.addCleanup(self._patch_log.stop)
+        self.config = make_config(self._tmp.name)
+        self.app = make_app(_NullPool(), self.config, log=self.logs.append)
 
     def set_subconverter(self, base):
-        patcher = mock.patch.object(srv, "SUBCONVERTER", base)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.config.subconverter = base
 
     def convert(self):
-        return srv._convert_or_explain(b"not-clash", SUB_URL)
+        return self.app.convert_or_explain(b"not-clash", SUB_URL)
 
     def assert_one_log(self, reason, ok=False):
         self.assertEqual(1, len(self.logs), "每次尝试应恰好一行日志：%r" % self.logs)
@@ -176,7 +182,7 @@ class TestConvertOrExplain(ConvertCase):
         data, convert = self.convert()
         self.assertIsNone(data)
         self.assert_reason(convert, "not_configured", "未设置 MPOOL_SUBCONVERTER")
-        hint = srv._convert_hint(convert)
+        hint = fetch_mod.convert_hint(convert)
         self.assertIn("MPOOL_SUBCONVERTER", hint)
         self.assertIn("未配置时请换一个直出 Clash 的订阅地址", hint)
         self.assert_one_log("not_configured")
@@ -186,7 +192,7 @@ class TestConvertOrExplain(ConvertCase):
         data, convert = self.convert()
         self.assertIsNone(data)
         self.assert_reason(convert, "unreachable", "Connection refused")
-        hint = srv._convert_hint(convert)
+        hint = fetch_mod.convert_hint(convert)
         self.assertIn("连不上", hint)
         self.assertIn("Connection refused", hint)
         # item 114：只有 not_configured 才提 MPOOL_SUBCONVERTER；这里不能再说「配一下」。
@@ -200,7 +206,7 @@ class TestConvertOrExplain(ConvertCase):
         data, convert = self.convert()
         self.assertIsNone(data)
         self.assert_reason(convert, "unreachable", "HTTP 500")
-        hint = srv._convert_hint(convert)
+        hint = fetch_mod.convert_hint(convert)
         self.assertIn("连不上", hint)
         self.assertIn("HTTP 500", hint)
         self.assertNotIn("MPOOL_SUBCONVERTER", hint)
@@ -213,7 +219,7 @@ class TestConvertOrExplain(ConvertCase):
         data, convert = self.convert()
         self.assertIsNone(data)
         self.assert_reason(convert, "bad_output", "不是 Clash", "HTML")
-        hint = srv._convert_hint(convert)
+        hint = fetch_mod.convert_hint(convert)
         self.assertIn("回了 200", hint)
         self.assertIn("HTML 挑战页", hint)
         self.assertNotIn("MPOOL_SUBCONVERTER", hint)
@@ -229,11 +235,11 @@ class TestConvertOrExplain(ConvertCase):
         stub = _Stub(body=CLASH_YAML)
         self.addCleanup(stub.close)
         self.set_subconverter(stub.base)
-        with mock.patch.object(srv, "MAX_IMPORT_BYTES", 64):
+        with mock.patch.object(self.config, "max_import_bytes", 64):
             data, convert = self.convert()
         self.assertIsNone(data)
         self.assert_reason(convert, "too_big", "超过上限")
-        hint = srv._convert_hint(convert)
+        hint = fetch_mod.convert_hint(convert)
         self.assertIn("超过 10MB", hint)
         self.assertIn("节点更少", hint)
         self.assertNotIn("MPOOL_SUBCONVERTER", hint)
@@ -278,7 +284,7 @@ class TestEnvProxyRouting(ConvertCase):
             "http://[::1]:25500",
             "http://user:pass@127.0.0.1:25500/sub?target=clash&url=x",
         ):
-            self.assertTrue(srv._converter_is_local(base), base)
+            self.assertTrue(fetch_mod.converter_is_local(base), base)
         for base in (
             "https://subconverter.example.test",
             "http://10.0.0.1:25500",
@@ -286,7 +292,7 @@ class TestEnvProxyRouting(ConvertCase):
             "",
             "not-a-url",
         ):
-            self.assertFalse(srv._converter_is_local(base), base)
+            self.assertFalse(fetch_mod.converter_is_local(base), base)
 
     def test_loopback_converter_does_not_use_env_proxy(self):
         converter = _Stub(body=CLASH_YAML, ctype="text/yaml")
@@ -310,7 +316,7 @@ class TestEnvProxyRouting(ConvertCase):
         self.addCleanup(proxy.close)
         self.use_env(proxy.base)
         self.set_subconverter("http://subconverter.invalid:25500")
-        with mock.patch.object(srv, "CONVERT_TIMEOUT", 10):
+        with mock.patch.object(self.config, "convert_timeout", 10):
             data, convert = self.convert()
         self.assertIsNone(convert)
         self.assertEqual(CLASH_YAML, data)
@@ -329,7 +335,7 @@ class TestConvertHints(unittest.TestCase):
         }
         seen = []
         for reason, bits in cases.items():
-            text = srv._convert_hint(
+            text = fetch_mod.convert_hint(
                 {"attempted": True, "reason": reason, "detail": "Connection refused"})
             self.assertNotIn("\n", text, "toast 文案必须一行：%s" % reason)
             self.assertLessEqual(len(text), 130, "toast 文案太长（%d）：%s" % (len(text), reason))
@@ -366,16 +372,15 @@ class FakePool:
 
 class TestImportUrlReceipts(EnvCase):
     def setUp(self):
-        self.saved = (srv.POOL, srv.TOKEN, srv.SUBCONVERTER)
         self.pool = FakePool()
-        srv.POOL = self.pool
-        srv.TOKEN = ""
         # 面板桩也在 127.0.0.1 上；本进程若带着 http_proxy，`post()` 会绕道代理。
         self.use_env()
         self.logs = []
-        self._patch_log = mock.patch.object(srv, "log", side_effect=self.logs.append)
-        self._patch_log.start()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.config = make_config(self._tmp.name, token="")
+        self.app = make_app(self.pool, self.config, log=self.logs.append)
+        self.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(self.app, self.config))
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -383,12 +388,11 @@ class TestImportUrlReceipts(EnvCase):
         self.addCleanup(self._restore)
 
     def _restore(self):
-        self._patch_log.stop()
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=5)
         self.sub.close()
-        srv.POOL, srv.TOKEN, srv.SUBCONVERTER = self.saved
+        self._tmp.cleanup()
 
     def post(self, path, payload):
         req = urllib.request.Request(
@@ -405,7 +409,7 @@ class TestImportUrlReceipts(EnvCase):
         return self.post("/api/v1/config/import_url", {"url": url})
 
     def test_unreachable_converter_does_not_say_configure_it(self):
-        srv.SUBCONVERTER = "http://127.0.0.1:%d" % closed_port()
+        self.config.subconverter = "http://127.0.0.1:%d" % closed_port()
         code, data = self.post_import(self.sub.base + "/sub.txt?token=SECRET-TOKEN")
         self.assertEqual(400, code)
         self.assertFalse(data["ok"])
@@ -419,7 +423,7 @@ class TestImportUrlReceipts(EnvCase):
     def test_converted_subscription_is_imported(self):
         clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
         self.addCleanup(clash_stub.close)
-        srv.SUBCONVERTER = clash_stub.base
+        self.config.subconverter = clash_stub.base
         code, data = self.post_import(self.sub.base + "/sub.txt?token=SECRET-TOKEN")
         self.assertEqual(200, code)
         self.assertTrue(data["ok"])
@@ -441,7 +445,7 @@ class TestImportUrlReceipts(EnvCase):
         self.addCleanup(base64_stub.close)
         clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
         self.addCleanup(clash_stub.close)
-        srv.SUBCONVERTER = clash_stub.base
+        self.config.subconverter = clash_stub.base
         src_url = base64_stub.base + "/sub.txt"
 
         code, data = self.post_import(src_url)
@@ -460,7 +464,7 @@ class TestImportUrlReceipts(EnvCase):
 
     def test_refresh_reports_unreachable_converter_not_yaml(self):
         """刷新失败时说「转换器连不上」，不许说成 YAML 错误，也不许提 MPOOL_SUBCONVERTER。"""
-        srv.SUBCONVERTER = "http://127.0.0.1:%d" % closed_port()
+        self.config.subconverter = "http://127.0.0.1:%d" % closed_port()
         self.pool.sources = [{"id": "s1", "name": "sub.txt",
                               "url": self.sub.base + "/sub.txt?token=SECRET-TOKEN"}]
         code, data = self.post("/api/v1/sources/refresh", {})
@@ -499,7 +503,7 @@ class TestImportUrlReceipts(EnvCase):
     def test_import_url_valid_cron_is_passed_to_add_source(self):
         clash_stub = _Stub(body=CLASH_YAML, ctype="text/yaml")
         self.addCleanup(clash_stub.close)
-        srv.SUBCONVERTER = ""
+        self.config.subconverter = ""
         code, data = self.post("/api/v1/config/import_url", {
             "url": clash_stub.base + "/sub.yaml",
             "cron": "*/5 * * * *"})

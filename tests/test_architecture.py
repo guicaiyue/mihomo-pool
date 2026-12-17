@@ -73,28 +73,31 @@ def _load_json(path):
 
 
 def collect_routes():
-    """AST 解析 server.py：返回 (唯一路径集合, {method: set(paths)})。"""
-    with open(SERVER, encoding="utf-8") as fh:
-        tree = ast.parse(fh.read())
+    """AST 解析 server.py + mihomo_pool/**：返回 (唯一路径集合, {method: set(paths)})。"""
+    trees = []
+    for path in [SERVER] + _future_package_files():
+        with open(path, encoding="utf-8") as fh:
+            trees.append(ast.parse(fh.read(), filename=path))
 
     def paths_in(func_names):
         found = set()
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.name not in func_names:
-                continue
-            for sub in ast.walk(node):
-                if not isinstance(sub, ast.Compare):
+        for tree in trees:
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
-                if not (isinstance(sub.left, ast.Name) and sub.left.id == "path"):
+                if node.name not in func_names:
                     continue
-                for comp in sub.comparators:
-                    if (isinstance(comp, ast.Constant)
-                            and isinstance(comp.value, str)
-                            and re.fullmatch(r"/api/v1/[A-Za-z0-9/_-]+",
-                                             comp.value)):
-                        found.add(comp.value)
+                for sub in ast.walk(node):
+                    if not isinstance(sub, ast.Compare):
+                        continue
+                    if not (isinstance(sub.left, ast.Name) and sub.left.id == "path"):
+                        continue
+                    for comp in sub.comparators:
+                        if (isinstance(comp, ast.Constant)
+                                and isinstance(comp.value, str)
+                                and re.fullmatch(r"/api/v1/[A-Za-z0-9/_-]+",
+                                                 comp.value)):
+                            found.add(comp.value)
         return found
 
     get_paths = paths_in({"do_GET", "_route_get"})
@@ -507,12 +510,13 @@ class TestFuturePackageArchitectureSkeleton(unittest.TestCase):
                 tree = ast.parse(fh.read(), filename=path)
             for node in ast.walk(tree):
                 targets = []
+                relative = isinstance(node, ast.ImportFrom) and node.level > 0
                 if isinstance(node, ast.Import):
                     targets = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom):
                     if node.level == 0 and node.module:
                         targets = [node.module]
-                    elif node.level > 0:
+                    elif relative:
                         targets = [node.module or ""]
                 for target in targets:
                     if not target:
@@ -523,7 +527,7 @@ class TestFuturePackageArchitectureSkeleton(unittest.TestCase):
                             self.fail("%s 不能直接从包根 import 内部层：%s"
                                       % (rel, target))
                         dest = parts[1]
-                    elif node.level > 0:
+                    elif relative:
                         # 相对 import 解析到所在包的子级；通常是同层/下层。
                         dest = parts[0] if parts[0] else layer
                     else:

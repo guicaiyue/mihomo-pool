@@ -22,10 +22,15 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 import mihomo_mgr as m
 import portpool
-import server as srv
+from mihomo_pool.adapters.probe.public_ip import PublicIpProbe
+from mihomo_pool.adapters.web import views
+from mihomo_pool.adapters.web.handler import make_handler
+from mihomo_pool.runtime import version as version_mod
+from tests.webfixture import make_app, make_config
 
 
 class FakePool:
@@ -521,15 +526,24 @@ class TestApi(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        srv.TOKEN = "testtoken"
-        srv.POOL = FakePool()
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls._tmp = tempfile.TemporaryDirectory()
+        shutil.copy2(os.path.join(ROOT_DIR, "index.html"), cls._tmp.name)
+        shutil.copytree(os.path.join(ROOT_DIR, "static"),
+                        os.path.join(cls._tmp.name, "static"))
+        cls.config = make_config(cls._tmp.name, token="testtoken")
+        cls.app = make_app(FakePool(), cls.config, log=lambda s: None)
+        cls.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(cls.app, cls.config))
         cls.port = cls.httpd.server_address[1]
-        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls._thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls._thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._thread.join(timeout=5)
+        cls._tmp.cleanup()
 
     def req(self, path, method="GET", body=None, headers=None, token="testtoken"):
         url = "http://127.0.0.1:%d%s" % (self.port, path)
@@ -557,11 +571,11 @@ class TestApi(unittest.TestCase):
             def runtime_healthy(self):
                 return False
 
-        old_pool, srv.POOL = srv.POOL, DeadPool()
+        old_pool, self.app.pool = self.app.pool, DeadPool()
         try:
             code, data = self.req("/health", token=None)
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
         self.assertEqual(code, 200)
         self.assertFalse(data["runtime_ok"])
 
@@ -672,9 +686,9 @@ class TestApi(unittest.TestCase):
             "https://sub.example/b":
                 self._restore_test_cfg("b-keep", "b-new", prefix="b"),
         }
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root), \
-                mock.patch.object(srv, "_fetch_source_for_pool",
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root), \
+                mock.patch.object(self.app, "fetch_source",
                                   side_effect=lambda url: {
                                       "data": updates[url], "convert": None}):
             code, data = self.req("/api/v1/sources/refresh", "POST",
@@ -769,11 +783,11 @@ class TestApi(unittest.TestCase):
             def pick(self, key=None, port=None):
                 raise m.PoolError("没有可用的端口条目（先在「端口」页建一条）")
 
-        old_pool, srv.POOL = srv.POOL, NoEntryPool()
+        old_pool, self.app.pool = self.app.pool, NoEntryPool()
         try:
             code, data = self.req("/api/v1/pick")
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
         self.assertEqual(code, 409)
         self.assertIn("没有可用的端口条目", data["error"])
 
@@ -800,8 +814,8 @@ class TestApi(unittest.TestCase):
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
             pool.node_list = ["a"]
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             with portpool.hold("0.0.0.0") as (sock, port):
                 # 条目直接落内存：这条验的是 pick 遇到「别人的服务」时的判断，
                 # 不是 save 的占用检查（那条在下面单独验）。先占住口再写条目，
@@ -820,7 +834,7 @@ class TestApi(unittest.TestCase):
                     self.assertNotIn("proxy_url", data, "拒绝之后不该还带着能用的地址")
                 finally:
                     peer.close()
-                    srv.POOL = old
+                    self.app.pool = old
 
     def test_pick_on_our_own_listener_still_hands_out_the_url(self):
         # 反证：同一个口上是本池内核（回 05 00）时 pick 照旧 200 且带 proxy_url，
@@ -829,8 +843,8 @@ class TestApi(unittest.TestCase):
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
             pool.node_list = ["a"]
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             with portpool.hold("0.0.0.0") as (sock, port):
                 pool.port_entries = [m.Pool._normalize_entry(
                     {"port": port, "name": "自己的口", "mode": "random",
@@ -844,7 +858,7 @@ class TestApi(unittest.TestCase):
                     self.assertEqual(data["port"], port)
                 finally:
                     peer.close()
-                    srv.POOL = old
+                    self.app.pool = old
 
     def test_pick_signature_has_no_legacy_params(self):
         # 把 keywords/max_ms 加回 pick() 就是重新开一条「传了但不生效」的路：
@@ -965,8 +979,8 @@ class TestApi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             with portpool.hold("0.0.0.0", listen=1) as (_holder, busy):
                 try:
                     code, data = self.req("/api/v1/portentries/save", "POST",
@@ -983,7 +997,7 @@ class TestApi(unittest.TestCase):
                     self.assertEqual(code, 200)
                     self.assertTrue(data["ok"])
                 finally:
-                    srv.POOL = old
+                    self.app.pool = old
 
     def test_portentries_toggle_on_an_occupied_port_is_409(self):
         # 停用期间那个口不在内核里，宿主上别的进程可以占走：再启用时必须自己查到、
@@ -992,8 +1006,8 @@ class TestApi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             try:
                 with portpool.hold("0.0.0.0", listen=1) as (_holder, port):
                     # 停用条目直接落盘：这条验的是 toggle 的占用门，不是 save 的门。
@@ -1016,7 +1030,7 @@ class TestApi(unittest.TestCase):
                 self.assertEqual(code, 200, "口空出来之后就该能启用")
                 self.assertTrue(data["enabled"])
             finally:
-                srv.POOL = old
+                self.app.pool = old
 
     def test_portentries_save_reenable_on_an_occupied_port_is_409(self):
         # 第二扇门：对已停用的条目再 save 一次、带 enabled=true，效果和 toggle 一样，
@@ -1024,8 +1038,8 @@ class TestApi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             try:
                 with portpool.hold("0.0.0.0", listen=1) as (_holder, port):
                     pool.port_entries = [m.Pool._normalize_entry(
@@ -1043,7 +1057,7 @@ class TestApi(unittest.TestCase):
                     code, data = self.req("/api/v1/portentries/save", "POST", json.dumps(body))
                     self.assertEqual(code, 200, "保持停用的 save 与占用无关，不该被拦")
             finally:
-                srv.POOL = old
+                self.app.pool = old
 
     def test_portentries_toggle_stays_ok_when_the_port_is_our_own_listener(self):
         # 反证：已启用的条目那个口正是自己 mihomo 的 listener（同样 bind 不上）。
@@ -1052,8 +1066,8 @@ class TestApi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pool = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9090")
             pool.log = lambda msg: None
-            old = srv.POOL
-            srv.POOL = pool
+            old = self.app.pool
+            self.app.pool = pool
             try:
                 with portpool.hold("0.0.0.0", listen=1) as (_holder, port):
                     pool.port_entries = [m.Pool._normalize_entry(
@@ -1065,7 +1079,7 @@ class TestApi(unittest.TestCase):
                     self.assertEqual(code, 200, "已启用条目重复启用要幂等成功")
                     self.assertTrue(data["enabled"])
             finally:
-                srv.POOL = old
+                self.app.pool = old
 
     def test_portentries_probe_unknown_port_is_409(self):
         # 测通只对真实条目有意义：不存在的端口要说清楚，而不是去连一个随机端口。
@@ -1407,7 +1421,7 @@ class TestApi(unittest.TestCase):
 
     def _assert_import_rolls_back(self, p, snap, call):
         p.reload = mock.Mock(side_effect=m.ConfigError("reload boom"))
-        old_pool, srv.POOL = srv.POOL, p
+        old_pool, self.app.pool = self.app.pool, p
         try:
             code, data = call()
             self.assertEqual(409, code, data)
@@ -1429,13 +1443,13 @@ class TestApi(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertEqual(2, len(p.sources))
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
 
     def test_import_url_reload_failure_rolls_back_whole_import(self):
         p = self._import_rollback_pool()
         snap = self._import_snapshot(p)
         new_cfg = self._import_cfg("b-01")
-        with mock.patch.object(srv, "_fetch_source_for_pool",
+        with mock.patch.object(self.app, "fetch_source",
                                return_value={"data": new_cfg, "convert": None}):
             self._assert_import_rolls_back(
                 p, snap,
@@ -1543,8 +1557,8 @@ class TestApi(unittest.TestCase):
         hist_b = self._seed_restore_history(p)
         expected_b = self._restore_test_cfg("b-01", prefix="b")
         before_loads = len(p.ctrl.loaded)
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             code, data = self.req("/api/v1/history/restore", "POST",
                                   json.dumps({"file": hist_b}))
         self.assertEqual(200, code, data)
@@ -1577,8 +1591,8 @@ class TestApi(unittest.TestCase):
             self.assertEqual(1, row["node_count"])
             self.assertEqual(1, row["loaded_count"])
             self.assertEqual(1, row["merged_count"])
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             code, vdata = self.req("/api/v1/sources")
         self.assertEqual(200, code, vdata)
         self.assertEqual(2, vdata["runtime_node_count"])
@@ -1599,8 +1613,8 @@ class TestApi(unittest.TestCase):
             return real_reload()
 
         p.reload = flaky
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             code, data = self.req("/api/v1/history/restore", "POST",
                                   json.dumps({"file": hist_b}))
         self.assertEqual(409, code, data)
@@ -1614,16 +1628,16 @@ class TestApi(unittest.TestCase):
         with open(os.path.join(p.hist_dir, bad_name), "wb") as fh:
             fh.write(b"proxies: [broken\n")
         before2 = self._source_state_snapshot(p)
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             code, data = self.req("/api/v1/history/restore", "POST",
                                   json.dumps({"file": bad_name}))
         self.assertEqual(409, code, data)
         self.assertEqual(before2, self._source_state_snapshot(p),
                          "无效历史文件不得改动来源/磁盘状态")
         # 恢复后正常恢复仍可成功。
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             code, data = self.req("/api/v1/history/restore", "POST",
                                   json.dumps({"file": hist_b}))
         self.assertEqual(200, code, data)
@@ -1729,8 +1743,7 @@ class TestApi(unittest.TestCase):
         # 独立 pid 命名空间（bwrap --unshare-pid）里会算出同一个 pid；共用同一个 checkout
         # 的 static/ 时后到的 os.symlink 会 FileExistsError 被 skip 掉，而 SKIP 不算通过。
         name = "pwn-test-%d-%s.png" % (os.getpid(), uuid.uuid4().hex[:8])
-        link = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "static", name)
+        link = os.path.join(self.config.root, "static", name)
         try:
             os.symlink("/etc/passwd", link)
         except (OSError, NotImplementedError):
@@ -1806,8 +1819,8 @@ class TestApi(unittest.TestCase):
         with open(p.sources_index_path, "rb") as fh:
             before_disk = fh.read()
         before_mem = json.loads(json.dumps(p.sources))
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "ROOT", p.root):
+        with mock.patch.object(self.app, "pool", p), \
+                mock.patch.object(self.config, "root", p.root):
             for expr in ("0 0 31 2 *", "0 0 30 2 *", "0 0 31 4 *"):
                 with self.subTest(expr=expr):
                     code, data = self.req(
@@ -1822,16 +1835,16 @@ class TestApi(unittest.TestCase):
                                          "永不匹配 cron 不得落盘")
 
     def test_import_url_impossible_cron_keeps_existing_sources(self):
-        old_pool = srv.POOL
+        old_pool = self.app.pool
         old_sources = FakePool.sources
         try:
-            srv.POOL = FakePool()
+            self.app.pool = FakePool()
             FakePool.sources = [
                 {"id": "s1", "name": "sub", "url": "https://sub.example/sub",
                  "enabled": True, "order": 0, "cron": "*/5 * * * *",
                  "next_run": 1700000300.0}]
             before = json.loads(json.dumps(FakePool.sources))
-            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+            with mock.patch.object(self.app, "fetch_source") as fetcher:
                 for expr in ("0 0 31 2 *", "0 0 30 2 *"):
                     with self.subTest(expr=expr):
                         code, data = self.req(
@@ -1845,14 +1858,14 @@ class TestApi(unittest.TestCase):
                         self.assertEqual(before, FakePool.sources,
                                          "拒绝后不得改原来源/cron")
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
             FakePool.sources = old_sources
 
     def test_import_url_invalid_cron_400_without_fetch(self):
-        old_pool = srv.POOL
+        old_pool = self.app.pool
         try:
-            srv.POOL = FakePool()
-            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+            self.app.pool = FakePool()
+            with mock.patch.object(self.app, "fetch_source") as fetcher:
                 code, data = self.req(
                     "/api/v1/config/import_url", "POST",
                     json.dumps({"url": "https://sub.example/sub",
@@ -1863,13 +1876,13 @@ class TestApi(unittest.TestCase):
             self.assertEqual([], fetcher.call_args_list,
                              "非法 cron 必须在拉取前拒绝")
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
 
     def test_import_url_impossible_cron_400_without_fetch(self):
-        old_pool = srv.POOL
+        old_pool = self.app.pool
         try:
-            srv.POOL = FakePool()
-            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+            self.app.pool = FakePool()
+            with mock.patch.object(self.app, "fetch_source") as fetcher:
                 code, data = self.req(
                     "/api/v1/config/import_url", "POST",
                     json.dumps({"url": "https://sub.example/sub",
@@ -1880,7 +1893,7 @@ class TestApi(unittest.TestCase):
             self.assertEqual([], fetcher.call_args_list,
                              "语法合法但永不匹配的 cron 也必须在拉取前拒绝")
         finally:
-            srv.POOL = old_pool
+            self.app.pool = old_pool
 
 
 class TestAuthHonesty(unittest.TestCase):
@@ -1903,17 +1916,21 @@ class TestAuthHonesty(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._old_pool = srv.POOL
-        srv.POOL = FakePool()
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.config = make_config(cls._tmp.name, token="")
+        cls.app = make_app(FakePool(), cls.config, log=lambda s: None)
+        cls.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(cls.app, cls.config))
         cls.port = cls.httpd.server_address[1]
-        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls._thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls._thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
-        srv.POOL = cls._old_pool
+        cls._thread.join(timeout=5)
+        cls._tmp.cleanup()
 
     def req(self, path, token=None):
         req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
@@ -1926,7 +1943,7 @@ class TestAuthHonesty(unittest.TestCase):
             return exc.code, json.loads(exc.read().decode())
 
     def test_empty_token_says_who_can_change_things(self):
-        state = srv.auth_state("")
+        state = views.auth_state("")
         self.assertFalse(state["required"])
         self.assertTrue(state["weak"])
         self.assertIn("同网段", state["reason"], "空 token 的 reason 必须能读到「同网段」")
@@ -1937,7 +1954,7 @@ class TestAuthHonesty(unittest.TestCase):
 
     def test_example_token_is_weak_case_insensitive(self):
         for token in ("changeme", "ChangeMe", "CHANGEME", " changeme "):
-            state = srv.auth_state(token)
+            state = views.auth_state(token)
             self.assertTrue(state["required"], "示例值 %r 也是要填 token 的" % token)
             self.assertTrue(state["weak"], "示例值 %r 必须被判成 weak" % token)
             self.assertIn(".env.example", state["reason"])
@@ -1946,7 +1963,7 @@ class TestAuthHonesty(unittest.TestCase):
             self.assertIn("等于没有 token", state["reason"])
 
     def test_real_token_is_not_a_warning(self):
-        state = srv.auth_state("s3cret-abc-123")
+        state = views.auth_state("s3cret-abc-123")
         self.assertTrue(state["required"])
         self.assertFalse(state["weak"])
         for word in ("不安全", "等于没有", "示例", "公开", "任何人", "警告", "风险"):
@@ -1954,7 +1971,7 @@ class TestAuthHonesty(unittest.TestCase):
                              "强 token 的 reason 不许带警告字样：%s" % state["reason"])
 
     def test_auth_endpoint_carries_the_verdict(self):
-        with mock.patch.object(srv, "TOKEN", "changeme"):
+        with mock.patch.object(self.config, "token", "changeme"):
             code, data = self.req("/api/v1/auth", token="changeme")
         self.assertEqual(code, 200)
         self.assertTrue(data["auth_required"], "旧字段保持不变，老客户端还能读")
@@ -1963,14 +1980,14 @@ class TestAuthHonesty(unittest.TestCase):
         self.assertIn("示例", data["reason"])
 
     def test_status_carries_the_same_verdict(self):
-        with mock.patch.object(srv, "TOKEN", "changeme"):
+        with mock.patch.object(self.config, "token", "changeme"):
             code, data = self.req("/api/v1/status", token="changeme")
         self.assertEqual(code, 200)
-        self.assertEqual(data["status"]["auth"], srv.auth_state("changeme"),
+        self.assertEqual(data["status"]["auth"], views.auth_state("changeme"),
                          "/status 的 auth 段与 /api/v1/auth 必须是同一处判据")
 
     def test_strong_token_status_has_no_warning(self):
-        with mock.patch.object(srv, "TOKEN", "s3cret-abc-123"):
+        with mock.patch.object(self.config, "token", "s3cret-abc-123"):
             code, data = self.req("/api/v1/status", token="s3cret-abc-123")
         self.assertEqual(code, 200)
         self.assertTrue(data["status"]["auth"]["required"])
@@ -1979,7 +1996,7 @@ class TestAuthHonesty(unittest.TestCase):
     def test_end_to_end_without_token_says_not_required(self):
         # 真实 Handler + FakePool + 真 HTTP，不设 MPOOL_TOKEN、请求也不带 token：
         # 服务端必须把「这里根本不要求鉴权」说出来，而不是再回一个 401/200 让人猜。
-        with mock.patch.object(srv, "TOKEN", ""):
+        with mock.patch.object(self.config, "token", ""):
             code_auth, auth = self.req("/api/v1/auth")
             code_status, status = self.req("/api/v1/status")
         self.assertEqual(code_auth, 200)
@@ -2005,7 +2022,7 @@ class TestPanelVersionSource(unittest.TestCase):
         # 这是唯一能问出「我是哪个 commit 变的」的来源。
         sha = "04647dba90fdee1234567890abcdef1234567890"
         with mock.patch.dict(os.environ, {"MPOOL_BUILD_COMMIT": sha}, clear=False):
-            pv = srv.panel_version()
+            pv = version_mod.panel_version(ROOT_DIR)
         self.assertEqual(pv["source"], "image")
         self.assertEqual(pv["commit"], "04647dba90fd")   # 前 12 位，与镜像 tag 对得上
         self.assertIs(pv["dirty"], False)                # 镜像里的文件就是那一版编译产物
@@ -2013,7 +2030,7 @@ class TestPanelVersionSource(unittest.TestCase):
     def test_env_sha_wins_over_a_dirty_checkout(self):
         # 镜像里同时留着垃圾 .git 时也不能报成 +dirty：构建 sha 才是那一版的真相
         with mock.patch.dict(os.environ, {"MPOOL_BUILD_COMMIT": "abcdef1234567890"}, clear=False):
-            pv = srv.panel_version()
+            pv = version_mod.panel_version(ROOT_DIR)
         self.assertEqual(pv["commit"], "abcdef123456")
         self.assertNotIn("+dirty", pv["commit"])
 
@@ -2021,8 +2038,8 @@ class TestPanelVersionSource(unittest.TestCase):
         # 没有 .git 的源码包：dirty 只能是 None（未知）。写 false = 替没查过的树担保。
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MPOOL_BUILD_COMMIT", None)
-            with mock.patch.object(srv.subprocess, "check_output", side_effect=OSError):
-                pv = srv.panel_version()
+            with mock.patch.object(version_mod.subprocess, "check_output", side_effect=OSError):
+                pv = version_mod.panel_version(ROOT_DIR)
         self.assertEqual(pv["source"], "mtime")
         self.assertEqual(pv["commit"], "")
         self.assertIsNone(pv["dirty"])
@@ -2031,7 +2048,7 @@ class TestPanelVersionSource(unittest.TestCase):
         # 12 位而不是 git 默认 7 位：部署回执与镜像 tag 都用前 12 位，长度不一致全靠人眼数位
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MPOOL_BUILD_COMMIT", None)
-            pv = srv.panel_version()
+            pv = version_mod.panel_version(ROOT_DIR)
         if pv["source"] != "git":
             self.skipTest("这份检出没有 .git（源码包）")
         self.assertEqual(len(pv["commit"].split("+")[0]), 12)
@@ -2082,11 +2099,13 @@ class TestLocalNodeView(unittest.TestCase):
         return p
 
     def _view(self, p, ip="1.2.3.4", age=125):
-        with mock.patch.object(srv, "POOL", p):
-            with mock.patch.dict(srv.PUBLIC_IP_CACHE,
-                                 {"ip": ip, "ts": 1_700_000_000.0}, clear=True):
-                with mock.patch.object(srv.time, "time", return_value=1_700_000_000.0 + (age or 0)):
-                    return srv.local_view({"Host": "nas.example.live"})
+        with tempfile.TemporaryDirectory() as d:
+            config = make_config(d)
+            probe = PublicIpProbe(
+                config, cache={"ip": ip, "ts": 1_700_000_000.0},
+                clock=lambda: 1_700_000_000.0 + (age or 0))
+            app = make_app(p, config, log=lambda s: None, public_ip_probe=probe)
+            return app.local_view({"Host": "nas.example.live"})
 
     def test_both_listeners_hand_out_real_addresses(self):
         with self._listen() as cf_port, self._listen() as direct_port:
@@ -2156,18 +2175,22 @@ class TestLocalNodeYamlRoute(unittest.TestCase):
                    "vless_port": direct_port, "cfws_port": cf_port,
                    "cf_base": "example.live"}
         p.log = lambda s: None
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        tmp = tempfile.TemporaryDirectory()
+        config = make_config(tmp.name)
+        app = make_app(p, config, log=lambda s: None)
+        httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(app, config))
         port = httpd.server_address[1]
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        with mock.patch.object(srv, "POOL", p), \
-                mock.patch.object(srv, "public_ip", lambda: "1.2.3.4"), \
-                mock.patch.object(srv, "save_local_node_file",
+        with mock.patch.object(app, "public_ip", lambda: "1.2.3.4"), \
+                mock.patch.object(app, "save_local_node_file",
                                   lambda text=None: self.saved.append(text)):
             try:
                 yield "http://127.0.0.1:%d/local-node.yaml" % port
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+                tmp.cleanup()
 
     def _get(self, url):
         try:
@@ -2233,21 +2256,18 @@ class TestNodeTestParallelApi(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="mpool-api-221-")
         self.root = self.tmp
         self.pool = ContractPoolFor221()
-        self.old_pool = getattr(srv, "POOL", None)
-        self.old_token = getattr(srv, "TOKEN", None)
-        srv.POOL = self.pool
-        srv.TOKEN = ""
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
-        self.port = self.srv.server_address[1]
-        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.config = make_config(self.root, token="")
+        self.app = make_app(self.pool, self.config, log=lambda s: None)
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(self.app, self.config))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
-        self.srv.shutdown()
-        self.srv.server_close()
+        self.server.shutdown()
+        self.server.server_close()
         self.thread.join(timeout=5)
-        srv.POOL = self.old_pool
-        srv.TOKEN = self.old_token
         shutil.rmtree(self.root, ignore_errors=True)
 
     def _req(self, path, method="GET", body=None):
