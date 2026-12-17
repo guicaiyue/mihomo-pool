@@ -9,6 +9,7 @@ import urllib.parse
 from . import atomic, schema
 from .errors import (SchemaChecksumError, StoreCorruptionError, StoreError,
                      UnknownSchemaError)
+from .paths import broken_db_evidence
 
 BUSY_TIMEOUT_MS = 5000
 WAL_AUTOCHECKPOINT = 1000
@@ -31,17 +32,33 @@ def _quarantine_db_files(db_path, ts):
     return moved
 
 
+def assert_no_broken_db_evidence(paths, allow=False):
+    """默认入口发现 .broken-* 证据即 fail-closed；显式 allow 才放行。"""
+    if allow:
+        return []
+    evidence = broken_db_evidence(paths.state_db_path)
+    if evidence:
+        names = ", ".join(os.path.basename(p) for p in evidence)
+        raise StoreCorruptionError(
+            "发现 state.sqlite3 的 .broken 证据（%s）：默认启动 fail-closed；"
+            "请人工恢复（restore_database 或显式 allow_broken_evidence）"
+            % names)
+    return evidence
+
+
 class StateStore:
     """单写 connection + 进程级写锁；读用独立只读 connection（URI mode=ro）。"""
 
-    def __init__(self, paths, *, now_fn=None):
+    def __init__(self, paths, *, now_fn=None, allow_broken_evidence=False):
         self.paths = paths
         self.db_path = paths.state_db_path
         self._now_fn = now_fn
+        self.allow_broken_evidence = bool(allow_broken_evidence)
         self._write_lock = threading.RLock()
         self._local = threading.local()
         self._conn = None
         self._closed = False
+        assert_no_broken_db_evidence(paths, allow=self.allow_broken_evidence)
         exists = os.path.exists(self.db_path)
         if exists:
             self._open_existing()
@@ -251,7 +268,7 @@ class StateStore:
                     "updated_at=excluded.updated_at",
                     (str(key), str(value), ts))
 
-    def mark_export_dirty(self, reason="", ts=None):
+    def mark_export_dirty(self, reason="", ts=None, min_generation=None):
         ts = self._now() if ts is None else float(ts)
         with self.transaction() as conn:
             row = conn.execute(
@@ -264,7 +281,13 @@ class StateStore:
                 generation, pending = 0, None
             else:
                 generation, pending = int(row[0]), row[1]
-            base = max(generation, int(pending) if pending is not None else 0)
+            outbox_row = conn.execute(
+                "SELECT MAX(generation) FROM export_outbox").fetchone()
+            outbox_max = int(outbox_row[0]) if outbox_row[0] is not None else 0
+            floor = int(min_generation) if min_generation is not None else 0
+            base = max(
+                generation, int(pending) if pending is not None else 0,
+                outbox_max, floor)
             new_gen = base + 1
             conn.execute(
                 "UPDATE export_state SET pending_generation=?, pending_since=?, "

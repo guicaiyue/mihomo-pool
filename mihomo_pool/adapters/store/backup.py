@@ -3,9 +3,10 @@ import os
 import sqlite3
 import time
 
-from . import atomic
+from . import atomic, manifest as manifest_mod, schema
 from .errors import StoreError
-from .paths import LEGACY_STATE_RELATIVE_PATHS
+from .paths import (LEGACY_MANIFEST_FILE, LEGACY_STATE_RELATIVE_PATHS,
+                    broken_db_evidence)
 
 
 def _unique_backup_dir(paths, now, label=""):
@@ -16,10 +17,11 @@ def _unique_backup_dir(paths, now, label=""):
     for i in range(1000):
         name = stamp if i == 0 else "%s-%d" % (stamp, i)
         candidate = os.path.join(paths.backup_root, name)
-        if os.path.exists(candidate):
+        try:
+            os.mkdir(candidate, 0o700)
+            return candidate
+        except FileExistsError:
             continue
-        atomic.ensure_private_dir(candidate, 0o700)
-        return candidate
     raise StoreError("无法创建唯一备份目录")
 
 
@@ -51,38 +53,161 @@ def backup_database(db_path, dest_path, now=None):
     if not os.path.isfile(db_path):
         raise StoreError("待备份 DB 不存在：%s" % db_path)
     atomic.ensure_parent(dest_path)
-    tmp = dest_path + ".tmp"
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    src = sqlite3.connect(db_path, timeout=5.0)
-    dst = sqlite3.connect(tmp)
+    tmp = "%s.tmp-%d-%d" % (dest_path, os.getpid(), time.time_ns())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    src = None
+    dst = None
     try:
+        src = sqlite3.connect(db_path, timeout=5.0)
+        dst = sqlite3.connect(tmp)
         src.backup(dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     finally:
-        dst.close()
-        src.close()
+        if dst is not None:
+            dst.close()
+        if src is not None:
+            src.close()
     os.chmod(tmp, 0o600)
     os.replace(tmp, dest_path)
     atomic.fsync_dir(os.path.dirname(os.path.abspath(dest_path)))
     return dest_path
 
 
-def restore_database(backup_path, target_db_path, now=None):
-    """校验备份后原子恢复到 target；清理旧 -wal/-shm，调用方需先关库。"""
-    if not os.path.isfile(backup_path):
-        raise StoreError("备份 DB 不存在：%s" % backup_path)
-    probe = sqlite3.connect(backup_path)
+def archive_broken_db_evidence(db_path, backup_root, now=None):
+    """显式恢复成功后把 .broken-* 证据移入备份区（保留证据、解除启动阻塞）。"""
+    evidence = broken_db_evidence(db_path)
+    if not evidence:
+        return []
+    now = time.time() if now is None else float(now)
+    atomic.ensure_private_dir(backup_root, 0o700)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    dest_dir = os.path.join(backup_root, "broken-db-%s" % stamp)
+    for i in range(1000):
+        candidate = dest_dir if i == 0 else "%s-%d" % (dest_dir, i)
+        try:
+            os.mkdir(candidate, 0o700)
+            dest_dir = candidate
+            break
+        except FileExistsError:
+            continue
+    archived = []
+    for src in evidence:
+        dst = os.path.join(dest_dir, os.path.basename(src))
+        os.replace(src, dst)
+        if not os.path.islink(dst):
+            os.chmod(dst, 0o600)
+        archived.append(dst)
+    atomic.fsync_dir(backup_root)
+    return archived
+
+
+def _prepare_restored_db(backup_path, tmp, manifest_generation, now):
+    with open(backup_path, "rb") as fh:
+        data = fh.read()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    conn = sqlite3.connect(tmp)
     try:
-        check = probe.execute("PRAGMA quick_check").fetchone()[0]
+        check = conn.execute("PRAGMA quick_check").fetchone()[0]
+        if check != "ok":
+            raise StoreError("备份 DB 校验失败：%s" % check)
+        schema.inspect_schema(conn)
+        row = conn.execute(
+            "SELECT generation, pending_generation FROM export_state "
+            "WHERE id=1").fetchone()
+        db_gen = int(row[0]) if row is not None else 0
+        db_pending = int(row[1]) if (
+            row is not None and row[1] is not None) else 0
+        outbox_max = int(conn.execute(
+            "SELECT COALESCE(MAX(generation), 0) FROM export_outbox"
+        ).fetchone()[0])
+        new_gen = max(db_gen, db_pending, outbox_max,
+                      int(manifest_generation)) + 1
+        conn.execute("BEGIN IMMEDIATE")
+        if row is None:
+            conn.execute(
+                "INSERT INTO export_state(id, generation, pending_generation, "
+                "pending_since, last_error) VALUES (1, ?, ?, ?, '')",
+                (db_gen, new_gen, now))
+        else:
+            conn.execute(
+                "UPDATE export_state SET pending_generation=?, pending_since=?, "
+                "last_error='' WHERE id=1", (new_gen, now))
+        conn.execute(
+            "INSERT INTO export_outbox(generation, created_at, reason) "
+            "VALUES (?, ?, 'restore_database')", (new_gen, now))
+        conn.execute(
+            "INSERT INTO events(ts, kind, severity, actor, payload_json) "
+            "VALUES (?, 'db_restored', 'warning', '', ?)",
+            (now, '{"pending_generation": %d}' % new_gen))
+        conn.commit()
     finally:
-        probe.close()
-    if check != "ok":
-        raise StoreError("备份 DB 校验失败：%s" % check)
+        conn.close()
+    return new_gen
+
+
+def _replace_with_stale_sidecars(tmp, target_db_path):
+    saved = []
     for suffix in ("-wal", "-shm"):
         stale = target_db_path + suffix
         if os.path.exists(stale):
-            os.unlink(stale)
-    with open(backup_path, "rb") as fh:
-        data = fh.read()
-    atomic.atomic_write_bytes(target_db_path, data, mode=0o600)
+            saved_path = "%s.restore-old-%d-%d" % (
+                stale, os.getpid(), time.time_ns())
+            os.replace(stale, saved_path)
+            saved.append((saved_path, stale))
+    try:
+        os.replace(tmp, target_db_path)
+        os.chmod(target_db_path, 0o600)
+        atomic.fsync_dir(os.path.dirname(os.path.abspath(target_db_path)))
+    except BaseException:
+        for saved_path, stale in saved:
+            try:
+                os.replace(saved_path, stale)
+            except OSError:
+                pass
+        raise
+    for saved_path, _stale in saved:
+        try:
+            os.unlink(saved_path)
+        except OSError:
+            pass
+
+
+def restore_database(backup_path, target_db_path, now=None):
+    """校验备份后原子恢复，标记 pending 并在新 generation 强制重导对齐。"""
+    if not os.path.isfile(backup_path):
+        raise StoreError("备份 DB 不存在：%s" % backup_path)
+    now = time.time() if now is None else float(now)
+    runtime_dir = os.path.dirname(os.path.abspath(target_db_path))
+    manifest_path = os.path.join(runtime_dir, LEGACY_MANIFEST_FILE)
+    manifest_generation = 0
+    manifest_data, err = manifest_mod.read_manifest(manifest_path)
+    if err is None:
+        manifest_generation = int(manifest_data["export_generation"])
+    tmp = "%s.restore.tmp-%d-%d" % (
+        target_db_path, os.getpid(), time.time_ns())
+    try:
+        _prepare_restored_db(
+            backup_path, tmp, manifest_generation, now)
+        _replace_with_stale_sidecars(tmp, target_db_path)
+    except BaseException:
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            try:
+                os.unlink(tmp + suffix)
+            except OSError:
+                pass
+        raise
+    archive_broken_db_evidence(
+        target_db_path, os.path.join(runtime_dir, "legacy-state-backup"),
+        now=now)
     return target_db_path

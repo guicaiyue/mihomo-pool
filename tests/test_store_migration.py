@@ -4,6 +4,7 @@
 """
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -50,6 +51,7 @@ from mihomo_pool.adapters.store import (
     restore_database,
     startup_step,
 )
+import mihomo_pool.adapters.store.atomic as atomic_mod
 
 SECRET = "a" * 32
 UUID = "11111111-2222-3333-4444-555555555555"
@@ -83,6 +85,10 @@ class StoreTestBase(unittest.TestCase):
     def read_json(self, path):
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
 
     def find_broken(self, root, name):
         hits = []
@@ -1215,6 +1221,485 @@ class TestRepositoriesAuditAndNormalize(StoreTestBase):
             repos.policy.set_effective(22001, ["a", "b"], note="n", ts=100.0)
             self.assertEqual(["a", "b"], repos.policy.get_effective(22001)[
                 "effective_members"])
+
+
+def _startup_worker(root, barrier, queue, idx):
+    paths = StatePaths(root)
+    try:
+        barrier.wait(timeout=10)
+        res = startup_step(paths, now=1700001000.0 + idx * 0.001)
+        queue.put(("ok", idx, res.get("action")))
+    except BaseException as exc:  # noqa: BLE001 - 把子进程异常带回父进程断言
+        queue.put(("err", idx, type(exc).__name__, str(exc)))
+
+
+class CheckRegressionTests(StoreTestBase):
+    """独立检查报告 2 个 BLOCKER + 3 个 MAJOR + MINOR 的负例回归。"""
+
+    def _corrupt(self, paths, payload=b"garbage-not-sqlite"):
+        self.write(paths.state_db_path, payload, mode=0o600)
+
+    def test_damaged_db_fail_closed_persists_across_restarts_with_legacy(self):
+        paths = self.make_full_fixture()
+        root = paths.root
+        migrate_legacy_state(paths, now=1700001000.0)
+        before = {
+            paths.settings_path: self.read_bytes(paths.settings_path),
+            paths.local_path: self.read_bytes(paths.local_path),
+            paths.secret_path: self.read_bytes(paths.secret_path),
+        }
+        self._corrupt(paths)
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002000.0)
+        broken = self.find_broken(root, "state.sqlite3")
+        self.assertTrue(broken)
+        broken_bytes = {os.path.basename(p): self.read_bytes(p)
+                        for p in broken}
+        self.assertFalse(os.path.exists(paths.state_db_path))
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002100.0)
+        self.assertFalse(os.path.exists(paths.state_db_path),
+                         "第二次启动不得静默重导/重建 DB")
+        self.assertEqual(broken_bytes, {
+            os.path.basename(p): self.read_bytes(p)
+            for p in self.find_broken(root, "state.sqlite3")})
+        self.assertEqual(before[paths.settings_path],
+                         self.read_bytes(paths.settings_path))
+        self.assertEqual(before[paths.local_path],
+                         self.read_bytes(paths.local_path))
+        self.assertEqual(before[paths.secret_path],
+                         self.read_bytes(paths.secret_path))
+        with self.assertRaises(StoreCorruptionError):
+            StateStore(paths)
+
+    def test_damaged_db_fail_closed_persists_without_legacy(self):
+        paths = StatePaths(self.new_root())
+        self.assertEqual("initialized", startup_step(
+            paths, now=1700001000.0)["action"])
+        self._corrupt(paths)
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002000.0)
+        broken = self.find_broken(paths.root, "state.sqlite3")
+        self.assertTrue(broken)
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002100.0)
+        self.assertFalse(os.path.exists(paths.state_db_path))
+        with self.assertRaises(StoreCorruptionError):
+            StateStore(paths)
+        self.assertEqual(len(broken), len(
+            self.find_broken(paths.root, "state.sqlite3")))
+
+    def test_damaged_db_variants_fail_closed_after_first_quarantine(self):
+        variants = (
+            ("zero", b""),
+            ("garbage", b"not a sqlite file"),
+        )
+        for name, payload in variants:
+            with self.subTest(variant=name):
+                paths = StatePaths(self.new_root())
+                self._corrupt(paths, payload)
+                with self.assertRaises(StoreCorruptionError):
+                    startup_step(paths, now=1700001000.0)
+                with self.assertRaises(StoreCorruptionError):
+                    startup_step(paths, now=1700001001.0)
+                self.assertFalse(os.path.exists(paths.state_db_path))
+        with self.subTest(variant="half_written"):
+            paths = StatePaths(self.new_root())
+            with StateStore(paths) as store:
+                store.set_meta("x", "y", ts=1700000000.0)
+            with open(paths.state_db_path, "rb") as fh:
+                raw = fh.read()
+            self._corrupt(paths, raw[:max(100, len(raw) // 4)])
+            with self.assertRaises(StoreCorruptionError):
+                startup_step(paths, now=1700001000.0)
+            with self.assertRaises(StoreCorruptionError):
+                startup_step(paths, now=1700001001.0)
+            self.assertFalse(os.path.exists(paths.state_db_path))
+        with self.subTest(variant="bad_schema_migrations"):
+            paths = StatePaths(self.new_root())
+            self.write(paths.state_db_path, b"", mode=0o600)
+            conn = sqlite3.connect(paths.state_db_path)
+            try:
+                conn.execute(
+                    "CREATE TABLE schema_migrations(bad INTEGER)")
+                conn.execute("INSERT INTO schema_migrations VALUES (1)")
+                conn.commit()
+            finally:
+                conn.close()
+            with self.assertRaises(StoreCorruptionError):
+                startup_step(paths, now=1700001000.0)
+            with self.assertRaises(StoreCorruptionError):
+                startup_step(paths, now=1700001001.0)
+            self.assertFalse(os.path.exists(paths.state_db_path))
+
+    def test_explicit_restore_recovers_from_quarantined_db(self):
+        paths = self.make_full_fixture()
+        root = paths.root
+        migrate_legacy_state(paths, now=1700001000.0)
+        backup = os.path.join(self.new_root(), "state.backup.sqlite3")
+        backup_database(paths.state_db_path, backup, now=1700001100.0)
+        self._corrupt(paths)
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002000.0)
+        with self.assertRaises(StoreCorruptionError):
+            startup_step(paths, now=1700002001.0)
+        restore_database(backup, paths.state_db_path, now=1700003000.0)
+        self.assertTrue(os.path.isfile(paths.state_db_path))
+        self.assertFalse(self.find_broken(root, "state.sqlite3"))
+        step = startup_step(paths, now=1700003100.0)
+        self.assertNotEqual("normal", step["action"])
+        self.assertEqual("normal", startup_step(
+            paths, now=1700003200.0)["action"])
+
+    def test_config_ports_conf_production_range_preserves_bindings(self):
+        paths = StatePaths(self.new_root())
+        self.write(os.path.join(paths.configs_dir, "ports.conf"),
+                   "range = 22000-22999\n")
+        self.write(paths.settings_path, json.dumps({
+            "country_bindings": {"JP": 22501, "US": 23001, "DE": 20501},
+            "country_zones": 1,
+        }))
+        res = migrate_legacy_state(paths, now=1700001000.0)
+        self.assertTrue(res["migrated"])
+        self.assertEqual({"JP": 22501}, self.read_json(
+            paths.settings_path)["country_bindings"])
+        with StateStore(paths) as store:
+            repos = StoreRepositories(store)
+            self.assertEqual({"JP": 22501},
+                             repos.settings.get_all()["country_bindings"])
+            events = repos.events.list_recent(100)
+        self.assertTrue(any(e["kind"] == "legacy_setting_binding_dropped"
+                            for e in events),
+                        "越界旧绑定不能静默丢弃")
+
+    def test_env_and_config_port_range_priority_and_repository_roundtrip(self):
+        env = {"MPOOL_PORT_RANGE": "22000-22999"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            paths = StatePaths(self.new_root())
+            self.write(paths.settings_path, json.dumps({
+                "country_bindings": {"JP": 22501, "US": 23001},
+            }))
+            migrate_legacy_state(paths, now=1700001000.0)
+            with StateStore(paths) as store:
+                repos = StoreRepositories(store)
+                self.assertEqual({"JP": 22501}, repos.settings.get_all()[
+                    "country_bindings"])
+                repos.settings.set_many(
+                    {"country_bindings": {"JP": 22501}}, ts=1700001100.0)
+                repos.settings.replace_all(
+                    {"country_bindings": {"JP": 22501}}, ts=1700001200.0)
+                with self.assertRaises(ValueError):
+                    repos.settings.set_many(
+                        {"country_bindings": {"US": 23001}},
+                        ts=1700001300.0)
+                self.assertEqual({"JP": 22501},
+                                 repos.settings.get_effective()[
+                                     "country_bindings"])
+                store.mark_export_dirty("bindings", ts=1700001400.0)
+                export_legacy_state(paths, store, now=1700001500.0)
+            self.assertEqual({"JP": 22501}, self.read_json(
+                paths.settings_path)["country_bindings"])
+        paths2 = StatePaths(self.new_root())
+        self.write(os.path.join(paths2.configs_dir, "ports.conf"),
+                   "range = 22000-22999\n")
+        self.write(paths2.settings_path, json.dumps({
+            "country_bindings": {"JP": 22501}}))
+        with mock.patch.dict(os.environ, {"MPOOL_PORT_RANGE": "20000-20999"}):
+            migrate_legacy_state(paths2, now=1700001000.0)
+        self.assertEqual({"JP": 22501}, self.read_json(
+            paths2.settings_path)["country_bindings"])
+
+    def test_pending_retry_preserves_local_ports_after_export_failure(self):
+        paths = StatePaths(self.new_root())
+        self.write(paths.local_path, json.dumps({
+            "uuid": UUID, "path": LOCAL_PATH,
+            "mixed_port": 21001, "vless_port": 21002, "cfws_port": 21003,
+            "cf_base": CF_BASE,
+        }))
+        with mock.patch(
+                "mihomo_pool.adapters.store.legacy_import.export_legacy_state",
+                side_effect=RuntimeError("initial export failed")):
+            with self.assertRaises(RuntimeError):
+                migrate_legacy_state(paths, now=1700001000.0)
+        step = startup_step(paths, now=1700001100.0)
+        self.assertEqual("export_retried", step["action"])
+        local = self.read_json(paths.local_path)
+        self.assertEqual((21001, 21002, 21003), (
+            local["mixed_port"], local["vless_port"], local["cfws_port"]))
+        manifest = self.read_json(paths.manifest_path)
+        entry = manifest["files"]["runtime/local.json"]
+        self.assertEqual(sha256_file(paths.local_path), entry["sha256"])
+
+    def test_pending_retry_preserves_ports_after_manifest_failure(self):
+        paths = StatePaths(self.new_root())
+        self.write(paths.local_path, json.dumps({
+            "uuid": UUID, "path": LOCAL_PATH,
+            "mixed_port": 21001, "vless_port": 21002, "cfws_port": 21003,
+            "cf_base": CF_BASE,
+        }))
+        real_write = atomic_mod.atomic_write_bytes
+
+        def fail_manifest(path, data, **kwargs):
+            if os.path.basename(path) == "legacy-export-manifest.json":
+                raise OSError("manifest write failed")
+            return real_write(path, data, **kwargs)
+
+        with mock.patch.object(atomic_mod, "atomic_write_bytes",
+                               side_effect=fail_manifest):
+            with self.assertRaises(ExportError):
+                migrate_legacy_state(paths, now=1700001000.0)
+        step = startup_step(paths, now=1700001100.0)
+        self.assertEqual("export_retried", step["action"])
+        local = self.read_json(paths.local_path)
+        self.assertEqual((21001, 21002, 21003), (
+            local["mixed_port"], local["vless_port"], local["cfws_port"]))
+        manifest = self.read_json(paths.manifest_path)
+        self.assertEqual(sha256_file(paths.local_path),
+                         manifest["files"]["runtime/local.json"]["sha256"])
+
+    def test_restore_old_backup_aligns_files_and_generation_monotonic(self):
+        paths = self.make_full_fixture()
+        migrate_legacy_state(paths, now=1700001000.0)
+        old_backup = os.path.join(self.new_root(), "old.sqlite3")
+        backup_database(paths.state_db_path, old_backup, now=1700001100.0)
+        with StateStore(paths) as store:
+            repos = StoreRepositories(store)
+            repos.settings.set_many({"max_ms": 4321}, ts=1700001200.0)
+            store.mark_export_dirty("max_ms_change", ts=1700001200.0)
+            res = export_legacy_state(paths, store, now=1700001300.0)
+            self.assertEqual(2, res["generation"])
+        self.assertEqual(4321, self.read_json(paths.settings_path)["max_ms"])
+        restore_database(old_backup, paths.state_db_path, now=1700001400.0)
+        with StateStore(paths) as store:
+            self.assertEqual(1200, StoreRepositories(store).settings.get_all()[
+                "max_ms"])
+            decision = detect_rollback(paths, store, now=1700001500.0)
+            self.assertNotEqual("normal", decision["action"])
+        step = startup_step(paths, now=1700001600.0)
+        self.assertNotEqual("normal", step["action"])
+        self.assertEqual(1200, self.read_json(paths.settings_path)["max_ms"])
+        manifest = self.read_json(paths.manifest_path)
+        self.assertGreater(manifest["export_generation"], 2)
+        with StateStore(paths) as store:
+            gen = store.mark_export_dirty("after_restore", ts=1700001700.0)
+            self.assertGreater(gen, manifest["export_generation"])
+
+    def test_export_force_reexports_without_pending_monotonic(self):
+        paths = self.make_full_fixture()
+        migrate_legacy_state(paths, now=1700001000.0)
+        with StateStore(paths) as store:
+            repos = StoreRepositories(store)
+            repos.settings.set_many({"max_ms": 777}, ts=1700001100.0)
+            res = export_legacy_state(paths, store, now=1700001200.0,
+                                      force=True)
+            self.assertEqual("exported", res["action"])
+            self.assertGreater(res["generation"], 1)
+            self.assertEqual(777, self.read_json(paths.settings_path)["max_ms"])
+            manifest = self.read_json(paths.manifest_path)
+            self.assertEqual(res["generation"],
+                             manifest["export_generation"])
+            res2 = export_legacy_state(paths, store, now=1700001300.0,
+                                       force=True)
+            self.assertGreater(res2["generation"], res["generation"])
+
+    def test_concurrent_process_startup_is_safe(self):
+        root = self.new_root()
+        paths = StatePaths(root)
+        self.write(paths.settings_path, json.dumps({"max_ms": 1200}))
+        self.write(paths.local_path, json.dumps({
+            "uuid": UUID, "path": LOCAL_PATH,
+            "mixed_port": 21001, "vless_port": 21002, "cfws_port": 21003,
+            "cf_base": CF_BASE,
+        }))
+        self.write(paths.secret_path, SECRET)
+        entries = [{"port": 20000 + i, "name": "n%d" % i,
+                    "mode": "random", "members": ["n%d" % i]}
+                   for i in range(300)]
+        self.write(paths.port_entries_path,
+                   json.dumps({"entries": entries}))
+        ctx = multiprocessing.get_context("fork")
+        barrier = ctx.Barrier(2)
+        queue = ctx.Queue()
+        procs = [ctx.Process(target=_startup_worker,
+                             args=(root, barrier, queue, i))
+                 for i in range(2)]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(20)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+                self.fail("启动进程超时")
+        results = [queue.get(timeout=5) for _ in procs]
+        self.assertFalse([r for r in results if r[0] == "err"], results)
+        self.assertEqual(1, [r[2] for r in results].count("migrated"))
+        self.assertIn("normal", [r[2] for r in results])
+        with StateStore(paths) as store:
+            self.assertEqual(1, StoreRepositories(store).export_state
+                             .get_state()["generation"])
+        self.assertTrue(os.path.isfile(paths.manifest_path))
+        leftovers = [name for name in os.listdir(paths.runtime_dir)
+                     if name.startswith("state.sqlite3.tmp")]
+        self.assertEqual([], leftovers)
+
+    def test_malformed_valid_json_sources_ipq_normalize_and_doc_path(self):
+        paths = StatePaths(self.new_root())
+        self.write(os.path.join(paths.sources_dir, "main.yaml"),
+                   "proxies: []\n")
+        self.write(paths.sources_index_path, json.dumps([
+            {"id": "main", "name": "Main", "url": None, "order": "0",
+             "next_run": "bad", "cron": "bad cron",
+             "last_status": "weird", "last_diff": "x"},
+            {"id": "main", "name": "Duplicate"},
+        ]))
+        self.write(paths.ipq_path, json.dumps({
+            "nodes": {"n": {"score": 1}},
+            "ips": {"1.1.1.1": {"ts": 1}},
+            "node_ip": {
+                "n1": {"ip": 123},
+                "n2": {"ip": "4.4.4.4", "ts": True},
+                "n3": {"ip": "5.5.5.5", "ts": "1700"},
+                "n4": {"ts": 1},
+            },
+        }))
+        res = migrate_legacy_state(paths, now=1700001000.0)
+        self.assertTrue(res["migrated"])
+        with StateStore(paths) as store:
+            repos = StoreRepositories(store)
+            sources = repos.sources.list_sources()
+            self.assertEqual(1, len(sources))
+            self.assertEqual("configs/sources/main.yaml",
+                             sources[0]["doc_path"])
+            self.assertIsNone(sources[0]["next_run"])
+            # 合法 JSON 但坏类型的可选字段按缺失处理（不写 NULL、不编 0）
+            self.assertNotIn("url", sources[0])
+            self.assertNotIn("order", sources[0])
+            self.assertEqual("Main", sources[0]["name"])
+            ipq = repos.ipq.load()
+            self.assertEqual({"n1": {"ip": "123"},
+                              "n2": {"ip": "4.4.4.4"},
+                              "n3": {"ip": "5.5.5.5"}},
+                             ipq["node_ip"])
+        exported = self.read_json(paths.sources_index_path)
+        self.assertEqual(1, len(exported))
+        self.assertEqual("configs/sources/main.yaml", exported[0]["doc_path"])
+
+    def test_unusable_source_meta_quarantined_and_next_start_normal(self):
+        for payload in ('{"name":"x"}', "[]", '"hello"'):
+            with self.subTest(payload=payload):
+                paths = StatePaths(self.new_root())
+                self.write(paths.source_meta_path, payload)
+                res = migrate_legacy_state(paths, now=1700001000.0)
+                self.assertEqual(1, len(res["state_errors"]))
+                self.assertEqual("source_meta.json",
+                                 res["state_errors"][0]["file"])
+                self.assertTrue(self.find_broken(
+                    paths.root, "source_meta.json"))
+                self.assertFalse(os.path.exists(paths.source_meta_path))
+                self.assertEqual("normal", startup_step(
+                    paths, now=1700001100.0)["action"])
+
+    def test_secret_trailing_newline_bytes_preserved_including_retry(self):
+        paths = StatePaths(self.new_root())
+        self.write(paths.local_path, json.dumps({
+            "uuid": UUID, "path": LOCAL_PATH,
+            "mixed_port": 21001, "vless_port": 21002, "cfws_port": 21003,
+            "cf_base": CF_BASE,
+        }))
+        self.write(paths.secret_path, SECRET + "\n")
+        with mock.patch(
+                "mihomo_pool.adapters.store.legacy_import.export_legacy_state",
+                side_effect=RuntimeError("initial export failed")):
+            with self.assertRaises(RuntimeError):
+                migrate_legacy_state(paths, now=1700001000.0)
+        startup_step(paths, now=1700001100.0)
+        self.assertEqual((SECRET + "\n").encode(),
+                         self.read_bytes(paths.secret_path))
+        with StateStore(paths) as store:
+            self.assertEqual(SECRET, StoreRepositories(store).secrets
+                             .get_secret())
+        manifest = self.read_json(paths.manifest_path)
+        self.assertEqual(sha256_file(paths.secret_path),
+                         manifest["files"]["runtime/secret"]["sha256"])
+
+    def test_atomic_temp_private_symlink_rejected_evidence_private(self):
+        paths = StatePaths(self.new_root())
+        target = os.path.join(paths.configs_dir, "sources.json")
+        modes = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            if os.path.basename(src).startswith(
+                    os.path.basename(target) + ".tmp-"):
+                modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        with mock.patch.object(atomic_mod.os, "replace",
+                               side_effect=spy_replace):
+            atomic_mod.atomic_write_bytes(target, b"[]", mode=0o600)
+        self.assertEqual([0o600], modes)
+        victim = os.path.join(paths.root, "victim.json")
+        self.write(victim, b"old", mode=0o644)
+        link = os.path.join(paths.runtime_dir, "settings.json")
+        os.makedirs(paths.runtime_dir, exist_ok=True)
+        os.symlink(victim, link)
+        with self.assertRaises(StoreError):
+            atomic_mod.atomic_write_bytes(link, b"new", mode=0o600)
+        with self.assertRaises(StoreError):
+            atomic_mod.write_if_changed_bytes(link, b"old", mode=0o600)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(b"old", self.read_bytes(victim))
+        self.assertEqual(0o644, stat.S_IMODE(os.stat(victim).st_mode))
+        evidence_src = os.path.join(paths.root, "evidence.bin")
+        self.write(evidence_src, b"xyz", mode=0o644)
+        kept = atomic_mod.quarantine_file(evidence_src, 1700000000)
+        self.assertTrue(kept)
+        kept_path = os.path.join(paths.root, kept)
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(kept_path).st_mode))
+
+    def test_audit_redacts_free_text_actor_reason_and_string_payload(self):
+        paths = StatePaths(self.new_root())
+        ipq_key = "ipq-secret-key-123"
+        token_url = "https://example.invalid/sub?token=tok-secret-999"
+        with StateStore(paths) as store:
+            repos = StoreRepositories(store)
+            repos.secrets.set_secret(SECRET, ts=100.0)
+            repos.settings.set_many({"ipq_ipapi_key": ipq_key}, ts=100.0)
+            repos.local.set_identity(UUID, LOCAL_PATH, CF_BASE, ts=100.0)
+            repos.sources.replace_sources(
+                [{"id": "s1", "url": token_url}], ts=100.0)
+            repos.events.append(
+                "probe", "token=tok-secret-999 secret=" + SECRET,
+                actor="caller " + SECRET, ts=200.0)
+            repos.events.append(
+                "probe2", {"detail": "fetch %s with %s" % (token_url, SECRET),
+                           "nested": {"why": "secret=" + SECRET}},
+                ts=201.0)
+            repos.decisions.append(
+                "choose", subject="subject " + SECRET,
+                payload="string " + token_url,
+                reason="failed url %s key=%s" % (token_url, ipq_key),
+                ts=202.0)
+            blob = json.dumps({
+                "events": repos.events.list_recent(20),
+                "decisions": repos.decisions.list_recent(20),
+            }, ensure_ascii=False)
+        for leak in (SECRET, ipq_key, "tok-secret-999"):
+            self.assertNotIn(leak, blob)
+        self.assertIn("[redacted]", blob)
+
+    def test_invalid_cron_clears_next_run_valid_snapshot_kept(self):
+        bad = normalize_sources([{
+            "id": "bad", "cron": "not a cron", "next_run": 123,
+        }])[0]
+        self.assertEqual("not a cron", bad["cron"])
+        self.assertIsNone(bad["next_run"])
+        good = normalize_sources([{
+            "id": "good", "cron": "0 3 * * *", "next_run": 999,
+        }])[0]
+        self.assertEqual("0 3 * * *", good["cron"])
+        self.assertEqual(999, good["next_run"])
 
 
 if __name__ == "__main__":

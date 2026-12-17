@@ -1,5 +1,6 @@
 """legacy export manifest 读写、校验与回滚检测（ADR 0003/0004）。"""
 import json
+import math
 import os
 import time
 
@@ -38,15 +39,19 @@ def _valid_rel(rel):
 
 
 def _valid_entry(entry):
+    digest = entry.get("sha256") if isinstance(entry, dict) else None
+    exported_at = entry.get("exported_at") if isinstance(entry, dict) else None
     return (
         isinstance(entry, dict)
-        and isinstance(entry.get("sha256"), str)
-        and len(entry["sha256"]) == 64
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and all(ch in "0123456789abcdef" for ch in digest.lower())
         and isinstance(entry.get("size"), int)
         and not isinstance(entry.get("size"), bool)
         and entry["size"] >= 0
-        and isinstance(entry.get("exported_at"), (int, float))
-        and not isinstance(entry.get("exported_at"), bool)
+        and isinstance(exported_at, (int, float))
+        and not isinstance(exported_at, bool)
+        and math.isfinite(float(exported_at))
     )
 
 
@@ -77,11 +82,14 @@ def read_manifest(path):
     if isinstance(data.get("exported_at"), bool) or not isinstance(
             data.get("exported_at"), (int, float)):
         return None, "manifest_invalid"
+    if not math.isfinite(float(data["exported_at"])):
+        return None, "manifest_invalid"
     files = data.get("files")
     if not isinstance(files, dict):
         return None, "manifest_invalid"
     for rel, entry in files.items():
-        if not _valid_rel(rel) or rel == MANIFEST_REL:
+        if (not _valid_rel(rel) or rel == MANIFEST_REL
+                or rel not in LEGACY_STATE_RELATIVE_PATHS):
             return None, "manifest_invalid"
         if not _valid_entry(entry):
             return None, "manifest_invalid"
@@ -93,6 +101,9 @@ def _compare_files(paths, manifest):
     modified = []
     for rel, entry in manifest["files"].items():
         full = paths.relative(rel)
+        if os.path.islink(full):
+            modified.append(rel)
+            continue
         if not os.path.isfile(full):
             missing.append(rel)
             continue
@@ -116,27 +127,45 @@ def _compare_files(paths, manifest):
 
 def detect_rollback(paths, store, now=None):
     """按 ADR 0004 §1.6 顺序：pending 优先 -> manifest 校验 -> 文件比对。"""
+    checked_at = time.time() if now is None else float(now)
     row = store.query_one(
-        "SELECT pending_generation, pending_since FROM export_state "
-        "WHERE id=1")
+        "SELECT generation, pending_generation, pending_since "
+        "FROM export_state WHERE id=1")
     if row is not None and row["pending_generation"] is not None:
         return {
             "action": "retry_export",
             "pending_generation": int(row["pending_generation"]),
             "pending_since": row["pending_since"],
-            "checked_at": time.time() if now is None else float(now),
+            "checked_at": checked_at,
         }
+    db_generation = int(row["generation"]) if row is not None else 0
+    outbox_row = store.query_one(
+        "SELECT MAX(generation) AS max_gen FROM export_outbox")
+    outbox_max = int(outbox_row["max_gen"]) if (
+        outbox_row is not None and outbox_row["max_gen"] is not None) else 0
     manifest, err = read_manifest(paths.manifest_path)
     if err:
-        return {"action": err, "checked_at": (
-            time.time() if now is None else float(now))}
+        return {"action": err, "checked_at": checked_at}
+    manifest_generation = int(manifest["export_generation"])
+    if db_generation != manifest_generation or outbox_max > db_generation:
+        return {
+            "action": "generation_mismatch",
+            "db_generation": db_generation,
+            "manifest_generation": manifest_generation,
+            "outbox_generation": outbox_max,
+            "requires_recovery": True,
+            "checked_at": checked_at,
+            "diagnostic": "DB export_state 与 manifest/outbox generation 不一致："
+                          "fail-closed，需显式重导或恢复",
+        }
     missing, modified, extra = _compare_files(paths, manifest)
     base = {
-        "generation": manifest["export_generation"],
+        "generation": manifest_generation,
+        "db_generation": db_generation,
         "missing": missing,
         "modified": modified,
         "extra": extra,
-        "checked_at": time.time() if now is None else float(now),
+        "checked_at": checked_at,
     }
     if modified:
         base.update({

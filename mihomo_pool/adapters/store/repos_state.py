@@ -1,4 +1,5 @@
 """状态表 repository：settings/secret/local/meta/entries/chains/delays/ipq/sources。"""
+import base64
 import copy
 import json
 
@@ -8,6 +9,7 @@ from .normalize import (DEFAULT_PORT_RANGE, DEFAULT_SETTINGS,
                         normalize_ipq, normalize_last_delays,
                         normalize_node_chains, normalize_port_entries,
                         normalize_source_meta, normalize_sources)
+from .paths import resolve_port_range
 
 
 def _ts(store, ts):
@@ -19,8 +21,17 @@ def _json(value):
 
 
 class SettingsRepository:
-    def __init__(self, store):
+    def __init__(self, store, port_range=None):
         self.store = store
+        self.port_range = port_range
+
+    def _resolve_range(self, port_range):
+        if port_range is not None:
+            return port_range
+        if self.port_range is not None:
+            return self.port_range
+        parsed, _source = resolve_port_range(self.store.paths)
+        return parsed
 
     def get_all(self):
         rows = self.store.query(
@@ -31,15 +42,15 @@ class SettingsRepository:
                 out[row["key"]] = json.loads(row["value_json"])
         return out
 
-    def get_effective(self, defaults=None, port_range=DEFAULT_PORT_RANGE):
+    def get_effective(self, defaults=None, port_range=None):
         base = copy.deepcopy(defaults if isinstance(defaults, dict)
                              else DEFAULT_SETTINGS)
         base.update(self.get_all())
         base["country_bindings"] = clean_country_bindings(
-            base.get("country_bindings"), port_range)
+            base.get("country_bindings"), self._resolve_range(port_range))
         return base
 
-    def replace_all(self, mapping, ts=None):
+    def replace_all(self, mapping, ts=None, port_range=None):
         if not isinstance(mapping, dict):
             raise ValueError("settings 必须是 dict")
         unknown = sorted(set(mapping) - set(KNOWN_SETTING_KEYS))
@@ -47,9 +58,12 @@ class SettingsRepository:
             raise ValueError("settings 含未知键：%s" % ", ".join(unknown))
         ts = _ts(self.store, ts)
         values = {}
+        effective_range = None
         for key, value in mapping.items():
             if key == "country_bindings":
-                value = clean_country_bindings(value, DEFAULT_PORT_RANGE,
+                if effective_range is None:
+                    effective_range = self._resolve_range(port_range)
+                value = clean_country_bindings(value, effective_range,
                                                strict=True)
             values[key] = value
         with self.store.transaction() as conn:
@@ -60,17 +74,20 @@ class SettingsRepository:
                     "VALUES (?, ?, ?)", (key, _json(value), ts))
         return values
 
-    def set_many(self, patch, ts=None):
+    def set_many(self, patch, ts=None, port_range=None):
         if not isinstance(patch, dict):
             raise ValueError("settings patch 必须是 dict")
         ts = _ts(self.store, ts)
+        effective_range = None
         with self.store.transaction() as conn:
             for key, value in patch.items():
                 if key not in KNOWN_SETTING_KEYS:
                     raise ValueError("settings 含未知键：%s" % key)
                 if key == "country_bindings":
+                    if effective_range is None:
+                        effective_range = self._resolve_range(port_range)
                     value = clean_country_bindings(
-                        value, DEFAULT_PORT_RANGE, strict=True)
+                        value, effective_range, strict=True)
                 conn.execute(
                     "INSERT INTO settings(key, value_json, updated_at) "
                     "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
@@ -88,16 +105,48 @@ class SecretsRepository:
             "SELECT value FROM secrets WHERE name='secret'")
         return row["value"] if row is not None else None
 
-    def set_secret(self, value, ts=None):
+    def get_secret_raw(self):
+        raw = self.store.get_meta("secret_raw_b64")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw.encode("ascii"), validate=True)
+        except (ValueError, UnicodeError):
+            return None
+
+    def set_secret(self, value, ts=None, raw_bytes=None):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("secret 必须是非空字符串")
+        stripped = value.strip()
+        raw = None
+        if raw_bytes is not None:
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                raise ValueError("raw_bytes 必须是 bytes")
+            raw = bytes(raw_bytes)
+            try:
+                if raw.decode("utf-8").strip() != stripped:
+                    raise ValueError("raw_bytes 与 secret 归一值不一致")
+            except UnicodeDecodeError:
+                raise ValueError("raw_bytes 不是合法 UTF-8") from None
+            if raw == stripped.encode("utf-8"):
+                raw = None
         ts = _ts(self.store, ts)
         with self.store.transaction() as conn:
             conn.execute(
                 "INSERT INTO secrets(name, value, updated_at) "
                 "VALUES ('secret', ?, ?) ON CONFLICT(name) DO UPDATE SET "
                 "value=excluded.value, updated_at=excluded.updated_at",
-                (value.strip(), ts))
+                (stripped, ts))
+            if raw is None:
+                conn.execute(
+                    "DELETE FROM meta WHERE key='secret_raw_b64'")
+            else:
+                encoded = base64.b64encode(raw).decode("ascii")
+                conn.execute(
+                    "INSERT INTO meta(key, value, updated_at) "
+                    "VALUES ('secret_raw_b64', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                    "updated_at=excluded.updated_at", (encoded, ts))
 
 
 class LocalIdentityRepository:
@@ -512,6 +561,8 @@ class SourcesRepository:
             rec["last_error"] = row["last_error"]
             rec["last_diff"] = (json.loads(row["last_diff_json"])
                                 if row["last_diff_json"] else None)
+            if row["doc_path"] is not None:
+                rec["doc_path"] = row["doc_path"]
             out.append(rec)
         return out
 

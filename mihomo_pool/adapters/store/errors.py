@@ -35,3 +35,11 @@ class ExportError(StoreError):
 
 class RollbackRecoveryError(StoreError):
     """回滚后再升级的恢复失败（fail-closed）。"""
+
+
+class StoreBusyError(StoreError):
+    """另一进程持启动/迁移锁超时：明确可恢复错误。"""
+
+
+class PortRangeConfigError(StoreError, ValueError):
+    """ports.conf / MPOOL_PORT_RANGE 无法解析或范围非法。"""

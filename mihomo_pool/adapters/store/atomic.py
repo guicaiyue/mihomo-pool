@@ -4,6 +4,8 @@ import json
 import os
 import time
 
+from .errors import StoreError
+
 
 def ensure_parent(path):
     parent = os.path.dirname(os.path.abspath(path))
@@ -31,16 +33,30 @@ def fsync_dir(path):
         os.close(fd)
 
 
-def atomic_write_bytes(path, data, mode=0o600):
-    """tmp + fsync + os.replace，失败不污染上一份。"""
+def _open_private_tmp(path, mode):
     ensure_parent(path)
-    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+    for attempt in range(50):
+        tmp = "%s.tmp-%d-%d" % (path, os.getpid(),
+                                time.time_ns() + attempt)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            return tmp, fd
+        except FileExistsError:
+            continue
+    raise StoreError("无法创建唯一临时文件：%s" % path)
+
+
+def atomic_write_bytes(path, data, mode=0o600):
+    """唯一 tmp（创建即 mode）+ fsync + os.replace；拒绝符号链接。"""
+    if os.path.islink(path):
+        raise StoreError("拒绝写入符号链接状态文件：%s" % path)
+    tmp, fd = _open_private_tmp(path, mode)
     try:
-        with open(tmp, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -53,6 +69,8 @@ def atomic_write_bytes(path, data, mode=0o600):
 
 
 def write_if_changed_bytes(path, data, mode=0o600):
+    if os.path.islink(path):
+        raise StoreError("拒绝改写符号链接状态文件：%s" % path)
     if os.path.isfile(path):
         try:
             with open(path, "rb") as fh:
@@ -92,6 +110,11 @@ def quarantine_file(path, ts):
             os.replace(path, candidate)
         except OSError:
             return None
+        if not os.path.islink(candidate):
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass
         return os.path.basename(candidate)
     return None
 

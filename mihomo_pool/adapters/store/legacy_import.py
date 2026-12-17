@@ -5,19 +5,20 @@ import os
 import time
 
 from . import atomic
-from .backup import backup_legacy_state
+from .backup import archive_broken_db_evidence, backup_legacy_state
 from .errors import (LegacyImportError, MigrationVerificationError, StoreError,
                      StrictImportError)
 from .legacy_export import export_legacy_state
+from .lock import startup_lock
 from .normalize import (DEFAULT_LOCAL_PORTS, generate_local_identity,
                         normalize_disabled, normalize_ipq,
                         normalize_last_delays, normalize_local,
                         normalize_node_chains, normalize_port_entries,
                         normalize_secret_text, normalize_settings,
                         normalize_source_meta, normalize_sources)
-from .paths import LEGACY_STATE_RELATIVE_PATHS
+from .paths import LEGACY_STATE_RELATIVE_PATHS, resolve_port_range
 from .repositories import StoreRepositories
-from .store import StateStore
+from .store import StateStore, assert_no_broken_db_evidence
 
 STATE_FILE_CONSEQUENCE = {
     "port_entries.json": "所有端口条目都按没有处理，下一次重载会把 listener 全拆掉",
@@ -70,32 +71,42 @@ def _read_json_checked(path, label, ts, result, strict):
         with open(path, "rb") as fh:
             raw = fh.read()
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         _bad_file(path, label, "读不出来/不是合法 JSON：%s" % exc,
                   ts, result, strict)
         return None, "bad"
     return data, "ok"
 
 
-def _read_settings(paths, ts, result, strict):
+def _read_settings(paths, ts, result, strict, port_range):
     data, status = _read_json_checked(
         paths.settings_path, "settings.json", ts, result, strict)
     if status != "ok":
         return {}
-    normalized = normalize_settings(data)
+    dropped = []
+    normalized = normalize_settings(data, port_range, dropped=dropped)
     if normalized is None:
         _bad_file(paths.settings_path, "settings.json", "不是 JSON 对象",
                   ts, result, strict)
         return {}
+    result["dropped_bindings"].extend(dropped)
     return normalized
 
 
 def _read_source_meta(paths, ts, result, strict):
     data, status = _read_json_checked(
         paths.source_meta_path, "source_meta.json", ts, result, strict)
-    if status != "ok" or not isinstance(data, dict):
+    if status != "ok":
         return None
-    return normalize_source_meta(data)
+    if not isinstance(data, dict):
+        _bad_file(paths.source_meta_path, "source_meta.json",
+                  "不是 JSON 对象", ts, result, strict)
+        return None
+    normalized = normalize_source_meta(data)
+    if normalized is None:
+        _bad_file(paths.source_meta_path, "source_meta.json",
+                  "缺少可用的 imported_ts/imported_at", ts, result, strict)
+    return normalized
 
 
 def _read_entries(paths, ts, result, strict):
@@ -157,7 +168,7 @@ def _read_ipq(paths, ts, result, strict):
         paths.ipq_path, "ipq.json", ts, result, strict)
     if status != "ok":
         return {"nodes": {}, "ips": {}, "node_ip": {}}
-    normalized = normalize_ipq(data)
+    normalized = normalize_ipq(data, dropped=result["ipq_warnings"])
     if normalized is None:
         _bad_file(paths.ipq_path, "ipq.json", "不是 JSON 对象",
                   ts, result, strict)
@@ -170,7 +181,8 @@ def _read_sources(paths, ts, result, strict):
         paths.sources_index_path, "sources.json", ts, result, strict)
     if status != "ok":
         return []
-    normalized = normalize_sources(data)
+    normalized = normalize_sources(
+        data, dropped=result["source_warnings"])
     if normalized is None:
         _bad_file(paths.sources_index_path, "sources.json",
                   "不是来源数组", ts, result, strict)
@@ -178,12 +190,9 @@ def _read_sources(paths, ts, result, strict):
     for rec in normalized:
         src_id = rec["id"]
         safe = os.path.basename(src_id) == src_id and "/" not in src_id
-        rel = "configs/sources/%s.yaml" % src_id
+        rec["doc_path"] = "configs/sources/%s.yaml" % src_id
         doc_full = os.path.join(paths.sources_dir, src_id + ".yaml")
-        if safe and os.path.isfile(doc_full):
-            rec["doc_path"] = rel
-        else:
-            rec["doc_path"] = rel
+        if not (safe and os.path.isfile(doc_full)):
             result["source_files_missing"].append(src_id)
     return normalized
 
@@ -221,28 +230,33 @@ def _read_secret(paths, ts, result, strict):
                 "secret 缺失：严格回滚恢复拒绝生成新密钥")
         value = hashlib.md5(os.urandom(32)).hexdigest()
         result["generated"].append("secret")
-        return value
+        return value, None
     try:
         with open(paths.secret_path, "rb") as fh:
-            text = fh.read().decode("utf-8")
+            raw_bytes = fh.read()
+            text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         _bad_file(paths.secret_path, "secret", "读不出来：%s" % exc,
                   ts, result, strict)
         result["generated"].append("secret")
-        return hashlib.md5(os.urandom(32)).hexdigest()
+        return hashlib.md5(os.urandom(32)).hexdigest(), None
     value = normalize_secret_text(text)
     if not value:
         _bad_file(paths.secret_path, "secret", "空文件", ts, result, strict)
         result["generated"].append("secret")
-        return hashlib.md5(os.urandom(32)).hexdigest()
-    return value
+        return hashlib.md5(os.urandom(32)).hexdigest(), None
+    if raw_bytes == value.encode("utf-8"):
+        raw_bytes = None
+    return value, raw_bytes
 
 
-def _read_all_legacy(paths, ts, result, strict):
+def _read_all_legacy(paths, ts, result, strict, port_range):
+    secret_value, secret_raw = _read_secret(paths, ts, result, strict)
     return {
-        "settings": _read_settings(paths, ts, result, strict),
+        "settings": _read_settings(paths, ts, result, strict, port_range),
         "local": _read_local(paths, ts, result, strict),
-        "secret": _read_secret(paths, ts, result, strict),
+        "secret": secret_value,
+        "secret_raw": secret_raw,
         "source_meta": _read_source_meta(paths, ts, result, strict),
         "entries": _read_entries(paths, ts, result, strict),
         "disabled": _read_disabled(paths, ts, result, strict),
@@ -253,12 +267,14 @@ def _read_all_legacy(paths, ts, result, strict):
     }
 
 
-def _write_data(repos, data, store, now):
-    repos.settings.replace_all(data["settings"], ts=now)
+def _write_data(repos, data, store, now, port_range):
+    repos.settings.replace_all(
+        data["settings"], ts=now, port_range=port_range)
     ident = data["local"]
     repos.local.set_identity(ident["uuid"], ident["path"],
                              ident.get("cf_base", ""), ts=now)
-    repos.secrets.set_secret(data["secret"], ts=now)
+    repos.secrets.set_secret(
+        data["secret"], ts=now, raw_bytes=data.get("secret_raw"))
     repos.source_meta.set_record(data["source_meta"], ts=now)
     repos.port_entries.replace_entries(data["entries"], ts=now)
     repos.disabled.set_disabled(data["disabled"], ts=now)
@@ -267,6 +283,10 @@ def _write_data(repos, data, store, now):
     repos.delays.set_last_delays(delays, measured_at=delays_ts, ts=now)
     repos.ipq.save(data["ipq"], ts=now)
     repos.sources.replace_sources(data["sources"], ts=now)
+    store.set_meta(
+        "local_ports", json.dumps(
+            data["legacy_ports"], sort_keys=True, ensure_ascii=False),
+        ts=now)
 
 
 def _verify_core(repos, data):
@@ -279,6 +299,8 @@ def _verify_core(repos, data):
         raise MigrationVerificationError("local 身份校验失败")
     if repos.secrets.get_secret() != data["secret"]:
         raise MigrationVerificationError("secret 校验失败")
+    if repos.secrets.get_secret_raw() != data.get("secret_raw"):
+        raise MigrationVerificationError("secret 原始字节校验失败")
     if repos.source_meta.get_record() != data["source_meta"]:
         raise MigrationVerificationError("source_meta 时间/名称校验失败")
 
@@ -296,11 +318,7 @@ def _verify_collections(repos, data):
         raise MigrationVerificationError("last_delays/mtime 校验失败")
     if repos.ipq.load() != data["ipq"]:
         raise MigrationVerificationError("ipq 三键校验失败")
-    expected_sources = []
-    for rec in data["sources"]:
-        public = {k: v for k, v in rec.items() if k != "doc_path"}
-        expected_sources.append(public)
-    if repos.sources.list_sources() != expected_sources:
+    if repos.sources.list_sources() != data["sources"]:
         raise MigrationVerificationError("sources 索引校验失败")
 
 
@@ -315,6 +333,19 @@ def _record_import_events(store, result, data, now):
         repos.events.append(
             "legacy_source_missing", {"source_id": source_id},
             severity="warning", ts=now)
+    for drop in result["dropped_bindings"]:
+        repos.events.append(
+            "legacy_setting_binding_dropped",
+            {"field": "country_bindings", **drop},
+            severity="warning", ts=now)
+    for entry in result["source_warnings"]:
+        repos.events.append(
+            "legacy_source_normalized_dropped", entry,
+            severity="warning", ts=now)
+    for entry in result["ipq_warnings"]:
+        repos.events.append(
+            "legacy_ipq_record_dropped", entry,
+            severity="warning", ts=now)
     summary = {
         "settings": len(data["settings"]),
         "port_entries": len(data["entries"]),
@@ -324,6 +355,9 @@ def _record_import_events(store, result, data, now):
         "sources": len(data["sources"]),
         "state_errors": len(result["state_errors"]),
         "generated": list(result["generated"]),
+        "dropped_bindings": len(result["dropped_bindings"]),
+        "source_warnings": len(result["source_warnings"]),
+        "ipq_warnings": len(result["ipq_warnings"]),
     }
     repos.events.append("legacy_imported", summary, ts=now)
     repos.decisions.append(
@@ -338,21 +372,28 @@ def new_import_result():
         "state_errors": [],
         "generated": [],
         "source_files_missing": [],
+        "dropped_bindings": [],
+        "source_warnings": [],
+        "ipq_warnings": [],
         "legacy_ports": dict(DEFAULT_LOCAL_PORTS),
         "backup": None,
     }
 
 
 def import_legacy_into_store(paths, store, *, now, strict=False, backup=False,
-                             record_events=True):
+                             record_events=True, port_range=None, env=None):
     """读旧文件 -> 单事务写 store -> 校验 -> events/decision/pending。"""
+    if port_range is None:
+        port_range, _source = resolve_port_range(paths, env=env)
     result = new_import_result()
+    result["port_range"] = list(port_range)
     if backup:
         result["backup"] = backup_legacy_state(paths, now=now)
-    data = _read_all_legacy(paths, now, result, strict)
+    data = _read_all_legacy(paths, now, result, strict, port_range)
+    data["legacy_ports"] = dict(result["legacy_ports"])
     repos = StoreRepositories(store)
     with store.transaction():
-        _write_data(repos, data, store, now)
+        _write_data(repos, data, store, now, port_range)
         _verify_core(repos, data)
         _verify_collections(repos, data)
         if record_events:
@@ -374,14 +415,31 @@ def _remove_db_files(db_path):
             pass
 
 
-def initialize_empty_state(paths, now=None):
+def initialize_empty_state(paths, *, now=None, allow_broken_evidence=False,
+                           lock_timeout=30.0):
+    """空库初始化；损坏证据存在时默认拒绝（显式 allow 才重建）。"""
+    return _initialize_empty_state_locked(
+        paths, now, allow_broken_evidence=allow_broken_evidence,
+        lock_timeout=lock_timeout)
+
+
+def _initialize_empty_state_locked(paths, now, allow_broken_evidence=False,
+                                   lock_timeout=30.0):
     now = time.time() if now is None else float(now)
-    with StateStore(paths) as store:
-        repos = StoreRepositories(store)
-        repos.events.append(
-            "state_initialized", {"schema_version": 1}, ts=now)
-        store.set_meta("legacy_import_state", "empty", ts=now)
-        store.set_meta("state_initialized_at", str(float(now)), ts=now)
+    assert_no_broken_db_evidence(paths, allow=allow_broken_evidence)
+    with startup_lock(paths, timeout=lock_timeout):
+        with StateStore(
+                paths, allow_broken_evidence=allow_broken_evidence) as store:
+            repos = StoreRepositories(store)
+            with store.transaction():
+                repos.events.append(
+                    "state_initialized", {"schema_version": 1}, ts=now)
+                store.set_meta("legacy_import_state", "empty", ts=now)
+                store.set_meta(
+                    "state_initialized_at", str(float(now)), ts=now)
+        if allow_broken_evidence:
+            archive_broken_db_evidence(
+                paths.state_db_path, paths.backup_root, now=now)
     result = new_import_result()
     result["action"] = "initialized_empty"
     return result
@@ -393,10 +451,16 @@ def _already_result(paths):
     return result
 
 
-def migrate_legacy_state(paths, *, now=None, backup=True, strict=False):
-    now = time.time() if now is None else float(now)
+def _unique_temp_db_path(base, tag):
+    return "%s.%s.%d.%d" % (base, tag, os.getpid(), time.time_ns())
+
+
+def _migrate_locked(paths, now, backup, strict, port_range, env,
+                    allow_broken_evidence):
     if os.path.exists(paths.state_db_path):
-        with StateStore(paths) as store:
+        with StateStore(
+                paths,
+                allow_broken_evidence=allow_broken_evidence) as store:
             marker = store.get_meta("legacy_import_state")
         if marker == "done":
             return _already_result(paths)
@@ -407,15 +471,17 @@ def migrate_legacy_state(paths, *, now=None, backup=True, strict=False):
         raise StoreError(
             "state.sqlite3 已存在但 legacy_import_state 未知：拒绝覆盖")
     if not has_legacy_files(paths):
-        return initialize_empty_state(paths, now=now)
+        return initialize_empty_state(
+            paths, now=now, allow_broken_evidence=allow_broken_evidence)
+    if port_range is None:
+        port_range, _source = resolve_port_range(paths, env=env)
     backup_res = backup_legacy_state(paths, now=now) if backup else None
-    temp_db = paths.state_db_path + ".tmp"
-    _remove_db_files(temp_db)
+    temp_db = _unique_temp_db_path(paths.state_db_path, "migrate")
     temp_store = StateStore(paths.with_db_path(temp_db))
     try:
         result = import_legacy_into_store(
             paths, temp_store, now=now, strict=strict, backup=False,
-            record_events=True)
+            record_events=True, port_range=port_range)
     except BaseException:
         temp_store.close()
         _remove_db_files(temp_db)
@@ -430,13 +496,29 @@ def migrate_legacy_state(paths, *, now=None, backup=True, strict=False):
     os.replace(temp_db, paths.state_db_path)
     os.chmod(paths.state_db_path, 0o600)
     atomic.fsync_dir(paths.runtime_dir)
-    final_store = StateStore(paths)
+    final_store = StateStore(
+        paths, allow_broken_evidence=allow_broken_evidence)
     try:
         export_res = export_legacy_state(
-            paths, final_store, now=now, ports=result["legacy_ports"])
+            paths, final_store, now=now, ports=result["legacy_ports"],
+            port_range=port_range)
     finally:
         final_store.close()
+    if allow_broken_evidence:
+        archive_broken_db_evidence(
+            paths.state_db_path, paths.backup_root, now=now)
     result["backup"] = backup_res
     result["export"] = export_res
     result["action"] = "migrated"
     return result
+
+
+def migrate_legacy_state(paths, *, now=None, backup=True, strict=False,
+                         port_range=None, env=None,
+                         allow_broken_evidence=False, lock_timeout=30.0):
+    now = time.time() if now is None else float(now)
+    assert_no_broken_db_evidence(paths, allow=allow_broken_evidence)
+    with startup_lock(paths, timeout=lock_timeout):
+        return _migrate_locked(
+            paths, now, backup, strict, port_range, env,
+            allow_broken_evidence)

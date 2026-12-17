@@ -10,9 +10,9 @@ from .repos_state import (DelaysRepository, IpqRepository,
 
 
 class StoreRepositories:
-    def __init__(self, store):
+    def __init__(self, store, port_range=None):
         self.store = store
-        self.settings = SettingsRepository(store)
+        self.settings = SettingsRepository(store, port_range=port_range)
         self.secrets = SecretsRepository(store)
         self.local = LocalIdentityRepository(store)
         self.source_meta = SourceMetaRepository(store)

@@ -1,8 +1,11 @@
 """旧状态文件的宽容归一（迁移读取 / 导出格式 / 纯校验）。"""
 import copy
+import re
 import secrets
 import time
 import uuid
+
+from .paths import DEFAULT_PORT_RANGE
 
 DEFAULT_SETTINGS = {
     "max_ms": 500,
@@ -19,7 +22,6 @@ DEFAULT_SETTINGS = {
     "country_bindings": {},
 }
 KNOWN_SETTING_KEYS = tuple(DEFAULT_SETTINGS)
-DEFAULT_PORT_RANGE = (20000, 20999)
 ENTRY_MODES = ("random", "sticky", "specify", "chain")
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
@@ -62,7 +64,8 @@ def _meta_stamp(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
 
 
-def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False):
+def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False,
+                           dropped=None):
     """国家→端口绑定：只收两位已知国家码 + 端口范围内的整数端口。"""
     out = {}
     if raw is None:
@@ -70,6 +73,9 @@ def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False):
     if not isinstance(raw, dict):
         if strict:
             raise ValueError("country_bindings 要写成 {国家码: 端口}")
+        if dropped is not None:
+            dropped.append({"country": None, "port": raw,
+                            "reason": "not_mapping"})
         return out
     first, last = port_range
     for code, port in raw.items():
@@ -79,6 +85,9 @@ def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False):
                 raise ValueError(
                     "country_bindings 里的国家码 %r 不认识（用两位码，如 JP）"
                     % code)
+            if dropped is not None:
+                dropped.append({"country": code, "port": port,
+                                "reason": "unknown_country"})
             continue
         try:
             port = int(port)
@@ -87,12 +96,19 @@ def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False):
                 raise ValueError(
                     "country_bindings 里 %s 的端口不是整数：%r"
                     % (code, port)) from None
+            if dropped is not None:
+                dropped.append({"country": code, "port": port,
+                                "reason": "invalid_port"})
             continue
         if not (first <= port <= last):
             if strict:
                 raise ValueError(
                     "country_bindings 里 %s 的端口 %d 不在允许范围 %d-%d 内"
                     % (code, port, first, last))
+            if dropped is not None:
+                dropped.append({"country": code, "port": port,
+                                "reason": "out_of_range",
+                                "allowed": [first, last]})
             continue
         if strict and port in out.values():
             other = next(k for k, v in out.items() if v == port)
@@ -103,7 +119,7 @@ def clean_country_bindings(raw, port_range=DEFAULT_PORT_RANGE, strict=False):
     return out
 
 
-def normalize_settings(raw, port_range=DEFAULT_PORT_RANGE):
+def normalize_settings(raw, port_range=DEFAULT_PORT_RANGE, dropped=None):
     """只保留已知键；country_bindings 宽容清洗；非 dict 返回 None（坏状态）。"""
     if not isinstance(raw, dict):
         return None
@@ -112,7 +128,8 @@ def normalize_settings(raw, port_range=DEFAULT_PORT_RANGE):
         if key not in raw:
             continue
         if key == "country_bindings":
-            out[key] = clean_country_bindings(raw[key], port_range)
+            out[key] = clean_country_bindings(
+                raw[key], port_range, dropped=dropped)
         else:
             out[key] = raw[key]
     return out
@@ -307,7 +324,36 @@ def ipq_record_sources(rec):
     return srcs
 
 
-def normalize_ipq(raw):
+def _clean_node_ip(node_ip, dropped=None):
+    cleaned = {}
+    for name, rec in node_ip.items():
+        if not isinstance(rec, dict):
+            if dropped is not None:
+                dropped.append({"node": str(name), "reason": "not_dict"})
+            continue
+        ip = rec.get("ip")
+        if ip is None or isinstance(ip, (dict, list)):
+            if dropped is not None:
+                dropped.append({"node": str(name), "reason": "missing_ip"})
+            continue
+        ip_text = str(ip).strip()
+        if not ip_text:
+            if dropped is not None:
+                dropped.append({"node": str(name), "reason": "missing_ip"})
+            continue
+        item = {"ip": ip_text}
+        ts = rec.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            if ts == ts and ts not in (float("inf"), float("-inf")):
+                item["ts"] = ts
+        elif "ts" in rec and rec.get("ts") is not None:
+            if dropped is not None:
+                dropped.append({"node": str(name), "reason": "bad_ts"})
+        cleaned[name] = item
+    return cleaned
+
+
+def normalize_ipq(raw, dropped=None):
     """三顶层宽容归一；旧节点画像缺 score_parts/sources 按 ipq_record_sources 补齐。"""
     if not isinstance(raw, dict):
         return None
@@ -315,6 +361,8 @@ def normalize_ipq(raw):
     nodes = {}
     for name, rec in nodes_raw.items():
         if not isinstance(rec, dict):
+            if dropped is not None:
+                dropped.append({"node": str(name), "reason": "bad_node"})
             continue
         item = dict(rec)
         if not (isinstance(item.get("score_parts"), int)
@@ -328,8 +376,107 @@ def normalize_ipq(raw):
     return {
         "nodes": nodes,
         "ips": copy.deepcopy(ips),
-        "node_ip": copy.deepcopy(node_ip),
+        "node_ip": _clean_node_ip(node_ip, dropped),
     }
+
+
+def _cron_field_values(text, lo, hi):
+    if not text:
+        return None
+    values = set()
+    for part in text.split(","):
+        if not part:
+            return None
+        if "/" in part:
+            base, _sep, step_text = part.partition("/")
+            if "/" in step_text or not base or not step_text:
+                return None
+            if not re.fullmatch(r"\d+", step_text):
+                return None
+            step = int(step_text)
+            if step <= 0:
+                return None
+            has_step = True
+        else:
+            base, step, has_step = part, 1, False
+        if base == "*":
+            start, end = lo, hi
+        elif "-" in base:
+            left, _sep, right = base.partition("-")
+            if (not left or not right or "-" in right
+                    or not re.fullmatch(r"\d+", left)
+                    or not re.fullmatch(r"\d+", right)):
+                return None
+            start, end = int(left), int(right)
+            if start > end:
+                return None
+        else:
+            if not re.fullmatch(r"\d+", base):
+                return None
+            start = int(base)
+            end = hi if has_step else start
+        if not (lo <= start <= hi and lo <= end <= hi):
+            return None
+        values.update(range(start, end + 1, step))
+    return values or None
+
+
+def _cron_expr_valid(expr):
+    if not isinstance(expr, str) or not expr.strip():
+        return False
+    if expr.strip().startswith("@"):
+        return False
+    parts = expr.strip().split()
+    if len(parts) != 5:
+        return False
+    ranges = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+    parsed = []
+    for text, (lo, hi) in zip(parts, ranges):
+        vals = _cron_field_values(text, lo, hi)
+        if vals is None:
+            return False
+        parsed.append(vals)
+    if parts[2] != "*" and parts[4] == "*":
+        possible = False
+        for month in parsed[3]:
+            max_day = 29 if month == 2 else (
+                30 if month in (4, 6, 9, 11) else 31)
+            if any(day <= max_day for day in parsed[2]):
+                possible = True
+                break
+        if not possible:
+            return False
+    return True
+
+
+def _normalize_source_optionals(out):
+    for key in ("name", "kind", "location", "url", "sha256",
+                "sha256_short", "imported_at"):
+        if key in out:
+            if out[key] is None:
+                out.pop(key, None)
+            else:
+                out[key] = str(out[key])
+    for key in ("order", "size", "nodes"):
+        if key not in out:
+            continue
+        value = out[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            out.pop(key, None)
+        elif value != value or value in (float("inf"), float("-inf")):
+            out.pop(key, None)
+        else:
+            out[key] = int(value)
+    if "enabled" in out:
+        if out["enabled"] is None:
+            out.pop("enabled", None)
+        else:
+            out["enabled"] = bool(out["enabled"])
+    if "doc_path" in out and (
+            not isinstance(out["doc_path"], str)
+            or not out["doc_path"].strip()):
+        out.pop("doc_path", None)
+    return out
 
 
 def normalize_source_record(raw):
@@ -356,23 +503,31 @@ def normalize_source_record(raw):
     out["last_error"] = str(out.get("last_error") or "")
     if not isinstance(out.get("last_diff"), dict):
         out["last_diff"] = None
-    if not out["cron"]:
+    if not out["cron"] or not _cron_expr_valid(out["cron"]):
         out["next_run"] = None
+    out = _normalize_source_optionals(out)
     sha = out.get("sha256")
     if isinstance(sha, str) and sha and not out.get("sha256_short"):
         out["sha256_short"] = sha[:16]
     return out
 
 
-def normalize_sources(raw, now=None):
+def normalize_sources(raw, now=None, dropped=None):
     """sources.json 只接受数组；跳过无 id 的行；非法根返回 None（坏状态）。"""
     if not isinstance(raw, list):
         return None
     out = []
+    seen = set()
     for item in raw:
         if not isinstance(item, dict) or not item.get("id"):
             continue
         rec = normalize_source_record(item)
         if rec is not None:
+            if rec["id"] in seen:
+                if dropped is not None:
+                    dropped.append({"id": rec["id"],
+                                    "reason": "duplicate_id"})
+                continue
+            seen.add(rec["id"])
             out.append(rec)
     return out

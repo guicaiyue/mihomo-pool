@@ -8,6 +8,7 @@ from .errors import RollbackRecoveryError, StrictImportError
 from .legacy_export import export_legacy_state
 from .legacy_import import (has_legacy_files, import_legacy_into_store,
                             initialize_empty_state, migrate_legacy_state)
+from .lock import startup_lock
 from .manifest import detect_rollback
 from .repositories import StoreRepositories
 from .store import StateStore
@@ -35,16 +36,39 @@ def _startup_db(paths, now, retry_pending):
         store.close()
 
 
-def startup_step(paths, *, now=None, retry_pending=True):
-    """启动唯一决策入口：无 DB -> 初始化/迁移；有 DB -> pending 优先再检测。"""
+def _first_startup(paths, now, retry_pending, port_range, env,
+                   allow_broken_evidence, lock_timeout):
+    """无 DB：有旧文件则迁移，否则初始化空库；另一进程刚做完则按有 DB 处理。"""
+    if has_legacy_files(paths):
+        res = migrate_legacy_state(
+            paths, now=now, port_range=port_range, env=env,
+            allow_broken_evidence=allow_broken_evidence,
+            lock_timeout=lock_timeout)
+        if res.get("action") in ("already_migrated", "already_initialized"):
+            return _startup_db(paths, now, retry_pending)
+        return {"action": "migrated", "migration": res}
+    res = initialize_empty_state(
+        paths, now=now, allow_broken_evidence=allow_broken_evidence,
+        lock_timeout=lock_timeout)
+    if res.get("action") == "already_initialized":
+        return _startup_db(paths, now, retry_pending)
+    return {"action": "initialized", "result": res}
+
+
+def startup_step(paths, *, now=None, retry_pending=True, port_range=None,
+                 env=None, allow_broken_evidence=False, lock_timeout=30.0):
+    """启动唯一决策入口：无 DB -> 初始化/迁移；有 DB -> pending 优先再检测。
+
+    整个决策/迁移/首次导出都持 ``runtime/state.lock``（跨进程 flock）：并发拉起时
+    只有一个进程迁移，另一进程等它释放后走「有 DB」分支，既不会重复迁移/导出，
+    也不会互删临时库或把对方的临时库移成 .broken 证据。
+    """
     now = time.time() if now is None else float(now)
-    if not os.path.exists(paths.state_db_path):
-        if has_legacy_files(paths):
-            res = migrate_legacy_state(paths, now=now)
-            return {"action": "migrated", "migration": res}
-        res = initialize_empty_state(paths, now=now)
-        return {"action": "initialized", "result": res}
-    return _startup_db(paths, now, retry_pending)
+    with startup_lock(paths, timeout=lock_timeout):
+        if not os.path.exists(paths.state_db_path):
+            return _first_startup(paths, now, retry_pending, port_range, env,
+                                  allow_broken_evidence, lock_timeout)
+        return _startup_db(paths, now, retry_pending)
 
 
 def _append_recovery_events(store, decision, db_backup, now):
@@ -67,11 +91,17 @@ def _remove_tmp_db(db_path):
             pass
 
 
-def recover_after_rollback(paths, *, now=None):
+def recover_after_rollback(paths, *, now=None, lock_timeout=30.0):
     """ADR 0004 推荐策略：备份当前 DB -> 严格按旧 JSON 重导 -> 新 manifest。"""
     now = time.time() if now is None else float(now)
+    with startup_lock(paths, timeout=lock_timeout):
+        return _recover_after_rollback_locked(paths, now)
+
+
+def _recover_after_rollback_locked(paths, now):
     store = StateStore(paths)
-    temp_db = paths.state_db_path + "-recovery.tmp"
+    temp_db = "%s.recovery-%d-%d" % (paths.state_db_path, os.getpid(),
+                                     time.time_ns())
     try:
         decision = detect_rollback(paths, store, now=now)
         if decision["action"] != "rollback_detected":

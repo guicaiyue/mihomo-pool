@@ -23,6 +23,7 @@
 ## 2. 基线与门禁实测
 
 - 基线 SHA：`9722daaa86b973d240703096fe59b1068c0574b0`；分支 `refactor/m2-1-store-foundation`。
+  （返工轮的实际 head/门禁数字见 §9.2–§9.3；本节是首轮开发时的基线快照。）
 - worktree 无 `.venv`/`bin/mihomo`：按任务书用主检出 venv Python，并在本地（gitignored）软链
   `bin/mihomo`；不提交。基线门禁现跑：
   - `tests/run_all.py`：`Ran 992 tests in 80.630s` / `OK` / `mihomo-pool tests: 992/992 passed`
@@ -161,6 +162,7 @@
 - [x] 更新 `tests/fixtures/state_files_snapshot.json`（新文件名）
 - [x] 全量门禁 + 前端门禁 + `git diff --name-only` 边界证明；写 plan 实测数字
 - [x] `neat-freak` 收尾对齐文档/工作区
+- [x] 返工轮（§9）：独立检查 2 BLOCKER + 3 MAJOR + MINOR 逐条修复 + 17 条新负例红→绿
 
 ## 5. 回滚方式
 
@@ -206,3 +208,132 @@
   `local.json`/`secret`/`.portpool-claims`/`.run-all-import.lock`）。
 - PR：https://github.com/guicaiyue/mihomo-pool/pull/147（分支 `refactor/m2-1-store-foundation`；
   最终 head SHA 见 `git rev-parse HEAD` / worker_done 回执）。
+
+## 9. 返工轮：独立检查 BLOCK 的逐条修复（2 BLOCKER + 3 MAJOR + MINOR）
+
+- 触发：独立检查报告 `check-m2-1.md`（对 head `3b3a5db` 结论 **BLOCK**）与返工清单
+  `rework-m2-1.md`；同一 PR #147/同一分支追加修复，不开新 PR、不改 base。
+- 本轮 diff（`git diff --shortstat 3b3a5db HEAD`）：**19 files changed, 1605 insertions(+), 151 deletions(-)**
+  （含新增 `mihomo_pool/adapters/store/lock.py`）；
+  仍然**不接运行时**、不触 danger 区（证明见 §9.5）。
+- 上一任返工 worker 留下的未提交改动按「保留有价值部分 + 修 bug + 补缺口」处理：保留其
+  `store.assert_no_broken_db_evidence`、`backup.archive_broken_db_evidence`/`restore_database`
+  重写、`manifest.detect_rollback` generation 校验、`paths.resolve_port_range`、`lock.py`、
+  `legacy_export` 的 ports/meta/force 链、`atomic` 私有 tmp/符号链接拒绝、`source_meta` 隔离、
+  secret 原始字节等方向；修掉其 `initialize_empty_state(allow_broken_evidence=…)` 漏参
+  （真实 `TypeError` 隐患）、`startup_step` 未持锁导致并发双 `migrated`、脱敏只覆盖 payload 键、
+  4 个新用例把 `make_full_fixture()` 的返回值当路径再包一层 `StatePaths()`（测试自身 bug）、
+  以及一条把「合法 `name` 必须保留」写反成 `assertNotIn("name", …)` 的断言。
+
+### 9.1 逐条修复
+
+| 编号 | 缺陷（检查报告） | 修复 | 文件 | 红→绿负例 |
+| --- | --- | --- | --- | --- |
+| **BLOCKER 1** | 损坏/0 字节/半写/坏结构 DB 只当次 fail-closed，第二次启动静默重导旧 JSON 或空初始化 | `store.assert_no_broken_db_evidence(paths, allow=False)` 扫 `state.sqlite3.broken-*`、`-wal.broken-*`、`-shm.broken-*`，命中即 `StoreCorruptionError`（提示人工恢复）；`StateStore(..., allow_broken_evidence=False)` **构造即检查**（直接二次 `StateStore` 也拒绝）；`migrate_legacy_state`/`initialize_empty_state` 入口同样前置检查；`.broken` 证据不被覆盖、旧文件不动、不新建 DB。显式恢复入口：`restore_database` 成功后 `archive_broken_db_evidence` 把证据归档到 `runtime/legacy-state-backup/broken-db-<ts>/`（留证据、解除阻塞），人工重建走 `initialize_empty_state(allow_broken_evidence=True)` | `store.py`、`paths.py`（`broken_db_evidence`）、`legacy_import.py`、`backup.py` | `test_damaged_db_fail_closed_persists_across_restarts_with_legacy`、`..._without_legacy`、`test_damaged_db_variants_fail_closed_after_first_quarantine`（0 字节/垃圾/截断半写/坏 `schema_migrations` 结构）、`test_explicit_restore_recovers_from_quarantined_db` |
+| **BLOCKER 2** | 迁移硬编码 `20000-20999`，生产 `22000-22999` 的 `country_bindings` 静默丢弃、无证据 | `paths.parse_port_range`/`resolve_port_range` 按既有优先级 **`configs/ports.conf` > `MPOOL_PORT_RANGE` > 默认 20000-20999** 解析（坏配置 `PortRangeConfigError` fail-closed）；整链显式注入：`startup_step(port_range=/env=)` → `migrate_legacy_state` → `import_legacy_into_store` → `normalize_settings(port_range, dropped=)` → `clean_country_bindings`；`StoreRepositories(store, port_range=)`、`SettingsRepository.replace_all/set_many/get_effective` 全部支持注入，未注入时按同一优先级解析；被丢弃的旧绑定进 `result["dropped_bindings"]` → `legacy_setting_binding_dropped` 警告事件 + import 摘要/decision 计数（不再静默） | `paths.py`、`normalize.py`、`legacy_import.py`、`repos_state.py`、`repositories.py`、`startup.py` | `test_config_ports_conf_production_range_preserves_bindings`（JP 22501 保留；US 23001/DE 20501 丢弃且有事件）、`test_env_and_config_port_range_priority_and_repository_roundtrip`（env 优先默认、conf 优先 env、repo 保存 22501、越界仍 `ValueError`） |
+| **MAJOR 1** | pending/export 重试把 `local.json` 自定义三端口重置为 7893/17990/8443 | 迁移把 `legacy_ports` 持久化到 `meta.local_ports`；`export_legacy_state` 端口解析顺序 **显式 `ports` > `meta.local_ports` > 现有 `local.json` > 默认**，绝不用默认值静默覆盖已有值；每轮导出把解析结果写回 meta | `legacy_import.py`、`legacy_export.py` | `test_pending_retry_preserves_local_ports_after_export_failure`、`test_pending_retry_preserves_ports_after_manifest_failure`（且 manifest 与 local 内容 hash 一致）、`test_secret_trailing_newline_bytes_preserved_including_retry` |
+| **MAJOR 2** | `restore_database` 恢复旧备份后 DB 与文件/manifest 静默分叉、`export_generation` 非单调、`force` 被忽略 | `detect_rollback` 新增 `db_generation != manifest_generation or outbox_max > db_generation` → `generation_mismatch`（fail-closed，需显式重导/恢复）；`restore_database` 校验（`quick_check` + `inspect_schema`）→ 计算 `new_gen = max(db_gen, db_pending, outbox_max, manifest_gen)+1` → 写 pending + outbox + `db_restored` 事件 → 原子替换（`-wal`/`-shm` 先挪开，失败回滚）→ 归档 `.broken` 证据；`export_legacy_state(force=True)` 真正实现（`mark_export_dirty(min_generation=max(manifest, pending))`）；`mark_export_dirty` 把 outbox max 与显式 floor 计入 | `backup.py`、`manifest.py`、`legacy_export.py`、`store.py` | `test_restore_old_backup_aligns_files_and_generation_monotonic`、`test_export_force_reexports_without_pending_monotonic` |
+| **MAJOR 3** | 双进程同时启动：固定 `state.sqlite3.tmp`、无锁，互删/互移临时 DB | 新增 `lock.py`：`runtime/state.lock` **flock 独占**（同线程可重入、跨进程 poll 到 `timeout`（默认 30s）后 `StoreBusyError`，锁文件不删除以免 inode 竞争、0600）；`startup_step`（含迁移/首次导出/pending 重试）、`migrate_legacy_state`、`initialize_empty_state`、`recover_after_rollback` 全在锁内；临时 DB 改唯一名（`state.sqlite3.migrate-<pid>-<ns>`）且只清自己的文件；`_unique_backup_dir` 用 `os.mkdir` 原子创建；后到的进程拿到 `already_migrated` 后走「有 DB」分支返回 `normal`（幂等，不重复导出） | `lock.py`（新）、`startup.py`、`legacy_import.py`、`backup.py`、`errors.py`（`StoreBusyError`） | `test_concurrent_process_startup_is_safe`（fork 双进程 + barrier；断言无 err、恰好 1 个 `migrated` + 1 个 `normal`、generation=1、manifest 存在、无临时残留） |
+| MINOR 1 | 合法 JSON 坏类型（sources `name:null`/`order:"0"`、ipq `node_ip` 异常）导致整次迁移校验失败 | `normalize_source_record`/`_normalize_source_optionals`：null 丢弃、非数字 `order/size/nodes` 丢弃、`doc_path` 规范化；`normalize_sources` 去重（`source_warnings` 记 `duplicate_id`）；`normalize_ipq`/`_clean_node_ip`：`ip` 统一 str、非数字 `ts` 丢弃并记 `ipq_warnings`；`list_sources` 补回 `doc_path`（导出不再丢旧字段） | `normalize.py`、`repos_state.py`、`legacy_import.py` | `test_malformed_valid_json_sources_ipq_normalize_and_doc_path` |
+| MINOR 2 | `source_meta.json` 合法 JSON 但不可用时不隔离不导出，后续启动常驻 `report_extra` | `_read_source_meta`：非 dict/无可用时间 → `_bad_file`（`.broken` 证据 + `state_errors`），不再静默 None | `legacy_import.py` | `test_unusable_source_meta_quarantined_and_next_start_normal`（3 种负载下次启动 `normal`） |
+| MINOR 3 | `secret` 尾随空白/换行导出字节被改写 | 值语义仍按 legacy `.strip()`，但**原始字节**存 `meta.secret_raw_b64`，导出优先写原始字节 → 逐字节一致；非 UTF-8 二进制仍按坏文件证据 + 生成新 secret（strict 模式 fail-closed） | `legacy_import.py`、`repos_state.py`、`legacy_export.py` | `test_secret_trailing_newline_bytes_preserved_including_retry`（33 字节往返 + manifest sha 一致） |
+| MINOR 4 | 原子写临时文件先 0644 后 chmod；symlink/证据权限副作用 | `_open_private_tmp` 用 `os.open(O_CREAT|O_EXCL, mode)` 创建即 0600；`atomic_write_bytes`/`write_if_changed_bytes` 对符号链接直接 `StoreError`（不改外部目标 mode/mtime、不替换链接）；`quarantine_file` 证据 chmod 0600 | `atomic.py` | `test_atomic_temp_private_symlink_rejected_evidence_private` |
+| MINOR 5 | 审计只脱敏 payload 键名，`reason`/`subject`/`actor` 与非 dict payload 不脱敏 | `redact.py` 新增 `sensitive_values`/`redact_text`/`redact_url_token`：按**已知敏感值**（secret、`ipq_ipapi_key`、`cf_base`、订阅 URL 及其 token）+ `token=/key=/secret=…`、`bearer …` 形态脱敏；`EventsRepository` 的 `actor`/`payload`、`DecisionsRepository` 的 `subject`/`reason`/`payload` 全部过一遍（非 dict payload 也处理） | `redact.py`、`repos_audit.py` | `test_audit_redacts_free_text_actor_reason_and_string_payload` |
+| MINOR 6 | sources 非法 cron 不清 `next_run`；`doc_path` 导出丢失；重复 id 抛原始 `IntegrityError` | 非法/空 cron → `next_run=None`，合法 cron 保留快照值；`doc_path` 迁移写入并导出；重复 id 去重 + warning；`node_chains` 保持 M2-2 归属（schema v1 已含表，本 PR 只做基础迁移/导出） | `normalize.py`、`repos_state.py`、`legacy_import.py` | `test_invalid_cron_clears_next_run_valid_snapshot_kept`、`test_malformed_valid_json_sources_ipq_normalize_and_doc_path` |
+
+**NIT 处理**
+
+- `export_legacy_state(force=…)` 实现（不再"接受但忽略"）。
+- `read_manifest`：只接受 `LEGACY_STATE_RELATIVE_PATHS` 内的相对路径（拒未知路径/manifest 自身/
+  非 64 位 hex sha/非有限 `exported_at`）；`detect_rollback` 的 generation 一致性见 MAJOR 2。
+- `backup_database` 用 `try/finally` 关闭 src/dst 连接（异常不泄漏）；`restore_database` 先挪
+  `-wal`/`-shm` 再替换、失败回滚，避免旧 DB 失去 WAL。
+- `initialize_empty_state` 的初始化事件与 `legacy_import_state=empty` 标记同一个事务（不再有
+  「DB 存在但 marker 缺失」的中间态）。
+- `_read_json_checked` 捕获 `RecursionError`（深嵌套坏 JSON 走证据而不是崩）。
+- `startup_step` 的 pending 重试返回 `detection`（导出后立刻校验 manifest/DB 是否对齐）。
+- 仍保留（有依据，不算缺陷）：`record_export_failure` 的记录动作本身用宽 `except`——失败记账
+  不能掩盖原始 `ExportError`；`backup_database(now=…)` 参数保留未用（签名一致，未来记账用）；
+  manifest 少列一个**存在**的文件时判 `report_extra` 诊断而非 fail-closed——旧文件合法缺失无法
+  与「该有却没有」区分，数据不丢，只有 generation 不一致才 fail-closed。
+
+### 9.2 红→绿（本轮现跑）
+
+红（对阻塞 head `3b3a5db` 跑本轮新增负例，`git archive 3b3a5db` 到临时目录 + 拷入新测试）：
+
+```text
+$ python -m unittest tests.test_store_migration.CheckRegressionTests
+Ran 17 tests in 0.093s
+FAILED (failures=21, errors=1)
+# 关键失败摘录
+AssertionError: StoreCorruptionError not raised          # BLOCKER 1（6 处 subTest）
+AssertionError: {'JP': 22501} != {'DE': 20501}           # BLOCKER 2（生产端口段被丢）
+AssertionError: Tuples differ: (21001,21002,21003) != (7893,17990,8443)   # MAJOR 1
+AssertionError: 'exported' != 'up_to_date'              # MAJOR 2（force 无效）
+AssertionError: [('err',0,'OperationalError','table meta already exists')] is not false  # MAJOR 3
+AssertionError: 'aaaa…' unexpectedly found in '{"events": …'   # MINOR 5（脱敏泄漏）
+AssertionError: 123.0 is not None                       # MINOR 6（坏 cron 未清 next_run）
+```
+
+绿（本 worktree，修复后）：
+
+```text
+$ python -m unittest tests.test_store_migration       → Ran 40 tests in 0.345s / OK
+$ python -m unittest tests.test_architecture          → Ran 17 tests in 0.330s / OK
+$ python -W error::ResourceWarning -m unittest tests.test_store_migration tests.test_architecture
+                                                      → Ran 57 tests in 0.699s / OK
+```
+
+### 9.3 门禁实测（本轮现跑，非旧数字）
+
+| 命令 | 实测结果 |
+| --- | --- |
+| `.venv/bin/python tests/run_all.py` | `Ran 1032 tests in 82.554s` / `OK` / `mihomo-pool tests: 1032/1032 passed`（0 skip；上一轮 1015 + 本轮 17 条新负例） |
+| `node tools/ui-audit.mjs` | `52 pass / 0 warn / 0 fail · 14 项检查域` / `ui-audit: OK` |
+| `node tools/contrast-check.mjs` | `42/42 过 4.5:1` |
+| `node tools/panel-nodes-smoke.mjs` | `OK`（节点/延迟/出口 IP/地理/状态 + testAll/runNodeTest/release/conflict） |
+| 架构守卫 | 模块 ≤1000 行（最大 `repos_state.py` 600 行）、函数 ≤80 行、分层依赖方向、import 无副作用、`state.lock` 已入快照与 `STATE_MIGRATION_MATRIX` |
+
+### 9.4 仓库外的独立复核脚本（不进仓库，直接打 public API）
+
+除新增用例，本轮另在 `/tmp` 用独立脚本复核（不落在仓库内、不读真实 `runtime/`）：
+
+```text
+corrupt/zero|garbage, legacy=True|False: first=StoreCorruptionError second=StoreCorruptionError
+    direct=StoreCorruptionError db_exists=False evidence_stable=True files_untouched=True
+bad_schema / half_written: 两次均 StoreCorruptionError，DB 未被重建
+-wal.broken-* / -shm.broken-* 单独存在: 两次均 StoreCorruptionError，直接 StateStore 也拒绝
+unknown schema（缺 schema_migrations）: UnknownSchemaError ×2，DB 仍在且未被移走
+explicit_restore: evidence_left=[] first=export_retried second=normal secret_bytes=True
+ports.conf 22000-22999: bindings={'JP':22501,'FR':22000,'SG':22999} dropped_event=True（US 23001/DE 20501 丢弃有事件）
+env 22000-22999: {'JP':22501}；默认段: {'JP':20501}（22501 丢弃）
+repo range: saved={'JP':22501} out_of_range=ValueError
+pending/export_fail|manifest_fail: action=export_retried ports=(21001,21002,21003) manifest_matches=True
+restore: gen_before=2 db=1200 file=4321 detect=retry_export force=exported/4 manifest_gen=4 next_dirty=5 file_after=1200
+concurrent×3: ['ok:migrated','ok:normal'] gen=1 manifest=True leftovers=[]
+source_meta({"name":"x"}/[]/"hello"): errors=1 broken=1 next=normal
+secret newline: bytes=33 exported_bytes_equal=True
+atomic: tmp_modes=[0o600] symlink_errs=['StoreError','StoreError'] still_link=True victim_mode=0o644 evidence_mode=0o600
+redact: leaks=[] redacted_marker=True
+sources bad types: migrated=True count=1 doc_path=configs/sources/main.yaml warnings=[duplicate_id]
+```
+
+### 9.5 边界证明
+
+`git diff --name-only 3b3a5db HEAD` 本轮只含 19 个文件：`docs/STATE_MIGRATION_MATRIX.md`、
+`docs/plan/m2-1-store-foundation.md`（本计划 §9）、
+`mihomo_pool/adapters/store/{atomic,backup,errors,legacy_export,legacy_import,lock(新),manifest,normalize,paths,redact,repos_audit,repos_state,repositories,startup,store}.py`、
+`tests/fixtures/state_files_snapshot.json`、`tests/test_store_migration.py`、本计划文档。
+未改 `server.py`/`mihomo_mgr.py`/`index.html`/`static/`/`tools/panel-*`/`deploy*`/`Dockerfile`/
+`pipeline.conf`，未提交 `runtime/`、`configs/`、`.env`、`bin/mihomo`；测试只用临时目录。
+
+### 9.6 未决 / 归属（本轮明确不做假实现）
+
+- `source_meta` 缺失时回退 `source.yaml` mtime：**M2-3**（`PR_PLAN.md` 已列）；
+- `node_chains` 域完整迁移/导出与 `schema` 演进：**M2-2**（v1 已含 `node_chains` 表，本 PR 只落表 + 基础导入导出）；
+- `sqlite3`/WAL 生产基础镜像预检与 NAS bind mount 演练：**M2-6**；
+- 运行时接入/默认后端切换/`/diagnose`/`/decisions`：**M2-2..M2-6、M3-3**；
+- M2-2+ 调 `SettingsRepository`/`StoreRepositories` 时若既未显式传 `port_range`、`configs/ports.conf`
+  也不可解析，则按默认段处理——生产入口（M2-6）必须显式注入；坏 `ports.conf`/`MPOOL_PORT_RANGE`
+  抛 `PortRangeConfigError` fail-closed，不静默退回默认段；
+- 停写/退场 `legacy_export`、清旧文件、删旧数据仍需另行审批（M5）。

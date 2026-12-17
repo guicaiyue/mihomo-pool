@@ -7,17 +7,83 @@ from .errors import ExportError
 from .normalize import DEFAULT_LOCAL_PORTS
 from .repositories import StoreRepositories
 
+LOCAL_PORTS_META_KEY = "local_ports"
 
-def normalize_ports(ports):
+
+def normalize_ports(ports, base_ports=None):
+    base = dict(DEFAULT_LOCAL_PORTS if base_ports is None else base_ports)
     if ports is None:
-        return dict(DEFAULT_LOCAL_PORTS)
+        return {key: int(base[key]) for key in DEFAULT_LOCAL_PORTS}
     if not isinstance(ports, dict):
         raise ValueError("ports 必须是 dict")
     out = {}
     for key in ("mixed_port", "vless_port", "cfws_port"):
-        value = ports.get(key, DEFAULT_LOCAL_PORTS[key])
-        out[key] = int(value)
+        value = ports.get(key, base.get(key, DEFAULT_LOCAL_PORTS[key]))
+        if isinstance(value, bool):
+            raise ValueError("ports 值不能是 bool：%r" % (value,))
+        try:
+            out[key] = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("ports.%s 不是整数：%r" % (key, value)) from None
     return out
+
+
+def _ports_from_meta(store):
+    raw = store.get_meta(LOCAL_PORTS_META_KEY)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return normalize_ports(data)
+    except ValueError:
+        return None
+
+
+def _ports_from_existing_local(target_paths):
+    path = target_paths.local_path
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for key in ("mixed_port", "vless_port", "cfws_port"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        out[key] = value
+    return out
+
+
+def _resolve_ports(store, target_paths, ports):
+    meta = _ports_from_meta(store)
+    file_ports = _ports_from_existing_local(target_paths)
+    base = meta or file_ports or DEFAULT_LOCAL_PORTS
+    return normalize_ports(ports, base_ports=base), meta
+
+
+def _persist_ports_meta(store, ports, meta_ports, ts):
+    if meta_ports == ports:
+        return False
+    encoded = json.dumps(ports, sort_keys=True, ensure_ascii=False)
+    store.set_meta(LOCAL_PORTS_META_KEY, encoded, ts=ts)
+    return True
+
+
+def _manifest_generation(path):
+    manifest, err = manifest_mod.read_manifest(path)
+    if err is None:
+        return int(manifest["export_generation"])
+    return 0
 
 
 def _dump(value, *, indent=None, ensure_ascii=False):
@@ -51,7 +117,15 @@ def _file_specs(paths, store, target_paths, ports):
             _dump(payload, indent=2))
     secret = repos.secrets.get_secret()
     if secret is not None:
-        add("runtime/secret", target_paths.secret_path, secret.encode("utf-8"))
+        raw_secret = repos.secrets.get_secret_raw()
+        secret_data = secret.encode("utf-8")
+        if raw_secret is not None:
+            try:
+                if raw_secret.decode("utf-8").strip() == secret:
+                    secret_data = raw_secret
+            except UnicodeDecodeError:
+                pass
+        add("runtime/secret", target_paths.secret_path, secret_data)
     meta = repos.source_meta.get_record()
     if meta is not None:
         add("runtime/source_meta.json", target_paths.source_meta_path,
@@ -95,6 +169,9 @@ def _file_specs(paths, store, target_paths, ports):
 def _write_specs(specs, now):
     files = {}
     for spec in specs:
+        if os.path.islink(spec["path"]):
+            raise ExportError(
+                "拒绝导出到符号链接状态文件：%s" % spec["path"])
         if not spec["untouched"]:
             atomic.write_if_changed_bytes(spec["path"], spec["data"],
                                           mode=0o600)
@@ -112,9 +189,10 @@ def _write_specs(specs, now):
 
 
 class LegacyExporter:
-    def __init__(self, paths, store, *, target_root=None):
+    def __init__(self, paths, store, *, target_root=None, port_range=None):
         self.paths = paths
         self.store = store
+        self.port_range = port_range
         self.target_paths = (manifest_target_paths(target_root, paths)
                              if target_root else paths)
 
@@ -123,29 +201,41 @@ class LegacyExporter:
             "legacy_export", {"generation": int(generation),
                               "files": int(count)}, ts=now)
 
-    def export(self, *, now=None, ports=None, force=False):
+    def export(self, *, now=None, ports=None, force=False, port_range=None):
         now = self.store.now() if now is None else float(now)
-        ports = normalize_ports(ports)
         with self.store._write_lock:
-            return self._export_locked(now, ports, force)
+            resolved, meta_ports = _resolve_ports(
+                self.store, self.target_paths, ports)
+            return self._export_locked(
+                now, resolved, force, meta_ports)
 
-    def _export_locked(self, now, ports, force):
+    def _export_locked(self, now, ports, force, meta_ports):
         row = self.store.query_one(
             "SELECT generation, pending_generation FROM export_state "
             "WHERE id=1")
         if row is None:
             raise ExportError("export_state 行缺失")
         pending = row["pending_generation"]
-        if pending is None:
+        if pending is None and not force:
             return {
                 "action": "up_to_date",
                 "generation": int(row["generation"]),
                 "pending": False,
             }
-        generation = int(pending)
+        if force:
+            floor = max(_manifest_generation(
+                self.target_paths.manifest_path),
+                int(pending) if pending is not None else 0)
+            generation = self.store.mark_export_dirty(
+                "force_export", ts=now, min_generation=floor)
+        else:
+            generation = int(pending)
+        ports_changed = _persist_ports_meta(
+            self.store, ports, meta_ports, now)
         existing, err = manifest_mod.read_manifest(
             self.target_paths.manifest_path)
-        if err is None and existing["export_generation"] == generation:
+        if (not force and not ports_changed and err is None
+                and existing["export_generation"] == generation):
             missing, modified, _extra = manifest_mod._compare_files(
                 self.target_paths, existing)
             if not missing and not modified:
@@ -196,6 +286,8 @@ def manifest_target_paths(target_root, paths):
 
 
 def export_legacy_state(paths, store, *, now=None, ports=None,
-                        target_root=None, force=False):
-    return LegacyExporter(paths, store, target_root=target_root).export(
-        now=now, ports=ports, force=force)
+                        target_root=None, force=False, port_range=None):
+    return LegacyExporter(
+        paths, store, target_root=target_root,
+        port_range=port_range).export(
+        now=now, ports=ports, force=force, port_range=port_range)

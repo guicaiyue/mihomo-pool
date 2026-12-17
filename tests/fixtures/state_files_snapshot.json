@@ -21,6 +21,7 @@
     "source.yaml",
     "source_meta.json",
     "sources.json",
+    "state.lock",
     "state.sqlite3",
     "subscription.yaml",
     "upload.yaml"
