@@ -27,6 +27,22 @@ description: mihomo-pool 的发布轮：在已过门禁的 master 提交上打 v
 - 207/209 夹具用本地确定性代理节点：`iso/fixtures_server.py` 监听 `127.0.0.1:21010–21036`；`sub-29` 保持 29 节点→23 合并/6 重复；`cron-diff` 保持 v1/v2 语义不变；**不依赖真实机场上游**；
 - **排期**：隔离切版与夹具准备必须与最后几个 PR 的开发/检查**并行**推进（不占 8006/生产）；合并后发布前只补最终核对；发布轮只做 tag/上线/只读核对，不负责临时改隔离环境；发布后再补做隔离前置视为缺陷。
 
+## 上线后只读 postcheck（必做，与隔离 18077 前置并列）
+
+打 tag、链路走完（镜像已 `up -d` 且线上 `panel_version` 指向本 tag 的完整 sha）之后、交接产品体验之前，必须在仓库根对线上做一次只读 postcheck：`tools/prod_postcheck.py`（零依赖 stdlib、只发 GET、不写生产、不触发刷新/测速/reload、不自动修复）。token 只从环境变量 `MPOOL_TOKEN` 读，**不打印、不落盘、不放进 URL**；base URL 用 `--base-url` 或 `MPOOL_BASE_URL`，期望提交用 `--expect-commit` 或 `MPOOL_EXPECT_COMMIT`（40 位或前 12 位）：
+
+```bash
+cd <仓库根> && set -a && . ./.env && set +a \
+  && python3 tools/prod_postcheck.py \
+       --base-url http://192.168.1.4:8006 \
+       --expect-commit <完整 40 位提交号> \
+       --baseline tools/prod_postcheck_baseline.json
+```
+
+- 输出逐项 `PASS/FAIL <id> <证据摘要>` 与最后汇总 `N passed, M failed`；**任何 FAIL 或退出码非 0（1=检查失败，2=参数/配置错误）都按上线未通过/未完成处理**，不要为了绿放宽检查或改生产。把完整输出（含退出码）保存到发布回执/item；token 不得出现在输出或回执里。
+- 它与隔离前置、`tools/listeners-watch.py`、面板/`/health`/`/api/v1/status` 检查**缺一不可**：`prod_postcheck.py` 核版本/计数/慢超时节点出口 IP 与地理/两种账本/listeners/端口条目基线；`tools/listeners-watch.py` 现问现答逐口核「现在是谁在应答」；面板与 `/health`/`status` 供人与容器健康探针看。postcheck 通过不代表可以跳过 `listeners-watch.py`，反之亦然。
+- 脚本接口参数化（`--profile-json`/`--field-map` 可覆盖端点与字段路径），只用于只读核对；不改各项目旧接口契约。
+
 ## worker 失败重试/接管
 
 - autoloop 遇 `proxy_unavailable` 等临时失败会自动退避重试，并保留主检出未提交改动；不要马上另派一轮或重复派工。

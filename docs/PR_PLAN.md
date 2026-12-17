@@ -52,8 +52,15 @@
   - 生产迁移随 M2-6 cutover 按主人授权条件推进（备份/演练/迁移回滚验证、失败 fail-closed 立即报，
     发布前 release 计划与最终证据发 Monorepo 专家确认）；开发轮不碰 NAS/生产；不 tag（发布轮才打 tag）；
   - 旧 JSON 后端只作测试对照/迁移工具，不作生产回退开关；生产回滚走旧镜像 `MPOOL_TAG`。
+- **上线后只读 postcheck**：发布轮上线后、交接产品体验前必须跑 `tools/prod_postcheck.py`
+  （只读 GET、不写生产、不触发刷新；`--base-url`/`MPOOL_BASE_URL`、`--expect-commit`/
+  `MPOOL_EXPECT_COMMIT`、`--baseline tools/prod_postcheck_baseline.json`；token 只从
+  `MPOOL_TOKEN` 读、不打印）；逐项 `PASS/FAIL` 且任何不一致/缺字段/未知值 exit 非 0，
+  完整脱敏输出保存到发布回执/item。它与隔离 18077 前置、`tools/listeners-watch.py`、
+  面板/`/health`/`/api/v1/status` 检查缺一不可。检查项、字段映射与负例红绿见
+  `docs/plan/item217-postcheck.md`。
 - **每 PR 交付要求**：PR 链接、head SHA、改动摘要、三条门禁完整数字与耗时、新增/更新测试、
-  是否触及审批/危险区、回滚方式；按 `mihomopool-dev` 交棒 `mihomopool.check`（不自己 emit）。
+ 是否触及审批/危险区、回滚方式；按 `mihomopool-dev` 交棒 `mihomopool.check`（不自己 emit）。
 
 ## 3. M0-1 本轮边界
 

@@ -61,6 +61,7 @@ REQUIRED = {
         "reclaim",
         "并行",
         "不占 8006",
+        "prod_postcheck.py",
     ),
 }
 
