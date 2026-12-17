@@ -99,6 +99,7 @@ class FakePool:
                 "last_skip": None, "skipped_budget": 1, "skipped_cap": 0,
                 "has_data": False, "records": 0,
                 "ttl_s": m.IPQ_TTL, "ip_ttl_s": m.NODE_IP_TTL,
+                "node_failures": {},
             },
         }
 

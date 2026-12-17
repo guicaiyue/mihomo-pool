@@ -396,7 +396,9 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 - **与纯度开关解耦**：这条路径始终运行，`ipq_enabled` **只**控制下面四源纯度评分。生产 `ipq_enabled=0` 时仍会探测出口 IP 与地理位置（只查 ip-api 批量，不调用另外三个纯度源、不算/不改纯度分），旧的纯度记录同 IP 时原样保留（其纯度新鲜度 `info_ts` 不被地理刷新改成现在，`_qscore` 仍按原情报时刻判过期）；纯度关闭时 `ipq_health` 的顶层纯度账本（`last_ok_ts` / `failures` / `last_run` 等）也不动，只写 `geo` 子视图。
 - **自动触发，不靠人工点**：自动/手动测速（`refresh_delays()`）结束后都会跑；启动/重载后若盘上已有延迟记录，自动测速后台线程下一拍先跑一次地理分析（`auto_test_s=0` 也覆盖）。无延迟/已删节点不分析；已删节点的旧记录会清理，不发外部请求。
 - **按 IP 缓存/复用**：节点→出口 IP 缓存 6h（`NODE_IP_TTL`），IP 情报缓存 48h（`IPQ_TTL`，地理专用查询记 `geo_ts`，旧记录无该字段回退 `ts`）；同一出口 IP 的多个节点共用一份情报并合在一次 ip-api 批量请求里，缓存期内不重复外呼。复用的旧 IP/旧情报不把 `ip_ts`/`info_ts` 写成刚刚；`ts` 仍是这一轮刷新时刻。
-- **失败不编造**：出口 IP 探测失败/超时、ip-api 失败或返回空、预算（`IPQ_BUDGET_S`）或上限（`IPQ_MAX_IPS`）截断时，不写 0/0、不拿地区质心冒充实测；同 IP 旧情报原样保留（旧时刻不变），原因/截断数写进 `status.ipq_health` 的 `geo` 子视图与最近运行摘要，节点页行内说明照抄。
+- **多端点回退 + 慢节点超时**：出口 IP 探测固定按 `EXIT_IP_ENDPOINTS` 逐个尝试（`http://api.ipify.org`、`https://api.ipify.org`、`http://ifconfig.me/ip`、`https://ipinfo.io/ip`、`http://icanhazip.com`，HTTP/HTTPS 混合，不从外部输入拼接）；单端点抛错/超时/HTTP 错误/空回执/非 IP（HTML 等）就换下一个，回执必须过 `looks_like_ip()`。单次尝试超时不低于 8s，按已知节点延迟 3× 放宽、封顶 15s（`EXIT_IP_MIN_TIMEOUT_S` / `EXIT_IP_MAX_TIMEOUT_S` / `EXIT_IP_DELAY_FACTOR`），所以 1199/1219ms 这类 `availability=timeout` 的慢节点仍会被探测，不因超过 `max_ms` 被排除。
+- **每节点上限与预算公平**：每节点总尝试上限 `IPQ_NODE_ATTEMPT_BUDGET_S=16.5s`（保证两次最短 8s 尝试），同时受全局 `IPQ_BUDGET_S=45s` 截止时刻约束；剩余预算不足 8s 时不再启动新节点。慢/失败节点不能无限重试挤光全局预算，其余节点仍能拿到剩余预算；未启动探测的节点记 `skipped_budget`，探过但没探到 IP 的节点记进 `geo.node_failures`，二者分开不混淆。失败节点不写成功缓存，下一轮自动重试。
+- **失败不编造、逐节点原因可见**：出口 IP 探测失败/超时、ip-api 失败或返回空、预算（`IPQ_BUDGET_S`）或上限（`IPQ_MAX_IPS`）截断时，不写 0/0、不拿地区质心冒充实测；同 IP 同节点旧情报原样保留（旧时刻不变），不写假 IP/坐标。`status.ipq_health` / `/api/v1/nodes` 的 `geo.node_failures`（进程态只读映射，不改 `ipq.json` 三键）给出 `{节点: {ts, age_s, reason, tried:[{endpoint, error}]}}`：每节点尝试过哪些端点、最后错误类别（超时 / HTTP xxx / 连不上 / 回执不是 IP / 空）；轮级 `last_fail.reason` / `last_run.reason` 分开写「这一轮没有探到 N 个节点的出口 IP」与「另有 M 个节点因时间预算这一轮没轮到」。节点页对仍未定位的延迟节点显示「未定位」并在 `title` 带逐节点原因（无逐节点原因时回退地理健康原因），不把 `region:*` 估算坐标显示成实测；延迟格有数值时（含 1199/1219ms 且状态超时）写「超过门限」而非「测速超时、没有数据」。
 - **旧 `ipq.json` 兼容**：三键结构不变，旧记录无 `geo_ts` 照常读；只有国家/城市、`lat/lon` 为 null 的旧情报不算地理缓存命中，下一轮会补查经纬度。
 
 ## IP 纯度评分
@@ -428,7 +430,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 |---|---|
 | `enabled` | 设置里的 `ipq_enabled`（**只表示纯度开关**）；`false` = 四源纯度评分关掉了，不是「没有数据」 |
 | `geo_enabled` | 出口 IP / 地理分析始终开启（`true`）；与 `enabled` 解耦 |
-| `geo` | 地理子视图：`{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail{ts,age_s,reason,source},last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,ttl_s,ip_ttl_s}`；`last_status` 取 `ok/partial/fail/skip/none` |
+| `geo` | 地理子视图：`{enabled,last_run_ts,last_run_age_s,last_ok_ts,last_ok_age_s,failures,last_fail{ts,age_s,reason,source},last_status,last_run,last_skip,skipped_budget,skipped_cap,has_data,records,node_failures{节点:{ts,age_s,reason,tried[{endpoint,error}]}},ttl_s,ip_ttl_s}`；`last_status` 取 `ok/partial/fail/skip/none` |
 | `ip_ttl_s` | 节点→出口 IP 复用窗口（`NODE_IP_TTL=6h`） |
 | `last_run_ts` / `last_run_age_s` | 最近一次**纯度真跑**的时刻 / 多久前；没跑过是 `null`（纯度关闭时只更新 `geo` 子视图，顶层纯度账本不动） |
 | `last_ok_ts` / `last_ok_age_s` | 最近一次**四个源全绿**的时刻 / 多久前；没全绿过是 `null` |
@@ -442,7 +444,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 | `auto_test_s` | 重试方式：`0` 时面板明说「只有手动测速才会重试」，不假装有定时器 |
 
 **时点给不出就是 `null`，绝不写 `0`**（0 读起来是「刚刚」）。每次运行在 `runtime/service.log` 留**一行**（成功 / 部分成功 / 失败 + 各源计数 + 预算与上限截掉多少），不再把 traceback 折进日志行。
-面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。新服务端带 `geo_enabled` 时：纯度关掉只关四源评分，面板明说出口 IP / 地理位置仍会更新，并按 `geo` 子视图报告最近一次地理刷新/失败原因/预算上限截断；节点页空着的出口 IP / 地理位置单元格 `title` 改读地理健康，不再把纯度关掉画成「没有出口 IP」。
+面板：概览的「出口 IP / 纯度」块与节点页 `#nodes-ipq` 那行说四种话——全绿 / 部分源（这一轮只有 N/4 个源答上来）/ 失败（含「出口 IP 已写盘、纯度没更新」）/ 关掉（不是没有数据）。新服务端带 `geo_enabled` 时：纯度关掉只关四源评分，面板明说出口 IP / 地理位置仍会更新，并按 `geo` 子视图报告最近一次地理刷新/失败原因/预算上限截断；节点页空着的出口 IP / 地理位置单元格 `title` 改读地理健康（有 `geo.node_failures` 时优先用该节点的逐节点原因），不再把纯度关掉画成「没有出口 IP」。延迟节点仍未定位时位置列可见写「未定位」+ `title` 原因，不拿地区估算质心冒充实测。
 老服务端没有 `geo_enabled` 字段时维持旧话术（关闭态写「已关闭」与恢复路径：设置 → IP 质量检测 → 开启）；开着但这一轮没跑过（`last_run=null` 且 `sources.*.asked=0`）才写「还没跑」。
 一条出口 IP 都没有时，节点页「按出口 IP 合并」开关旁会写「现在没有出口 IP，按出口合并不会生效」，并附地理健康的原因（失败原因/还没跑/截断）——不然开关前后都是 23 行，看起来像开关失效。
 还有一种是「这个进程还没跑过一轮、但盘上有旧记录」：以前只写「这个进程启动前刷的」，而「启动」没有落点；现在用 `status.process` 分四种形态说，且都不编时间：起点可用 → 「早于 14:32 这次启动（3 小时前）刷的」；**空回执 `{}`（`STATUS` 初值 = 面板还没取到过 `/status`，这是面板自己的缺失，不是服务端的毛病）**→ 「面板还没取到状态回执，所以不知道这次进程是哪一刻起的（刷新后再看）」；`started_ts` 为 `null` → 「服务端不知道这次进程是哪一刻起的」；回执有别的键但没有 `process` 字段（老服务端）→ 「这个服务端没给进程起点」。判据是「这份回执是不是空的 / 有没有取到过」，不能只判 `st == null`——真界面传的是 `STATUS` 的初值 `{}`。节点页这条路由 `loadNodes()` 渲染，`/api/v1/nodes` 回执不带 `process`，所以显式把最近一次 `/status` 的 `STATUS` 传进 `ipqHealthText()`（`Pool` 构造只发生一次，起点不会变）。

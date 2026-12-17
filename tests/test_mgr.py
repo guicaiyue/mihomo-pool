@@ -7805,6 +7805,329 @@ class TestNodeGeoDecoupled(unittest.TestCase):
         self.assertFalse(p._geo_pending)
 
 
+class TestSlowExitIpFallback(unittest.TestCase):
+    """item 206 追加修复：慢/超时节点出口 IP 探测健壮化。
+
+    生产 2 个 1199/1219ms 节点（availability=timeout）因 `_exit_ip_via_port` 只试
+    单一 `http://api.ipify.org` + 一次 8s，拿不到出口 IP。这里锁定：多端点回退并且
+    拒绝非 IP、慢节点自适应超时且不被 max_ms 排除、全失败不编造且原因可见可重试、
+    每节点尝试有上限且失败不挤光全局预算（skipped_budget 与探了没探到分开）。
+    """
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = body if isinstance(body, bytes) else str(body).encode()
+
+        def read(self, *args):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _pool(self, nodes=("n1",), delays=None, ipq_enabled=0):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["ipq_enabled"] = ipq_enabled
+        p.settings["auto_test_s"] = 1800
+        p.settings["max_ms"] = 500
+        p._lock = threading.RLock()
+        p.node_list = list(nodes)
+        p.node_types = {n: "ss" for n in nodes}
+        p.last_delays = dict(delays or {n: 100 for n in nodes})
+        p.last_delays_ts = time.time()
+        p._ipq_cache = {"ips": {}, "node_ip": {}}
+        p.node_quality = {}
+        p.disabled_nodes = set()
+        p.ipq_port = 65534
+        p.runtime_ok = True
+        p.proc = None
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.sources = []
+        p.state_errors = []
+        p.runtime_dir = tempfile.mkdtemp(prefix="mpool-slow-geo-")
+        self.addCleanup(shutil.rmtree, p.runtime_dir, True)
+        p.cfg_dir = p.runtime_dir
+        p._ipq_path = os.path.join(p.runtime_dir, "ipq.json")
+        p.cache = m.DelayCache()
+        for name in nodes:
+            d = p.last_delays.get(name)
+            p.cache.put(name, d if isinstance(d, int) else 100)
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.return_value = {"version": "vX"}
+        p.ctrl.select.return_value = None
+        p._core_lost = lambda: None
+        p.logs = []
+        p.log = p.logs.append
+        p._ipq_query = lambda ips: (
+            {ip: {"query": ip, "country": "US", "city": "Los Angeles",
+                  "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP",
+                  "as": "AS1", "proxy": False, "hosting": False,
+                  "mobile": False} for ip in ips}, None)
+        return p
+
+    def _opener(self, handler):
+        calls = []
+
+        class Opener:
+            def __init__(self):
+                self.addheaders = []
+
+            def open(self, req, timeout=None):
+                url = getattr(req, "full_url", str(req))
+                calls.append({"url": url, "timeout": timeout})
+                return handler(url, timeout, calls)
+
+        patcher = unittest.mock.patch.object(
+            m.urllib.request, "build_opener", lambda *a, **k: Opener())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_first_endpoint_failure_falls_back_to_second_valid_ip(self):
+        p = self._pool(nodes=("twslow",), delays={"twslow": 1219})
+
+        def handler(url, timeout, calls):
+            if url == m.EXIT_IP_ENDPOINTS[0]:
+                raise socket.timeout("timed out")
+            if url == m.EXIT_IP_ENDPOINTS[1]:
+                return self._Resp("203.0.113.7\n")
+            raise AssertionError("第二个端点已成功，不该再问后面的：%s" % url)
+
+        calls = self._opener(handler)
+        ip = p._exit_ip_via_probe("twslow")
+        self.assertEqual("203.0.113.7", ip)
+        self.assertEqual([m.EXIT_IP_ENDPOINTS[0], m.EXIT_IP_ENDPOINTS[1]],
+                         [c["url"] for c in calls],
+                         "按顺序回退且每个端点各请求一次")
+        self.assertTrue(all(c["timeout"] >= m.EXIT_IP_MIN_TIMEOUT_S
+                            for c in calls), calls)
+        p.ctrl.select.assert_called_once_with(m.GROUP_PROBE, "twslow")
+
+    def test_html_and_empty_responses_are_rejected_and_move_on(self):
+        p = self._pool()
+        responses = {
+            m.EXIT_IP_ENDPOINTS[0]: "<html><body>blocked</body></html>",
+            m.EXIT_IP_ENDPOINTS[1]: "   \n",
+            m.EXIT_IP_ENDPOINTS[2]: "2001:db8::1",
+        }
+
+        def handler(url, timeout, calls):
+            if url in responses:
+                return self._Resp(responses[url])
+            raise AssertionError("第三个端点已返回有效 IP，不该再问后面的：%s" % url)
+
+        calls = self._opener(handler)
+        ip = p._exit_ip_via_probe("n1")
+        self.assertEqual("2001:db8::1", ip, "HTML/空回执不能当 IP，IPv6 要认")
+        self.assertEqual(list(m.EXIT_IP_ENDPOINTS[:3]),
+                         [c["url"] for c in calls])
+
+    def test_slow_nodes_stay_candidates_and_get_adaptive_timeout(self):
+        p = self._pool(nodes=("slow", "veryslow"),
+                       delays={"slow": 1219, "veryslow": 4000})
+
+        def handler(url, timeout, calls):
+            return self._Resp("198.51.100.7")
+
+        calls = self._opener(handler)
+        res = p.check_ip_quality()
+        self.assertEqual("ok", res["status"])
+        self.assertEqual(2, res["probed"])
+        self.assertEqual(2, res["candidates"])
+        self.assertEqual([8.0, 12.0],
+                         [float(c["timeout"]) for c in calls],
+                         "自适应超时：不低于 8s，按 3×已知延迟放宽（上限 15s）")
+        rows = {r["name"]: r for r in p.nodes_view(dedupe=False)}
+        self.assertEqual("timeout", rows["slow"]["availability"],
+                         "1219ms > max_ms(500) 是超门限，但仍是有延迟节点")
+        self.assertEqual("measured", rows["slow"]["geo_source"],
+                         "慢/超门限节点也要拿到实测出口 IP 与地理")
+        self.assertEqual("198.51.100.7", rows["slow"]["ip"])
+        self.assertAlmostEqual(34.0522, rows["slow"]["lat"], places=4)
+        self.assertAlmostEqual(-118.2437, rows["slow"]["lon"], places=4)
+        self.assertIsInstance(rows["slow"]["ip_ts"], float)
+        self.assertIsInstance(rows["slow"]["info_ts"], float)
+        self.assertEqual({}, p.ipq_health_view()["geo"]["node_failures"])
+
+    def test_all_endpoints_fail_keeps_old_record_and_retries_next_round(self):
+        p = self._pool(nodes=("old", "fresh"))
+        now = time.time()
+        old_rec = {
+            "ip": "198.51.100.1", "country": "US", "city": "Los Angeles",
+            "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP", "as": "AS1",
+            "proxy": False, "hosting": False, "mobile": False,
+            "ts": now - 3600, "ip_ts": now - 3600, "info_ts": now - 60,
+            "score": None, "kind": "", "score_parts": 0, "sources": [],
+        }
+        p.node_quality["old"] = dict(old_rec)
+        p._ipq_cache["node_ip"]["old"] = {
+            "ip": "198.51.100.1", "ts": now - m.NODE_IP_TTL - 60}
+        p._ipq_cache["ips"]["198.51.100.1"] = {
+            "query": "198.51.100.1", "country": "US", "city": "Los Angeles",
+            "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP", "as": "AS1",
+            "geo_ts": now - 60, "ts": now - 60}
+        old_ip_cache = dict(p._ipq_cache["node_ip"]["old"])
+
+        def fail_handler(url, timeout, calls):
+            if url == m.EXIT_IP_ENDPOINTS[0]:
+                raise socket.timeout("timed out")
+            return self._Resp("<html>challenge</html>")
+
+        calls = self._opener(fail_handler)
+        res = p.check_ip_quality()
+        self.assertEqual("fail", res["status"])
+        self.assertEqual(0, res["probed"])
+        self.assertEqual(0, res["skipped_budget"],
+                         "两个节点都启动了探测，只是都没探到；不是预算跳过")
+        self.assertEqual(old_rec, p.node_quality["old"],
+                         "全失败不覆盖同节点旧记录（ip_ts/info_ts/坐标都不改写成 now）")
+        self.assertNotIn("fresh", p.node_quality, "全失败不编造新记录")
+        self.assertEqual(old_ip_cache, p._ipq_cache["node_ip"]["old"])
+        self.assertNotIn("fresh", p._ipq_cache["node_ip"],
+                         "失败节点不写成功缓存，下一轮仍会重试")
+        self.assertEqual(now - 60, p._ipq_cache["ips"]["198.51.100.1"]["geo_ts"],
+                         "旧 IP 情报保留不改写成 now")
+        self.assertEqual({"198.51.100.1"}, set(p._ipq_cache["ips"]),
+                         "全失败不新增 IP 情报缓存")
+
+        health = p.ipq_health_view()
+        geo = health["geo"]
+        self.assertEqual({"old", "fresh"}, set(geo["node_failures"]))
+        why = geo["node_failures"]["old"]
+        self.assertIn("出口 IP 探测失败", why["reason"])
+        self.assertIn("超时", why["reason"])
+        self.assertIn("回执不是 IP", why["reason"])
+        self.assertEqual(list(m.EXIT_IP_ENDPOINTS),
+                         [t["endpoint"] for t in why["tried"]],
+                         "失败原因记录尝试过的每个端点")
+        self.assertEqual("超时", why["tried"][0]["error"])
+        self.assertEqual("回执不是 IP", why["tried"][1]["error"])
+        self.assertIn("没有探到", geo["last_fail"]["reason"])
+        self.assertNotIn("预算", geo["last_fail"]["reason"],
+                         "没被预算截断时不许把失败说成没轮到")
+        self.assertIsInstance(why["ts"], float)
+        self.assertIsInstance(why["age_s"], (int, float))
+
+        # 下一轮（缓存已过期/没有缓存）仍然重试，并且成功后清掉失败原因。
+        first_fail_ts = why["ts"]
+        success_calls = []
+        resp_cls = self._Resp
+
+        class OkOpener:
+            addheaders = []
+
+            def open(self, req, timeout=None):
+                url = getattr(req, "full_url", str(req))
+                success_calls.append(url)
+                return resp_cls("198.51.100.2")
+
+        with unittest.mock.patch.object(
+                m.urllib.request, "build_opener", lambda *a, **k: OkOpener()):
+            res2 = p.check_ip_quality()
+        self.assertEqual("ok", res2["status"])
+        self.assertEqual(2, res2["probed"])
+        self.assertGreater(len(success_calls), 0)
+        self.assertEqual({"old", "fresh"}, set(p.node_quality))
+        self.assertEqual("198.51.100.2", p.node_quality["old"]["ip"])
+        self.assertGreater(p.node_quality["old"]["ip_ts"], old_rec["ip_ts"])
+        self.assertGreaterEqual(p.node_quality["old"]["ts"], first_fail_ts)
+        self.assertEqual({}, p.ipq_health_view()["geo"]["node_failures"],
+                         "成功后清掉该节点的失败原因（不残留旧失败）")
+
+    def test_failed_slow_node_is_bounded_and_does_not_starve_other_nodes(self):
+        p = self._pool(nodes=("dead", "a", "b", "c"),
+                       delays={"dead": 1219, "a": 100, "b": 100, "c": 100})
+        clock = [1_700_000_000.0]
+        current = {"node": ""}
+
+        def fake_time():
+            return clock[0]
+
+        def select(group, node):
+            current["node"] = node
+
+        p.ctrl.select.side_effect = select
+        events = []
+
+        def handler(url, timeout, calls):
+            events.append((current["node"], url, timeout))
+            if current["node"] == "dead":
+                clock[0] += float(timeout)
+                raise socket.timeout("timed out")
+            return self._Resp("198.51.100.%d" % (10 + ord(current["node"][0]) % 20))
+
+        self._opener(handler)
+        with unittest.mock.patch.object(m.time, "time", fake_time):
+            res = p.check_ip_quality()
+        dead = [e for e in events if e[0] == "dead"]
+        self.assertEqual(list(m.EXIT_IP_ENDPOINTS[:2]),
+                         [e[1] for e in dead],
+                         "慢/失败节点在每节点总尝试上限内最多试两个 8s 端点")
+        self.assertLessEqual(clock[0] - 1_700_000_000.0,
+                             m.IPQ_NODE_ATTEMPT_BUDGET_S + 0.01,
+                             "单节点消耗不超过每节点尝试上限")
+        self.assertEqual(3, res["probed"], "失败节点之后其余节点仍被探测")
+        self.assertEqual(0, res["skipped_budget"],
+                         "一个慢/全失败节点不使其余节点被跳过")
+        self.assertEqual("partial", res["status"])
+        health = p.ipq_health_view()["geo"]
+        self.assertEqual({"dead"}, set(health["node_failures"]))
+        self.assertIn("超时", health["node_failures"]["dead"]["reason"])
+        self.assertIn("没有探到", health["last_fail"]["reason"])
+        self.assertNotIn("预算", health["last_fail"]["reason"])
+        self.assertEqual({"a", "b", "c"},
+                         set(p.node_quality) - {"dead"},
+                         "其余节点都拿到了实测记录")
+        self.assertNotIn("dead", p.node_quality, "失败节点不写成功缓存")
+
+    def test_budget_exhaustion_counts_skipped_separately_from_failure(self):
+        p = self._pool(nodes=("dead", "x", "y", "z"),
+                       delays={"dead": 1219, "x": 100, "y": 100, "z": 100})
+        clock = [1_700_000_000.0]
+        current = {"node": ""}
+
+        def fake_time():
+            return clock[0]
+
+        def select(group, node):
+            current["node"] = node
+
+        p.ctrl.select.side_effect = select
+
+        def handler(url, timeout, calls):
+            if current["node"] == "dead":
+                clock[0] += float(timeout)
+                raise socket.timeout("timed out")
+            return self._Resp("198.51.100.9")
+
+        self._opener(handler)
+        with unittest.mock.patch.object(m, "IPQ_BUDGET_S", 20), \
+                unittest.mock.patch.object(m.time, "time", fake_time):
+            res = p.check_ip_quality()
+        self.assertEqual(0, res["probed"])
+        self.assertEqual(3, res["skipped_budget"],
+                         "剩余预算不足 8s 时不再启动新节点，如实记 skipped_budget")
+        self.assertIn("没有探到", res["reason"])
+        self.assertIn("预算", res["reason"],
+                      "预算跳过与「探了没探到」分开说：%s" % res["reason"])
+        health = p.ipq_health_view()["geo"]
+        self.assertEqual(3, health["skipped_budget"])
+        self.assertEqual({"dead"}, set(health["node_failures"]),
+                         "只把真正探过且失败的节点列入失败原因")
+        self.assertEqual({}, p.node_quality, "失败/预算跳过都不编造记录")
+        self.assertNotIn("x", p._ipq_cache["node_ip"])
+        self.assertIn("dead", res.get("node_failures", {}))
+
+
 class TestBrokenStateFilesAreNotSilentlyEmpty(unittest.TestCase):
     """状态文件读不出来 ≠ 没有状态（2026-12-13，item 91）。
 

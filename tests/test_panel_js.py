@@ -1742,6 +1742,7 @@ class TestNodesPageNumbers(unittest.TestCase):
         funcs = "\n".join(panel_function(html, name) for name in
                           ("esc", "ageText", "infoAgeNote", "geoCoords", "geoCoordText",
                            "ipqExportState", "ipqRecoveryText", "ipqRowNote",
+                           "nodeProbeFailure", "nodeProbeWhy",
                            "ipCellHtml", "geoCellHtml", "nodesAgeText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODES_AGE_DRIVER)
@@ -5003,6 +5004,7 @@ class TestIpqExportStates(unittest.TestCase):
                           for name in ("esc", "ageText", "clockText", "nowSec",
                                        "processStart", "statusReceipt", "ipqExportState",
                                        "ipqRecoveryText", "ipqRowNote", "ipqHealthText",
+                                       "nodeProbeFailure", "nodeProbeWhy",
                                        "geoCoords", "geoCoordText",
                                        "ipCellHtml", "geoCellHtml"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
@@ -5107,6 +5109,57 @@ check(gcell.includes('1.5000, 2.5000'), '位置列用顶层经纬度 → ' + gce
 const gmiss = geoCellHtml({country: 'US', city: 'LA', quality_age_s: 60}, 172800);
 check(gmiss.includes('未定位'), '缺经纬度仍写未定位');
 check(gmiss.includes('没有可用的经纬度情报'), '未定位给出原因 → ' + gmiss);
+
+// item 206 追加修复：仍探测失败的延迟节点显示「未定位」+ 逐节点原因，
+// 不把 region:* 估算质心当实测；延迟数值与超时状态并存时文案不误导。
+const GEO_PARTIAL = {
+  enabled: true, last_run_ts: 100, last_run_age_s: 120,
+  last_ok_ts: null, last_ok_age_s: null, failures: 1,
+  last_fail: {ts: 100, age_s: 120, reason: '这一轮没有探到 1 个节点的出口 IP',
+              source: '探测'},
+  last_status: 'partial',
+  last_run: {probed: 1, quality_updated: false, geo_updated: 1},
+  last_skip: null, skipped_budget: 0, skipped_cap: 0,
+  has_data: true, records: 1, ttl_s: 172800, ip_ttl_s: 21600,
+  node_failures: {
+    'slow1': {
+      ts: 100, age_s: 120,
+      reason: '出口 IP 探测失败：http://api.ipify.org 超时；https://api.ipify.org 回执不是 IP',
+      tried: [{endpoint: 'http://api.ipify.org', error: '超时'},
+              {endpoint: 'https://api.ipify.org', error: '回执不是 IP'}],
+    },
+  },
+};
+const H_PARTIAL = Object.assign({}, H_OK, {geo: GEO_PARTIAL, last_status: 'partial'});
+const slowNode = {
+  name: 'slow1', names: ['slow1'], delay_ms: 1219, availability: 'timeout',
+  available: false, tested: true, ip: '', country: '', city: '', lat: null, lon: null,
+  ip_age_s: null, quality_age_s: null, geo: [23.7, 121.0], geo_source: 'region:TW',
+};
+const slowGeo = geoCellHtml(slowNode, 172800, H_PARTIAL);
+const slowGeoVisible = slowGeo.replace(/<[^>]*>/g, ' ');
+check(slowGeoVisible.includes('未定位'), '未定位的延迟节点位置列可见写未定位 → ' + slowGeo);
+check(slowGeo.includes('出口 IP 探测失败') && slowGeo.includes('超时')
+      && slowGeo.includes('回执不是 IP'),
+      '未定位 title 带逐节点失败原因与尝试端点 → ' + slowGeo);
+check(!slowGeo.includes('23.7000') && !slowGeo.includes('121.0000'),
+      '不把地区估算质心当实测坐标 → ' + slowGeo);
+const slowIp = ipCellHtml(slowNode, 21600, H_PARTIAL);
+check(/^<span class="muted" title="[^"]*">—<\/span>$/.test(slowIp),
+      '没有出口 IP 的延迟节点出口 IP 格仍是 — → ' + slowIp);
+check(slowIp.includes('出口 IP 探测失败'),
+      '出口 IP 空格的 title 带逐节点失败原因 → ' + slowIp);
+const slowDelay = delayCellHtml(slowNode);
+check(slowDelay.includes('1219ms') && slowDelay.includes('超过门限')
+      && !slowDelay.includes('测速超时'),
+      '延迟数值与超时状态并存时不误导 → ' + slowDelay);
+const slowAvail = availCell(slowNode, 500);
+check(slowAvail.includes('超时') && slowAvail.includes('超过门限 500ms'),
+      '状态列超时 badge 说清是超过门限 → ' + slowAvail);
+const noFailWhy = geoCellHtml(slowNode, 172800,
+  Object.assign({}, H_PARTIAL, {geo: Object.assign({}, GEO_PARTIAL, {node_failures: {}})}));
+check(noFailWhy.includes('未定位') && noFailWhy.includes('探到'),
+      '没有逐节点原因时回退到地理健康原因 → ' + noFailWhy);
 
 if (problems.length) {
   for (const p of problems) console.error('FAIL ' + p);
@@ -5223,7 +5276,8 @@ class TestNodeGeoPanel(unittest.TestCase):
             "esc", "ageText", "clockText", "nowSec", "processStart",
             "statusReceipt", "geoHealth", "ipqExportState", "ipqRecoveryText",
             "ipqRowNote", "ipqHealthText", "dedupeNoteText", "geoCoords",
-            "geoCoordText", "infoAgeNote", "ipCellHtml", "geoCellHtml"))
+            "geoCoordText", "infoAgeNote", "nodeProbeFailure", "nodeProbeWhy",
+            "ipCellHtml", "geoCellHtml", "delayCellHtml", "availCell"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
                                          encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODE_GEO_DRIVER)

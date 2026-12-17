@@ -160,6 +160,16 @@
   同 IP 的旧纯度记录会被保留（其 `info_ts` 不被地理刷新改写），旧客户端读到 `quality.lat/lon` 仍可用；
   纯度关闭时顶层纯度账本（`last_run_ts/last_ok_ts/failures/last_fail/last_run` 等）保持不变，地理运行只更新
   `geo` 子视图。
+- **item 206 追加修复（慢/超时节点出口 IP 探测）**：`ipq_health.geo` 纯加法新增只读字段
+  `node_failures`（dict，空为 `{}`；节点名 → `{ts, age_s, reason, tried:[{endpoint, error}]}`），
+  记录这一轮探过但没拿到出口 IP 的延迟节点的失败原因、尝试过的 HTTP/HTTPS 回退端点及最后错误类别
+  （超时 / HTTP 状态 / 连不上 / 回执不是 IP / 回执为空）；属于进程态 `ipq_health`，**不写入**
+  `runtime/ipq.json`（三键结构不变），成功/删除/不再有延迟时从映射移除；`/api/v1/nodes` 与
+  `/api/v1/status` 带的是同一份视图，节点行顶层字段语义不变。轮级 `last_fail.reason` /
+  `last_run.reason` 区分「这一轮没有探到 N 个节点的出口 IP」与「另有 M 个节点因时间预算这一轮没轮到」；
+  `skipped_budget` 只数未启动探测的节点，探过失败记在 `node_failures`。端点固定 5 个
+  （HTTP/HTTPS 混合），单次超时 8–15s 按已知延迟 3× 放宽，每节点总尝试上限 16.5s，全局仍受
+  `IPQ_BUDGET_S=45s` 约束；失败不编造/不覆盖旧记录/不写成功缓存，下一轮重试。
 - **item 207（PR-C 节点级链式）**：新增 `POST /api/v1/nodes/chain`（路由计数由 33 路径 / 34 method+path
   有意更新为 **34 路径 / 35 method+path（13 GET + 22 POST）**）与状态文件 `runtime/node_chains.json`
   （`{"chains": {目标: {"via": 中转, "updated_ts": ...}}}`）；`POST /api/v1/nodes/test` 支持 `node`/`nodes`

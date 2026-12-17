@@ -28,10 +28,23 @@ import yaml
 
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
-# 每轮探测的时间/数量预算：294 个节点 × 每个最多 8 秒会把一轮拉到几十分钟，
-# 期间控制器被探测占满，任何「保存条目 / 重载」都要排队。宁可分几轮做完。
+# 每轮探测的时间/数量预算：294 个节点 × 每个多端点/每节点上限 16.5 秒会把一轮
+# 拉到几十分钟，期间控制器被探测占满，任何「保存条目 / 重载」都要排队。宁可分几轮做完。
 IPQ_BUDGET_S = 45
 IPQ_MAX_IPS = 40
+# 出口 IP 探测：固定多端点（HTTP/HTTPS 混合、不同服务），不从外部输入拼接；
+# 逐个尝试，单端点失败/超时/回非 IP 就换下一个（item 206 追加修复）。
+EXIT_IP_ENDPOINTS = (
+    "http://api.ipify.org",
+    "https://api.ipify.org",
+    "http://ifconfig.me/ip",
+    "https://ipinfo.io/ip",
+    "http://icanhazip.com",
+)
+EXIT_IP_MIN_TIMEOUT_S = 8.0     # 单次尝试下限（不低于原有 8s）
+EXIT_IP_MAX_TIMEOUT_S = 15.0    # 单次尝试上限（按已知延迟放宽后的封顶）
+EXIT_IP_DELAY_FACTOR = 3.0      # 已知延迟的 3 倍覆盖握手/慢链路
+IPQ_NODE_ATTEMPT_BUDGET_S = 16.5  # 每节点总尝试上限（两次 8s 最短尝试 + 调度余量）
 GROUP_PROBE = "HUB-PROBE"
 PREFIX = "HUB-"
 # 端口条目生成的组/代理名一律用这个前缀；Controller.nodes() 不把它们当节点。
@@ -3305,19 +3318,89 @@ class Pool:
             return 60
         return int(q.get("score") or 60)
 
+    def _exit_ip_timeout(self, node):
+        """单次出口 IP 探测的超时：8s 下限、按已知节点延迟 3× 放宽、15s 封顶。"""
+        delay = None
+        delays = getattr(self, "last_delays", None)
+        if isinstance(delays, dict):
+            delay = delays.get(node)
+        if isinstance(delay, int) and not isinstance(delay, bool) and delay > 0:
+            return max(EXIT_IP_MIN_TIMEOUT_S,
+                       min(EXIT_IP_MAX_TIMEOUT_S,
+                           (float(delay) / 1000.0) * EXIT_IP_DELAY_FACTOR))
+        return EXIT_IP_MIN_TIMEOUT_S
+
     def _exit_ip_via_port(self, port):
+        """经共享探测口依次尝试固定出口 IP 端点，返回合法 IP 或 None。
+
+        - 端点：``EXIT_IP_ENDPOINTS``（固定常量，HTTP/HTTPS 混合），单个失败/超时/
+          非 IP/空回执就换下一个；回执必须过 ``looks_like_ip``，不把 HTML 当 IP。
+        - 超时：单次尝试不低于 8s，按节点已知延迟 3× 放宽、封顶 15s（由
+          ``_exit_ip_via_probe`` 写进上下文）。
+        - 每节点上限：``IPQ_NODE_ATTEMPT_BUDGET_S``（约 16.5s，保证两次最短 8s 尝试）；
+          同时受全局 ``IPQ_BUDGET_S`` 截止时刻约束，剩余不足 8s 不再发起新尝试。
+        - 失败原因：写进 ``self._last_exit_probe`` 的 ``tried``（端点+错误类别）与
+          ``reason``，由本轮汇总进 ``ipq_health.geo.node_failures``；不编造结果。
+        """
+        ctx = getattr(self, "_exit_probe_ctx", None)
+        if not isinstance(ctx, dict):
+            ctx = {}
+        timeout = ctx.get("timeout")
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+            timeout = EXIT_IP_MIN_TIMEOUT_S
+        timeout = max(EXIT_IP_MIN_TIMEOUT_S,
+                      min(EXIT_IP_MAX_TIMEOUT_S, float(timeout)))
+        record = ctx.get("record") if isinstance(ctx.get("record"), dict) else None
+        if record is None:
+            record = {"node": "", "ts": time.time(), "timeout_s": timeout,
+                      "tried": [], "reason": ""}
+            self._last_exit_probe = record
+        tried = record.get("tried")
+        if not isinstance(tried, list):
+            tried = record["tried"] = []
+        deadline = ctx.get("deadline")
+        if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+            deadline = time.time() + IPQ_NODE_ATTEMPT_BUDGET_S
+        proxy = urllib.request.ProxyHandler({
+            "http": "http://127.0.0.1:%d" % int(port),
+            "https": "http://127.0.0.1:%d" % int(port),
+        })
         try:
-            req = urllib.request.Request("http://api.ipify.org", method="GET")
-            proxy = urllib.request.ProxyHandler({"http": "http://127.0.0.1:%d" % int(port), "https": "http://127.0.0.1:%d" % int(port)})
             opener = urllib.request.build_opener(proxy)
             opener.addheaders = [("User-Agent", "mihomo-pool")]
-            with opener.open(req, timeout=8) as resp:
-                ip = resp.read().decode("utf-8", "replace").strip()
-                if ip and looks_like_ip(ip):
-                    return ip
-                return None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 构建失败也是一次有原因的结果
+            record["reason"] = ("出口 IP 探测失败：代理 opener 构建失败（%s）"
+                                % ipq_error_reason(exc))
             return None
+        last_err = ""
+        for endpoint in EXIT_IP_ENDPOINTS:
+            remaining = float(deadline) - time.time()
+            if remaining < EXIT_IP_MIN_TIMEOUT_S:
+                if not last_err:
+                    last_err = "每节点探测总上限已用完（已尝试 %d 个端点）" % len(tried)
+                break
+            attempt_timeout = max(EXIT_IP_MIN_TIMEOUT_S,
+                                  min(timeout, remaining))
+            entry = {"endpoint": endpoint, "error": ""}
+            try:
+                req = urllib.request.Request(endpoint, method="GET")
+                with opener.open(req, timeout=attempt_timeout) as resp:
+                    text = resp.read().decode("utf-8", "replace").strip()
+                if text and looks_like_ip(text):
+                    return text
+                entry["error"] = "回执不是 IP" if text else "回执为空"
+                last_err = entry["error"]
+            except Exception as exc:  # noqa: BLE001 - 单端点失败就换下一个
+                entry["error"] = ipq_error_reason(exc)
+                last_err = entry["error"]
+            tried.append(entry)
+        if tried:
+            detail = "；".join("%s %s" % (t["endpoint"], t["error"]) for t in tried)
+            reason = "出口 IP 探测失败：%s" % detail
+        else:
+            reason = "出口 IP 探测失败：%s" % (last_err or "没有可尝试的端点")
+        record["reason"] = reason[:300]
+        return None
 
     def _ipq_query(self, ips):
         """ip-api 批量（主源）：返回 ``(按 IP 的情报, 失败原因)``。
@@ -3413,12 +3496,41 @@ class Pool:
             return None, ipq_error_reason(exc)
 
     def _exit_ip_via_probe(self, node):
-        """把 HUB-PROBE 组切到目标节点，经共享探测口（仅 127.0.0.1）量出口 IP——无需独享端口。"""
+        """把 HUB-PROBE 组切到目标节点，经共享探测口（仅 127.0.0.1）量出口 IP。
+
+        无需独享端口；失败原因留在 ``self._last_exit_probe``，供本轮汇总进
+        ``ipq_health.geo.node_failures``（切换探测组失败也单独记原因）。
+        """
+        timeout = self._exit_ip_timeout(node)
+        now = time.time()
+        deadline = now + IPQ_NODE_ATTEMPT_BUDGET_S
+        global_deadline = getattr(self, "_ipq_probe_deadline", None)
+        if (isinstance(global_deadline, (int, float))
+                and not isinstance(global_deadline, bool)):
+            deadline = min(deadline, float(global_deadline))
+        rec = {"node": node, "ts": now, "timeout_s": timeout,
+               "tried": [], "reason": ""}
+        self._last_exit_probe = rec
+        self._exit_probe_ctx = {"timeout": timeout, "deadline": deadline,
+                                "record": rec}
         try:
-            self.ctrl.select(GROUP_PROBE, node)
-        except ControllerError:
+            try:
+                self.ctrl.select(GROUP_PROBE, node)
+            except ControllerError as exc:
+                rec["reason"] = ("出口 IP 探测失败：切换 HUB-PROBE 到节点失败（%s）"
+                                 % (str(exc)[:60] or "控制器错误"))
+                return None
+            ip = self._exit_ip_via_port(self.ipq_port)
+            if isinstance(ip, str) and ip.strip() and looks_like_ip(ip.strip()):
+                return ip.strip()
+            if ip:
+                rec["reason"] = (rec["reason"]
+                                 or "出口 IP 探测失败：回执不是有效 IP")
+            elif not rec["reason"]:
+                rec["reason"] = "出口 IP 探测失败：这一轮没有探到出口 IP"
             return None
-        return self._exit_ip_via_port(self.ipq_port)
+        finally:
+            self._exit_probe_ctx = None
 
     # ---------- ipq 健康：这条后台路失败时要有人说话（item 115） ----------
     def _ipq_health_state(self):
@@ -3439,7 +3551,8 @@ class Pool:
         if not isinstance(g, dict):
             g = {"last_run_ts": None, "last_ok_ts": None, "failures": 0,
                  "last_fail": {"ts": None, "reason": "", "source": ""},
-                 "last_status": "none", "last_run": None, "last_skip": None}
+                 "last_status": "none", "last_run": None, "last_skip": None,
+                 "node_failures": {}}
             h["geo"] = g
         return g
 
@@ -3503,6 +3616,14 @@ class Pool:
         g["skipped_budget"] = rec["skipped_budget"]
         g["skipped_cap"] = rec["skipped_cap"]
         g["last_skip"] = None
+        if isinstance(rec.get("node_failures"), dict):
+            g["node_failures"] = {
+                str(name): dict(fail)
+                for name, fail in rec["node_failures"].items()
+                if isinstance(fail, dict)
+            }
+        else:
+            g.setdefault("node_failures", {})
         if rec["status"] == "ok":
             g["failures"] = 0
             g["last_ok_ts"] = ts
@@ -3582,6 +3703,29 @@ class Pool:
         g_fail = g.get("last_fail") if isinstance(g.get("last_fail"), dict) else {}
         g_fail_ts = g_fail.get("ts")
         g_skip = g.get("last_skip") if isinstance(g.get("last_skip"), dict) else None
+        g_failures_raw = (g.get("node_failures")
+                          if isinstance(g.get("node_failures"), dict) else {})
+        node_failures = {}
+        for name, fail in sorted(g_failures_raw.items()):
+            if not isinstance(fail, dict):
+                continue
+            fail_ts = fail.get("ts")
+            if not isinstance(fail_ts, (int, float)) or isinstance(fail_ts, bool):
+                fail_ts = None
+            tried = []
+            for item in (fail.get("tried") or []):
+                if not isinstance(item, dict):
+                    continue
+                tried.append({
+                    "endpoint": str(item.get("endpoint") or ""),
+                    "error": str(item.get("error") or ""),
+                })
+            node_failures[str(name)] = {
+                "ts": fail_ts,
+                "age_s": self._age_since(fail_ts),
+                "reason": str(fail.get("reason") or ""),
+                "tried": tried,
+            }
         return {
             "enabled": bool(int(self.settings.get("ipq_enabled") or 0)),
             # 出口 IP / 地理位置分析独立于纯度开关，始终开启（item 206）。
@@ -3639,6 +3783,7 @@ class Pool:
                 "sources": g.get("sources") if isinstance(g.get("sources"), dict) else {},
                 "has_data": bool(quality),
                 "records": len(quality),
+                "node_failures": node_failures,
                 "ttl_s": IPQ_TTL,
                 "ip_ttl_s": NODE_IP_TTL,
             },
@@ -3647,7 +3792,8 @@ class Pool:
     def check_ip_quality(self, scope=None):
         """探测出口 IP 与纯度。
 
-        探测本身按节点串行、每个最多 8 秒：294 个节点能把整个流程拖到十几分钟。
+        探测本身按节点串行、每节点总尝试上限 16.5 秒（单端点 8–15 秒、多个固定
+        端点回退）：294 个节点能把整个流程拖到十几分钟。
         全局锁**不能**罩住探测——否则这十几分钟里所有写接口（保存端口条目、改设置、
         启停节点）都在等同一把锁。2026-12-11 在干净实例上就是这样：保存一条端口
         条目 90 秒没有返回，而生产实例秒回（那边探测早已缓存）。
@@ -3716,7 +3862,8 @@ class Pool:
           ``ipq_enabled=0`` 时只查 ip-api 批量取地理，不调用另外三个源、不算不写
           纯度分（同 IP 旧纯度字段原样保留）。
 
-        探测本身仍按节点串行、每个最多 8 秒，锁不罩探测；只把读状态/写结果放锁里。
+        探测本身仍按节点串行、每节点尝试受 16.5 秒上限与全局 45 秒预算约束，
+        锁不罩探测；只把读状态/写结果放锁里。
         """
         try:
             return self._check_ip_quality_impl(scope=scope)
@@ -3778,15 +3925,55 @@ class Pool:
         probed = 0
         probed_map = {}
         attempted = 0
+        tested_failures = {}
         deadline = time.time() + IPQ_BUDGET_S
-        for node in todo:
-            if time.time() >= deadline:
-                break
-            attempted += 1
-            ip = self._exit_ip_via_probe(node)
-            if ip:
-                probed += 1
-                probed_map[node] = ip
+        self._ipq_probe_deadline = deadline
+        try:
+            for node in todo:
+                # 剩余预算连一次最短尝试（8s）都不够：不启动新节点，按 skipped_budget 如实记。
+                if deadline - time.time() < EXIT_IP_MIN_TIMEOUT_S:
+                    break
+                attempted += 1
+                started = time.time()
+                self._last_exit_probe = {
+                    "node": node, "ts": started, "timeout_s": EXIT_IP_MIN_TIMEOUT_S,
+                    "tried": [],
+                    "reason": "出口 IP 探测失败：这一轮没有探到出口 IP",
+                }
+                ip = self._exit_ip_via_probe(node)
+                if (isinstance(ip, str) and ip.strip()
+                        and looks_like_ip(ip.strip())):
+                    probed += 1
+                    probed_map[node] = ip.strip()
+                    continue
+                rec_probe = getattr(self, "_last_exit_probe", None)
+                if (not isinstance(rec_probe, dict)
+                        or rec_probe.get("node") != node):
+                    rec_probe = {
+                        "node": node, "ts": started, "tried": [],
+                        "reason": "出口 IP 探测失败：这一轮没有探到出口 IP",
+                    }
+                tried = []
+                for item in (rec_probe.get("tried") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    tried.append({
+                        "endpoint": str(item.get("endpoint") or ""),
+                        "error": str(item.get("error") or ""),
+                    })
+                reason_probe = (str(rec_probe.get("reason") or "").strip()
+                                or "出口 IP 探测失败：这一轮没有探到出口 IP")
+                fail_ts = rec_probe.get("ts")
+                if not isinstance(fail_ts, (int, float)) or isinstance(fail_ts, bool):
+                    fail_ts = started
+                tested_failures[node] = {
+                    "ts": fail_ts,
+                    "reason": reason_probe[:300],
+                    "tried": tried[:len(EXIT_IP_ENDPOINTS)],
+                }
+        finally:
+            self._ipq_probe_deadline = None
+            self._exit_probe_ctx = None
         # 被时间预算截掉、这一轮根本没轮到探测的节点数（不是「探了没探到」）。
         skipped_budget = max(0, len(todo) - attempted)
 
@@ -4039,6 +4226,16 @@ class Pool:
                 updated += 1
                 geo_updated += 1
             # 已删/无延迟节点不残留；失败时同 IP 旧记录已在上面原样留入 fresh。
+            prev_failures = self._geo_health_state().get("node_failures")
+            prev_failures = prev_failures if isinstance(prev_failures, dict) else {}
+            node_failures = {}
+            for name, fail in prev_failures.items():
+                if (name in candidates_set and not node_ip.get(name)
+                        and name not in probed_map
+                        and name not in tested_failures
+                        and isinstance(fail, dict)):
+                    node_failures[name] = dict(fail)
+            node_failures.update(tested_failures)
             self.node_quality = fresh
             changed = bool(fresh or probed_map or fetched or pruned)
             saved, write = False, None
@@ -4086,14 +4283,22 @@ class Pool:
             else:
                 missing_ip = [n for n in candidates if not node_ip.get(n)]
                 if missing_ip:
-                    if geo_updated == 0:
-                        status = "fail"
-                        reason = "这一轮没有探到 %d 个节点的出口 IP" % len(missing_ip)
-                        source = "探测"
-                    else:
-                        status = "partial"
-                        reason = "有 %d 个节点这一轮没探到出口 IP" % len(missing_ip)
-                        source = "探测"
+                    attempted_set = set(todo[:attempted])
+                    failed_attempted = [n for n in missing_ip
+                                        if n in attempted_set]
+                    bits = []
+                    if failed_attempted:
+                        bits.append("这一轮没有探到 %d 个节点的出口 IP"
+                                    % len(failed_attempted))
+                    if skipped_budget:
+                        bits.append("另有 %d 个节点因时间预算这一轮没轮到"
+                                    % skipped_budget)
+                    if not bits:
+                        bits.append("这一轮没有探到 %d 个节点的出口 IP"
+                                    % len(missing_ip))
+                    reason = "；".join(bits)
+                    status = "fail" if geo_updated == 0 else "partial"
+                    source = "探测"
                 elif batch_err is not None:
                     if geo_updated == 0:
                         status = "fail"
@@ -4130,6 +4335,7 @@ class Pool:
                 "ips_saved": bool(saved and (probed_map or fetched or pruned)),
                 "quality_updated": bool(purity_enabled and updated > 0),
                 "reason": reason, "source": source, "write": write,
+                "node_failures": node_failures,
             }
             self._ipq_note_run(rec)
             self.log(self._ipq_log_line(rec))
