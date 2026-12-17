@@ -95,16 +95,19 @@ export function nodeTestToastText(names, d, outcome){
   const delays=(d&&d.delays&&typeof d.delays==='object')?d.delays:{};
   const chains=(d&&d.chains&&typeof d.chains==='object')?d.chains:{};
   if(out&&out.status==='success'&&typeof out.delay_ms==='number'){
-    let name='';
+    let name='', chainName='';
     for(const nm of list){
       const v=delays[nm];
-      if(typeof v==='number'&&isFinite(v)&&v===out.delay_ms){name=nm;break}
+      if(typeof v!=='number'||!isFinite(v)||v!==out.delay_ms)continue;
+      if(!name)name=nm;
+      if(!chainName&&chains[nm]&&chains[nm].status==='ok')chainName=nm;
     }
     if(!name)name=list[0]||'';
-    const chain=(chains[name]&&chains[name].status==='ok')?chains[name]
-      :list.map(nm=>chains[nm]).find(c=>c&&c.status==='ok');
-    if(out.chain&&chain){
-      return {text:'链式测速完成：'+name+' '+out.delay_ms+'ms（路径 '+chainPathText(chain)+'，来源 '+(chain.path_source||'未知')+'）',bad:false};
+    // 链式文案的别名/延迟/路径必须同源：只有「最佳延迟本身」也是链式 ok 的别名才写链式结果；
+    // 最快别名不是链式时走普通最佳 toast，不把别的别名的路径拼到最快别名上。
+    if(out.chain&&chainName){
+      const chain=chains[chainName];
+      return {text:'链式测速完成：'+chainName+' '+out.delay_ms+'ms（路径 '+chainPathText(chain)+'，来源 '+(chain.path_source||'未知')+'）',bad:false};
     }
     return {text:'测速完成：'+name+' '+out.delay_ms+'ms',bad:false};
   }

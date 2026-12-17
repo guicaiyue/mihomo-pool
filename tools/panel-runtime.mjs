@@ -111,7 +111,10 @@ export function installRuntime(opts) {
   };
   globalThis.__MPOOL_MANUAL_BOOT__ = true;
   globalThis.document = opts.document;
-  globalThis.window = opts.window || { matchMedia: undefined };
+  const win = opts.window || { matchMedia: opts.matchMedia };
+  globalThis.window = win;
+  if (opts.matchMedia) globalThis.matchMedia = opts.matchMedia;
+  else if (typeof win.matchMedia === 'function') globalThis.matchMedia = win.matchMedia;
   globalThis.localStorage = storage;
   globalThis.location = opts.location || {
     search: '', pathname: '/', hash: '', origin: 'http://192.168.1.4:8006',

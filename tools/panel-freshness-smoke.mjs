@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* panel-freshness-smoke — 没有浏览器时验「整页数据的时刻」这条链路。
  *
- * 用最小 DOM 跑 index.html 里真在跑的面板脚本，并让 fetch 走一份假服务端，
+ * 真 import static/js/main.js（原生 ESM）跑面板模块，并用共享 panel-runtime 的最小 DOM + 假服务端，
  * 断言四件事（它们以前一个都没人管，而且失败时的表现是「什么都不变」）：
  *   1. 取到 /status 后顶栏那行写「数据取于 HH:MM（刚刚）」，绿点亮；
  *   2. 这一次取不到 /status 时那行写「这次没取到数据（上次成功 …）」，绿点**不亮**

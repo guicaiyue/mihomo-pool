@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* panel-nodes-smoke — 没有浏览器时验节点页渲染。
  *
- * 用最小 DOM 跑 index.html 里的面板脚本，喂一份假 /api/v1/nodes 与 /api/v1/sources 数据，
+ * 真 import static/js/main.js（原生 ESM）跑面板模块（共享 panel-runtime 最小 DOM），喂一份假 /api/v1/nodes 与 /api/v1/sources 数据，
  * 断言：精简后的列头（节点 / 延迟 / 出口 IP / 地理位置 / 状态，操作列无 data-k）、
  * 合并行的「别名 N」、经纬度与「未定位」、节点数与来源页「进配置」合计同源一致、
  * 关掉合并走 dedupe=0，以及首次/失败/空/缺字段时不写错数或 0。

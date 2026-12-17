@@ -193,6 +193,45 @@ class TestPanelScript(unittest.TestCase):
             audit = fh.read()
         self.assertIn("static/js", audit, "ui-audit 必须扫 static/js，否则模板搬走后覆盖变空")
         self.assertIn("readdirSync", audit, "ui-audit 要递归收集 static/js 下的 .js")
+        self.assertIn("ent.isDirectory()", audit, "ui-audit 要识别子目录，不能只扫一层")
+        self.assertIn("listJs(p)", audit, "ui-audit 要递归进入 static/js 子目录")
+        self.assertIn("jsFiles.map", audit, "ui-audit 收集到的全部模块必须进入审计源码")
+
+    def test_every_data_act_and_delegated_id_has_handler(self):
+        """MAJOR-2：模板/渲染串里的每个 data-act 必须有 events.js 的 onClick 分支，反向也一样。
+
+        删除任一条委托分支（如 load-nodes / imp-url / hist-restore）或模板里的按钮，
+        这里必须红，避免按钮静默失效；同时把 onChange/onInput/onKeydown 的 id 集合
+        与模板静态 id 对账。
+        """
+        src = panel_source()
+        with open(os.path.join(ROOT, "static", "js", "events.js"), encoding="utf-8") as fh:
+            events = fh.read()
+        self.assertEqual([], re.findall(r"data-act=(?!['\"])", src),
+                         "data-act 必须是静态字面量，才能做模板 ↔ 委托对账")
+        static_acts = set(re.findall(r'data-act="([^"]+)"', src))
+        self.assertGreater(len(static_acts), 0, "没有找到任何 data-act 模板/渲染串")
+        onclick = events.split("export async function onClick", 1)[1].split("export function onChange", 1)[0]
+        handled_acts = set(re.findall(r"act\s*===\s*'([^']+)'", onclick))
+        self.assertEqual(static_acts, handled_acts,
+                         "data-act 与 onClick 委托分支不一致：未接委托=%s；多余分支=%s"
+                         % (sorted(static_acts - handled_acts), sorted(handled_acts - static_acts)))
+        template_ids = set(re.findall(r'id="([^"]+)"', src)) | set(re.findall(r"id='([^']+)'", src))
+        parts = {
+            "onChange": events.split("export function onChange", 1)[1].split("export function onInput", 1)[0],
+            "onInput": events.split("export function onInput", 1)[1].split("export function onKeydown", 1)[0],
+            "onKeydown": events.split("export function onKeydown", 1)[1].split("export function onNavClick", 1)[0],
+        }
+        expected = {
+            "onChange": {"dedupe", "only-ok", "nc-node", "pe-mode", "pe-members", "s-zone-ms"},
+            "onInput": {"pe-filter"},
+            "onKeydown": {"login-token", "kw", "pe-filter"},
+        }
+        for kind, body in parts.items():
+            ids = set(re.findall(r"t\.id\s*===\s*'([^']+)'", body))
+            self.assertEqual(expected[kind], ids, "%s 委托 id 集合变了：%s" % (kind, sorted(ids)))
+            self.assertTrue(ids <= template_ids,
+                            "%s 的委托 id 在模板里找不到：%s" % (kind, sorted(ids - template_ids)))
 
     def test_module_size_budget(self):
         for path in self._js_files():
@@ -6341,6 +6380,14 @@ const chain = await run(['a', 'b'], { ok: true, delays: { a: 120, b: 90 },
   chains: { b: { status: 'ok', path: ['b', 'c'], path_source: 'kernel' } } });
 check(chain.text === '链式测速完成：b 90ms（路径 b ← c，来源 kernel）' && chain.bad === false,
       '合并行链式成功取最佳并带路径来源 → ' + JSON.stringify(chain));
+const chainNonFast = await run(['a', 'b'], { ok: true, delays: { a: 85, b: 90 },
+  chains: { b: { status: 'ok', path: ['b', 'c'], path_source: 'kernel' } } });
+check(chainNonFast.text === '测速完成：a 85ms' && chainNonFast.bad === false,
+      '链式 ok 在非最快别名时走普通最佳 toast，不拼错路径 → ' + JSON.stringify(chainNonFast));
+const chainDisabled = await run(['a', 'b'], { ok: true, delays: { a: 120, b: 100 },
+  chains: { a: { status: 'disabled' } } });
+check(chainDisabled.text === '链式失败（a）：链式测速失败' && chainDisabled.bad === true,
+      '合并行链式 disabled 走链式失败分支 → ' + JSON.stringify(chainDisabled));
 const single = await run(['solo'], { ok: true, delays: { solo: 637 }, chains: {} });
 check(single.text === '测速完成：solo 637ms' && single.bad === false,
       '单节点普通 toast 原行为保留 → ' + JSON.stringify(single));
@@ -6374,3 +6421,66 @@ class TestMergedNodeTestToast(unittest.TestCase):
                          "合并行测速 toast 断言失败：\n%s\n%s"
                          % (proc.stdout[-2500:], proc.stderr[-2500:]))
         self.assertIn("merged node test toast: all checks passed", proc.stdout)
+
+
+THEME_MEDIA_DRIVER = r"""
+const rt = await import('./tools/panel-runtime.mjs');
+const doc = rt.makeDocument();
+const store = {};
+const attrs = { 'data-scheme-pref': 'auto' };
+doc.document.documentElement.getAttribute = k => attrs[k] || '';
+doc.document.documentElement.setAttribute = (k, v) => { attrs[k] = String(v); };
+let dark = true;
+let listener = null;
+const queries = [];
+const fakeMatchMedia = q => {
+  queries.push(q);
+  return {
+    get matches() { return dark; },
+    addEventListener(type, fn) { if (type === 'change') listener = fn; },
+  };
+};
+rt.installRuntime({
+  document: doc.document, store,
+  fetch: async () => { throw new Error('unexpected fetch'); },
+  matchMedia: fakeMatchMedia,
+});
+const main = await import('./static/js/main.js');
+main.initStatic();
+const problems = [];
+function check(ok, msg) { if (ok) console.log('ok   ' + msg); else problems.push(msg); }
+check(queries.length === 1 && queries[0] === '(prefers-color-scheme: dark)',
+      'bindThemeMedia 订阅系统深色媒体查询 → ' + JSON.stringify(queries));
+check(typeof listener === 'function', 'change 事件监听已注册');
+if (listener) {
+  dark = true; attrs['data-scheme-pref'] = 'auto'; listener();
+  check(attrs['data-scheme'] === 'dark' && store.mpool_scheme === 'auto',
+        'auto 跟随系统事件应用深色 → ' + JSON.stringify({ attrs, store }));
+  dark = false; attrs['data-scheme-pref'] = 'auto'; listener();
+  check(attrs['data-scheme'] === 'light' && store.mpool_scheme === 'auto',
+        'auto 跟随系统事件应用亮色 → ' + JSON.stringify({ attrs, store }));
+  dark = false; attrs['data-scheme-pref'] = 'dark'; attrs['data-scheme'] = 'dark'; listener();
+  check(attrs['data-scheme'] === 'dark', '显式偏好不被系统变化覆盖 → ' + JSON.stringify(attrs));
+}
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('theme media listener: all checks passed');
+process.exit(0);
+"""
+
+
+class TestThemeMediaListener(unittest.TestCase):
+    """MINOR-2：bindThemeMedia 的系统主题变化监听在测试 runtime 中可触发并生效。"""
+
+    def test_theme_media_change_is_wired_and_honors_manual_pref(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，主题媒体监听没法验（没验不算通过）。")
+        proc = subprocess.run([node, "--input-type=module", "-"], input=THEME_MEDIA_DRIVER,
+                              text=True, capture_output=True, cwd=ROOT)
+        self.assertEqual(proc.returncode, 0,
+                         "主题媒体监听断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        self.assertIn("theme media listener: all checks passed", proc.stdout)

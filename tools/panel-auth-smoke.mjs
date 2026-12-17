@@ -3,7 +3,7 @@
  *
  * 服务端一直在 /api/v1/auth 回 auth_required，面板却只看 HTTP 200/401：没设
  * MPOOL_TOKEN 时照样弹登录层，随便输都能进；用着 .env.example 的 changeme 时和
- * 真 token 一模一样。这里用最小 DOM 真跑 index.html 的内联脚本 + 一份假服务端：
+ * 真 token 一模一样。这里用共享 panel-runtime 的最小 DOM 真 import static/js/main.js（原生 ESM）+ 一份假服务端：
  *
  *   1. no-token    服务端不要求鉴权（不带 token 也 200，auth_required:false）：
  *                  不弹登录层、直接进面板，横幅可见；再跑一次 refresh() 横幅还在；

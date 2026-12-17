@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* panel-members-smoke — 没有浏览器时验端口条目「成员节点（可多选）」的鼠标点选链路。
  *
- * 用最小 DOM 跑 index.html 里真在跑的面板脚本，模拟鼠标点选/取消（触发
- * #pe-members 的 onchange），断言：
+ * 真 import static/js/main.js（原生 ESM）跑面板模块（共享 panel-runtime 最小 DOM），模拟鼠标点选/取消
+ * （触发 #pe-members 的 change 事件委托），断言：
  *   1. 点选后「已选 N 个」与保存请求里的 members 一致（不再只在筛选框回车时更新）；
  *   2. 取消点选后计数与保存集合同步去掉；
  *   3. 编辑条目回填成员与 chain via，再点选/保存仍保留 via；

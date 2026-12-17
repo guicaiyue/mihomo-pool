@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* panel-zones-smoke — 没有浏览器时验「端口」页的两块表。
  *
- * 用最小 DOM 跑 index.html 里的面板脚本，喂一份假 /api/v1/portentries：
+ * 真 import static/js/main.js（原生 ESM）跑面板模块（共享 panel-runtime 最小 DOM），喂一份假 /api/v1/portentries：
  * 断言手写条目表只放手写条目、国家分区表画国家/节点/阈值/端口（0 端口写「未分配」，
  * 零节点的国家整行置灰）、设置页的国家→端口绑定能解析也能回显、保存时三个新键真的发出去，
  * 以及「测通」真的从「测试中…」走到行内结果（item 150）。
