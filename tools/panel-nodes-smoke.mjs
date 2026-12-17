@@ -306,6 +306,31 @@ console.log('  ' + el('#nodes-count').textContent);
     'extra': { ok: true, delays: { extra: 50 }, chains: {},
       total: 1, measured: 1, usable: 1 },
   };
+  // 服务端节点表跟着测速回执更新：完成后 /api/v1/nodes 应返回最新延迟与可用性，
+  // 这样才验得了「前端释放本地覆盖后显示的是服务端同一份新值」。
+  context.__serverDelays = { fast: 500, slow: 500 };
+  context.__applyServer = function(resp) {
+    const delays = (resp && resp.delays) || {};
+    for (const [nm, val] of Object.entries(delays)) context.__serverDelays[nm] = val;
+    for (const n of context.__fixture.nodes) {
+      const names = n.names || [n.name];
+      if (!names.some(nm => Object.prototype.hasOwnProperty.call(context.__serverDelays, nm))) continue;
+      const vals = names.map(nm => context.__serverDelays[nm]);
+      const nums = vals.filter(v => typeof v === 'number' && isFinite(v));
+      if (nums.length) {
+        const ms = Math.min(...nums);
+        n.delay_ms = ms;
+        n.tested = true;
+        n.available = ms <= 500;
+        n.availability = n.available ? 'ok' : 'timeout';
+      } else if (vals.some(v => v === 'x' || v === null)) {
+        n.delay_ms = null;
+        n.tested = true;
+        n.available = false;
+        n.availability = 'timeout';
+      }
+    }
+  };
   el('#dedupe').checked = true;
   el('#only-ok').checked = false;
   el('#kw').value = '';
@@ -319,10 +344,15 @@ console.log('  ' + el('#nodes-count').textContent);
         __stats.inflight++; __stats.max=Math.max(__stats.max,__stats.inflight);
         return await new Promise(res=>{ __pending.push(function(){
           __stats.inflight--;
-          res(__responses[body.node||body.nodes.join('+')]||{ok:true,delays:{},chains:{}});
+          const resp=__responses[body.node||body.nodes.join('+')]||{ok:true,delays:{},chains:{}};
+          if(__applyServer) __applyServer(resp);
+          res(resp);
         }); });
       }
-      if(String(path).indexOf('/api/v1/nodes')===0) return __fixture;
+      if(String(path).indexOf('/api/v1/nodes')===0){
+        if(__nodesError) throw new Error(__nodesError);
+        return __fixture;
+      }
       if(String(path).indexOf('/api/v1/sources')===0) return __sources;
       return {ok:true};
     };
@@ -362,6 +392,8 @@ console.log('  ' + el('#nodes-count').textContent);
   await waitFor(() => el('#nodes-test-status').textContent.startsWith('测速完成'),
     '结束后输出摘要');
   await running;
+  await waitFor(() => vm.runInContext('Object.keys(NTEST_STATE).length', context) === 0,
+    '测速全部完成后按成功刷新释放已完成会话覆盖');
   assert.strictEqual(context.__stats.max, 2, '全程最大在途 = 配置并行数 2');
   assert.strictEqual(el('#btn-test-all').disabled, false, '结束后按钮恢复可点');
   const calls = context.__calls.filter(c => c.kind === 'test');
@@ -405,7 +437,57 @@ console.log('  ' + el('#nodes-count').textContent);
   const finalOne = el('#nodes-body').innerHTML;
   assert(finalOne.indexOf('>noip<') < finalOne.indexOf('>fast<'),
     '单节点测速也按延迟实时重排（10ms 到最前）');
+  assert.strictEqual(vm.runInContext('Object.keys(NTEST_STATE).length', context), 0,
+    '单节点测速成功后释放本地覆盖（行值来自服务端回执）');
+  assert.strictEqual(vm.runInContext('NODE_TEST_ORDER_LOCK', context), true,
+    '完成后保留最终顺序锁');
+  const finalKeys = vm.runInContext('NODE_TEST_FINAL_KEYS', context);
+  assert(Array.isArray(finalKeys) && finalKeys[0] === 'n:noip',
+    '最终顺序锁保留本轮的最终顺序 → ' + JSON.stringify(finalKeys));
+  // 后续 loadNodes 用新服务端值更新行，顺序不闪回服务端排序。
+  context.__applyServer({ delays: { noip: 444 } });
+  await vm.runInContext('loadNodes()', context);
+  const renewed = el('#nodes-body').innerHTML;
+  assert(renewed.includes('444ms'), '后续刷新显示服务端新值（本地覆盖已释放）');
+  assert(renewed.indexOf('>noip<') < renewed.indexOf('>fast<'),
+    '后续刷新仍按最终顺序锁排列，不闪回');
   console.log('panel-nodes-smoke: runNodeTest OK · 单节点加载态 / 实时重排 / 刷新保序');
+
+  // ── 进行中刷新不冲掉加载态；取数失败保留本地结果 ──
+  context.__responses['extra'] = { ok: true, delays: { extra: 77 }, chains: {},
+    total: 1, measured: 1, usable: 1 };
+  const pendingOne = vm.runInContext("runNodeTest(['extra'], null)", context);
+  await waitFor(() => context.__pending.length === 1, 'extra 单节点进入加载态');
+  await vm.runInContext('loadNodes()', context);
+  assert(el('#nodes-body').innerHTML.includes('spinner')
+    && el('#nodes-body').innerHTML.includes('测速中'),
+    '进行中刷新不冲掉测速行加载态');
+  assert.strictEqual(vm.runInContext("NTEST_STATE['n:extra'] && NTEST_STATE['n:extra'].status", context),
+    'testing', '进行中刷新不清 NTEST_STATE');
+  context.__pending.shift()();
+  await pendingOne;
+  await waitFor(() => el('#nodes-body').innerHTML.includes('77ms'),
+    'extra 单节点完成后显示服务端 77ms');
+  // 取数失败保留本地结果，不清覆盖；恢复后成功刷新才释放并显示服务端新值。
+  context.__responses['extra'] = { ok: true, delays: { extra: 99 }, chains: {},
+    total: 1, measured: 1, usable: 1 };
+  context.__nodesError = '节点接口挂了';
+  const failedRefresh = vm.runInContext("runNodeTest(['extra'], null)", context);
+  await waitFor(() => context.__pending.length === 1, 'extra 再次进入加载态');
+  context.__pending.shift()();
+  await failedRefresh;
+  assert(el('#nodes-body').innerHTML.includes('99ms'),
+    '节点取数失败时保留本地测速结果 99ms');
+  assert.strictEqual(vm.runInContext("NTEST_STATE['n:extra'] && NTEST_STATE['n:extra'].status", context),
+    'success', '节点取数失败时保留本地会话覆盖');
+  context.__nodesError = null;
+  context.__applyServer({ delays: { extra: 123 } });
+  await vm.runInContext('loadNodes()', context);
+  await waitFor(() => el('#nodes-body').innerHTML.includes('123ms'),
+    '恢复后成功刷新显示服务端新值 123ms');
+  assert.strictEqual(vm.runInContext('Object.keys(NTEST_STATE).length', context), 0,
+    '成功刷新后释放已完成覆盖');
+  console.log('panel-nodes-smoke: release OK · 完成后释放 / 后续刷新可见 / 顺序锁 / 失败保留 / 进行中不冲');
 
   // ── 冲突/请求失败：可读原因、按钮与行状态恢复、可重试 ──
   context.__failMode = true;

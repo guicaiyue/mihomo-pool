@@ -6128,3 +6128,33 @@ class TestNodeTestUx(unittest.TestCase):
             self.assertIn(needle, follow, "滚动跟随缺容器内实现：%s" % needle)
         self.assertIn("NTEST_FOLLOW=false", html,
                       "用户手动滚动后要暂停自动跟随直到下次测速")
+
+    def test_finished_state_releases_after_successful_refresh(self):
+        html = self._html()
+        helper = panel_function(html, "releaseFinishedNodeTestState")
+        self.assertIn("delete NTEST_STATE", helper,
+                      "完成后释放已完成会话覆盖")
+        self.assertIn("testing", helper)
+        self.assertIn("queued", helper,
+                      "进行中/排队状态不能被刷新清掉")
+        run = panel_function(html, "runNodeTest")
+        self.assertIn("releaseFinishedNodeTestState", run,
+                      "单节点测速完成后按成功刷新释放覆盖")
+        self.assertIn("loadNodes().then", run,
+                      "清理必须挂在 /api/v1/nodes 取数成功之后")
+        self.assertIn("NODE_TEST_ORDER_LOCK=true", run,
+                      "单节点完成后保留最终顺序锁")
+        self.assertIn("NODE_TEST_FINAL_KEYS", run)
+        test_all = panel_function(html, "testAll")
+        self.assertIn("releaseFinishedNodeTestState", test_all,
+                      "测速全部完成后也要按成功刷新释放覆盖")
+        self.assertIn("loadNodes().then", test_all)
+        self.assertIn("NODE_TEST_ORDER_LOCK=true", test_all)
+        # analyze_only 异步链路仍先分析再刷新；释放逻辑不是抢在取数之前执行。
+        self.assertIn("analyze_only:true", test_all)
+        load_nodes = panel_function(html, "loadNodes")
+        self.assertNotIn("delete NTEST_STATE", load_nodes,
+                         "loadNodes 自己不清测试态（进行中刷新不冲）")
+        self.assertIn("releaseFinishedNodeTestState", load_nodes)
+        self.assertIn("!NTEST_ACTIVE&&!NTEST_SINGLE_ACTIVE", load_nodes,
+                      "进行中测速时 loadNodes 不得释放会话状态")

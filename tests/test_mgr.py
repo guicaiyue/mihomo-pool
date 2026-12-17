@@ -3071,7 +3071,8 @@ class TestMultiSource(unittest.TestCase):
     def test_sources_view_reads_the_same_delays_as_the_nodes_page(self):
         # 以前这份视图自己挑数据：逐节点「内存缓存里有整数就用，否则退回上次落盘的旧值」。
         # 于是同一个节点可以在节点页显示「未测」、在来源页被算进「测出延迟」——同一份
-        # 测速在两页各挑一份，两个数互相打脸。现在只由 _visible_delays_with_ts 判一次。
+        # 测速在两页各挑一份，两个数互相打脸。现在只由 _visible_delays_with_ts 判一次：
+        # last_delays 打底 + cache 覆盖同名（item 228：scoped 覆盖 hk-01，不丢 hk-02）。
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
             p.add_source(self._cfg("hk-01", "hk-02", prefix="a"), "a.yaml")
@@ -3082,9 +3083,10 @@ class TestMultiSource(unittest.TestCase):
             p.cache.put("hk-01", 120)                      # 本轮只测到了 hk-01
             seen, _ts = p._visible_delays_with_ts()
             view = p.sources_view()
-            self.assertEqual({"hk-01"}, set(seen), "节点表看到的就是这份数据")
-            self.assertEqual(1, view["sources"][0]["measured_count"],
-                             "只数节点表也认的那些节点（旧代码会把 hk-02 的旧值算进来 = 2）")
+            self.assertEqual({"hk-01", "hk-02"}, set(seen),
+                             "节点表看到的就是这份合并数据（scoped 覆盖同名、旧节点保留）")
+            self.assertEqual(2, view["sources"][0]["measured_count"],
+                             "来源页只数节点表也认的那些节点，与节点页同源")
             self.assertTrue(view["sources"][0]["tested"], "来源页「测过没有」同样看这一份")
 
     def test_sources_view_reports_when_the_numbers_were_measured(self):
@@ -10923,3 +10925,183 @@ class TestNodeTestConcurrency(unittest.TestCase):
             self.assertEqual([["a"]], called,
                              "analyze_only 只分析传入节点，不重测也不全量扫描")
             self.assertEqual([], p.ctrl.proxy_calls, "不得重新测速")
+
+
+class TestScopedDelayVisibility(unittest.TestCase):
+    """item 228：scoped 测速后其它节点延迟仍可见（last_delays 为底 + cache 覆盖同名）。"""
+
+    @staticmethod
+    def _pool(d, nodes=("a", "b", "c"), delays=None, entries=None):
+        p = TestNodeChains._make_runtime_pool(
+            d, nodes=nodes, delays=delays, entries=entries)
+        p.settings["ttl_s"] = 30
+        p.settings["test_url"] = "https://probe.test/generate_204"
+        p._save_last_delays = lambda mapping: (True, None)
+        return p
+
+    def test_scoped_test_keeps_other_nodes_visible_after_ttl(self):
+        # 旧全量缓存已过 ttl（600s 前），scoped 只测 a：
+        # b/c 仍按旧值显示（已测、可用性不变），a 更新为 222；
+        # 端口条目与链式提示读回同一批，不再把 b/c 说成未测。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(
+                d, nodes=("a", "b", "c"),
+                delays={"a": 222, "b": 50, "c": None},
+                entries=[
+                    TestNodeChains._entry(20001, "random", ["a", "b"]),
+                    TestNodeChains._entry(20004, "chain", ["a"], via="c"),
+                ])
+            old = time.time() - 600
+            p.cache = m.DelayCache()
+            p.cache._d.update({
+                "a": (old, 100), "b": (old, 50), "c": (old, None)})
+            p.last_delays = {"a": 100, "b": 50, "c": "x"}
+            p.last_delays_ts = old
+            out = p.refresh_delays(nodes=["a"])
+            self.assertEqual(222, out["a"])
+            rows = {r["name"]: r for r in p.nodes_view(dedupe=False)}
+            self.assertEqual((222, True, "ok"),
+                             (rows["a"]["delay_ms"], rows["a"]["tested"],
+                              rows["a"]["availability"]))
+            self.assertEqual((50, True, "ok"),
+                             (rows["b"]["delay_ms"], rows["b"]["tested"],
+                              rows["b"]["availability"]),
+                             "scoped 不能把 ttl 外的 b 变成未测")
+            self.assertEqual((None, True, "timeout"),
+                             (rows["c"]["delay_ms"], rows["c"]["tested"],
+                              rows["c"]["availability"]),
+                             "旧 x 仍按已测超时显示")
+            p.runtime_ok = False   # 只读视图断言，不真探 listener
+            view = p.port_entries_view()
+            by_port = {e["port"]: e for e in view["entries"]}
+            self.assertEqual(2, by_port[20001]["alive"],
+                             "端口条目与节点表同源：a/b 都有数值")
+            self.assertIn("via 偏慢：c（测速 timeout",
+                          by_port[20004]["warn_reason"])
+            self.assertNotIn("未测速", by_port[20004]["warn_reason"],
+                             "链式提示不能因为 fresh 子集丢掉 c 就说未测")
+            stamp = p.delays_stamp()
+            self.assertIsNotNone(stamp["delays_ts"])
+            self.assertLessEqual(stamp["delays_age_s"], 5,
+                                 "时刻跟正在用的最新一批走")
+
+    def test_scoped_test_after_restart_keeps_last_delays(self):
+        # 重启后 cache 为空、last_delays 是上一进程落盘的全量；scoped a 后
+        # b/c 必须从 last_delays 保留，不能只剩 a。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"a": 222, "b": 50, "c": None})
+            p.cache = m.DelayCache()
+            old = time.time() - 600
+            p.last_delays = {"a": 100, "b": 50, "c": "x"}
+            p.last_delays_ts = old
+            out = p.refresh_delays(nodes=["a"])
+            self.assertEqual(222, out["a"])
+            rows = {r["name"]: r for r in p.nodes_view(dedupe=False)}
+            self.assertEqual((222, True, "ok"),
+                             (rows["a"]["delay_ms"], rows["a"]["tested"],
+                              rows["a"]["availability"]))
+            self.assertEqual((50, True, "ok"),
+                             (rows["b"]["delay_ms"], rows["b"]["tested"],
+                              rows["b"]["availability"]),
+                             "重启 cache 空时 scoped 不能只留目标节点")
+            self.assertEqual((None, True, "timeout"),
+                             (rows["c"]["delay_ms"], rows["c"]["tested"],
+                              rows["c"]["availability"]))
+
+    def test_scoped_timeout_keeps_other_nodes_and_marks_timeout(self):
+        # scoped 测出超时要覆盖同名旧整数，且不能连累其它节点。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"a": 222, "b": 50, "c": None})
+            old = time.time() - 600
+            p.cache = m.DelayCache()
+            p.cache._d.update({
+                "a": (old, 100), "b": (old, 50), "c": (old, None)})
+            p.last_delays = {"a": 100, "b": 50, "c": "x"}
+            p.last_delays_ts = old
+            p.ctrl.delays["a"] = None
+            out = p.refresh_delays(nodes=["a"])
+            self.assertEqual("x", out["a"])
+            rows = {r["name"]: r for r in p.nodes_view(dedupe=False)}
+            self.assertEqual((None, True, "timeout"),
+                             (rows["a"]["delay_ms"], rows["a"]["tested"],
+                              rows["a"]["availability"]))
+            self.assertEqual((50, True, "ok"),
+                             (rows["b"]["delay_ms"], rows["b"]["tested"],
+                              rows["b"]["availability"]))
+            self.assertEqual((None, True, "timeout"),
+                             (rows["c"]["delay_ms"], rows["c"]["tested"],
+                              rows["c"]["availability"]))
+
+    def test_full_refresh_replaces_batch_and_scoped_merges(self):
+        # 全量必须替换整批（旧 last_delays/旧 cache 节点不残留）；随后 scoped 只合并同名。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, delays={"a": 100, "b": 50, "c": 70})
+            p.cache.put("old", 999)
+            p.last_delays = {"old": 999, "a": 1}
+            p.last_delays_ts = time.time() - 600
+            out = p.refresh_delays()
+            self.assertEqual({"a", "b", "c"}, set(out))
+            seen, _ts = p._visible_delays_with_ts()
+            self.assertEqual({"a": 100, "b": 50, "c": 70}, seen,
+                             "全量测速替换整批，旧节点不残留")
+            p.ctrl.delays["b"] = 55
+            p.refresh_delays(nodes=["b"])
+            seen2, _ts2 = p._visible_delays_with_ts()
+            self.assertEqual({"a": 100, "b": 55, "c": 70}, seen2,
+                             "scoped 覆盖同名、其它全量结果保留")
+
+    def test_visible_delays_merges_cache_over_last_delays(self):
+        # 纯逻辑边界：空、仅 last、仅 cache、混合新旧、None 覆盖、时刻取最新一批。
+        p = TestNodeChains._gen_pool()
+        p.cache = m.DelayCache()
+        p.last_delays = {}
+        p.last_delays_ts = None
+        self.assertEqual(({}, None), p._visible_delays_with_ts())
+        p.last_delays = {"a": 200, "b": "x"}
+        p.last_delays_ts = 1000.0
+        self.assertEqual(({"a": 200, "b": "x"}, 1000.0),
+                         p._visible_delays_with_ts())
+        now = time.time()
+        p.cache._d.update({
+            "a": (now, None),
+            "c": (now - 600, 120),
+            "d": (now - 600, 80),
+        })
+        seen, ts = p._visible_delays_with_ts()
+        self.assertEqual({"a": None, "b": "x", "c": 120, "d": 80}, seen,
+                         "last_delays 为底 + cache 覆盖同名（含过 ttl 缓存）")
+        self.assertEqual(p.cache.newest_ts(), ts,
+                         "混合新旧时时刻取 cache 最新一批，不编造")
+        p.last_delays = {}
+        p.cache = m.DelayCache()
+        p.cache.put("only", 45)
+        seen3, ts3 = p._visible_delays_with_ts()
+        self.assertEqual({"only": 45}, seen3)
+        self.assertEqual(p.cache.newest_ts(), ts3)
+
+    def test_delete_disable_and_chain_clear_do_not_resurrect_delays(self):
+        # 删除节点、链式清除都要同时从 last_delays 与 cache 消失；
+        # 禁用节点仍列出（保留上次延迟、可用性 disabled），不能被重新算成可用。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b", "c"),
+                           delays={"a": 100, "b": 200, "c": 300})
+            p.last_delays = {"a": 100, "b": 200, "c": 300}
+            p.last_delays_ts = time.time()
+            p.cache.put("a", 100)
+            p.cache.put("b", 200)
+            p.cache.put("c", 300)
+            p._purge_node_caches(["b"])
+            seen, _ts = p._visible_delays_with_ts()
+            self.assertNotIn("b", seen, "删除节点不能从 cache/last_delays 复活")
+            self.assertEqual({"a": 100, "c": 300}, seen)
+            p._clear_chain_measurements_for(["c"])
+            seen2, _ts2 = p._visible_delays_with_ts()
+            self.assertNotIn("c", seen2, "链式清除必须同时清 cache 与 last_delays")
+            self.assertEqual({"a": 100}, seen2)
+            p.disabled_nodes.add("a")
+            p.node_list = ["a"]
+            row = {r["name"]: r for r in p.nodes_view(dedupe=False)}["a"]
+            self.assertTrue(row["disabled"])
+            self.assertEqual("disabled", row["availability"])
+            self.assertEqual(100, row["delay_ms"],
+                             "禁用行仍显示它上次测到的数，但不冒充可用")

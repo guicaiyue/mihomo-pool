@@ -60,7 +60,9 @@
   面板/`/health`/`/api/v1/status` 检查缺一不可。检查项、字段映射与负例红绿见
   `docs/plan/item217-postcheck.md`；端口条目 probe 基线口径（默认只对 deploy 会探的 22001 要求
   `probe_ok:true`，新部署未 probe 的 `{}` 合法，`probe.ok=false`/基线要求却缺失仍 FAIL）见
-  `docs/plan/item225-postcheck-probe-baseline.md`。
+  `docs/plan/item225-postcheck-probe-baseline.md`；节点页单节点测速后其它节点延迟保持可见（可见延迟
+  `last_delays` 打底 + 本轮 `cache` 覆盖同名、全量替换整批、前端完成后释放会话覆盖并保留顺序锁）见
+  `docs/plan/item228-delay-visibility-after-scoped-test.md`。
 - **每 PR 交付要求**：PR 链接、head SHA、改动摘要、三条门禁完整数字与耗时、新增/更新测试、
  是否触及审批/危险区、回滚方式；按 `mihomopool-dev` 交棒 `mihomopool.check`（不自己 emit）。
 
