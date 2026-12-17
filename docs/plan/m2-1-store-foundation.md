@@ -288,7 +288,7 @@ $ python -W error::ResourceWarning -m unittest tests.test_store_migration tests.
 
 | 命令 | 实测结果 |
 | --- | --- |
-| `.venv/bin/python tests/run_all.py` | `Ran 1032 tests in 82.554s` / `OK` / `mihomo-pool tests: 1032/1032 passed`（0 skip；上一轮 1015 + 本轮 17 条新负例） |
+| `.venv/bin/python tests/run_all.py` | `Ran 1032 tests in 82.554s` / `OK` / `mihomo-pool tests: 1032/1032 passed`（0 skip；上一轮 1015 + 本轮 17 条新负例）——**同步 master 前的数字，同步后见 §10.3（1047）** |
 | `node tools/ui-audit.mjs` | `52 pass / 0 warn / 0 fail · 14 项检查域` / `ui-audit: OK` |
 | `node tools/contrast-check.mjs` | `42/42 过 4.5:1` |
 | `node tools/panel-nodes-smoke.mjs` | `OK`（节点/延迟/出口 IP/地理/状态 + testAll/runNodeTest/release/conflict） |
@@ -337,3 +337,75 @@ sources bad types: migrated=True count=1 doc_path=configs/sources/main.yaml warn
   也不可解析，则按默认段处理——生产入口（M2-6）必须显式注入；坏 `ports.conf`/`MPOOL_PORT_RANGE`
   抛 `PortRangeConfigError` fail-closed，不静默退回默认段；
 - 停写/退场 `legacy_export`、清旧文件、删旧数据仍需另行审批（M5）。
+
+## 10. 同步 master（M1-1 已合并）后的冲突调解与守卫对齐
+
+返工提交推送后 PR #147 变成 `CONFLICTING`：master 已把 M1-1（composition root，`b594731`）合进来，
+新增 `mihomo_pool/{__init__,domain,app,adapters/web,adapters/mihomo,adapters/probe,adapters/sources,runtime}`
+与 `mihomo_pool/adapters/store/__init__.py` 的空骨架，并新增导入期静态守卫。按「不改 base、不 merge
+master」的边界，这里**只把本分支 rebase 到最新 master**（`b594731`），冲突逐个手工解，然后重跑全部门禁。
+
+### 10.1 冲突与解法（5 个文件）
+
+| 文件 | 冲突性质 | 解法 |
+| --- | --- | --- |
+| `mihomo_pool/__init__.py` | 双方都是新增 | 取 master（M1-1 拥有包根 docstring），本 PR 不需要写它 |
+| `mihomo_pool/adapters/__init__.py` | 双方都是新增 | 取 master |
+| `mihomo_pool/adapters/store/__init__.py` | master 占位空骨架 vs 本 PR 真公开入口 | 取本 PR（M1-1 的占位就是留给 M2 填的，`docs/plan/m1-1-composition-root.md` 有说明，无测试断言它必须为空） |
+| `tests/run_all.py` | 模块清单尾部 | 并集：保留 `test_composition_root`，追加 `test_store_migration` |
+| `tests/test_architecture.py` | `ast.Import`/`ImportFrom` 相对导入判定 | 取 M1-1 的写法（`relative` 先算好、`elif relative:`）——它与本 PR 首轮修的是同一个 bug，M1-1 的形式更干净 |
+
+### 10.2 M1-1 导入期静态守卫带来的三处调整（不是"修测试"，是代码合规）
+
+M1-1 新增 `tests/import_guard.py`（`module_effect_violations`）并接入
+`test_architecture.test_import_has_no_module_level_side_effects` 与
+`test_composition_root.test_production_modules_have_no_module_level_globals_or_calls`：
+模块/类体里**不许有可变容器、不许用非白名单装饰器、不许有 import 期调用**。
+
+1. **三个上下文管理器改成类**：`@contextlib.contextmanager` 不在 `SAFE_DECORATORS` 白名单里，
+   于是 `StateStore.transaction()` / `read_connection()` / `startup_lock()` 改成
+   `_StoreTransaction` / `_ReadConnection` / `_StartupLock` 三个上下文对象（`store.py`、`lock.py`），
+   行为逐条保留：外层 `BEGIN IMMEDIATE`、内层 `SAVEPOINT`、异常 `ROLLBACK [TO sp]`、
+   写锁 `acquire/release` 与 `_tighten_files()` 时机、只读 `mode=ro` connection、锁重入/超时。
+   **没有改守卫白名单**（不去动 M1-1 的 `tests/import_guard.py`）。
+2. **不可变模块级常量**：`normalize.DEFAULT_SETTINGS` / `SOURCE_SCHEDULE_DEFAULTS` /
+   `DEFAULT_LOCAL_PORTS`、`legacy_import.STATE_FILE_CONSEQUENCE`、`schema.MIGRATIONS`
+   改成 `MappingProxyType({...})`（M1-1 的房规，`adapters/sources/fetch.py` 就是这写法）；
+   `SettingsRepository.get_effective` 用 `_plain_defaults()` 还原成可变 dict 再 deepcopy；
+   `lock._HELD` 改成不可变元组 `(thread_ident, lock_path)` + `global` 重绑定（可重入语义不变）。
+3. **`tests/test_composition_root.py` 的探针模块数 21 → 37**：那个数字是「探针把
+   `mihomo_pool/**` 全部 import 一遍」的计数，M2-1 新增 16 个 store 模块必然 +16；
+   守卫意图（整包导入无副作用）不变，只更新计数并注明原因。
+
+### 10.3 同步后的门禁实测（`b594731` + 3 个本分支提交）
+
+| 命令 | 实测结果 |
+| --- | --- |
+| `.venv/bin/python tests/run_all.py` | `Ran 1047 tests in 84.329s` / `OK` / `mihomo-pool tests: 1047/1047 passed`（0 skip；含 M1-1 的 15 条） |
+| `python -m unittest tests.test_store_migration` | `Ran 40 tests in 0.345s` / `OK` |
+| `python -m unittest tests.test_architecture` | `Ran 18 tests in 0.574s` / `OK`（M1-1 的包骨架守卫 + 本 PR 的分层/规模/文件名守卫） |
+| `python -m unittest tests.test_composition_root` | `Ran 14 tests in 1.596s` / `OK` |
+| `node tools/ui-audit.mjs` / `contrast-check.mjs` / `panel-nodes-smoke.mjs` | `52 pass / 0 warn / 0 fail` / `42/42 过 4.5:1` / `OK` |
+
+**独立复核事务/锁语义**（仓库外脚本，直接打 `StateStore`）；同时确认类化改写没有改变行为：
+
+```text
+rollback_k1=None            # 事务内插入后抛异常 -> 回滚
+nested_k2=None              # 内层 savepoint 提交、外层回滚 -> 一起消失
+commit_k3=v3                # 正常提交可见
+readonly_write=refused: attempt to write a readonly database
+reentrant=ok                # 同线程嵌套 startup_lock
+cross_thread=busy           # 另一线程在持锁期间 timeout=0.3s -> StoreBusyError
+after_release=acquired      # 释放后可再取
+lock_mode=0o600
+```
+
+### 10.4 本 PR 现在的改动面（相对最新 master）
+
+`git diff --name-only origin/master HEAD` 共 23 个文件：`docs/STATE_MIGRATION_MATRIX.md`、
+`docs/plan/m2-1-store-foundation.md`、`mihomo_pool/adapters/store/*`（17 个模块 + `lock.py`）、
+`tests/fixtures/state_files_snapshot.json`、`tests/run_all.py`（模块清单并集）、
+`tests/test_composition_root.py`（探针模块数 21→37）、`tests/test_store_migration.py`。
+`tests/test_architecture.py` 与 `mihomo_pool/{__init__,adapters/__init__}.py` 已与本 PR 无差异
+（取 master / 同一处修复由 M1-1 收编）。未改 `server.py`/`mihomo_mgr.py`/前端/部署件/
+`configs/`/`runtime/`/`bin/mihomo`。

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import time
+from types import MappingProxyType
 
 from . import atomic
 from .backup import archive_broken_db_evidence, backup_legacy_state
@@ -20,7 +21,7 @@ from .paths import LEGACY_STATE_RELATIVE_PATHS, resolve_port_range
 from .repositories import StoreRepositories
 from .store import StateStore, assert_no_broken_db_evidence
 
-STATE_FILE_CONSEQUENCE = {
+STATE_FILE_CONSEQUENCE = MappingProxyType({
     "port_entries.json": "所有端口条目都按没有处理，下一次重载会把 listener 全拆掉",
     "settings.json": "设置按出厂值启动（分区开关、门限、测速间隔都回到默认）",
     "sources.json": "订阅来源列表按空处理；sources/ 下的文件还在，但要人工找回",
@@ -30,7 +31,7 @@ STATE_FILE_CONSEQUENCE = {
     "last_delays.json": "上一批测速结果丢失，重启后要等首轮测速才有数",
     "secret": "控制口密钥重新生成（内核要跟着重建，面板 Token 不受影响）",
     "source_meta.json": "合并来源的名称与导入时间丢失：重启后按文件 mtime 说时间、名字退回文件名",
-}
+})
 def _file_mtime(path):
     try:
         return os.path.getmtime(path)

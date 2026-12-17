@@ -1,6 +1,7 @@
 """旧格式状态文件导出 + manifest 最后原子落盘 + pending 重试。"""
 import json
 import os
+from collections.abc import Mapping
 
 from . import atomic, manifest as manifest_mod
 from .errors import ExportError
@@ -14,7 +15,7 @@ def normalize_ports(ports, base_ports=None):
     base = dict(DEFAULT_LOCAL_PORTS if base_ports is None else base_ports)
     if ports is None:
         return {key: int(base[key]) for key in DEFAULT_LOCAL_PORTS}
-    if not isinstance(ports, dict):
+    if not isinstance(ports, Mapping):
         raise ValueError("ports 必须是 dict")
     out = {}
     for key in ("mixed_port", "vless_port", "cfws_port"):

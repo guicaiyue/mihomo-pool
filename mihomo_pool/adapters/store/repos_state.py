@@ -1,6 +1,7 @@
 """状态表 repository：settings/secret/local/meta/entries/chains/delays/ipq/sources。"""
 import base64
 import copy
+from collections.abc import Mapping
 import json
 
 from .errors import StoreError
@@ -18,6 +19,14 @@ def _ts(store, ts):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False)
+
+
+def _plain_defaults():
+    """``DEFAULT_SETTINGS`` 的可变副本（常量是不可变映射，嵌套值转回真 dict）。"""
+    plain = {}
+    for key, value in DEFAULT_SETTINGS.items():
+        plain[key] = dict(value) if isinstance(value, Mapping) else value
+    return plain
 
 
 class SettingsRepository:
@@ -43,8 +52,8 @@ class SettingsRepository:
         return out
 
     def get_effective(self, defaults=None, port_range=None):
-        base = copy.deepcopy(defaults if isinstance(defaults, dict)
-                             else DEFAULT_SETTINGS)
+        base = copy.deepcopy(dict(defaults) if isinstance(defaults, dict)
+                             else _plain_defaults())
         base.update(self.get_all())
         base["country_bindings"] = clean_country_bindings(
             base.get("country_bindings"), self._resolve_range(port_range))

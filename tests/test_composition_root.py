@@ -123,7 +123,8 @@ class TestImportSideEffectGuards(unittest.TestCase):
         result = run_clean_import_probe(ROOT)
         proc = result["proc"]
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
-        self.assertEqual({"ok": True, "modules": 21}, json.loads(proc.stdout.strip()))
+        # 21 = M1-1 的包骨架 + mihomo_mgr/server；M2-1 的 adapters/store 补 16 个模块 -> 37。
+        self.assertEqual({"ok": True, "modules": 37}, json.loads(proc.stdout.strip()))
         self.assertEqual([], result["repo_changed"],
                          "import wrote/deleted files in temp repo copy: %r"
                          % (result["repo_changed"],))

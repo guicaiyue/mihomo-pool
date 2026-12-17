@@ -4,10 +4,11 @@ import re
 import secrets
 import time
 import uuid
+from types import MappingProxyType
 
 from .paths import DEFAULT_PORT_RANGE
 
-DEFAULT_SETTINGS = {
+DEFAULT_SETTINGS = MappingProxyType({
     "max_ms": 500,
     "keywords": "",
     "test_url": "http://www.gstatic.com/generate_204",
@@ -19,14 +20,14 @@ DEFAULT_SETTINGS = {
     "ipq_ipapi_key": "",
     "country_zones": 0,
     "country_threshold_ms": 1000,
-    "country_bindings": {},
-}
+    "country_bindings": MappingProxyType({}),
+})
 KNOWN_SETTING_KEYS = tuple(DEFAULT_SETTINGS)
 ENTRY_MODES = ("random", "sticky", "specify", "chain")
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
 HISTORY_MAX_FILES = 50
-SOURCE_SCHEDULE_DEFAULTS = {
+SOURCE_SCHEDULE_DEFAULTS = MappingProxyType({
     "cron": "",
     "next_run": None,
     "last_attempt": None,
@@ -34,13 +35,13 @@ SOURCE_SCHEDULE_DEFAULTS = {
     "last_status": "never",
     "last_error": "",
     "last_diff": None,
-}
+})
 SOURCE_SCHEDULE_STATUSES = ("never", "running", "ok", "failed")
-DEFAULT_LOCAL_PORTS = {
+DEFAULT_LOCAL_PORTS = MappingProxyType({
     "mixed_port": 7893,
     "vless_port": 17990,
     "cfws_port": 8443,
-}
+})
 KNOWN_COUNTRY_CODES = frozenset((
     "AE", "AR", "AT", "AU", "BE", "BG", "BO", "BR", "CA", "CH", "CL", "CN",
     "CO", "CZ", "DE", "DK", "EE", "EG", "ES", "FI", "FR", "GB", "GE", "GR",

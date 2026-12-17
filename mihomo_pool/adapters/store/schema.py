@@ -1,6 +1,7 @@
 """SQLite schema v1 与 migration framework（校验和/未知版本 fail-closed）。"""
 import hashlib
 import time
+from types import MappingProxyType
 
 from .errors import SchemaChecksumError, UnknownSchemaError
 
@@ -18,7 +19,7 @@ SCHEMA_TABLES = (
     "entry_policy_state",
 )
 MIGRATIONS = (
-    {
+    MappingProxyType({
         "version": 1,
         "name": "initial_state",
         "statements": (
@@ -119,7 +120,7 @@ MIGRATIONS = (
             "last_export_at, last_error) "
             "VALUES (1, 0, NULL, NULL, NULL, '')",
         ),
-    },
+    }),
 )
 
 

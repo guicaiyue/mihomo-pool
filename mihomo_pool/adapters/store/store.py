@@ -1,5 +1,4 @@
 """SQLite 状态库连接/事务/权限/checkpoint/export generation 基础。"""
-import contextlib
 import os
 import sqlite3
 import threading
@@ -13,6 +12,82 @@ from .paths import broken_db_evidence
 
 BUSY_TIMEOUT_MS = 5000
 WAL_AUTOCHECKPOINT = 1000
+
+
+class _StoreTransaction:
+    """``with store.transaction() as conn`` 的上下文对象（M1-1 静态守卫：不用装饰器）。"""
+
+    def __init__(self, store):
+        self.store = store
+        self.depth = 0
+        self.savepoint = ""
+
+    def __enter__(self):
+        store = self.store
+        store._check_open()
+        store._write_lock.acquire()
+        try:
+            self.depth = getattr(store._local, "depth", 0)
+            if self.depth == 0:
+                store._conn.execute("BEGIN IMMEDIATE")
+                store._local.depth = 1
+            else:
+                self.savepoint = "sp_%d" % self.depth
+                store._conn.execute("SAVEPOINT " + self.savepoint)
+                store._local.depth = self.depth + 1
+        except BaseException:
+            store._write_lock.release()
+            raise
+        return store._conn
+
+    def __exit__(self, exc_type, exc, tb):
+        store = self.store
+        try:
+            if self.depth == 0:
+                if exc_type is None:
+                    store._conn.execute("COMMIT")
+                else:
+                    store._conn.execute("ROLLBACK")
+            elif exc_type is None:
+                store._conn.execute("RELEASE " + self.savepoint)
+            else:
+                store._conn.execute("ROLLBACK TO " + self.savepoint)
+                store._conn.execute("RELEASE " + self.savepoint)
+        finally:
+            store._local.depth = self.depth
+            if self.depth == 0:
+                store._tighten_files()
+            store._write_lock.release()
+        return False
+
+
+class _ReadConnection:
+    """``with store.read_connection() as conn``：独立只读 connection。"""
+
+    def __init__(self, store):
+        self.store = store
+        self.conn = None
+
+    def __enter__(self):
+        store = self.store
+        store._check_open()
+        quoted = urllib.parse.quote(os.path.abspath(store.db_path), safe="/")
+        conn = sqlite3.connect("file:%s?mode=ro" % quoted, uri=True,
+                               timeout=BUSY_TIMEOUT_MS / 1000.0,
+                               isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=%d" % BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            conn.close()
+            raise
+        self.conn = conn
+        return conn
+
+    def __exit__(self, exc_type, exc, tb):
+        self.conn.close()
+        return False
 
 
 def _connect(db_path):
@@ -171,52 +246,12 @@ class StateStore:
                 self._conn = None
                 self._closed = True
 
-    @contextlib.contextmanager
     def transaction(self):
         """可重入事务：外层 BEGIN IMMEDIATE，内层 SAVEPOINT；持写锁串行。"""
-        self._check_open()
-        with self._write_lock:
-            depth = getattr(self._local, "depth", 0)
-            if depth == 0:
-                self._conn.execute("BEGIN IMMEDIATE")
-                self._local.depth = 1
-                try:
-                    yield self._conn
-                    self._conn.execute("COMMIT")
-                except BaseException:
-                    self._conn.execute("ROLLBACK")
-                    raise
-                finally:
-                    self._local.depth = 0
-                    self._tighten_files()
-            else:
-                name = "sp_%d" % depth
-                self._conn.execute("SAVEPOINT " + name)
-                self._local.depth = depth + 1
-                try:
-                    yield self._conn
-                    self._conn.execute("RELEASE " + name)
-                except BaseException:
-                    self._conn.execute("ROLLBACK TO " + name)
-                    self._conn.execute("RELEASE " + name)
-                    raise
-                finally:
-                    self._local.depth = depth
+        return _StoreTransaction(self)
 
-    @contextlib.contextmanager
     def read_connection(self):
-        self._check_open()
-        quoted = urllib.parse.quote(os.path.abspath(self.db_path), safe="/")
-        conn = sqlite3.connect("file:%s?mode=ro" % quoted, uri=True,
-                               timeout=BUSY_TIMEOUT_MS / 1000.0,
-                               isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout=%d" % BUSY_TIMEOUT_MS)
-            conn.execute("PRAGMA foreign_keys=ON")
-            yield conn
-        finally:
-            conn.close()
+        return _ReadConnection(self)
 
     def query(self, sql, params=()):
         self._check_open()
