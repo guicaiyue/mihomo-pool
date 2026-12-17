@@ -494,7 +494,7 @@ durable 提交」，静默丢数据的代价高于要求人工确认；因此**�
 
 | 命令 | 结果 |
 | --- | --- |
-| `tests/run_all.py` | `Ran 1064 tests in 83.735s` / `OK` / `1064/1064 passed`（0 skip；1047 + 17 新增） |
+| `tests/run_all.py` | `Ran 1064 tests in 84.156s` / `OK` / `1064/1064 passed`（0 skip；1047 + 17 新增；提交后复跑） |
 | `tests.test_store_sidecars` | `Ran 17 tests` / `OK` |
 | `tests.test_store_migration` / `test_architecture` / `test_composition_root` | 40 / 18 / 14 OK（探针模块数 37→38，新增 `sidecars.py`） |
 | `node tools/ui-audit.mjs` | `52 pass / 0 warn / 0 fail` |
