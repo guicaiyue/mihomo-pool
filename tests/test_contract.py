@@ -294,6 +294,12 @@ class ContractPool(FakePool):
                 "skipped_budget": 0, "skipped_cap": 0,
                 "has_data": True, "records": 2,
                 "ttl_s": m.IPQ_TTL, "ip_ttl_s": m.NODE_IP_TTL,
+                "node_failures": {
+                    "a": {"ts": 1700000000.0, "age_s": 30,
+                          "reason": "出口 IP 探测失败：http://api.ipify.org 超时",
+                          "tried": [{"endpoint": "http://api.ipify.org",
+                                     "error": "超时"}]},
+                },
             },
         }
 
@@ -1075,6 +1081,28 @@ class TestApiContract(unittest.TestCase):
             body = self._json(raw)
             self.assertEqual(body.get("ok"), True, "%s 成功响应应含 ok:true" % key)
             assertion_shape(self, body, entry["body"], key)
+
+    def test_geo_node_failures_is_a_map_of_readonly_reasons(self):
+        # item 206 追加修复：/api/v1/nodes 与 /status 的 ipq_health.geo.node_failures
+        # 是逐节点的失败原因只读字典（节点名 → 时刻/原因/尝试端点），不是数组也不是字符串。
+        self._reset_pool()
+        code, _, raw = self._http("GET", "/api/v1/nodes")
+        self.assertEqual(code, 200)
+        body = self._json(raw)
+        faults = body["ipq_health"]["geo"]["node_failures"]
+        self.assertIsInstance(faults, dict)
+        entry = faults["a"]
+        self.assertIsInstance(entry["ts"], (int, float))
+        self.assertIsInstance(entry["age_s"], (int, float))
+        self.assertIn("出口 IP 探测失败", entry["reason"])
+        self.assertEqual([{"endpoint": "http://api.ipify.org", "error": "超时"}],
+                         entry["tried"])
+        self._reset_pool()
+        code, _, raw = self._http("GET", "/api/v1/status")
+        self.assertEqual(code, 200)
+        st_faults = self._json(raw)["status"]["ipq_health"]["geo"]["node_failures"]
+        self.assertEqual(set(faults), set(st_faults),
+                         "status 与 nodes 带的是同一份逐节点失败视图")
 
     def test_failure_shapes_match_snapshot(self):
         snap = self._load_snapshot()

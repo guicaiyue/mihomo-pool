@@ -1706,7 +1706,7 @@ function infoAgeNote(age,ttl){
 // 出口 IP 单元格：地址本身不带时间，而它是 6 小时内复用来的——对「这条链出口到底落在哪」
 // 就是证据。可见文字只放地址（390 窄屏放不下更多），测量时点进 title。
 function ipCellHtml(n,ttl,ipq){
-  if(!n.ip)return '<span class="muted" title="'+esc(ipqRowNote(ipq))+'">—</span>';
+  if(!n.ip)return '<span class="muted" title="'+esc(nodeProbeWhy(n,ipq))+'">—</span>';
   const age=(typeof n.ip_age_s==='number')?('出口 IP 于 '+ageText(n.ip_age_s)+'前测得'):'出口 IP 不知道是哪次测的';
   const win=(typeof ttl==='number'&&ttl>0)?('（'+ageText(ttl)+'内复用上一次的结果）'):'';
   return `<span title="${esc(age+win)}">${esc(n.ip)}</span>`;
@@ -1726,21 +1726,52 @@ function geoCoordText(n){
   const c=geoCoords(n);
   return c?(c.lat.toFixed(4)+', '+c.lon.toFixed(4)):'';
 }
+// item 206 追加修复：这一轮探出口 IP 失败的逐节点原因（ipq_health.geo.node_failures）。
+// 按节点名/别名校验；没有就返回 null，由调用方回退到地理健康原因，不编造原因。
+function nodeProbeFailure(n,ipq){
+  const g=(ipq&&ipq.geo_enabled===true&&ipq.geo&&typeof ipq.geo==='object')?ipq.geo:null;
+  const fails=(g&&g.node_failures&&typeof g.node_failures==='object')?g.node_failures:null;
+  if(!fails||!n)return null;
+  const names=(Array.isArray(n.names)&&n.names.length)?n.names.slice():[];
+  if(n.name&&names.indexOf(n.name)<0)names.push(n.name);
+  for(const nm of names){
+    if(!nm)continue;
+    const f=fails[nm];
+    if(f&&typeof f==='object'&&f.reason)return f;
+  }
+  return null;
+}
+function nodeProbeWhy(n,ipq){
+  const f=nodeProbeFailure(n,ipq);
+  if(f){
+    const reason=String(f.reason||'').trim();
+    if(reason)return reason;
+    const tried=Array.isArray(f.tried)?f.tried:[];
+    if(tried.length)return '出口 IP 探测失败：'+tried.map(t=>String((t&&t.endpoint)||'')+' '+String((t&&t.error)||'')).join('；');
+    return '出口 IP 探测失败';
+  }
+  return ipqRowNote(ipq);
+}
 // 地理同理：国家/城市/经纬度都是从同一份 IP 情报里来的，不是节点名里猜的。
 function geoCellHtml(n,ttl,ipq){
   const txt=[n.country,n.city].filter(Boolean).join(' · ');
   const c=geoCoords(n);
   const coord=c?(c.lat.toFixed(4)+', '+c.lon.toFixed(4)):'';
-  if(!txt&&!c)return '<span class="muted" title="'
-    +esc(n.ip
+  const delayed=!!n&&(typeof n.delay_ms==='number'||n.availability==='timeout');
+  if(!txt&&!c){
+    const why=n.ip
       ?('出口 IP 已测到（'+n.ip+'），但这条 IP 没有地理/经纬度情报')
-      :('地理位置来自出口 IP 的探测结果：'+ipqRowNote(ipq)))+'">—</span>';
+      :nodeProbeWhy(n,ipq);
+    if(delayed)return '<span class="muted" title="'+esc('未定位原因：'+why)+'">未定位</span>';
+    return '<span class="muted" title="'
+      +esc(n.ip?why:('地理位置来自出口 IP 的探测结果：'+why))+'">—</span>';
+  }
   const visible=(txt?esc(txt):'')
     +(coord?`<div class="muted" style="font-size:11px">${esc(coord)}</div>`
       :(txt?'<div class="muted" style="font-size:11px">未定位</div>':''));
   const tipBits=[txt||'', coord?('纬度 '+c.lat.toFixed(4)+' · 经度 '+c.lon.toFixed(4)):'未定位'];
   if(!coord&&txt)tipBits.push('未定位原因：这条 IP 没有可用的经纬度情报');
-  if(!coord&&!txt)tipBits.push(ipqRowNote(ipq));
+  if(!coord&&!txt)tipBits.push('未定位原因：'+nodeProbeWhy(n,ipq));
   if(n.ip)tipBits.push('出口 IP '+n.ip);
   tipBits.push(infoAgeNote(n.quality_age_s,ttl));
   return `<span title="${esc(tipBits.filter(Boolean).join(' · '))}">${visible}</span>`;
@@ -1777,7 +1808,7 @@ function delayCellHtml(n){
     :'<td class="d-ok" title="服务端判为可用：未停用且延迟在门限内">'+ms+'ms</td>';
   if(a==='timeout')return ms==null
     ?'<td class="d-bad" title="测速超时，没有延迟数据">超时</td>'
-    :'<td class="d-bad" title="服务端判为超时或超过门限（本行延迟 '+ms+'ms）">'+ms+'ms</td>';
+    :'<td class="d-bad" title="延迟 '+ms+'ms 超过门限（有延迟数值，但不算门限内可用）">'+ms+'ms</td>';
   if(a==='untested')return '<td class="muted" title="这一轮还没测过速">未测</td>';
   if(ms!=null)return '<td class="muted" title="服务端没给可用性判据：这个数字不代表可用">'+ms+'ms</td>';
   return '<td class="muted" title="服务端没给可用性判据">'+(n.tested?'超时':'未测')+'</td>';
@@ -1917,7 +1948,7 @@ function availCell(n,max){
   if(a==='ok')return '<span class="badge on">可用</span>';
   if(a==='disabled')return '<span class="badge plain">已停用</span>';
   if(a==='timeout'){
-    const tip=typeof n.delay_ms==='number'?('延迟 '+n.delay_ms+'ms，超过门限 '+max+'ms'):'测速超时，没有延迟数据';
+    const tip=typeof n.delay_ms==='number'?('延迟 '+n.delay_ms+'ms，超过门限 '+max+'ms（有延迟数值，不是测速超时）'):'测速超时，没有延迟数据';
     return `<span class="badge off" title="${tip}">超时</span>`;
   }
   if(a==='untested')return '<span class="badge plain">未测</span>';
