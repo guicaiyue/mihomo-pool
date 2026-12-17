@@ -211,3 +211,12 @@
   `probe.ok=false` 永远 FAIL、基线要求 `probe_ok` 而实际缺 `probe.ok` 仍 FAIL；`probe` 非 dict、其他
   listener/name/mode/enabled/成员数/listener_ok/listener_state/status.port_entries 校验一条不松。
   检查项、影响面与红绿见 `docs/plan/item225-postcheck-probe-baseline.md`。
+- **item 226（后台自动测速 geo 跟随补齐）**：不新增/改路由、字段名或响应形状，只改刷新路径：`_auto_loop`
+  全量 `refresh_delays()` 后若首轮 geo 非 ok、有 `skipped_budget`/`skipped_cap` 或仍有延迟节点缺实测
+  IP/geo，会按前端 item 221 `analyze_only` 同一语义调用 `check_ip_quality(scope=刚测出的有延迟节点)`，
+  最多 2 次 follow-up（总 3 遍，无进展即停），不重测延迟；结果自然落到既有 `ipq_health.geo` 与
+  `/api/v1/nodes` 行字段（`ip/country/city/lat/lon/ip_ts/info_ts/geo_source`），`runtime/ipq.json`
+  三键结构不变。`ipq_enabled=0` 时只更新 geo/ip，顶层纯度账本与旧 `node_quality[*].info_ts` 不动；
+  真实探测失败/仍被截断如实保留 `partial`/`fail` 与 `node_failures`/原因，不伪造 ok。日志新增
+  `auto-geo follow-up i/2: ...`；手动 `refresh_delays()` 与前端 `analyze_only` 行为不变。
+  根因、影响面与红绿见 `docs/plan/item226-auto-geo-followup.md`。
