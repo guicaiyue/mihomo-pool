@@ -3,7 +3,14 @@
 > 任务来源：RFC v2.1 M4-1（`docs/PR_PLAN.md` 第 35 行）、item 239；ADR 0006。
 > 基线：`guicaiyue/m4-1-panel-esm` 工作树起点 `9722daaa86b973d240703096fe59b1068c0574b0`（`origin/master` 同提交，开工时核对）。
 > 分支：`refactor/m4-1-panel-esm`（只推 `origin`，不推/不改 `master`，不 tag、不发布）。
+> PR：https://github.com/guicaiyue/mihomo-pool/pull/149
 > 范围：只改面板静态前端、对应测试/工具/冒烟脚本与本文档；不碰 Python 后端、部署/危险区、`tests/run_all.py` 模块清单、`tests/fixtures/api_contract_snapshot.json`。
+
+## 自主执行依据
+
+- 任务书（item 239 / RFC M4-1）与 `docs/PR_PLAN.md` M4-1 行、ADR 0006 明确要求拆分原生 ESM、去内联 handler、适配 5 个 smoke/测试/ui-audit、补静态 MIME/穿越/鉴权回归并将 5 个 smoke 保持独立入口（合并单入口是 M4-2）。
+- 本次只改仓库内静态前端/测试/工具/计划文档；不触碰 Python 后端、部署/危险区/生产数据，无需等待审批；门禁结果与红绿证据全部实跑记录于本文。
+- 范围外发现：基线测试 `test_mgr...test_a_port_it_could_not_check_is_unchecked_not_healthy` 因工作树路径哈希使 `free_ports(2)` 非升序而 5/5 稳定红；仅修正该测试先把两个端口排序（不改后端、不改断言强度），否则门禁无法满足 `run_all` 全绿。
 
 ## 加载记录
 
@@ -66,6 +73,8 @@
 
 ## 关键实现决定与影响面
 
+影响面：页面交互/文案/所有 API 路径与请求形状不变；静态资源新增 `/static/js/*.js`（登录前公开、现有 MIME/no-cache/穿越边界不变）；测试/工具适配；无 Python 后端、无状态文件格式、无部署件变化。
+
 1. **入口与脚本顺序**：`<script type="module" src="/static/js/main.js"></script>` 负责同步注入 `SHELL_HTML` 并绑定事件；`land.js`/`globe.js` 保持 classic + `defer` 且文档顺序在 module 之后（ADR 0006）。本机 headless Chrome 实测验证：即便模块延迟 0.5s，module 仍在 `defer` classic 之前执行且已写入 `#app`；真实面板页面在 headless Chrome 下 DOM 已注入 `#pver`/`#p-home`/`#globe`，无未捕获 JS 错误（API 404 时正确显示登录层）。
 2. **事件委托**：模板静态 handler 全改 `data-act`；节点行动作（`node-toggle/node-test/node-chain` 等）保留 `data-act` + `data-d`；`#pe-members` 的 `onchange` 改由 `events.js` 的委托 `change` 处理；`th[data-k]` 排序、导航按钮、节点滚动暂停跟随均由 `bindDelegation` 绑定。原 49 个内联 handler 全部有对应分支（逐项核对见 `events.js` 与测试）。
 3. **模块状态**：`STATUS/LAST_LOAD/LAST_FAIL` 放 `store.js` 由 `setXxx` 写；`nodes.js` 导出 `setNodeTestFollow(v)` 与 `NTEST_STATE/NODE_TEST_ORDER_LOCK/NODE_TEST_FINAL_KEYS` 供事件/测试读取；`app.resetRuntime()` 清理 `enterPanel._tick`。无顶层 DOM 写（`main.js` 的自动启动仅浏览器入口，受 `__MPOOL_MANUAL_BOOT__` 关闭）。
@@ -85,6 +94,8 @@
 | 在 `static/js/templates.js` 末尾加 `// 负例：<button onclick="x()">` | `test_panel_js.TestPanelScript.test_shell_and_modules_have_no_inline_handlers_and_keep_classic_scripts` FAIL：`AssertionError: ... 仍残留内联 on*= 处理器` | `OK`；sha256 恢复一致 |
 | 在 `static/js/format.js` 加 `import { x } from 'left-pad';` | `test_esm_modules_parse_and_graph_is_relative` FAIL：`static/js/format.js 有裸/外网模块引用：left-pad` | `OK`；sha256 恢复一致 |
 | 把 `tools/panel-zones-smoke.mjs` 改为 `process.exit(0);` | `TestPanelSmokeScripts.test_the_smokes_render_the_real_page` FAIL：`'panel-runtime.mjs' not found` | `OK`；sha256 恢复一致 |
+
+迁移中间态基线红：模板/逻辑搬进模块后、旧 `test_panel_js` 断言尚未适配时，`test_panel_js` 先红 118 tests / 14 failures + 1 error（旧断言仍读 index 内联脚本）；适配后 123 tests OK。基线既有 flake 见上（修排序前 5/5 红，后单跑 OK）。item 221/228 相关断言保持通过（`panel-nodes-smoke` 的 `release OK`/`conflict OK`/顺序锁与 5 smoke 全场景）。
 
 未靠删测试/放宽断言变绿；测试数量由 992 增至 998（新增 `TestPanelScript` 5 条 + `test_api` 静态模块 1 条；其余为适配）。
 
