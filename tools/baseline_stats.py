@@ -57,27 +57,41 @@ def _mgr_stats():
 
 def _route_sets():
     """按 handler 里的 ``path == "..."`` 判断把 /api/v1 路由分到 GET / POST。"""
-    src = _read("server.py")
-    tree = ast.parse(src)
+    paths = [os.path.join(ROOT, "server.py")]
+    pkg = os.path.join(ROOT, "mihomo_pool")
+    if os.path.isdir(pkg):
+        for dirpath, dirs, names in os.walk(pkg):
+            dirs.sort()
+            for name in sorted(names):
+                if name.endswith(".py"):
+                    paths.append(os.path.join(dirpath, name))
+    src = ""
+    trees = []
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        src += text + "\n"
+        trees.append(ast.parse(text, filename=path))
     all_paths = sorted(set(re.findall(r'"(/api/v1/[A-Za-z0-9/_-]+)"', src)))
 
     def paths_in(func_names):
         found = set()
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.name not in func_names:
-                continue
-            for sub in ast.walk(node):
-                if not isinstance(sub, ast.Compare):
+        for tree in trees:
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
-                left_is_path = isinstance(sub.left, ast.Name) and sub.left.id == "path"
-                if not left_is_path:
+                if node.name not in func_names:
                     continue
-                for comp in sub.comparators:
-                    if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
-                        if re.fullmatch(r"/api/v1/[A-Za-z0-9/_-]+", comp.value):
-                            found.add(comp.value)
+                for sub in ast.walk(node):
+                    if not isinstance(sub, ast.Compare):
+                        continue
+                    left_is_path = isinstance(sub.left, ast.Name) and sub.left.id == "path"
+                    if not left_is_path:
+                        continue
+                    for comp in sub.comparators:
+                        if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                            if re.fullmatch(r"/api/v1/[A-Za-z0-9/_-]+", comp.value):
+                                found.add(comp.value)
         return found
 
     get_paths = paths_in({"do_GET", "_route_get"})

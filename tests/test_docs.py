@@ -35,9 +35,23 @@ REFACTOR_DOCS = (
 )
 
 
+def _production_sources():
+    paths = [SERVER]
+    pkg = os.path.join(ROOT, "mihomo_pool")
+    if os.path.isdir(pkg):
+        for dirpath, dirs, names in os.walk(pkg):
+            dirs.sort()
+            for name in sorted(names):
+                if name.endswith(".py"):
+                    paths.append(os.path.join(dirpath, name))
+    return paths
+
+
 def _routes():
-    with open(SERVER, encoding="utf-8") as fh:
-        src = fh.read()
+    src = ""
+    for path in _production_sources():
+        with open(path, encoding="utf-8") as fh:
+            src += fh.read() + "\n"
     return sorted(set(re.findall(r'"(/api/v1/[A-Za-z0-9/_-]+)"', src)))
 
 

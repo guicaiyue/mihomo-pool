@@ -23,11 +23,14 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tests.webfixture import make_app, make_config
+from mihomo_pool.adapters.web.handler import make_handler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "listeners-watch.py")
@@ -855,7 +858,6 @@ class TestServerContract(unittest.TestCase):
 
     def _real_route(self, states, runtime_ok=True, core_alive=True):
         import mihomo_mgr as m
-        import server as srv
 
         pool = m.Pool.__new__(m.Pool)
         pool._lock = threading.RLock()
@@ -871,21 +873,22 @@ class TestServerContract(unittest.TestCase):
         pool._controller_alive = lambda: core_alive
         pool._listeners_report = lambda ports, budget: [
             {"port": p, "state": states.get(p, "ok"), "note": ""} for p in ports]
-        return pool, m, srv
+        return pool, m, None
 
-    def _serve(self, pool, srv):
-        """把真的 server.Handler 起在 127.0.0.1 上，返回 base_url（用例结束自动收）。"""
-        old_pool, old_token = srv.POOL, srv.TOKEN
-        srv.POOL, srv.TOKEN = pool, ""
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    def _serve(self, pool, _srv=None):
+        """把真的 handler 起在 127.0.0.1 上，返回 base_url（用例结束自动收）。"""
+        tmp = tempfile.TemporaryDirectory()
+        config = make_config(tmp.name, token="")
+        app = make_app(pool, config, log=lambda s: None)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, config))
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
 
         def cleanup():
-            srv.POOL, srv.TOKEN = old_pool, old_token
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=5)
+            tmp.cleanup()
 
         self.addCleanup(cleanup)
         return "http://%s:%d" % httpd.server_address[:2]
@@ -976,20 +979,7 @@ class TestServerContract(unittest.TestCase):
 
     def test_end_to_end_through_the_real_http_server(self):
         pool, _m, srv = self._real_route({22002: "foreign"})
-        old_pool, old_token = srv.POOL, srv.TOKEN
-        srv.POOL, srv.TOKEN = pool, ""
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-
-        def cleanup():
-            srv.POOL, srv.TOKEN = old_pool, old_token
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=5)
-
-        self.addCleanup(cleanup)
-        base = "http://%s:%d" % httpd.server_address[:2]
+        base = self._serve(pool, srv)
         res = run_tool(["--base-url", base])
         self.assertEqual(res.returncode, lw.EXIT_PROBLEM, res.stdout + res.stderr)
         self.assertIn("端口 22002：别人的服务在应答", res.stdout)

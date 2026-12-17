@@ -2041,9 +2041,10 @@ class TestIpqHealthText(unittest.TestCase):
                          "纯度格删掉后不再需要面板侧的源数常量")
 
     def test_routes_expose_the_ipq_receipt(self):
-        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, "mihomo_pool", "adapters", "web", "handler.py"),
+                  encoding="utf-8") as fh:
             server = fh.read()
-        self.assertIn('"ipq_health": POOL.ipq_health_view()', server,
+        self.assertIn('"ipq_health": pool.ipq_health_view()', server,
                       "/api/v1/nodes 要带 ipq_health（节点页那句话与行同源）")
         self.assertIn('"ipq": getattr(res, "ipq", None)', server,
                       "手动测速的回执要带这一轮 ipq 的结果，不许再丢掉")
@@ -2966,10 +2967,14 @@ console.log('old hash ok');
         with open(os.path.join(ROOT, "tests", "test_contract.py"), encoding="utf-8") as fh:
             contract = fh.read()
         self.assertIn("GET /api/v1/local", contract)
-        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
-            server = fh.read()
-        self.assertIn('if path == "/api/v1/local":', server)
-        self.assertIn("def save_local_node_file(", server)
+        with open(os.path.join(ROOT, "mihomo_pool", "adapters", "web", "handler.py"),
+                  encoding="utf-8") as fh:
+            handler_src = fh.read()
+        with open(os.path.join(ROOT, "mihomo_pool", "runtime", "localnode.py"),
+                  encoding="utf-8") as fh:
+            localnode_src = fh.read()
+        self.assertIn('if path == "/api/v1/local":', handler_src)
+        self.assertIn("def save_local_node_file(", localnode_src)
 
 
 # ── 状态文件读不出来：面板必须说「这次是按空状态启动的」 ─────────────────────
@@ -3715,15 +3720,15 @@ console.log('auth banner text: all checks passed');
 class TestPanelAuthBanner(unittest.TestCase):
     """item 112：面板读服务端的鉴权结论，把它摆成一条持久的横幅。
 
-    喂给面板的是 `server.py::auth_state()` **真产出的** reason（跨语言），所以服务端
+    喂给面板的是 `views.auth_state()` **真产出的** reason（跨语言），所以服务端
     只回一句「不安全」、或面板自己另写一份判据，这组用例都会红。
     """
 
     @classmethod
     def setUpClass(cls):
         sys.path.insert(0, ROOT)
-        import server as srv
-        cls.srv = srv
+        from mihomo_pool.adapters.web import views
+        cls.views = views
 
     def _run_driver(self):
         node = shutil.which("node")
@@ -3732,9 +3737,9 @@ class TestPanelAuthBanner(unittest.TestCase):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
             html = fh.read()
         body = (AUTH_BANNER_DRIVER
-                .replace("__EMPTY__", json.dumps(self.srv.auth_state(""), ensure_ascii=False))
-                .replace("__EXAMPLE__", json.dumps(self.srv.auth_state("changeme"), ensure_ascii=False))
-                .replace("__STRONG__", json.dumps(self.srv.auth_state("s3cret-abc-123"), ensure_ascii=False)))
+                .replace("__EMPTY__", json.dumps(self.views.auth_state(""), ensure_ascii=False))
+                .replace("__EXAMPLE__", json.dumps(self.views.auth_state("changeme"), ensure_ascii=False))
+                .replace("__STRONG__", json.dumps(self.views.auth_state("s3cret-abc-123"), ensure_ascii=False)))
         script = panel_function(html, "authBannerText") + DRIVER_HEAD + body
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as fh:
             fh.write(script)
@@ -4628,9 +4633,10 @@ class TestPortProbeState(unittest.TestCase):
         self.assertIn("paintPortTables()", refresh,
                       "status 的内核结论变了要用缓存条目重画（禁用条件跟着走）")
         # 后端语义与返回不改：probe 路由仍是一行透传。
-        with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, "mihomo_pool", "adapters", "web", "handler.py"),
+                  encoding="utf-8") as fh:
             server = fh.read()
-        self.assertIn('POOL.probe_port_entry(body.get("port"),', server,
+        self.assertIn('pool.probe_port_entry(body.get("port"),', server,
                       "probe 路由不该被面板改动带着改")
 
 # ── 带账号的条目「测通」必须带账号，random 要明说本条目不区分账号 ────────────────

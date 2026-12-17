@@ -1,0 +1,1 @@
+"""Subscription source adapters."""

@@ -68,7 +68,7 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 
 ### 1.2 组合根与入口
 
-目标组合根提供：
+M1-1 已落地的组合根（`mihomo_pool/runtime/app.py`、`mihomo_pool/runtime/server.py`）提供：
 
 - `create_app(config)`：显式读取/接收配置（环境、根目录、端口范围、内核/控制口地址、
   history 上限等），构造 store、适配器、app、调度器；**不做模块级 I/O**。
@@ -101,13 +101,15 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 - 后台线程只能由 `runtime` 显式启动并可停止（`stop_autotest`/关停钩子）。
 - 模块级常量必须是纯字面量/纯函数派生（如 `DEFAULT_SETTINGS`、`COUNTRY_CENTROID`）。
 
-当前基线已知违反（由 M1-1/M2-5/M4 逐项消除，本轮只在文档记录，不改代码）：
+M1-1 已消除 `server.py` import 期副作用并把 handler/生命周期移入包；下列旧基线记录保留作
+迁移对照（`Pool.__init__` 的隐式写盘仍按计划留到 M2 Store 迁移，由「import 不构造 Pool」和
+测试显式注入/临时根守卫隔离真实 `runtime/`）：
 
 | 位置 | 现状 | 影响 / 目标 |
 | --- | --- | --- |
-| `server.py` import 期 | `load_env()` 读 `.env`/环境；`PANEL_VERSION = panel_version()` 调 `git`；`POOL = Pool(...)` 建 `runtime/`/`configs/` 并读写 `local.json` 等；`PUBLIC_IP_CACHE` 模块态 | 测试 import 即触碰 `runtime/`；`tests/run_all.py` 需用 `runtime/.run-all-import.lock` 串行化 import。目标：import 无副作用，测试用 `tempfile.TemporaryDirectory` 独立根 |
+| `server.py` import 期（**M1-1 已消除**） | `load_env()` 读 `.env`/环境；`PANEL_VERSION = panel_version()` 调 `git`；`POOL = Pool(...)` 建 `runtime/`/`configs/` 并读写 `local.json` 等；`PUBLIC_IP_CACHE` 模块态 | M1-1 改为显式 `Config`/`create_app`/`make_handler`/`make_server`，`server.py` 仅薄入口；`tests/run_all.py` import flock 已删除，测试用显式 app/config + 临时根 |
 | `mihomo_mgr.py` `Pool.__init__` | 建目录、读/写多个状态文件、启动时可能生成 `secret`/`local` | 目标：`create_app(config)` 显式构造 + 迁移/启动决策在 runtime 完成；构造不再隐式写盘 |
-| `server.py main()` | 起 `startup`、`save_local_node_file` 守护线程 | 目标：runtime 生命周期显式启动/关停，可注入测试 |
+| `server.py main()`（**M1-1 已迁移**） | 起 `startup`、`save_local_node_file` 守护线程 | 已移入 `runtime/server.py::Lifecycle`，仅由 `start_background()`/`run()` 显式启动、`stop_background()`/`shutdown()` 关停并可注入测试 |
 | `mihomo_mgr.py` 时间/IO | 领域逻辑与 `time.time()`、文件系统、controller 混杂在一个 7042 行模块 | 目标：M1-2 抽纯领域，M2 拆 store/adapters，M5 收口旧实现 |
 
 ### 1.4 规模预算与例外登记
@@ -250,16 +252,20 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 - 契约快照：`tests/test_contract.py` + `tests/fixtures/api_contract_snapshot.json` 冻结 35 路径 /
   36 method+path 关键成功字段形状、关键失败码（400/409/500/401/404）、鉴权/公开边界与静态路径；
   旧字段只增不改（快照缺失/改型红，新增字段通过）；
-- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` 路由，核对 35/36/13/23 并与契约快照
+- 路由清单守卫：`tests/test_architecture.py` 解析 `server.py` + `mihomo_pool/**/*.py` 的 handler 路由，核对 35/36/13/23 并与契约快照
   和 `docs/API_CONTRACT.md` §3 逐项对照；
 - 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量、
   `docs/STATE_MIGRATION_MATRIX.md` 必含名字与 `sources_json_schedule_fields`（item 209）；不依赖真实 `runtime/` 文件；
 - `pipeline.conf` gate 三条命令未放宽、`tests/run_all.py` 仍把 SKIP 当失败（只读断言）；
 - 项目 skill 契约守卫：`tests/test_skill_contract.py` 断言 `mihomopool-{dev,check,release}` 的必填章节/关键词（影响面清单、负例测试、不变量/反例实验、四类边界、已加载、隔离前置、worker 重试/接管），helper 负例自测保证缺项会真红；
 - 四类边界行为回归：历史恢复同步与回滚、`ipq_enabled=0` 纯度账本、多来源 `diff.analysis` 按来源归属与视图、cron 永不匹配表达式拒绝且不落盘（`tests/test_mgr.py`/`tests/test_api.py`）；
-- 未来 `mihomo_pool/` 包骨架：包存在即强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
+- `mihomo_pool/` 包骨架（M1-1 已落地）：强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
   `domain` 无 I/O/环境/直接时钟、依赖方向、import 无模块级副作用；旧大文件只记基线快照，
-  不冻结成永久上限。
+  不冻结成永久上限。M1-1 退回修复后静态守卫覆盖函数 decorator/default args/annotation、
+  class bases/metaclass、模块/类级可变容器；动态守卫在整棵临时仓库副本+独立 cwd 上做递归
+  hash 快照，并用 audit hook 读 sentinel `.env` 前即失败（禁写文件/起线程/网络/子进程）。
+  `tests/test_composition_root.py` 还钉住无模块级 `POOL`/`ENV`/`TOKEN` 单例、组合根
+  fail-closed 注入、生命周期 start/stop 幂等/慢停/异常与 `Server.run/shutdown` 可控关闭。
 
 后续阶段的架构约束（M1/M2 继续沿用这些守卫）：
 
