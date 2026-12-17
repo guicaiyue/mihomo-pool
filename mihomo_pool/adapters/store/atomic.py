@@ -14,6 +14,9 @@ def ensure_parent(path):
 
 
 def ensure_private_dir(path, mode=0o700):
+    if os.path.islink(path):
+        raise StoreError(
+            "拒绝把符号链接当私有目录（不跟随 chmod）：%s" % path)
     if not os.path.isdir(path):
         os.makedirs(path, mode=mode, exist_ok=True)
     os.chmod(path, mode)

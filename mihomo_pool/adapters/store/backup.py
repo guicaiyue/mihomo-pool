@@ -4,9 +4,10 @@ import sqlite3
 import time
 
 from . import atomic, manifest as manifest_mod, schema
-from .errors import StoreError
+from .errors import SchemaChecksumError, StoreError, UnknownSchemaError
+from .lock import startup_lock
 from .paths import (LEGACY_MANIFEST_FILE, LEGACY_STATE_RELATIVE_PATHS,
-                    broken_db_evidence)
+                    broken_db_evidence, lock_paths_for_db)
 
 
 def _unique_backup_dir(paths, now, label=""):
@@ -107,6 +108,21 @@ def archive_broken_db_evidence(db_path, backup_root, now=None):
     return archived
 
 
+def _verify_backup_conn(conn):
+    try:
+        check = conn.execute("PRAGMA quick_check").fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        raise StoreError("备份 DB 不是可用的 SQLite 库：%s" % exc) from exc
+    if check != "ok":
+        raise StoreError("备份 DB 校验失败：%s" % check)
+    try:
+        schema.inspect_schema(conn)
+    except (UnknownSchemaError, SchemaChecksumError):
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise StoreError("备份 DB 结构不可用：%s" % exc) from exc
+
+
 def _prepare_restored_db(backup_path, tmp, manifest_generation, now):
     with open(backup_path, "rb") as fh:
         data = fh.read()
@@ -118,10 +134,7 @@ def _prepare_restored_db(backup_path, tmp, manifest_generation, now):
         os.fsync(fh.fileno())
     conn = sqlite3.connect(tmp)
     try:
-        check = conn.execute("PRAGMA quick_check").fetchone()[0]
-        if check != "ok":
-            raise StoreError("备份 DB 校验失败：%s" % check)
-        schema.inspect_schema(conn)
+        _verify_backup_conn(conn)
         row = conn.execute(
             "SELECT generation, pending_generation FROM export_state "
             "WHERE id=1").fetchone()
@@ -183,8 +196,19 @@ def _replace_with_stale_sidecars(tmp, target_db_path):
             pass
 
 
-def restore_database(backup_path, target_db_path, now=None):
-    """校验备份后原子恢复，标记 pending 并在新 generation 强制重导对齐。"""
+def restore_database(backup_path, target_db_path, now=None,
+                     lock_timeout=30.0):
+    """校验备份后原子恢复，标记 pending 并在新 generation 强制重导对齐。
+
+    与 startup/迁移共用 ``runtime/state.lock``：恢复期间不允许别的进程同时
+    启动或迁移，否则会出现「刚恢复完就被另一个进程当成正常库导出」的竞态。
+    """
+    with startup_lock(lock_paths_for_db(target_db_path),
+                      timeout=lock_timeout):
+        return _restore_database_locked(backup_path, target_db_path, now)
+
+
+def _restore_database_locked(backup_path, target_db_path, now=None):
     if not os.path.isfile(backup_path):
         raise StoreError("备份 DB 不存在：%s" % backup_path)
     now = time.time() if now is None else float(now)

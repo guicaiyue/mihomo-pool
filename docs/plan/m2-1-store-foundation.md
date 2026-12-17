@@ -409,3 +409,103 @@ lock_mode=0o600
 `tests/test_architecture.py` 与 `mihomo_pool/{__init__,adapters/__init__}.py` 已与本 PR 无差异
 （取 master / 同一处修复由 M1-1 收编）。未改 `server.py`/`mihomo_mgr.py`/前端/部署件/
 `configs/`/`runtime/`/`bin/mihomo`。
+
+## 11. 复检 BLOCK W1：真实损坏的 `-wal`/`-shm` 侧车
+
+独立复检（head `fb41eec`）判定 **BLOCK**，唯一未过项是「坏 WAL/SHM DB 首次移 `.broken-*`
+后跨重启 fail-closed」只在 `.broken-*` 证据文件和主库本身成立，**现存侧车文件没被检查**。
+
+### 11.1 复检复现了什么（本机同一脚本，`fb41eec` 上红）
+
+```text
+garbage -wal                 action=normal     snap=None    evidence=0   # 已提交行静默丢失
+flipped frame byte           action=normal     snap=None    evidence=0   # WAL 帧被改写也照丢
+garbage -shm (valid wal)     action=normal     snap=1       evidence=0   # 不 fail-closed
+orphan -wal (no db)          action=migrated   snap=1       evidence=0   # 侧车还在就迁到新库上
+```
+
+根因：SQLite 打开库时把「解析不了的 WAL」当成崩溃残迹直接忽略（`walIndexRecover`
+遇到校验和不符就停），于是**已提交但未 checkpoint 的行静默消失**，也不报错。M2-1 的
+既有 fail-closed 只覆盖「主库本身坏 / `.broken-*` 证据存在」。
+
+### 11.2 新增 `adapters/store/sidecars.py`：打开前按文件格式校验侧车
+
+只读、不改任何文件、不引依赖，按 <https://www.sqlite.org/fileformat2.html#walformat> 校验：
+
+- **WAL 头**（32B）：magic ∈ `{0x377F0682, 0x377F0683}`、格式版本 `3007000`、
+  页大小 512..65536 且为 2 的幂、**头校验和**（按 magic 末位决定大小端，滚动算法同
+  `walChecksumBytes`）。
+- **每一帧**（24B 头 + 页数据）：页号非 0、帧 salt 与 WAL 头一致、**跨帧累加校验和**
+  与帧头记录值相等；帧区长度必须是 `24 + page_size` 的整数倍（否则是截断）。
+- **`-shm`**（WAL 索引）：两份头副本（偏移 0 / 48）各自的 `iVersion==3007000`、
+  页大小合法、`aCksum` 与前 40 字节校验和一致；**至少一份通过**即视为可用
+  （SQLite 写入两份副本时可能只更新了其中一份）。全零/空文件视为「未初始化」放行
+  （SQLite 会重建），小于 136 字节视为截断。
+- 侧车是符号链接 → 直接判损坏（不跟随）。
+
+判定语义（与验收口径逐条对应）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 主库 + 合法未 checkpoint 的 WAL/SHM（崩溃后） | **正常恢复**，已提交行保留，不误隔离 |
+| 主库 + 合法 WAL 但 `-shm` 缺失 | 正常恢复（SQLite 会重建索引） |
+| 主库 + `-wal`/`-shm` 垃圾、截断、头/帧校验坏、salt 不符 | **fail-closed**，主库与两个侧车一起移成 `.broken-<ts>` |
+| 主库不存在但残留非空 `-wal`/`-shm` | **fail-closed**，侧车移成 `.broken-<ts>`，不当空库初始化 |
+| 仅 `.broken-*` 证据存在 | 沿用既有逻辑持续 fail-closed |
+| 显式 `allow_broken_evidence=True` / `restore_database` | 沿用既有语义（跳过预检 / 归档证据后恢复） |
+
+**为什么严格**：残留半写帧理论上可被 SQLite 截断后忽略，但 M2-1 无法证明「哪些帧曾
+durable 提交」，静默丢数据的代价高于要求人工确认；因此**帧校验和明确不符、帧区截断
+都 fail-closed**，操作路径写在异常信息里（`restore_database`，或人工显式 allow）。
+正常关闭时 SQLite 会 checkpoint 并删除侧车，所以「合法侧车」只有崩溃/异常退出才会出现，
+这条严格线不影响日常路径。M2-6 的 SQLite/WAL 生产预检（镜像、NAS bind mount）仍是
+另一层，不替代这里的 fail-closed。
+
+挂点（都在打开前）：`StateStore.__init__`（直接构造也受保护）、`startup_step`、
+`migrate_legacy_state`、`initialize_empty_state`；统一走 `store.guard_db_files`
+（= 既有 `.broken` 证据检查 + 侧车检查 + 隔离）。`allow_broken_evidence=True` 时按既有
+语义跳过。
+
+### 11.3 复检点的其他收口（同一 PR）
+
+| 项 | 处理 |
+| --- | --- |
+| `generation_mismatch` 无用例 | `test_generation_mismatch_is_fail_closed`：DB 侧 generation 超前 manifest → `generation_mismatch` + `requires_recovery` |
+| pending 导出无 meta 回退 local.json 端口无用例 | `test_pending_retry_without_meta_falls_back_to_local_ports`：删掉 `meta.local_ports` 后重试导出仍保留 21001/21002/21003（不是默认 7893/17990/8443） |
+| 启动锁超时无用例 | `test_startup_lock_timeout_raises_store_busy_error`：另一线程持锁时 `lock_timeout=0.2` → `StoreBusyError`，释放后正常 `initialized` |
+| 空库初始化忽略坏端口配置 | `initialize_empty_state` 也 `resolve_port_range`（坏 `ports.conf`/坏 env → `PortRangeConfigError`，不建库） |
+| `initialize_empty_state` 会把已有库 marker 改成 empty | 已有库 → 返回 `already_initialized` 并保留 marker；marker 为空/未知 → `StoreError` 拒绝覆盖 |
+| `restore_database` 未持 startup 锁 | 纳入同一把 `runtime/state.lock`（`lock_timeout` 可调）；恢复期间别的进程不能同时启动/迁移 |
+| 目录/DB symlink 会 chmod 到外部目标 | `StateStore` 拒绝符号链接的 `runtime/` 目录与 DB 文件；`ensure_private_dir` 拒绝 symlink；`_tighten_files` 跳过 symlink |
+| `SENSITIVE_KEYS` 缺 `key`/`api_key` | 补 `key`/`api_key`/`apikey` |
+| 恢复类错误未公开导出 | `__init__` 增导 `StoreBusyError`/`PortRangeConfigError`/`resolve_port_range`/`assert_no_broken_db_evidence`/`guard_db_files`/`assert_sidecars_healthy`/`sidecar_report` |
+| 非 SQLite 备份抛 `sqlite3.DatabaseError` | `restore_database` 包成 `StoreError`（公开错误语义一致） |
+
+### 11.4 测试与门禁
+
+新增 `tests/test_store_sidecars.py`（17 条，已加入 `tests/run_all.py`）：
+
+- 侧车：合法未 checkpoint WAL 恢复、合法 WAL 缺 `-shm` 恢复、垃圾 WAL、截断 WAL、
+  帧校验和坏、垃圾 `-shm`、无主库只剩侧车（都验「两次启动 + 直接构造都 fail-closed、
+  证据保留原字节、旧库不动、侧车不消失」）。
+- 边界：`generation_mismatch`、pending 无 meta 回退、锁超时、`restore_database` 持锁、
+  空库坏端口配置、空库不重标 marker、runtime 目录/DB symlink 不改外部 mode、审计脱敏
+  `key`/`api_key`、公开导出、非 SQLite 备份错误类型。
+
+| 命令 | 结果 |
+| --- | --- |
+| `tests/run_all.py` | `Ran 1064 tests in 83.735s` / `OK` / `1064/1064 passed`（0 skip；1047 + 17 新增） |
+| `tests.test_store_sidecars` | `Ran 17 tests` / `OK` |
+| `tests.test_store_migration` / `test_architecture` / `test_composition_root` | 40 / 18 / 14 OK（探针模块数 37→38，新增 `sidecars.py`） |
+| `node tools/ui-audit.mjs` | `52 pass / 0 warn / 0 fail` |
+| `node tools/contrast-check.mjs` | `42/42` |
+| `node tools/panel-nodes-smoke.mjs` | `OK` |
+
+红 → 绿（同一探针脚本，仓库外、只用公开 API，见 §11.1 红侧）：
+
+```text
+garbage -wal                 action=StoreCorruptionError  evidence=3
+garbage -shm (valid wal)     action=StoreCorruptionError  evidence=3
+flipped frame byte           action=StoreCorruptionError  evidence=3
+orphan -wal (no db)          action=StoreCorruptionError  evidence=2
+```

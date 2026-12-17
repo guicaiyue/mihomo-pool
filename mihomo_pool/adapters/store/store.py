@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.parse
 
-from . import atomic, schema
+from . import atomic, schema, sidecars
 from .errors import (SchemaChecksumError, StoreCorruptionError, StoreError,
                      UnknownSchemaError)
 from .paths import broken_db_evidence
@@ -121,6 +121,36 @@ def assert_no_broken_db_evidence(paths, allow=False):
     return evidence
 
 
+def _guard_sidecars(db_path, ts):
+    """侧车（-wal/-shm）损坏、或主库缺失却残留非空侧车：隔离成证据并 fail-closed。
+
+    合法未 checkpoint 的 WAL（崩溃后正常恢复）不在此列，见 ``sidecars`` 的校验。
+    """
+    report = sidecars.sidecar_report(db_path)
+    if not report["problems"]:
+        return report
+    if report["db_exists"]:
+        # 主库与侧车是同一份状态：一起归档，避免侧车在 SQLite 打开时被静默丢掉。
+        _quarantine_db_files(db_path, ts)
+    else:
+        sidecars.quarantine_sidecars(db_path, ts)
+    raise StoreCorruptionError(
+        "state.sqlite3 侧车损坏（%s）：已移为 .broken 证据，拒绝启动"
+        % "；".join(report["problems"]))
+
+
+def guard_db_files(paths, *, allow=False, ts=None):
+    """文件级预检：``.broken`` 证据 + 侧车一致性；异常一律 fail-closed。
+
+    返回侧车报告（无问题时）；``allow=True`` 表示人工显式放行，不做检查。
+    """
+    assert_no_broken_db_evidence(paths, allow=allow)
+    if allow:
+        return None
+    stamp = time.time() if ts is None else float(ts)
+    return _guard_sidecars(paths.state_db_path, stamp)
+
+
 class StateStore:
     """单写 connection + 进程级写锁；读用独立只读 connection（URI mode=ro）。"""
 
@@ -133,7 +163,13 @@ class StateStore:
         self._local = threading.local()
         self._conn = None
         self._closed = False
-        assert_no_broken_db_evidence(paths, allow=self.allow_broken_evidence)
+        guard_db_files(paths, allow=self.allow_broken_evidence, ts=self._now())
+        for label, path in (("runtime 目录", paths.runtime_dir),
+                            ("state.sqlite3", self.db_path)):
+            if os.path.islink(path):
+                # 不跟随符号链接：chmod/os.replace 会打到外部目标上。
+                raise StoreError(
+                    "%s 是符号链接：拒绝打开/改权限（%s）" % (label, path))
         exists = os.path.exists(self.db_path)
         if exists:
             self._open_existing()
@@ -163,7 +199,7 @@ class StateStore:
     def _tighten_files(self):
         for suffix in ("", "-wal", "-shm"):
             path = self.db_path + suffix
-            if os.path.exists(path):
+            if os.path.exists(path) and not os.path.islink(path):
                 try:
                     os.chmod(path, 0o600)
                 except OSError:

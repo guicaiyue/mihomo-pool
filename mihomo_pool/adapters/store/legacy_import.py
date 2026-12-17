@@ -19,7 +19,7 @@ from .normalize import (DEFAULT_LOCAL_PORTS, generate_local_identity,
                         normalize_source_meta, normalize_sources)
 from .paths import LEGACY_STATE_RELATIVE_PATHS, resolve_port_range
 from .repositories import StoreRepositories
-from .store import StateStore, assert_no_broken_db_evidence
+from .store import StateStore, guard_db_files
 
 STATE_FILE_CONSEQUENCE = MappingProxyType({
     "port_entries.json": "所有端口条目都按没有处理，下一次重载会把 listener 全拆掉",
@@ -417,18 +417,36 @@ def _remove_db_files(db_path):
 
 
 def initialize_empty_state(paths, *, now=None, allow_broken_evidence=False,
-                           lock_timeout=30.0):
-    """空库初始化；损坏证据存在时默认拒绝（显式 allow 才重建）。"""
+                           lock_timeout=30.0, port_range=None, env=None):
+    """空库初始化；损坏证据/坏端口配置/已有库都不静默放过。"""
     return _initialize_empty_state_locked(
         paths, now, allow_broken_evidence=allow_broken_evidence,
-        lock_timeout=lock_timeout)
+        lock_timeout=lock_timeout, port_range=port_range, env=env)
 
 
 def _initialize_empty_state_locked(paths, now, allow_broken_evidence=False,
-                                   lock_timeout=30.0):
+                                   lock_timeout=30.0, port_range=None,
+                                   env=None):
     now = time.time() if now is None else float(now)
-    assert_no_broken_db_evidence(paths, allow=allow_broken_evidence)
+    if port_range is None:
+        # 空库也要校验端口段配置：坏 ports.conf / 坏 env 不能静默退回默认段
+        # （M2-6 组合根同样显式解析，口径一致）。
+        port_range, _source = resolve_port_range(paths, env=env)
     with startup_lock(paths, timeout=lock_timeout):
+        guard_db_files(paths, allow=allow_broken_evidence, ts=now)
+        if os.path.exists(paths.state_db_path):
+            with StateStore(
+                    paths,
+                    allow_broken_evidence=allow_broken_evidence) as store:
+                marker = store.get_meta("legacy_import_state")
+            result = new_import_result()
+            if marker:
+                # 已有库（迁移过/已初始化过）：保留既有 marker，不改写成 empty。
+                result["action"] = "already_initialized"
+                return result
+            raise StoreError(
+                "state.sqlite3 已存在但 legacy_import_state 为空/未知："
+                "拒绝把它当作空库重新标记（需人工确认）")
         with StateStore(
                 paths, allow_broken_evidence=allow_broken_evidence) as store:
             repos = StoreRepositories(store)
@@ -473,7 +491,8 @@ def _migrate_locked(paths, now, backup, strict, port_range, env,
             "state.sqlite3 已存在但 legacy_import_state 未知：拒绝覆盖")
     if not has_legacy_files(paths):
         return initialize_empty_state(
-            paths, now=now, allow_broken_evidence=allow_broken_evidence)
+            paths, now=now, allow_broken_evidence=allow_broken_evidence,
+            port_range=port_range, env=env)
     if port_range is None:
         port_range, _source = resolve_port_range(paths, env=env)
     backup_res = backup_legacy_state(paths, now=now) if backup else None
@@ -518,8 +537,8 @@ def migrate_legacy_state(paths, *, now=None, backup=True, strict=False,
                          port_range=None, env=None,
                          allow_broken_evidence=False, lock_timeout=30.0):
     now = time.time() if now is None else float(now)
-    assert_no_broken_db_evidence(paths, allow=allow_broken_evidence)
     with startup_lock(paths, timeout=lock_timeout):
+        guard_db_files(paths, allow=allow_broken_evidence, ts=now)
         return _migrate_locked(
             paths, now, backup, strict, port_range, env,
             allow_broken_evidence)

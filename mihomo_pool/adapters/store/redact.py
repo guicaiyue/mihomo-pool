@@ -5,7 +5,7 @@ SENSITIVE_KEYS = frozenset((
     "secret", "control_secret", "ipq_ipapi_key", "cf_base",
     "host", "host_header", "controller", "controller_addr",
     "authorization", "token", "password", "url", "source_url",
-    "subscription_url",
+    "subscription_url", "key", "api_key", "apikey",
 ))
 REDACTED = "[redacted]"
 # 短于这个长度的「敏感值」不按值替换：太短会误伤正常文本。

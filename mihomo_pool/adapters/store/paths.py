@@ -106,6 +106,14 @@ def broken_db_evidence(db_path):
                   if name.startswith(prefixes))
 
 
+def lock_paths_for_db(db_path):
+    """由 DB 路径反推持锁用的 ``StatePaths``（锁始终落在 ``<root>/runtime/state.lock``）。"""
+    directory = os.path.dirname(os.path.abspath(db_path))
+    root = (os.path.dirname(directory)
+            if os.path.basename(directory) == "runtime" else directory)
+    return StatePaths(root, db_path=db_path)
+
+
 class StatePaths:
     """把一个 checkout/runtime 根目录解析成所有旧/新状态文件路径。"""
 

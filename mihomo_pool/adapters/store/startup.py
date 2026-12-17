@@ -11,7 +11,7 @@ from .legacy_import import (has_legacy_files, import_legacy_into_store,
 from .lock import startup_lock
 from .manifest import detect_rollback
 from .repositories import StoreRepositories
-from .store import StateStore
+from .store import StateStore, guard_db_files
 
 
 def _startup_db(paths, now, retry_pending):
@@ -49,7 +49,7 @@ def _first_startup(paths, now, retry_pending, port_range, env,
         return {"action": "migrated", "migration": res}
     res = initialize_empty_state(
         paths, now=now, allow_broken_evidence=allow_broken_evidence,
-        lock_timeout=lock_timeout)
+        lock_timeout=lock_timeout, port_range=port_range, env=env)
     if res.get("action") == "already_initialized":
         return _startup_db(paths, now, retry_pending)
     return {"action": "initialized", "result": res}
@@ -65,6 +65,7 @@ def startup_step(paths, *, now=None, retry_pending=True, port_range=None,
     """
     now = time.time() if now is None else float(now)
     with startup_lock(paths, timeout=lock_timeout):
+        guard_db_files(paths, allow=allow_broken_evidence, ts=now)
         if not os.path.exists(paths.state_db_path):
             return _first_startup(paths, now, retry_pending, port_range, env,
                                   allow_broken_evidence, lock_timeout)

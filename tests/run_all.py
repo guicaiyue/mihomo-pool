@@ -20,7 +20,7 @@ modules = ["test_mgr", "test_api", "test_import_convert", "test_controller", "te
            "test_docs", "test_env", "test_docker", "test_panel_js", "test_listeners_watch",
            "test_portpool", "test_contract", "test_architecture", "test_skill_contract",
            "test_prod_postcheck", "test_composition_root",
-           "test_store_migration"]
+           "test_store_migration", "test_store_sidecars"]
 loader = unittest.TestLoader()
 suite = unittest.TestSuite()
 
