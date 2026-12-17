@@ -457,9 +457,11 @@ def load_baseline(path):
         seen.add(row["port"])
     ekeys = {"port", "name", "mode", "enabled", "member_count",
              "listener_ok", "listener_state", "probe_ok"}
+    erequired = ekeys - {"probe_ok"}
     seen_e = set()
     for i, row in enumerate(data["port_entries"]):
-        if not isinstance(row, dict) or set(row) != ekeys:
+        if (not isinstance(row, dict)
+                or not erequired <= set(row) <= ekeys):
             raise ConfigError("基线 port_entries[%d] 字段不符合约定" % i)
         if (not is_int(row["port"]) or not isinstance(row["name"], str)
                 or not isinstance(row["mode"], str)
@@ -467,7 +469,8 @@ def load_baseline(path):
                 or not is_int(row["member_count"]) or row["member_count"] < 0
                 or not isinstance(row["listener_ok"], bool)
                 or not isinstance(row["listener_state"], str)
-                or not isinstance(row["probe_ok"], bool)):
+                or ("probe_ok" in row
+                    and not isinstance(row["probe_ok"], bool))):
             raise ConfigError("基线 port_entries[%d] 值非法" % i)
         if row["port"] in seen_e:
             raise ConfigError("基线 port_entries 端口重复：%s" % row["port"])
@@ -1336,6 +1339,7 @@ def check_portentries_baseline(ctx):
     actual = {}
     enabled_count = 0
     probe_ok_count = 0
+    probe_unprobed_count = 0
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             return False, "entries[%d] 不是对象" % i
@@ -1344,7 +1348,7 @@ def check_portentries_baseline(ctx):
                           ("row_alive", "alive"), ("row_members", "members"),
                           ("row_listener_ok", "listener_ok"),
                           ("row_listener_state", "listener_state"),
-                          ("row_probe", "probe"), ("row_probe_ok", "probe.ok")):
+                          ("row_probe", "probe")):
             if get_path(row, f[key]) is MISSING:
                 return False, "entries[%d] 缺字段 %s" % (i, name)
         port = get_path(row, f["row_port"])
@@ -1371,11 +1375,17 @@ def check_portentries_baseline(ctx):
             return False, "entries 端口 %s listener_state=%r 未知/不可用" % (port, lstate)
         probe = get_path(row, f["row_probe"])
         if not isinstance(probe, dict):
-            return False, "entries 端口 %s 缺 probe" % port
+            return False, "entries 端口 %s 缺 probe 或 probe 非对象" % port
         probe_ok = get_path(row, f["row_probe_ok"])
-        if not isinstance(probe_ok, bool):
+        if probe_ok is MISSING:
+            # 进程内缓存尚未 probe（新部署/重启后 probe={}）；是否允许交给
+            # 下面的基线逐条判定（基线未要求 probe_ok 才可缺）。
+            probe_unprobed_count += 1
+        elif not isinstance(probe_ok, bool):
             return False, "entries 端口 %s probe.ok 非布尔" % port
-        if probe_ok:
+        elif probe_ok is False:
+            return False, "entries 端口 %s probe.ok=False（真实探测失败）" % port
+        else:
             probe_ok_count += 1
     if set(actual) != set(expected):
         return False, "端口条目集合不符：实际 %s 基线 %s" % (
@@ -1405,9 +1415,16 @@ def check_portentries_baseline(ctx):
         if get_path(row, f["row_listener_state"]) != exp["listener_state"]:
             return False, "条目 %s listener_state=%r != 基线 %r" % (
                 port, get_path(row, f["row_listener_state"]), exp["listener_state"])
-        if get_path(row, f["row_probe_ok"]) != exp["probe_ok"]:
-            return False, "条目 %s probe.ok=%r != 基线 %r" % (
-                port, get_path(row, f["row_probe_ok"]), exp["probe_ok"])
+        actual_probe_ok = get_path(row, f["row_probe_ok"])
+        if "probe_ok" in exp:
+            if actual_probe_ok is MISSING:
+                return False, "条目 %s 基线要求 probe_ok=%r 但实际缺 probe.ok" % (
+                    port, exp["probe_ok"])
+            if not isinstance(actual_probe_ok, bool):
+                return False, "条目 %s probe.ok 非布尔" % port
+            if actual_probe_ok != exp["probe_ok"]:
+                return False, "条目 %s probe.ok=%r != 基线 %r" % (
+                    port, actual_probe_ok, exp["probe_ok"])
         if get_path(row, f["row_listener_state"]) != "ok":
             return False, "条目 %s listener_state=%r（要求 ok）" % (
                 port, get_path(row, f["row_listener_state"]))
@@ -1419,8 +1436,9 @@ def check_portentries_baseline(ctx):
         return False, "status.port_entries=%r 与启用条目数 %d 不一致" % (
             st_entries, enabled_count)
     return True, ("entries=%d 与基线一致（端口/名称/模式/成员数/listener/probe）"
-                  " probe_ok=%d status.port_entries=%d"
-                  % (len(rows), probe_ok_count, st_entries))
+                  " probe_ok=%d 未probe=%d status.port_entries=%d"
+                  % (len(rows), probe_ok_count, probe_unprobed_count,
+                     st_entries))
 
 
 CHECKS = (

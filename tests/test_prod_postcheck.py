@@ -738,6 +738,166 @@ class TestProdPostcheck(unittest.TestCase):
                     proc = run_tool(self.tmp.name, panel.base_url, self.base)
                     self.assert_fail(proc, cid)
 
+    # ---------- item 225：端口条目 probe 基线（进程内缓存，不是持久不变量） ----------
+
+    def _baseline_without_probe_ok(self, ports=(22002,)):
+        b = baseline_payload()
+        for row in b["port_entries"]:
+            if row["port"] in ports:
+                row.pop("probe_ok", None)
+        path = write_json(
+            self.tmp.name,
+            "baseline_no_probe_%s.json" % "_".join(str(x) for x in ports),
+            b)
+        return path
+
+    def test_new_deploy_unprobed_entries_pass_without_baseline_probe_ok(self):
+        # 新部署后：22001（deploy 会探）probe.ok=true，22002 probe={} 且基线未要求 probe_ok
+        base2 = self._baseline_without_probe_ok()
+        p = payloads()
+        p["portentries"]["entries"][1]["probe"] = {}
+        with FakePanel(routes_from(p)) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, base2)
+            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            self.assertIn("PASS portentries_baseline", proc.stdout)
+            self.assertIn("13 passed, 0 failed", proc.stdout)
+            self.assertNotIn("FAIL ", proc.stdout + proc.stderr)
+        # 基线未要求 probe_ok 时，实际 probe.ok=true 也合法并计入摘要
+        p = payloads()
+        p["portentries"]["entries"][1]["probe"] = {"ok": True, "ms": 50}
+        with FakePanel(routes_from(p)) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, base2)
+            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            self.assertIn("PASS portentries_baseline", proc.stdout)
+            self.assertIn("probe_ok=2", proc.stdout)
+
+    def test_baseline_required_probe_missing_fails(self):
+        # 默认 test baseline 两条都要求 probe_ok:true；实际 probe={} 或 probe 无 ok 都 FAIL
+        for name, probe in (("empty_probe", {}),
+                            ("probe_without_ok", {"ms": 100})):
+            with self.subTest(case=name):
+                p = payloads()
+                p["portentries"]["entries"][1]["probe"] = probe
+                with FakePanel(routes_from(p)) as panel:
+                    proc = run_tool(self.tmp.name, panel.base_url, self.base)
+                    self.assert_fail(proc, "portentries_baseline")
+                    self.assertIn("probe.ok", proc.stdout)
+
+    def test_probe_ok_false_always_fails_even_baseline_optional(self):
+        base2 = self._baseline_without_probe_ok()
+        cases = [
+            ("baseline_optional_probe_false", base2, 1),
+            ("baseline_required_probe_false", self.base, 0),
+        ]
+        for name, base, idx in cases:
+            with self.subTest(case=name):
+                p = payloads()
+                p["portentries"]["entries"][idx]["probe"] = {
+                    "ok": False, "ms": 0, "error": "dial failed", "ts": 1000.0}
+                with FakePanel(routes_from(p)) as panel:
+                    proc = run_tool(self.tmp.name, panel.base_url, base)
+                    self.assert_fail(proc, "portentries_baseline")
+                    self.assertIn("probe.ok=False", proc.stdout)
+
+    def test_probe_ok_non_bool_and_probe_non_dict_fail(self):
+        base2 = self._baseline_without_probe_ok()
+        cases = [
+            ("probe_ok_str", {"ok": "true"}, None),
+            ("probe_ok_int", {"ok": 1}, None),
+            ("probe_ok_none", {"ok": None}, None),
+            ("probe_none", None, None),
+            ("probe_str", "ok", None),
+            ("probe_list", [], None),
+            ("probe_missing", None, "__MISSING__"),
+        ]
+        for name, probe, sentinel in cases:
+            with self.subTest(case=name):
+                p = payloads()
+                if sentinel == "__MISSING__":
+                    p["portentries"]["entries"][1].pop("probe")
+                else:
+                    p["portentries"]["entries"][1]["probe"] = probe
+                with FakePanel(routes_from(p)) as panel:
+                    proc = run_tool(self.tmp.name, panel.base_url, base2)
+                    self.assert_fail(proc, "portentries_baseline")
+
+    def test_baseline_probe_ok_schema_optional_but_typed(self):
+        # 条目缺 probe_ok 的基线合法（不报 FAIL baseline）
+        base2 = self._baseline_without_probe_ok()
+        with FakePanel(routes_from(payloads())) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, base2)
+            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            self.assertNotIn("FAIL baseline", proc.stdout)
+        # probe_ok 若存在必须是 bool；未知字段仍拒
+        for name, value in (("str", "true"), ("int", 1), ("none", None)):
+            with self.subTest(case=name):
+                b = baseline_payload()
+                b["port_entries"][0]["probe_ok"] = value
+                path = write_json(self.tmp.name, "bad_probe_%s.json" % name, b)
+                with FakePanel(routes_from(payloads())) as panel:
+                    proc = run_tool(self.tmp.name, panel.base_url, path)
+                    self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+                    self.assertIn("FAIL baseline", proc.stdout)
+        b = baseline_payload()
+        b["port_entries"][0]["extra"] = True
+        path = write_json(self.tmp.name, "bad_extra.json", b)
+        with FakePanel(routes_from(payloads())) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, path)
+            self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+            self.assertIn("FAIL baseline", proc.stdout)
+
+    def test_default_baseline_only_requires_probe_ok_for_deploy_probed_entry(self):
+        default_baseline = os.path.join(
+            ROOT, "tools", "prod_postcheck_baseline.json")
+        with open(default_baseline, encoding="utf-8") as fh:
+            b = json.load(fh)
+        by_port = {row["port"]: row for row in b["port_entries"]}
+        self.assertIs(by_port[22001].get("probe_ok"), True)
+        self.assertNotIn("probe_ok", by_port[22002])
+        self.assertNotIn("probe_ok", by_port[22003])
+        self.assertIn("probe", b["description"])
+        self.assertTrue(
+            "缓存" in b["description"] or "cache" in b["description"].lower())
+        self.assertIn("listeners-watch", b["description"])
+
+        def three_entry_payload():
+            p = payloads()
+            p["listeners"]["listeners"] = [
+                {"port": 22001, "state": "ok", "note": ""},
+                {"port": 22002, "state": "ok", "note": ""},
+                {"port": 22003, "state": "ok", "note": ""},
+            ]
+            p["listeners"]["count"] = 3
+            p["listeners"]["listener_ok"] = 3
+            p["portentries"]["entries"] = [
+                {"port": 22001, "name": "random3", "mode": "random",
+                 "enabled": True, "members": ["n1", "n2", "n3"], "alive": 2,
+                 "listener_ok": True, "listener_state": "ok",
+                 "probe": {"ok": True, "ms": 100, "ip": "1.2.3.4",
+                           "error": "", "ts": 1000.0}},
+                {"port": 22002, "name": "sticky", "mode": "sticky",
+                 "enabled": True, "members": ["n1", "n2", "n3"], "alive": 2,
+                 "listener_ok": True, "listener_state": "ok", "probe": {}},
+                {"port": 22003, "name": "specify", "mode": "specify",
+                 "enabled": True, "members": ["n1", "n2", "n3"], "alive": 2,
+                 "listener_ok": True, "listener_state": "ok", "probe": {}},
+            ]
+            p["status"]["status"]["port_entries"] = 3
+            return p
+
+        p = three_entry_payload()
+        with FakePanel(routes_from(p)) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, default_baseline)
+            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            self.assertIn("PASS portentries_baseline", proc.stdout)
+            self.assertIn("13 passed, 0 failed", proc.stdout)
+        p = three_entry_payload()
+        p["portentries"]["entries"][1]["probe"] = {
+            "ok": False, "ms": 0, "error": "dial failed", "ts": 1000.0}
+        with FakePanel(routes_from(p)) as panel:
+            proc = run_tool(self.tmp.name, panel.base_url, default_baseline)
+            self.assert_fail(proc, "portentries_baseline")
+
     def test_missing_route_fails_closed(self):
         p = payloads()
         routes = routes_from(p)

@@ -204,3 +204,10 @@
   `listeners/range`）；`/api/v1/portentries`（`range/entries` 的端口/名称/模式/成员数/listener/listener_state/probe）。
   端点与字段路径可经 `--profile-json`/`--field-map` 覆盖；缺字段/未知值/部分失败/超时/401 fail-closed。
   仅加说明与链接，不改契约行为；检查项与负例红绿见 `docs/plan/item217-postcheck.md`。
+- **item 225（postcheck 端口条目 probe 基线修正）**：仅改只读工具/默认基线/测试/文档，不改任何路由、
+  响应、契约或生产状态。`/api/v1/portentries` 的 `probe` 是进程内缓存（重启清空、未 probe 时返回 `{}`），
+  NAS 自动上线只探一条启用条目（22001）；默认基线仅对 22001 保留 `probe_ok:true`，22002/22003 不再要求
+  `probe_ok`。`check_portentries_baseline` 仍要求 `probe` 字段存在且为 dict、`probe.ok` 出现必须为 bool、
+  `probe.ok=false` 永远 FAIL、基线要求 `probe_ok` 而实际缺 `probe.ok` 仍 FAIL；`probe` 非 dict、其他
+  listener/name/mode/enabled/成员数/listener_ok/listener_state/status.port_entries 校验一条不松。
+  检查项、影响面与红绿见 `docs/plan/item225-postcheck-probe-baseline.md`。
