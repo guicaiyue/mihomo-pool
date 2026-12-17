@@ -6273,3 +6273,104 @@ class TestNodeTestUx(unittest.TestCase):
         self.assertIn("releaseFinishedNodeTestState", load_nodes)
         self.assertIn("!NTEST_ACTIVE&&!NTEST_SINGLE_ACTIVE", load_nodes,
                       "进行中测速时 loadNodes 不得释放会话状态")
+
+
+NODE_TEST_TOAST_DRIVER = r"""
+const rt = await import('./tools/panel-runtime.mjs');
+const doc = rt.makeDocument();
+let response = null;
+const requests = [];
+const fakeFetch = async (path, opt) => {
+  if (String(path).startsWith('/api/v1/nodes/test')) {
+    requests.push(JSON.parse((opt && opt.body) || '{}'));
+    return rt.resp(response);
+  }
+  if (path === '/api/v1/status') return rt.resp({ ok: true, status: rt.baseStatus() });
+  if (path === '/api/v1/settings') return rt.resp({ ok: true, settings: Object.assign(rt.baseSettings(), { country_threshold_ms: '1000' }) });
+  if (String(path).startsWith('/api/v1/nodes?')) return rt.resp({
+    ok: true, node_count: 0, nodes: [], delays_age_s: null, ip_ttl_s: null, ipq_ttl_s: null,
+  });
+  if (String(path).startsWith('/api/v1/sources')) return rt.resp({ ok: true, sources: [] });
+  if (String(path).startsWith('/api/v1/portentries')) return rt.resp({
+    ok: true, entries: [], range: { first: 22000, last: 22999 }, zones: [], zone_enabled: false,
+  });
+  if (path === '/api/v1/local') return rt.resp({ ok: true, local: { public_ip: '1.2.3.4' } });
+  return rt.resp({ ok: true });
+};
+rt.installRuntime({ document: doc.document, store: {}, fetch: fakeFetch });
+const main = await import('./static/js/main.js');
+const nodes = await import('./static/js/nodes.js');
+main.initStatic();
+const toastState = () => ({
+  text: doc.el('#toast').textContent,
+  bad: doc.el('#toast').style.borderColor === 'var(--danger)',
+});
+const run = async (names, payload) => {
+  response = payload;
+  await nodes.runNodeTest(names, null);
+  await rt.flush();
+  return toastState();
+};
+const problems = [];
+function check(ok, msg) { if (ok) console.log('ok   ' + msg); else problems.push(msg); }
+const aliases = [
+  'HK-Tsing Yi-285532-blib', 'HK-Tsing Yi-285532-blge', 'HK-Tsing Yi-285532-blgc',
+  'HK-Tsing Yi-285532-blil', 'HK-Tsing Yi-285532-blgu',
+];
+const merged = await run(aliases, { ok: true, delays: {
+  [aliases[0]]: 853, [aliases[1]]: 299, [aliases[2]]: 285, [aliases[3]]: 287, [aliases[4]]: 409,
+}, chains: {} });
+check(merged.text === '测速完成：HK-Tsing Yi-285532-blgc 285ms',
+      '合并行 toast 取最佳别名与最佳延迟 → ' + JSON.stringify(merged));
+check(!merged.text.includes('853') && !merged.text.includes('blib'),
+      '合并行 toast 不取首个别名/853ms → ' + merged.text);
+check(merged.bad === false, '合并行成功 toast 非错误态');
+check(requests[requests.length - 1].nodes && requests[requests.length - 1].nodes.length === 5,
+      '合并行请求仍发 5 个别名');
+const partial = await run(['a', 'b', 'c'], { ok: true, delays: { a: 'x', b: 285, c: 'x' }, chains: {} });
+check(partial.text === '测速完成：b 285ms' && partial.bad === false,
+      '部分结果只取有数值的最佳别名 → ' + JSON.stringify(partial));
+const dead = await run(['a', 'b'], { ok: true, delays: { a: 'x', b: 'x' }, chains: {} });
+check(dead.text === '测速完成，但没有测出延迟' && dead.bad === true,
+      '合并行全超时明确没测出延迟 → ' + JSON.stringify(dead));
+const fail = await run(['a', 'b'], { ok: true, delays: { a: 120, b: 100 },
+  chains: { a: { status: 'fail', error: '内核路径不是配置的链' } } });
+check(fail.text === '链式失败（a）：内核路径不是配置的链' && fail.bad === true,
+      '合并行链式失败保留原因 → ' + JSON.stringify(fail));
+const chain = await run(['a', 'b'], { ok: true, delays: { a: 120, b: 90 },
+  chains: { b: { status: 'ok', path: ['b', 'c'], path_source: 'kernel' } } });
+check(chain.text === '链式测速完成：b 90ms（路径 b ← c，来源 kernel）' && chain.bad === false,
+      '合并行链式成功取最佳并带路径来源 → ' + JSON.stringify(chain));
+const single = await run(['solo'], { ok: true, delays: { solo: 637 }, chains: {} });
+check(single.text === '测速完成：solo 637ms' && single.bad === false,
+      '单节点普通 toast 原行为保留 → ' + JSON.stringify(single));
+const singleChain = await run(['solo'], { ok: true, delays: { solo: 156 },
+  chains: { solo: { status: 'ok', path: ['solo', 'via'], path_source: 'kernel' } } });
+check(singleChain.text === '链式测速完成：solo 156ms（路径 solo ← via，来源 kernel）'
+      && singleChain.bad === false,
+      '单节点链式 toast 原行为保留 → ' + JSON.stringify(singleChain));
+const singleDead = await run(['solo'], { ok: true, delays: { solo: 'x' }, chains: {} });
+check(singleDead.text === '测速完成，但没有测出延迟' && singleDead.bad === true,
+      '单节点超时 toast 原行为保留 → ' + JSON.stringify(singleDead));
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('merged node test toast: all checks passed');
+process.exit(0);
+"""
+
+
+class TestMergedNodeTestToast(unittest.TestCase):
+    """item 244：合并行单节点测速 toast 与 nodeTestOutcome 最佳结果一致。"""
+
+    def test_merged_row_toast_uses_node_test_outcome_best(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，合并行测速 toast 没法验（没验不算通过）。")
+        proc = subprocess.run([node, "--input-type=module", "-"], input=NODE_TEST_TOAST_DRIVER,
+                              text=True, capture_output=True, cwd=ROOT)
+        self.assertEqual(proc.returncode, 0,
+                         "合并行测速 toast 断言失败：\n%s\n%s"
+                         % (proc.stdout[-2500:], proc.stderr[-2500:]))
+        self.assertIn("merged node test toast: all checks passed", proc.stdout)

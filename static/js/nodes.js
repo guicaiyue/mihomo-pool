@@ -2,7 +2,7 @@ import { chainPathText, esc } from './format.js';
 import { $, toast } from './dom.js';
 import { api } from './api.js';
 import { dedupeNoteText, ipqHealthText, nodesAgeText } from './ipq.js';
-import { availCell, delayCellHtml, geoCellHtml, ipCellHtml, nodeAvailCellHtml, nodeChainStatusText, nodeChainTestError, nodeDelayCellHtml, nodeNames, nodeRowKey, nodeTestOutcome, nodesCountText, orderNodeRows, scrollNearestDelta, sortValue, tdOuterToParts, testParallelValue, testProgressText, testQueueForRows, testSummaryText } from './nodes-view.js';
+import { availCell, delayCellHtml, geoCellHtml, ipCellHtml, nodeAvailCellHtml, nodeChainStatusText, nodeChainTestError, nodeDelayCellHtml, nodeNames, nodeRowKey, nodeTestOutcome, nodeTestToastText, nodesCountText, orderNodeRows, scrollNearestDelta, sortValue, tdOuterToParts, testParallelValue, testProgressText, testQueueForRows, testSummaryText } from './nodes-view.js';
 import { actionToastBad, actionToastText, changeToastBad, changeToastText } from './receipts.js';
 import { refresh } from './app.js';
 import { STATUS } from './store.js';
@@ -349,9 +349,13 @@ export async function runNodeTest(names, btn){
     const body=list.length>1?{nodes:list}:{node:list[0]};
     const d=await api('/api/v1/nodes/test',{method:'POST',body:JSON.stringify(body)});
     const res=d.delays||{};
+    const outcome=nodeTestOutcome(list, d);
     const chainErr=nodeChainTestError(list,d.chains||{});
     if(chainErr){
       toast(chainErr,1);
+    }else if(list.length>1){
+      const t=nodeTestToastText(list,d,outcome);
+      toast(t.text,t.bad?1:0);
     }else{
       const first=list[0], chain=(d.chains||{})[first];
       const ms=res[first];
@@ -364,7 +368,7 @@ export async function runNodeTest(names, btn){
       }
     }
     if(row){
-      NTEST_STATE[key]=Object.assign({queue:0}, nodeTestOutcome(list, d));
+      NTEST_STATE[key]=Object.assign({queue:0}, outcome);
       NODE_TEST_FINAL_KEYS=orderNodeRows(NODE_ROWS, NTEST_STATE).map(nodeRowKey);
       renderNodeTestView({animate:true,followKey:key});
     }

@@ -367,6 +367,18 @@ console.log('  ' + el('#nodes-count').textContent);
     '测速后按需对测出数值的节点触发 IPQ/地理分析 → ' + JSON.stringify(analyze && analyze.body));
   console.log('panel-nodes-smoke: testAll OK · 并行 2 / 队列顺序 / 加载态 / 重排 / 摘要 / 按需分析');
 
+  // ── item 244：合并行单行测速 toast 取 nodeTestOutcome 的最佳结果 ──
+  context.__responses['fast+slow'] = { ok: true, delays: { fast: 853, slow: 285 }, chains: {},
+    total: 2, measured: 2, usable: 1 };
+  const mergedTest = nodes.runNodeTest(['fast', 'slow'], null);
+  await waitFor(() => context.__pending.length === 1, '合并行单行测速发起请求');
+  context.__pending.shift()();
+  await mergedTest;
+  await waitFor(() => el('#toast').textContent.includes('285ms'), '合并行 toast 显示最佳结果');
+  assert.strictEqual(el('#toast').textContent, '测速完成：slow 285ms',
+    '合并行 toast 要取最佳别名/延迟而不是首个别名：' + el('#toast').textContent);
+  console.log('panel-nodes-smoke: merged toast OK · ' + el('#toast').textContent);
+
   // ── 单节点测速：同一套 spinner / 实时重排 / 刷新不闪回 ──
   context.__responses['noip'] = { ok: true, delays: { noip: 10 }, chains: {},
     total: 1, measured: 1, usable: 1 };

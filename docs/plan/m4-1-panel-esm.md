@@ -1,10 +1,11 @@
-# M4-1 / item 239：面板拆成原生 ES modules（无构建）+ 事件委托 + 测试/工具适配
+# M4-1 / item 239 + item 244 追加修复：面板拆成原生 ES modules（无构建）+ 事件委托 + 合并行测速 toast
 
 > 任务来源：RFC v2.1 M4-1（`docs/PR_PLAN.md` 第 35 行）、item 239；ADR 0006。
 > 基线：`guicaiyue/m4-1-panel-esm` 工作树起点 `9722daaa86b973d240703096fe59b1068c0574b0`（`origin/master` 同提交，开工时核对）。
 > 分支：`refactor/m4-1-panel-esm`（只推 `origin`，不推/不改 `master`，不 tag、不发布）。
 > PR：https://github.com/guicaiyue/mihomo-pool/pull/149
 > 范围：只改面板静态前端、对应测试/工具/冒烟脚本与本文档；不碰 Python 后端、部署/危险区、`tests/run_all.py` 模块清单、`tests/fixtures/api_contract_snapshot.json`。
+> item 244：claim `RUN 9f93909c-d4a6-4cac-85fe-06675706c9e8`（产品体验 v4 复验发现合并行单行测速 toast 取首个别名 853ms，与行最佳 285ms 不一致；2026-12-17 在本分支追加独立 commit 修复并补负例）。
 
 ## 自主执行依据
 
@@ -14,7 +15,8 @@
 
 ## 加载记录
 
-- 2026-12-17：`mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`
+- 2026-12-17（M4-1 初版）：`mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`
+- 2026-12-17（item 244 追加修复轮）：`mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`（顺序与本次交棒回执一致）
 - 交棒前已按 `neat-freak` 清点：无未跟踪临时文件（忽略目录 `.local/` 仍为本地辅助，不入库），文档/计划与代码、门禁数字一致。
 
 ## 基线（动手前实测，2026-12-17，基线 `9722daaa86b9`）
@@ -52,8 +54,8 @@
 | `static/js/freshness.js` | 43 | 顶栏取数时刻/失败/未取三态 `paintFreshness` |
 | `static/js/cards.js` | 473 | 概览卡、状态横幅/写盘横幅/鉴权横幅/运行卡等渲染 |
 | `static/js/ipq.js` | 295 | 出口 IP/纯度/地理健康文案（纯） |
-| `static/js/nodes.js` | 622 | 节点页状态/加载/测速全部并发队列/单节点/链式/启停/滚动跟随 |
-| `static/js/nodes-view.js` | 370 | 节点行/延迟/出口 IP/地理/状态呈现（纯） |
+| `static/js/nodes.js` | 626 | 节点页状态/加载/测速全部并发队列/单节点/链式/启停/滚动跟随 |
+| `static/js/nodes-view.js` | 400 | 节点行/延迟/出口 IP/地理/状态呈现（纯） |
 | `static/js/ports.js` | 421 | 端口条目/分区/链式推荐/链路实测/成员选择/连接信息 |
 | `static/js/ports-view.js` | 407 | 端口/分区/候选/连接信息/`credsWarn` 等呈现（纯） |
 | `static/js/settings.js` | 44 | 设置保存/阈值提示预览 |
@@ -65,7 +67,7 @@
 | `static/js/api-page.js` | 32 | API 示例构建/完整地址展开复制 |
 | `static/js/api-snippets.js` | 92 | API 示例文案/告警（纯） |
 | `static/js/package.json` | 1 | `{"private":true,"type":"module"}` |
-| **JS 模块合计** | **4379** | 23 个 `.js` 模块（另有 1 行嵌套 package.json） |
+| **JS 模块合计** | **4413** | 23 个 `.js` 模块（另有 1 行嵌套 package.json） |
 | `index.html` | 27 | 壳：主题 bootstrap、`app.css?v=2`、`#app`、module 入口、`defer` classic `land.js`/`globe.js` |
 
 - 纯模块集合：`format/store/receipts/sources-view/nodes-view/ports-view/ipq/api-snippets`；不引用 `document`/`fetch`/定时器，且仅依赖该集合内模块，可在无 DOM 的 Node 中直接 `import`（实测 `pure imports OK`）。
@@ -99,7 +101,31 @@
 
 未靠删测试/放宽断言变绿；测试数量由 992 增至 998（新增 `TestPanelScript` 5 条 + `test_api` 静态模块 1 条；其余为适配）。
 
-## 门禁与界回归现跑结果（2026-12-17，最终改动后）
+## item 244 追加修复：合并行单行测速 toast 取 `nodeTestOutcome` 最佳结果（2026-12-17）
+
+- **问题（产品体验 v4 复验）**：生产合并行（同出口 5 个别名）点单行「测速」，请求 `POST /api/v1/nodes/test {nodes:[blib,blge,blgc,blil,blgu]}`，回执 `blgc=285ms ok` 最佳、`blib=853ms timeout` 首名；行刷新显示 `HK-Tsing Yi-285532-blgc 别名 5 285ms 可用`，但 `runNodeTest` 完成 toast 取 `list[0]` 的 `d.delays[first]`，显示 `测速完成：HK-Tsing Yi-285532-blib 853ms`，与行/排序的最佳结果矛盾。
+- **修复**：
+  - `static/js/nodes-view.js` 新增纯函数 `nodeTestToastText(names,d,outcome)`：以 `nodeTestOutcome` 的 `delay_ms` 为唯一最佳值，按 `d.delays` 找对应最佳别名；成功输出 `测速完成：<最佳别名> <最佳ms>ms`（部分别名超时/无数值时仍取有数值的最佳别名）；链式成功输出 `链式测速完成：<最佳别名> <最佳ms>ms（路径 <path>，来源 <source>）`；链式失败保留 `链式失败（<名>）：<原因>`；全超时/失败输出 `测速完成，但没有测出延迟`（bad）。
+  - `static/js/nodes.js` `runNodeTest` 对响应只计算一次 `outcome = nodeTestOutcome(list, d)`，合并行（`list.length > 1`）toast 走 `nodeTestToastText`；`list.length === 1` 完整保留原单节点 toast 分支（普通/链式/无延迟）；`NTEST_STATE` 仍写同一份 `outcome`，不改数据写入/排序/缓存/后端/API/item 221/item 228 行为；请求体仍按行传入全部 5 个别名。
+  - `tools/panel-nodes-smoke.mjs` 补合并行场景：`fast=853, slow=285` 时 toast 断言 `测速完成：slow 285ms`。
+- **影响面清单**：
+  - 接口/字段：不改 `/api/v1/nodes/test` 请求/返回、不新增字段；只改前端 toast 文案选择；API 调用路径/次数不变。
+  - 状态文件/落盘/迁移：无；`runtime/`、`configs/` 不触碰；`NTEST_STATE` 仍按 `nodeTestOutcome` 写同一形状。
+  - 计数/不变量：行最佳延迟 = toast 最佳延迟 = `nodeTestOutcome(list,d).delay_ms`；单节点 `list=[x]` 输出与修复前逐字一致；请求 `nodes` 列表仍完整包含合并行全部别名。
+  - 调用方/消费者：仅节点页单行「测速」toast（`testNodeRow` → `runNodeTest`）；`testAll` 摘要、排序、行渲染、item 228 单节点保留逻辑均未改。
+  - 失败/空/缺字段/未知/恢复：合并行全部超时/缺 `delays` → `测速完成，但没有测出延迟`（错误态）；部分结果有数值 → 取最佳有数值别名；链式失败 → 保留失败原因且错误态；单节点各分支原样；请求异常仍走原 `catch(e) { toast(e.message,1) }` 与状态恢复。
+- **负例先红后绿（同一分支，先写测试跑在旧实现上）**：
+  - 测试：`tests/test_panel_js.py` 新增 `TestMergedNodeTestToast.test_merged_row_toast_uses_node_test_outcome_best`（真 import `main.js`/`nodes.js` + 共享 runtime 驱动 `runNodeTest`，用假 `fetch` 返回 5 别名回执；覆盖合并成功/部分结果/全超时/链式失败/链式成功/单节点普通/单节点链式/单节点超时）。
+  - 修复前红（命令 `cd tests && ../.venv/bin/python -m unittest test_panel_js.TestMergedNodeTestToast`，rc=1，1 failure）：
+    - `FAIL 合并行 toast 取最佳别名与最佳延迟 → {"text":"测速完成：HK-Tsing Yi-285532-blib 853ms","bad":false}`
+    - `FAIL 合并行 toast 不取首个别名/853ms → 测速完成：HK-Tsing Yi-285532-blib 853ms`
+    - `FAIL 部分结果只取有数值的最佳别名 → {"text":"测速完成，但没有测出延迟","bad":true}`（旧代码只看首别名 `'x'`）
+    - `FAIL 合并行链式成功取最佳并带路径来源 → {"text":"测速完成：a 120ms","bad":false}`（旧代码取 `list[0]` 120 而非最佳 `b` 90）
+    - 单节点 3 条原行为断言此时已绿（普通 637ms / 链式 156ms / 超时无延迟），锁住「保留单节点 toast 原行为」。
+  - 修复后绿（同命令，rc=0）：`Ran 1 test in 0.036s` / `OK`；`tools/panel-nodes-smoke.mjs` 输出 `panel-nodes-smoke: merged toast OK · 测速完成：slow 285ms`。
+- **改动文件（item 244）**：`static/js/nodes-view.js`、`static/js/nodes.js`、`tests/test_panel_js.py`、`tools/panel-nodes-smoke.mjs`；独立 commit（不合并/不 tag/不 push master）。
+
+## 门禁与界回归现跑结果（M4-1 初版，2026-12-17，3 连绿）
 
 - 全量单测 3 连绿：
   - 第 1 次：`Ran 998 tests in 65.359s`，`OK`，`998/998 passed`（rc=0）
@@ -116,10 +142,18 @@
   - `panel-auth-smoke`：`OK`（no-token / example-token / strong-token / auth-required）
 - ESM 语法：23 个 `static/js/**/*.js` 全部 `node --check` 通过；Node 纯模块无 DOM 导入实测通过；Node 20 语法只使用标准 ESM/ES2020 特性，本机无 Node 20 二进制，由 CI `node-version: "20"` 验证。
 
+## item 244 追加修复后门禁（2026-12-17，最终改动）
+
+- `tests/run_all.py`：`Ran 999 tests in 63.781s`，`OK`，`999/999 passed`（rc=0，0 skip；较初版新增 item 244 1 条回归）
+- `tests/test_panel_js.py`：`Ran 124 tests in 3.043s`，`OK`（含新 `TestMergedNodeTestToast`）
+- `node tools/ui-audit.mjs`：`52 pass / 0 warn / 0 fail  ·  14 项检查域`，`ui-audit: OK`
+- `node tools/contrast-check.mjs`：`42/42 过 4.5:1`
+- 5 个 panel smoke 独立运行全 rc=0；`panel-nodes-smoke` 新增并打印 `panel-nodes-smoke: merged toast OK · 测速完成：slow 285ms`；其余输出不变（zones `手写 1 行 / 分区 2 行`、members `OK`、freshness 三态、auth 4 场景）。
+
 ## 改动文件清单
 
 - 新增：`static/js/`（23 个 `.js` + `package.json`）、`tools/panel-runtime.mjs`、`docs/plan/m4-1-panel-esm.md`。
-- 修改：`index.html`、`tests/test_panel_js.py`、`tests/test_api.py`、`tests/test_docs.py`、`tests/test_mgr.py`（仅排序测试修正）、`tools/ui-audit.mjs`、5 个 `tools/panel-*-smoke.mjs`。
+- 修改：`index.html`、`tests/test_panel_js.py`、`tests/test_api.py`、`tests/test_docs.py`、`tests/test_mgr.py`（仅排序测试修正）、`tools/ui-audit.mjs`、5 个 `tools/panel-*-smoke.mjs`；item 244 追加 `static/js/nodes-view.js`、`static/js/nodes.js`（已在原 M4-1 静态前端范围内）。
 - 未改：`server.py`、`mihomo_mgr.py`、`mihomo_pool/**`、`tests/run_all.py`、`tests/fixtures/api_contract_snapshot.json`、`tests/test_contract.py`、部署/NAS/.env/bin/端口数据/鉴权门禁；`git diff --name-only` 不含危险区。
 
 ## 回滚
@@ -138,3 +172,4 @@
 - [x] 6. 负例红绿证据（内联 handler、裸 import、空壳 smoke）并恢复校验哈希。
 - [x] 7. 门禁 3 连绿 + 5 smoke 独立运行 + headless Chrome 页面注入验证。
 - [x] 8. 交棒前清场、核对 plan 与最终改动/数字一致；提交推 `origin` 分支并开 PR。
+- [x] 9. item 244：合并行单行测速 toast 改用 `nodeTestOutcome` 最佳别名/延迟（单节点原行为保留），补 `TestMergedNodeTestToast` 负例先红后绿、nodes smoke 场景，更新 plan/PR 并追加独立 commit。

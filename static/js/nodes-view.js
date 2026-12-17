@@ -87,6 +87,36 @@ export function nodeTestOutcome(names, d){
   }
   return {status:'fail',chain:false,error:why||'测速超时',timeout:!why,measured:[]};
 }
+// item 244：合并行（同出口多个别名）单行测速完成 toast 必须与行/排序同源（nodeTestOutcome 的最佳值），
+// 不能取 list[0] 的延迟/名字；成功取最佳别名+最佳延迟，部分结果仍报最佳，链式成功带路径来源。
+export function nodeTestToastText(names, d, outcome){
+  const list=(names||[]).filter(Boolean);
+  const out=outcome||nodeTestOutcome(list, d);
+  const delays=(d&&d.delays&&typeof d.delays==='object')?d.delays:{};
+  const chains=(d&&d.chains&&typeof d.chains==='object')?d.chains:{};
+  if(out&&out.status==='success'&&typeof out.delay_ms==='number'){
+    let name='';
+    for(const nm of list){
+      const v=delays[nm];
+      if(typeof v==='number'&&isFinite(v)&&v===out.delay_ms){name=nm;break}
+    }
+    if(!name)name=list[0]||'';
+    const chain=(chains[name]&&chains[name].status==='ok')?chains[name]
+      :list.map(nm=>chains[nm]).find(c=>c&&c.status==='ok');
+    if(out.chain&&chain){
+      return {text:'链式测速完成：'+name+' '+out.delay_ms+'ms（路径 '+chainPathText(chain)+'，来源 '+(chain.path_source||'未知')+'）',bad:false};
+    }
+    return {text:'测速完成：'+name+' '+out.delay_ms+'ms',bad:false};
+  }
+  if(out&&out.status==='fail'&&out.chain){
+    const name=list.find(nm=>{
+      const c=chains[nm];
+      return c&&(c.error||c.status==='fail'||c.status==='invalid'||c.status==='disabled');
+    })||list[0]||'';
+    return {text:'链式失败（'+name+'）：'+(out.error||'链式测速失败'),bad:true};
+  }
+  return {text:'测速完成，但没有测出延迟',bad:true};
+}
 export function orderNodeRows(rows, state){
   const list=(rows||[]).slice();
   const indexed=list.map((r,i)=>({r:r,i:i}));
