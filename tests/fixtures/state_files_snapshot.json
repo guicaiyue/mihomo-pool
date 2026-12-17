@@ -7,6 +7,7 @@
     "disabled_nodes.json",
     "ipq.json",
     "last_delays.json",
+    "legacy-export-manifest.json",
     "local-node.yaml",
     "local.json",
     "mihomo.log",
@@ -20,6 +21,7 @@
     "source.yaml",
     "source_meta.json",
     "sources.json",
+    "state.sqlite3",
     "subscription.yaml",
     "upload.yaml"
   ],
