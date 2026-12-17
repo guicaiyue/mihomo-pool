@@ -10923,3 +10923,468 @@ class TestNodeTestConcurrency(unittest.TestCase):
             self.assertEqual([["a"]], called,
                              "analyze_only 只分析传入节点，不重测也不全量扫描")
             self.assertEqual([], p.ctrl.proxy_calls, "不得重新测速")
+
+
+class TestAutoGeoFollowup(unittest.TestCase):
+    """item 226：后台自动测速首轮 geo 被预算截断/缺 IP 时有界跟随补齐。
+
+    后台 `_auto_loop` 全量 `refresh_delays()` 之后，如果首轮 geo 非 ok、有
+    `skipped_budget`/`skipped_cap` 或仍有延迟节点缺实测 IP/geo，就按 item 221
+    的 `analyze_only` 同一语义调用 `check_ip_quality(scope=刚测出的延迟节点)`
+    补齐（最多 2 次 follow-up），不重测延迟、不改纯度账本（`ipq_enabled=0`）、
+    不并发双跑；真实失败/仍截断如实保留 partial/fail，不伪造 ok。
+    """
+
+    def _pool(self, nodes=("a", "b"), ipq_enabled=0):
+        p = m.Pool.__new__(m.Pool)
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.settings["ipq_enabled"] = ipq_enabled
+        p.settings["auto_test_s"] = 1800
+        p.settings["max_ms"] = 500
+        p.settings["test_url"] = "https://probe.test/generate_204"
+        p._lock = threading.RLock()
+        p.node_list = list(nodes)
+        p.node_types = {n: "ss" for n in nodes}
+        p.last_delays = {n: 100 for n in nodes}
+        p.last_delays_ts = time.time()
+        p._ipq_cache = {"ips": {}, "node_ip": {}}
+        p.node_quality = {}
+        p.disabled_nodes = set()
+        p.ipq_port = 65534
+        p.runtime_ok = True
+        p.proc = None
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_entries = []
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.sources = []
+        p.state_errors = []
+        p.runtime_dir = tempfile.mkdtemp(prefix="mpool-auto-geo-")
+        self.addCleanup(shutil.rmtree, p.runtime_dir, True)
+        p.cfg_dir = p.runtime_dir
+        p._ipq_path = os.path.join(p.runtime_dir, "ipq.json")
+        p.cache = m.DelayCache()
+        for n in nodes:
+            p.cache.put(n, 100)
+        p.ctrl = unittest.mock.Mock()
+        p.ctrl.version.return_value = {"version": "vX"}
+        p.ctrl.select.return_value = None
+        p._core_lost = lambda: None
+        p.logs = []
+        p.log = p.logs.append
+        p._auto_fail = 0
+        p._next_auto = 0.0
+        p._auto_thread = None
+        p._geo_pending = False
+        p._supervise = lambda: None
+        p._ipq_query = lambda ips: (
+            {ip: {"query": ip, "country": "US", "city": "Los Angeles",
+                  "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP",
+                  "as": "AS1", "proxy": False, "hosting": False,
+                  "mobile": False} for ip in ips}, None)
+        return p
+
+    @staticmethod
+    def _measured(ip, ts=None):
+        ts = time.time() if ts is None else ts
+        return {"ip": ip, "country": "US", "city": "Los Angeles",
+                "lat": 34.0522, "lon": -118.2437, "isp": "Home ISP",
+                "as": "AS1", "score": None, "score_parts": 0,
+                "sources": [], "ts": ts, "ip_ts": ts, "info_ts": ts}
+
+    @staticmethod
+    def _rec(status, skipped_budget=0, skipped_cap=0, **kw):
+        rec = {
+            "ts": time.time(), "enabled": False, "purity_enabled": False,
+            "geo_enabled": True, "status": status,
+            "candidates": kw.pop("candidates", 0),
+            "checked": kw.pop("checked", 0),
+            "updated": kw.pop("updated", 0),
+            "geo_updated": kw.pop("geo_updated", 0),
+            "probed": kw.pop("probed", 0), "new": kw.pop("new", 0),
+            "skipped_budget": skipped_budget, "skipped_cap": skipped_cap,
+            "sources": {}, "ips_saved": False, "quality_updated": False,
+            "reason": kw.pop("reason", ""), "source": kw.pop("source", ""),
+            "node_failures": kw.pop("node_failures", {}), "write": None,
+        }
+        rec.update(kw)
+        return rec
+
+    @staticmethod
+    def _delays_with_ipq(delays, ipq):
+        out = m.DelayRefresh(delays)
+        out.ipq = ipq
+        return out
+
+    @staticmethod
+    def _run_auto_round(p):
+        ticks = []
+
+        class Stop:
+            def wait(self, _timeout):
+                ticks.append(1)
+                return len(ticks) > 1
+
+        p._auto_stop = Stop()
+        p._auto_loop()
+
+    def test_auto_loop_budget_truncated_first_round_follows_up_to_ok(self):
+        nodes = tuple("n%d" % i for i in range(1, 11))
+        p = self._pool(nodes=nodes)
+        now = time.time()
+        for i, n in enumerate(nodes[:9], 1):
+            p.node_quality[n] = self._measured("10.0.0.%d" % i, now - 3600)
+            p._ipq_cache["node_ip"][n] = {"ip": "10.0.0.%d" % i, "ts": now - 60}
+        first = self._rec("partial", skipped_budget=9, skipped_cap=0,
+                          candidates=10, checked=9, updated=9, geo_updated=9,
+                          probed=1, new=1,
+                          reason="另有 9 个节点因时间预算这一轮没轮到",
+                          source="探测")
+        p._ipq_note_run(first)
+        refresh_calls = []
+
+        def fake_refresh(timeout_ms=None):
+            refresh_calls.append(timeout_ms)
+            return self._delays_with_ipq({n: 100 for n in nodes}, first)
+
+        p.refresh_delays = fake_refresh
+        scopes = []
+
+        def fake_check(scope=None):
+            scopes.append(None if scope is None else list(scope))
+            for i, n in enumerate(nodes, 1):
+                if n not in p.node_quality:
+                    p.node_quality[n] = self._measured("10.0.0.%d" % i)
+                    p._ipq_cache["node_ip"][n] = {
+                        "ip": "10.0.0.%d" % i, "ts": now}
+            rec = self._rec("ok", candidates=10, checked=10, updated=10,
+                            geo_updated=10, probed=1, new=1)
+            p._ipq_note_run(rec)
+            return rec
+
+        p.check_ip_quality = fake_check
+        self._run_auto_round(p)
+        self.assertEqual(1, len(refresh_calls),
+                         "自动测速只测一次延迟，follow-up 不重测")
+        self.assertEqual([list(nodes)], scopes,
+                         "首轮 partial+skipped 必须触发一次 scoped follow-up，"
+                         "范围是刚测出的有延迟节点")
+        health = p.ipq_health_view()["geo"]
+        self.assertEqual("ok", health["last_status"])
+        self.assertEqual(0, health["failures"])
+        self.assertIsNotNone(health["last_ok_ts"])
+        self.assertEqual({}, health["node_failures"])
+        self.assertEqual(0, health["skipped_budget"])
+        self.assertEqual(0, health["skipped_cap"])
+        self.assertEqual(0, health["last_run"]["skipped_budget"])
+        rows = {r["name"]: r for r in p.nodes_view(dedupe=False)}
+        for n in nodes:
+            self.assertTrue(rows[n]["ip"], "%s 应有实测出口 IP" % n)
+            self.assertEqual("measured", rows[n]["geo_source"])
+            self.assertEqual("US", rows[n]["country"])
+            self.assertEqual("Los Angeles", rows[n]["city"])
+            self.assertIsInstance(rows[n]["lat"], float)
+            self.assertIsInstance(rows[n]["lon"], float)
+        followups = [line for line in p.logs
+                     if line.startswith("auto-geo follow-up")]
+        self.assertEqual(1, len(followups), followups)
+        self.assertIn("1/2", followups[0])
+        self.assertIn("status=partial", followups[0])
+        self.assertIn("skipped_budget=9", followups[0])
+        self.assertIn("missing=1", followups[0])
+        self.assertIn("-> status=ok", followups[0])
+        self.assertIn("skipped_budget=0", followups[0])
+        self.assertIn("missing=0", followups[0])
+        self.assertEqual(10, p.last_auto_test["total"])
+        self.assertEqual(10, p.last_auto_test["measured"])
+
+    def test_auto_loop_follows_up_only_when_first_geo_not_ok(self):
+        # (A) 首轮已 ok 且所有延迟节点都有实测 IP/geo：不触发 follow-up。
+        p = self._pool(nodes=("a", "b"))
+        now = time.time()
+        p.node_quality = {"a": self._measured("1.1.1.1", now),
+                          "b": self._measured("1.1.1.2", now)}
+        ok_rec = self._rec("ok", candidates=2, checked=2, updated=2,
+                           geo_updated=2, probed=2, new=2)
+        p._ipq_note_run(ok_rec)
+        p.refresh_delays = lambda timeout_ms=None: self._delays_with_ipq(
+            {"a": 100, "b": 100}, ok_rec)
+        calls = []
+        p.check_ip_quality = lambda scope=None: calls.append(scope) or ok_rec
+        self._run_auto_round(p)
+        self.assertEqual([], calls, "首轮已 ok 且无缺节点，不触发 follow-up")
+        self.assertEqual("ok", p.ipq_health_view()["geo"]["last_status"])
+        # (B) 首轮 partial + 缺 1 个节点：触发一次 scoped follow-up 并补齐。
+        q = self._pool(nodes=("a", "b"))
+        q.node_quality["a"] = self._measured("1.1.1.1", now)
+        partial = self._rec("partial", skipped_budget=1,
+                            candidates=2, checked=1, updated=1, geo_updated=1,
+                            probed=1, new=1,
+                            reason="另有 1 个节点因时间预算这一轮没轮到",
+                            source="探测")
+        q._ipq_note_run(partial)
+        q.refresh_delays = lambda timeout_ms=None: self._delays_with_ipq(
+            {"a": 100, "b": 100}, partial)
+        qcalls = []
+
+        def qcheck(scope=None):
+            qcalls.append(None if scope is None else list(scope))
+            q.node_quality["b"] = self._measured("1.1.1.2")
+            rec = self._rec("ok", candidates=2, checked=2, updated=2,
+                            geo_updated=2, probed=1, new=1)
+            q._ipq_note_run(rec)
+            return rec
+
+        q.check_ip_quality = qcheck
+        self._run_auto_round(q)
+        self.assertEqual([["a", "b"]], qcalls)
+        self.assertEqual("ok", q.ipq_health_view()["geo"]["last_status"])
+
+    def test_auto_loop_real_probe_failure_stays_partial_and_does_not_loop(self):
+        p = self._pool(nodes=("a", "b"))
+        now = time.time()
+        old = now - 3 * 86400
+        p.node_quality["a"] = self._measured("1.1.1.1", old)
+        p._ipq_cache["node_ip"]["a"] = {"ip": "1.1.1.1", "ts": now - 60}
+        p._ipq_cache["ips"]["1.1.1.1"] = {
+            "query": "1.1.1.1", "country": "DE", "city": "Berlin",
+            "lat": 52.52, "lon": 13.405, "isp": "Old", "ts": old}
+        p._exit_ip_via_probe = lambda node: None
+        old_run = now - 7200
+        p.ipq_health = {
+            "last_run_ts": old_run, "last_ok_ts": None, "failures": 0,
+            "last_fail": {"ts": old_run, "reason": "", "source": ""},
+            "last_status": "none", "last_run": None, "last_skip": None,
+            "sources": {}, "skipped_budget": 0, "skipped_cap": 0,
+            "geo": {
+                "last_run_ts": old_run, "last_ok_ts": None, "failures": 1,
+                "last_fail": {"ts": old_run,
+                              "reason": "这一轮没有探到 1 个节点的出口 IP",
+                              "source": "探测"},
+                "last_status": "partial",
+                "last_run": {"ts": old_run, "status": "partial",
+                             "candidates": 2, "probed": 1, "updated": 1,
+                             "geo_updated": 1, "skipped_budget": 0,
+                             "skipped_cap": 0,
+                             "reason": "这一轮没有探到 1 个节点的出口 IP"},
+                "last_skip": None, "skipped_budget": 0, "skipped_cap": 0,
+                "node_failures": {}, "sources": {},
+            },
+        }
+        first = self._rec("partial", skipped_budget=0, candidates=2,
+                          checked=1, updated=1, geo_updated=1, probed=1,
+                          new=1, reason="这一轮没有探到 1 个节点的出口 IP",
+                          source="探测")
+        p.refresh_delays = lambda timeout_ms=None: self._delays_with_ipq(
+            {"a": 100, "b": 100}, first)
+        scopes = []
+        real_check = p.check_ip_quality
+
+        def spy(scope=None):
+            scopes.append(None if scope is None else list(scope))
+            return real_check(scope=scope)
+
+        p.check_ip_quality = spy
+        self._run_auto_round(p)
+        self.assertEqual([["a", "b"]], scopes,
+                         "真实探测失败也要尝试 follow-up，然后按无进展停止")
+        geo = p.ipq_health_view()["geo"]
+        self.assertIn(geo["last_status"], ("partial", "fail"),
+                      "探不到出口 IP 不得伪造成 ok")
+        self.assertGreaterEqual(geo["failures"], 2,
+                                "首轮失败 + follow-up 失败都要如实累计")
+        self.assertIn("b", geo["node_failures"])
+        self.assertIn("没有探到", geo["last_fail"]["reason"])
+        self.assertEqual(0, geo["skipped_budget"])
+        self.assertNotIn("b", p.node_quality, "失败节点不得编造 IP/坐标")
+        followups = [line for line in p.logs
+                     if line.startswith("auto-geo follow-up")]
+        self.assertEqual(1, len(followups),
+                         "无进展即停，不无限循环：日志只有一遍")
+
+    def test_auto_loop_follows_up_only_when_runtime_ready(self):
+        now = time.time()
+
+        def make(ready_during_refresh):
+            p = self._pool(nodes=("a", "b"))
+            p.node_quality["a"] = self._measured("1.1.1.1", now)
+            first = self._rec("partial", skipped_budget=1, candidates=2,
+                              checked=1, updated=1, geo_updated=1, probed=1,
+                              new=1,
+                              reason="另有 1 个节点因时间预算这一轮没轮到",
+                              source="探测")
+            p._ipq_note_run(first)
+
+            def fake_refresh(timeout_ms=None):
+                if ready_during_refresh:
+                    p.runtime_ok = False
+                return self._delays_with_ipq({"a": 100, "b": 100}, first)
+
+            p.refresh_delays = fake_refresh
+            calls = []
+
+            def fake_check(scope=None):
+                calls.append(None if scope is None else list(scope))
+                p.node_quality["b"] = self._measured("1.1.1.2")
+                rec = self._rec("ok", candidates=2, checked=2, updated=2,
+                                geo_updated=2, probed=1, new=1)
+                p._ipq_note_run(rec)
+                return rec
+
+            p.check_ip_quality = fake_check
+            return p, calls
+
+        # (A) runtime_ok 在测速后变 false：不触发 follow-up，保留 partial。
+        p, calls = make(True)
+        self._run_auto_round(p)
+        self.assertEqual([], calls, "runtime_ok=False 不触发 follow-up")
+        self.assertEqual("partial",
+                         p.ipq_health_view()["geo"]["last_status"])
+        self.assertNotIn("b", p.node_quality)
+        # (B) runtime_ok=true：同样状态触发 follow-up 补齐。
+        q, qcalls = make(False)
+        self._run_auto_round(q)
+        self.assertEqual([["a", "b"]], qcalls)
+        self.assertEqual("ok", q.ipq_health_view()["geo"]["last_status"])
+        self.assertIn("b", q.node_quality)
+
+    def test_auto_loop_followup_is_bounded_and_stops_on_progress_or_no_progress(self):
+        p = self._pool(nodes=("a", "b", "c"))
+        now = time.time()
+        p.node_quality["a"] = self._measured("1.1.1.1", now)
+        first = self._rec("partial", skipped_budget=2, candidates=3,
+                          checked=1, updated=1, geo_updated=1, probed=1,
+                          new=1, reason="另有 2 个节点因时间预算这一轮没轮到",
+                          source="探测")
+        p._ipq_note_run(first)
+        p.refresh_delays = lambda timeout_ms=None: self._delays_with_ipq(
+            {"a": 100, "b": 100, "c": 100}, first)
+        scopes = []
+        state = {"round": 0}
+
+        def fake_check(scope=None):
+            scopes.append(None if scope is None else list(scope))
+            state["round"] += 1
+            if state["round"] == 1:
+                # 第 1 遍有进展：补上 b，还剩 c 被预算截掉。
+                p.node_quality["b"] = self._measured("1.1.1.2")
+                rec = self._rec("partial", skipped_budget=1, candidates=3,
+                                checked=2, updated=2, geo_updated=2,
+                                probed=1, new=1,
+                                reason="另有 1 个节点因时间预算这一轮没轮到",
+                                source="探测")
+            else:
+                # 第 2 遍无进展：c 仍被截断。
+                rec = self._rec("partial", skipped_budget=1, candidates=3,
+                                checked=2, updated=2, geo_updated=2,
+                                probed=0, new=0,
+                                reason="另有 1 个节点因时间预算这一轮没轮到",
+                                source="探测")
+            p._ipq_note_run(rec)
+            return rec
+
+        p.check_ip_quality = fake_check
+        self._run_auto_round(p)
+        self.assertEqual([["a", "b", "c"], ["a", "b", "c"]], scopes,
+                         "最多 2 次 follow-up（有进展继续、第 2 次无进展即停）")
+        geo = p.ipq_health_view()["geo"]
+        self.assertEqual("partial", geo["last_status"],
+                         "仍截断如实保持 partial")
+        self.assertEqual(1, geo["skipped_budget"])
+        self.assertNotIn("c", p.node_quality, "被截断节点不伪造记录")
+        self.assertEqual("1.1.1.1", p.node_quality["a"]["ip"])
+        self.assertEqual("1.1.1.2", p.node_quality["b"]["ip"])
+        logs = [l for l in p.logs if l.startswith("auto-geo follow-up")]
+        self.assertEqual(2, len(logs), logs)
+        self.assertIn("1/2", logs[0])
+        self.assertIn("missing=2", logs[0])
+        self.assertIn("2/2", logs[1])
+        self.assertIn(
+            "missing=1 -> status=partial skipped_budget=1 skipped_cap=0 missing=1",
+            logs[1])
+
+    def test_auto_loop_followup_keeps_purity_ledger_when_ipq_disabled(self):
+        p = self._pool(nodes=("a", "b"), ipq_enabled=0)
+        now = time.time()
+        old_info = now - 3 * 86400
+        old_ok = now - 5 * 86400
+        old_run = now - 7200
+        p.node_quality = {"a": {
+            "ip": "1.1.1.1", "kind": "住宅", "score": 95,
+            "score_parts": 4,
+            "sources": ["ip-api", "ipapi.is", "proxycheck", "stopforumspam"],
+            "country": "DE", "city": "Berlin", "lat": 52.52, "lon": 13.405,
+            "isp": "Old ISP", "as": "AS1", "proxy": False, "hosting": False,
+            "mobile": False, "ts": old_info, "ip_ts": old_info,
+            "info_ts": old_info}}
+        p._ipq_cache["node_ip"] = {"a": {"ip": "1.1.1.1", "ts": now - 60}}
+        p._ipq_cache["ips"] = {"1.1.1.1": {
+            "query": "1.1.1.1", "country": "DE", "city": "Berlin",
+            "lat": 52.52, "lon": 13.405, "isp": "Old", "ts": old_info}}
+        p._exit_ip_via_probe = lambda node: (
+            "2.2.2.2" if node == "b" else "1.1.1.1")
+        p.ipq_health = {
+            "last_run_ts": old_run, "last_ok_ts": old_ok, "failures": 2,
+            "last_fail": {"ts": old_run, "reason": "旧失败原因",
+                          "source": "ip-api"},
+            "last_status": "fail",
+            "last_run": {"ts": old_run, "status": "fail", "probed": 1,
+                         "quality_updated": False, "reason": "旧失败原因"},
+            "last_skip": {"ts": old_run, "reason": "旧跳过原因"},
+            "sources": {"ip-api": {"ok": False, "asked": 1, "answered": 0,
+                                   "failed": 1, "reason": "旧失败原因"}},
+            "skipped_budget": 5, "skipped_cap": 4,
+            "geo": {
+                "last_run_ts": old_run, "last_ok_ts": None, "failures": 1,
+                "last_fail": {"ts": old_run,
+                              "reason": "另有 1 个节点因时间预算这一轮没轮到",
+                              "source": "探测"},
+                "last_status": "partial",
+                "last_run": {"ts": old_run, "status": "partial",
+                             "candidates": 2, "probed": 1, "updated": 1,
+                             "geo_updated": 1, "skipped_budget": 1,
+                             "skipped_cap": 0,
+                             "reason": "另有 1 个节点因时间预算这一轮没轮到"},
+                "last_skip": None, "skipped_budget": 1, "skipped_cap": 0,
+                "node_failures": {}, "sources": {},
+            },
+        }
+        top_before = json.loads(json.dumps(
+            {k: v for k, v in p.ipq_health.items() if k != "geo"}))
+        first = self._rec("partial", skipped_budget=1, candidates=2,
+                          checked=1, updated=1, geo_updated=1, probed=1,
+                          new=1, reason="另有 1 个节点因时间预算这一轮没轮到",
+                          source="探测")
+        p.refresh_delays = lambda timeout_ms=None: self._delays_with_ipq(
+            {"a": 100, "b": 100}, first)
+        scopes = []
+        real_check = p.check_ip_quality
+
+        def spy(scope=None):
+            scopes.append(None if scope is None else list(scope))
+            return real_check(scope=scope)
+
+        p.check_ip_quality = spy
+        self._run_auto_round(p)
+        self.assertEqual([["a", "b"]], scopes)
+        geo = p.ipq_health_view()["geo"]
+        self.assertEqual("ok", geo["last_status"])
+        self.assertEqual(0, geo["failures"])
+        self.assertIsNotNone(geo["last_ok_ts"])
+        self.assertEqual(0, geo["skipped_budget"])
+        self.assertEqual({}, geo["node_failures"])
+        self.assertEqual("2.2.2.2", p.node_quality["b"]["ip"])
+        self.assertEqual("US", p.node_quality["b"]["country"])
+        self.assertEqual("Los Angeles", p.node_quality["b"]["city"])
+        self.assertAlmostEqual(34.0522, p.node_quality["b"]["lat"], places=4)
+        self.assertEqual(old_info, p.node_quality["a"]["info_ts"],
+                         "ipq_enabled=0 地理补齐不得改写旧纯度 info_ts")
+        self.assertEqual(95, p.node_quality["a"]["score"],
+                         "ipq_enabled=0 不得改写纯度分")
+        self.assertAlmostEqual(34.0522, p.node_quality["a"]["lat"], places=4)
+        top_after = {k: v for k, v in p.ipq_health.items() if k != "geo"}
+        self.assertEqual(top_before, top_after,
+                         "ipq_enabled=0 时 follow-up 不得改动顶层纯度账本")

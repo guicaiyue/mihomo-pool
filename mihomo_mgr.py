@@ -45,6 +45,9 @@ EXIT_IP_MIN_TIMEOUT_S = 8.0     # 单次尝试下限（不低于原有 8s）
 EXIT_IP_MAX_TIMEOUT_S = 15.0    # 单次尝试上限（按已知延迟放宽后的封顶）
 EXIT_IP_DELAY_FACTOR = 3.0      # 已知延迟的 3 倍覆盖握手/慢链路
 IPQ_NODE_ATTEMPT_BUDGET_S = 16.5  # 每节点总尝试上限（两次 8s 最短尝试 + 调度余量）
+# 后台自动测速首轮 geo 被预算截断时的跟随补齐上限（item 226）：最多再跑 2 遍
+# （总 3 遍），每遍只分析刚测出的有延迟节点，不重测延迟。
+AUTO_GEO_FOLLOWUP_MAX = 2
 GROUP_PROBE = "HUB-PROBE"
 PREFIX = "HUB-"
 # 端口条目生成的组/代理名一律用这个前缀；Controller.nodes() 不把它们当节点。
@@ -9122,6 +9125,88 @@ class Pool:
             self.auto_health = h
         return h
 
+    def _auto_geo_missing_nodes(self):
+        """有延迟但还没有实测出口 IP / 地理的节点名（按 node_list 顺序）。"""
+        with self._lock:
+            nodes = list(getattr(self, "node_list", None) or [])
+            delays = getattr(self, "last_delays", None) or {}
+            quality = getattr(self, "node_quality", None) or {}
+            missing = []
+            for name in nodes:
+                if not isinstance(delays.get(name), int):
+                    continue
+                q = quality.get(name)
+                if isinstance(q, dict):
+                    ip = str(q.get("ip") or "").strip()
+                    country = str(q.get("country") or "").strip()
+                    city = str(q.get("city") or "").strip()
+                    lat = _num_or_none(q.get("lat"))
+                    lon = _num_or_none(q.get("lon"))
+                    if (looks_like_ip(ip) and country and city
+                            and lat is not None and lon is not None):
+                        continue
+                missing.append(name)
+            return missing
+
+    def _auto_geo_followup(self, res):
+        """后台自动测速首轮 geo 被预算截断/缺 IP 时有界跟随补齐（item 226）。
+
+        与前端 item 221 的 analyze_only 同一语义：只调用
+        ``check_ip_quality(scope=刚测出的有延迟节点)``，不重测延迟；``ipq_enabled=0``
+        时由 check_ip_quality 自身保证不动旧纯度 ``info_ts`` 与顶层纯度账本。最多
+        ``AUTO_GEO_FOLLOWUP_MAX`` 次（总 3 遍）；补齐到 ok/无缺节点/无截断、或一轮
+        无进展即停。真实探测失败/仍被截断如实保留 partial/fail 与原因，不伪造 ok。
+        """
+        ipq = getattr(res, "ipq", None)
+        if not isinstance(ipq, dict):
+            return ipq
+        if not getattr(self, "runtime_ok", False):
+            return ipq
+        with self._lock:
+            delayed = [n for n in (getattr(self, "node_list", None) or [])
+                       if isinstance(
+                           (getattr(self, "last_delays", None) or {}).get(n), int)]
+        if not delayed:
+            return ipq
+        status = str(ipq.get("status") or "")
+        skipped_budget = int(ipq.get("skipped_budget") or 0)
+        skipped_cap = int(ipq.get("skipped_cap") or 0)
+        missing = self._auto_geo_missing_nodes()
+        if (status == "ok" and not missing
+                and skipped_budget == 0 and skipped_cap == 0):
+            return ipq
+        last = ipq
+        for round_no in range(1, AUTO_GEO_FOLLOWUP_MAX + 1):
+            if not getattr(self, "runtime_ok", False):
+                break
+            before = (status, len(missing), skipped_budget, skipped_cap)
+            try:
+                rec = self.check_ip_quality(scope=delayed)
+            except Exception as exc:  # noqa: BLE001 - 后台线程不许被它打死
+                self.log("auto-geo follow-up %d/%d error: %s: %s"
+                         % (round_no, AUTO_GEO_FOLLOWUP_MAX,
+                            type(exc).__name__, str(exc)[:120]))
+                break
+            if isinstance(rec, dict):
+                last = rec
+                status = str(rec.get("status") or "")
+                skipped_budget = int(rec.get("skipped_budget") or 0)
+                skipped_cap = int(rec.get("skipped_cap") or 0)
+            missing = self._auto_geo_missing_nodes()
+            self.log(
+                "auto-geo follow-up %d/%d: status=%s skipped_budget=%d "
+                "skipped_cap=%d missing=%d -> status=%s skipped_budget=%d "
+                "skipped_cap=%d missing=%d"
+                % (round_no, AUTO_GEO_FOLLOWUP_MAX,
+                   before[0], before[2], before[3], before[1],
+                   status, skipped_budget, skipped_cap, len(missing)))
+            if (status == "ok" and not missing
+                    and skipped_budget == 0 and skipped_cap == 0):
+                break
+            if (status, len(missing), skipped_budget, skipped_cap) == before:
+                break
+        return last
+
     def _auto_loop(self):
         while not self._auto_stop.wait(1.0):
             # 看护先于测速：内核没了要先把它拉回来，测速才有意义。
@@ -9162,6 +9247,9 @@ class Pool:
                     % (measured, len(self.node_list), usable, len(self.node_list), max_ms,
                        (" best=%dms" % min(delays)) if delays else "")
                 )
+                # item 226：首轮 geo 被 45s 预算截断/缺 IP 时，按 item 221 的
+                # analyze_only 同一语义有界跟随补齐（只分析刚测出的节点，不重测延迟）。
+                self._auto_geo_followup(res)
                 # 国家分区只认「刚测出来的延迟」：放在测速之后，阈值才有意义。
                 if int(self.settings.get("country_zones") or 0):
                     zones = self.sync_country_zones()
