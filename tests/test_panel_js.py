@@ -1586,26 +1586,44 @@ check(noSrc.known === true && noSrc.total === 0 && noSrc.noSources === true,
       '没有来源 → 明确标记 noSources，而不是拿 0 冒充节点数');
 check(sourcesRealNodeTotal(null).known === false, '没有 sources 回执 → 未知');
 
-const nodes = {nodes: [{name: 'a'}, {name: 'b'}]};
-check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 2, '')
-      === '共 2 行 · 5 个节点',
-      '计数 = 行数（合并后）· 来源页进配置合计（真实节点数）');
-check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 1, '')
-      === '过滤后 1 / 2 行 · 5 个节点',
-      '过滤只影响行数，真实节点数仍按来源页口径');
+const nodes = {nodes: [{name: 'a'}, {name: 'b'}], node_count: 2};
+check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 2}]), 2, '')
+      === '共 2 行 · 2 个节点',
+      '计数 = 行数（合并后）· 运行时实际节点数（与来源页进配置合计一致时只写一个数）');
+check(nodesCountText(nodes, S([{enabled: true, file_state: 'ok', merged_count: 2}]), 1, '')
+      === '过滤后 1 / 2 行 · 2 个节点',
+      '过滤只影响行数，运行时节点数不变');
+const mismatch = nodesCountText(nodes,
+      S([{enabled: true, file_state: 'ok', merged_count: 5}]), 2, '');
+check(mismatch.includes('2 个节点') && mismatch.includes('来源进配置合计 5')
+      && mismatch.includes('差异 3') && !/· 5 个节点/.test(mismatch),
+      '来源合计与运行时不符：显示运行时数并明确差异，不把来源合计当节点数 → ' + mismatch);
+const ghost = nodesCountText({nodes: [{name: 'x'}], node_count: 23},
+      S([{enabled: true, file_state: 'ok', merged_count: 298}]), 1, '');
+check(ghost.includes('23 个节点') && ghost.includes('来源进配置合计 298')
+      && ghost.includes('差异 275') && !/298 个节点/.test(ghost),
+      '生产形态 298 vs 23：节点数写 23，298 只作为来源合计与差异出现 → ' + ghost);
+const noRuntime = nodesCountText({nodes: [{name: 'a'}]},
+      S([{enabled: true, file_state: 'ok', merged_count: 1}]), 1, '');
+check(noRuntime.includes('节点数未知') && !/0 个节点/.test(noRuntime),
+      '缺运行时 node_count：写未知，不编 0，也不拿来源合计冒充 → ' + noRuntime);
 const unknown = nodesCountText(nodes, S([{enabled: true, file_state: 'ok'}]), 2, '');
-check(unknown.includes('节点数未知') && !/0 个节点/.test(unknown),
-      '缺 merged_count：写未知，不写 0 → ' + unknown);
+check(unknown.includes('2 个节点') && unknown.includes('来源进配置数未知')
+      && !/0 个节点/.test(unknown),
+      '缺 merged_count：运行时数照给，来源合计写未知，不写 0 → ' + unknown);
 const srcFail = nodesCountText(nodes, null, 2, '来源挂了');
-check(srcFail === '共 2 行 · 节点数没取到：来源挂了',
-      '来源回执失败：写没取到，不沿用旧数/0 → ' + srcFail);
-const empty = nodesCountText({nodes: []}, S([{enabled: true, file_state: 'ok', merged_count: 0}]), 0, '');
+check(srcFail === '共 2 行 · 2 个节点 · 来源页：节点数没取到：来源挂了',
+      '来源回执失败：运行时数照给，来源部分写没取到，不沿用旧数/0 → ' + srcFail);
+const empty = nodesCountText({nodes: [], node_count: 0},
+      S([{enabled: true, file_state: 'ok', merged_count: 0}]), 0, '');
 check(empty === '还没有节点', '空列表且来源确实为 0：写还没有节点 → ' + empty);
-const emptyNoSrc = nodesCountText({nodes: []}, S([]), 0, '');
+const emptyNoSrc = nodesCountText({nodes: [], node_count: 0}, S([]), 0, '');
 check(emptyNoSrc.includes('还没有来源'), '没有来源时写还没有来源 → ' + emptyNoSrc);
-const emptyWithReal = nodesCountText({nodes: []}, S([{enabled: true, file_state: 'ok', merged_count: 5}]), 0, '');
-check(emptyWithReal.includes('5 个节点') && !/共 0 行/.test(emptyWithReal),
-      '行空但来源页有数：如实分开写，不写 0 行 → ' + emptyWithReal);
+const emptyWithReal = nodesCountText({nodes: [], node_count: 0},
+      S([{enabled: true, file_state: 'ok', merged_count: 5}]), 0, '');
+check(emptyWithReal.includes('运行时 0 个节点') && emptyWithReal.includes('差异 5')
+      && !/共 0 行/.test(emptyWithReal),
+      '行空但来源页有数：运行时 0 与来源合计 5 分开写，不写 0 行 → ' + emptyWithReal);
 check(nodesCountText(null, S([]), 0, '').includes('节点列表没取到'),
       '节点回执缺 nodes 数组：照实说没取到');
 if (problems.length) {
@@ -1660,7 +1678,8 @@ class TestNodesPageCleanup(unittest.TestCase):
             self.fail("没有 node，节点数口径没法验（没验不算通过）。")
         html = self._html()
         funcs = "\n".join(panel_function(html, name)
-                          for name in ("sourcesRealNodeTotal", "nodesCountText"))
+                          for name in ("sourcesRealNodeTotal", "runtimeNodeTotal",
+                                       "nodesCountText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + NODES_COUNT_DRIVER)
             path = fh.name

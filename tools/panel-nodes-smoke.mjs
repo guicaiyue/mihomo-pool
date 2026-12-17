@@ -61,6 +61,7 @@ vm.runInContext(code, context);
 
 const fixture = {
   ok: true,
+  node_count: 3,
   delays_age_s: 180,
   ip_ttl_s: 21600,
   ipq_ttl_s: 172800,
@@ -135,13 +136,27 @@ assert(body.includes('这条 IP 的情报是 2 小时前查的'), 'geo cell lost
 context.__sources.sources[0].merged_count = undefined;
 await vm.runInContext('loadNodes()', context);
 assert.strictEqual(el('#nodes-count').textContent,
-  '共 2 行 · 节点数未知（来源页没给进配置合计）');
+  '共 2 行 · 3 个节点 · 来源进配置数未知（来源页没给进配置合计）');
 assert(!/ 0 个节点/.test(el('#nodes-count').textContent), '缺字段不许写 0');
+context.__sources.sources[0].merged_count = 3;
+
+// 来源合计与运行时不符（生产形态 298 vs 23）：总节点数只认运行时实际数，
+// 来源合计只作为差异出现，不许把未进运行时的 298 当成节点数展示。
+context.__fixture.node_count = 23;
+context.__sources.sources[0].merged_count = 298;
+await vm.runInContext('loadNodes()', context);
+const mismatchText = el('#nodes-count').textContent;
+assert(mismatchText.includes('23 个节点'), 'mismatch must show runtime count: ' + mismatchText);
+assert(mismatchText.includes('来源进配置合计 298') && mismatchText.includes('差异 275'),
+  'mismatch must show explicit diff: ' + mismatchText);
+assert(!/298 个节点/.test(mismatchText), 'ghost 298 must not be shown as node count: ' + mismatchText);
+context.__fixture.node_count = 3;
 context.__sources.sources[0].merged_count = 3;
 
 context.__sourcesError = '来源挂了';
 await vm.runInContext('loadNodes()', context);
-assert.strictEqual(el('#nodes-count').textContent, '共 2 行 · 节点数没取到：来源挂了');
+assert.strictEqual(el('#nodes-count').textContent,
+  '共 2 行 · 3 个节点 · 来源页：节点数没取到：来源挂了');
 assert(!/ 0 个节点/.test(el('#nodes-count').textContent), '来源失败不许写 0');
 context.__sourcesError = null;
 
@@ -151,7 +166,7 @@ assert.strictEqual(el('#nodes-count').textContent, '节点数没取到：节点�
 context.__nodesError = null;
 
 // 空列表：明确说还没有节点，不写 0。
-const emptyFixture = Object.assign({}, fixture, { nodes: [] });
+const emptyFixture = Object.assign({}, fixture, { nodes: [], node_count: 0 });
 const emptySources = { ok: true, sources: [
   { id: 'clash', name: 'clash', enabled: true, file_state: 'ok', merged_count: 0 },
 ] };

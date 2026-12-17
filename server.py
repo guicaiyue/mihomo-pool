@@ -353,6 +353,24 @@ POOL = mgr_mod.Pool(
 POOL.source_fetcher = _fetch_source_for_pool
 
 
+def _pool_import_and_reload(data, name, **kwargs):
+    """导入一个来源并 reload；真实 Pool 走整体事务，失败回到导入前状态。"""
+    fn = getattr(POOL, "add_source_and_reload", None)
+    if callable(fn):
+        return fn(data, name, **kwargs)
+    snap_fn = getattr(POOL, "_source_txn_snapshot", None)
+    restore_fn = getattr(POOL, "_source_txn_restore", None)
+    snap = snap_fn() if callable(snap_fn) else None
+    res = POOL.add_source(data, name, **kwargs)
+    try:
+        reload_res = POOL.reload()
+    except Exception:
+        if snap is not None and callable(restore_fn):
+            restore_fn(snap, reload_old=True)
+        raise
+    return res, reload_res
+
+
 PUBLIC_IP_CACHE = {"ip": "", "ts": 0.0}
 
 
@@ -731,6 +749,12 @@ class Handler(BaseHTTPRequestHandler):
             # 两套缓存的复用窗口由服务端说，别让面板去猜这些数字。
             return self._json(200, {"ok": True,
                                     "nodes": POOL.nodes_view(keywords, dedupe=dedupe),
+                                    # 运行时实际可操作节点数（与 dedupe=0 / status.node_count 同源）：
+                                    # 节点页总节点数只认这个数，不拿来源合计冒充。
+                                    "node_count": (
+                                        len(POOL.node_list)
+                                        if isinstance(getattr(POOL, "node_list", None), list)
+                                        else None),
                                     **POOL.delays_stamp(),
                                     # 纯度的健康证据跟着这张表一起走：节点页页头那句
                                     # 「哪一刻刷的 / 后来失败了几次」与行里的覆盖度
@@ -971,10 +995,9 @@ class Handler(BaseHTTPRequestHandler):
             data = fetched["data"]
             name = os.path.basename(urllib.parse.urlsplit(url).path) or "subscription.yaml"
             if cron:
-                res = POOL.add_source(data, name, url=url, cron=cron)
+                res, reload_res = _pool_import_and_reload(data, name, url=url, cron=cron)
             else:
-                res = POOL.add_source(data, name, url=url)
-            reload_res = POOL.reload()
+                res, reload_res = _pool_import_and_reload(data, name, url=url)
             # 成功路径固定带 convert: null；失败转成时是同形 object，别混两种形态。
             return self._json(200, {"ok": True, **res, "reload": reload_res,
                                     "convert": None})
@@ -991,8 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(
                     400, "这个文件不是 Clash 配置（拿到的是 HTML 或别的格式）；"
                          "本地文件请先转成 Clash YAML，或把内容挂成 URL 交给 subconverter。")
-            res = POOL.add_source(data, os.path.basename(fp))
-            reload_res = POOL.reload()
+            res, reload_res = _pool_import_and_reload(data, os.path.basename(fp))
             return self._json(200, {"ok": True, **res, "reload": reload_res})
         if path == "/api/v1/sources/remove":
             body = self._json_body()
@@ -1045,8 +1067,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "历史文件不存在")
             with open(fp, "rb") as fh:
                 data = fh.read()
-            res = POOL.add_source(data, name)
-            reload_res = POOL.reload()
+            res, reload_res = _pool_import_and_reload(data, name)
             return self._json(200, {"ok": True, **res, "reload": reload_res})
         return self._error(404, "not found")
 

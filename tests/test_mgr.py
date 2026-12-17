@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import errno
 import json
 import os
@@ -9970,6 +9971,311 @@ class TestSourceScheduleAndScheduler(unittest.TestCase):
             yaml_files = ([f for f in os.listdir(p.sources_dir) if f.endswith(".yaml")]
                           if os.path.isdir(p.sources_dir) else [])
             self.assertEqual([], yaml_files)
+
+
+class TestSourceConsistency(unittest.TestCase):
+    """item 210 退回修复：启动自愈 / 导入事务回滚 / 刷新回滚磁盘一致。"""
+
+    @staticmethod
+    def _cfg(*names, prefix="s", servers=None):
+        lines = []
+        for i, name in enumerate(names):
+            server = (servers[i] if servers else "%s%d.example.com" % (prefix, i))
+            lines.append(
+                "  - {name: %s, type: ss, server: %s, port: 443,"
+                " cipher: aes-128-gcm, password: p}\n" % (name, server))
+        return ("proxies:\n" + "".join(lines) +
+                "rules:\n  - MATCH,DIRECT\n").encode()
+
+    def _pool(self, d, logs=None):
+        logs = logs if logs is not None else []
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                   log=logs.append)
+        p.logs = logs
+        p.settings["auto_test_s"] = 0
+        p._ensure_autotest = lambda: None
+        p._listeners_report = lambda ports: []
+        p.resume_cron_schedules = lambda *a, **k: {}
+        p.ensure_source_scheduler = lambda *a, **k: None
+        p.ctrl = _NodeChainKernel([], delays={})
+        return p
+
+    @staticmethod
+    def _read(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def _write_old_subset(self, p, names, servers):
+        """模拟生产：旧 source.yaml 只含一个来源的子集，meta 是旧时刻。"""
+        import yaml
+        doc = {
+            "allow-lan": True, "mode": "rule", "log-level": "info",
+            "proxies": [
+                {"name": n, "type": "ss", "server": s, "port": 443,
+                 "cipher": "aes-128-gcm", "password": "p"}
+                for n, s in zip(names, servers)
+            ],
+            "proxy-groups": [
+                {"name": "汇总出口", "type": "select",
+                 "proxies": list(names) + ["DIRECT"]}],
+            "rules": ["MATCH,汇总出口"],
+        }
+        text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False,
+                              default_flow_style=False)
+        p._write_state_text(p.source_path, text)
+        old_ts = 1700000000.0
+        meta = p._source_meta(
+            text.encode("utf-8"), "合并 1 个来源",
+            record={"name": "合并 1 个来源", "imported_ts": old_ts,
+                    "imported_at": "2023-11-14 22:13:20"})
+        p.source_meta = meta
+        p._save_source_meta(meta)
+        return meta
+
+    def _two_sources(self, p):
+        """两个启用来源：A 12 个节点；B 2 个新节点 + 2 个与 A 内容重复。"""
+        a_names = ["a-%02d" % i for i in range(1, 13)]
+        a_servers = ["a%d.example.com" % i for i in range(1, 13)]
+        b_names = ["b-01", "b-02", "b-dup-01", "b-dup-02"]
+        b_servers = ["b1.example.com", "b2.example.com",
+                     a_servers[0], a_servers[1]]
+        p.add_source(self._cfg(*a_names, servers=a_servers), "clash",
+                     url="https://sub.example/clash", merge=False)
+        p.add_source(self._cfg(*b_names, servers=b_servers), "clash-577ed6",
+                     url="https://sub.example/other", merge=False)
+        return a_names, ["b-01", "b-02"]
+
+    def test_startup_rebuilds_stale_source_yaml_and_runtime_matches_sources(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a_names, b_names = self._two_sources(p)
+            self._write_old_subset(p, b_names, ["b1.example.com", "b2.example.com"])
+            q = self._pool(d)
+            q.startup()
+            import yaml
+            doc = yaml.safe_load(open(q.source_path, encoding="utf-8"))
+            merged_names = [x["name"] for x in doc["proxies"]]
+            self.assertEqual(14, len(merged_names),
+                             "两个来源去重后应全部进入 source.yaml")
+            for n in a_names + b_names:
+                self.assertIn(n, merged_names)
+            self.assertEqual(sorted(merged_names), sorted(q.node_list),
+                             "启动自愈后运行时节点表 = source.yaml 合并结果")
+            self.assertEqual(len(q.node_list), q.status()["node_count"])
+            view = q.sources_view()
+            rows = {r["id"]: r for r in view["sources"]}
+            self.assertEqual((12, 12), (rows["clash"]["merged_count"],
+                                        rows["clash"]["loaded_count"]))
+            self.assertEqual((2, 2), (rows["clash-577ed6"]["merged_count"],
+                                      rows["clash-577ed6"]["loaded_count"]))
+            self.assertEqual(14, view["merged_total"])
+            self.assertEqual(14, view["runtime_node_count"])
+            self.assertEqual(0, view["count_diff"])
+            self.assertEqual("合并 2 个来源", q.source_meta["name"])
+
+    def test_startup_does_not_rewrite_when_consistent_or_when_source_unreadable(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a_names, b_names = self._two_sources(p)
+            p.rebuild_source()
+            p.reload()
+            q = self._pool(d)
+            before_yaml = self._read(q.source_path)
+            before_meta = copy.deepcopy(q.source_meta)
+            writes = []
+            orig_write = m.Pool._write_state_text
+
+            def spy(path, text):
+                writes.append(path)
+                return orig_write(path, text)
+
+            with unittest.mock.patch.object(m.Pool, "_write_state_text", side_effect=spy):
+                q.startup()
+            self.assertNotIn(q.source_path, writes, "一致时不得重写 source.yaml")
+            meta_path = q._source_meta_path()
+            self.assertNotIn(meta_path, writes, "一致时不得改写 source_meta")
+            self.assertEqual(before_yaml, self._read(q.source_path))
+            self.assertEqual(before_meta["imported_ts"], q.source_meta["imported_ts"])
+            self.assertEqual(sorted(a_names + b_names), sorted(q.node_list))
+
+        for state in ("missing", "unreadable"):
+            with tempfile.TemporaryDirectory() as d:
+                p = self._pool(d)
+                a_names, b_names = self._two_sources(p)
+                self._write_old_subset(p, b_names, ["b1.example.com", "b2.example.com"])
+                a_file = p._source_file("clash")
+                if state == "missing":
+                    os.remove(a_file)
+                else:
+                    with open(a_file, "w", encoding="utf-8") as fh:
+                        fh.write("proxies: [broken\n")
+                before_yaml = self._read(p.source_path)
+                before_meta_ts = p.source_meta["imported_ts"]
+                logs = []
+                q = self._pool(d, logs=logs)
+                q.startup()
+                self.assertEqual(before_yaml, self._read(q.source_path),
+                                 "启用来源 %s 时不得用残缺合并覆盖旧 source.yaml" % state)
+                self.assertEqual(before_meta_ts, q.source_meta["imported_ts"])
+                self.assertEqual(sorted(b_names), sorted(q.node_list),
+                                 "旧 source.yaml 仍应可加载并继续服务")
+                self.assertTrue(any("保留现有" in line for line in logs), logs)
+
+    def test_startup_merge_or_reload_failure_rolls_back_old_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a_names, b_names = self._two_sources(p)
+            self._write_old_subset(p, b_names, ["b1.example.com", "b2.example.com"])
+            logs = []
+            q = self._pool(d, logs=logs)
+            q.reload()
+            old_yaml = self._read(q.source_path)
+            old_runtime = self._read(q.runtime_path)
+            old_meta_ts = q.source_meta["imported_ts"]
+            old_meta_bytes = self._read(q._source_meta_path())
+            calls = []
+            orig_reload = q.reload
+
+            def flaky():
+                calls.append(1)
+                if len(calls) == 1:
+                    # 模拟 reload 写了一半运行配置后失败
+                    with open(q.runtime_path, "w", encoding="utf-8") as fh:
+                        fh.write("mixed-port: 1\n")
+                    raise m.ConfigError("new merged config reload failed")
+                return orig_reload()
+
+            q.reload = flaky
+            q.startup()
+            self.assertGreaterEqual(len(calls), 2,
+                                    "新合并 reload 失败后要用旧配置再 reload 一次")
+            self.assertEqual(old_yaml, self._read(q.source_path),
+                             "旧 source.yaml 必须恢复")
+            self.assertEqual(old_meta_ts, q.source_meta["imported_ts"])
+            self.assertEqual(old_meta_bytes, self._read(q._source_meta_path()),
+                             "盘上 source_meta 也要恢复")
+            self.assertEqual(old_runtime, self._read(q.runtime_path),
+                             "旧运行配置必须恢复")
+            self.assertEqual(sorted(b_names), sorted(q.node_list),
+                             "旧配置仍可加载并继续服务")
+            self.assertTrue(any("回滚旧配置" in line for line in logs), logs)
+
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            a_names, b_names = self._two_sources(p)
+            self._write_old_subset(p, b_names, ["b1.example.com", "b2.example.com"])
+            logs = []
+            q = self._pool(d, logs=logs)
+            old_yaml = self._read(q.source_path)
+            old_meta_ts = q.source_meta["imported_ts"]
+
+            def boom(*a, **k):
+                raise RuntimeError("merge boom")
+
+            q._compose_merged_source = boom
+            q.startup()
+            self.assertEqual(old_yaml, self._read(q.source_path),
+                             "合并失败不得覆盖旧 source.yaml")
+            self.assertEqual(old_meta_ts, q.source_meta["imported_ts"])
+            self.assertEqual(sorted(b_names), sorted(q.node_list))
+            self.assertTrue(any("source reconcile merge failed" in line
+                                for line in logs), logs)
+
+    def test_add_source_rebuild_failure_rolls_back_new_and_update(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("a-01", "a-02", prefix="a"), "a.yaml",
+                         url="https://sub.example/a")
+            snap = {
+                "sources": copy.deepcopy(p.sources),
+                "source_meta": copy.deepcopy(p.source_meta),
+                "sources_json": self._read(p.sources_index_path),
+                "source_yaml": self._read(p.source_path),
+                "source_meta_file": self._read(p._source_meta_path()),
+                "source_files": sorted(os.listdir(p.sources_dir)),
+            }
+            with unittest.mock.patch.object(
+                    p, "rebuild_source", side_effect=RuntimeError("merge boom")):
+                with self.assertRaises(RuntimeError):
+                    p.add_source(self._cfg("b-01", prefix="b"), "b.yaml")
+            self.assertEqual(snap["sources"], p.sources, "新增失败不得残留来源记录")
+            self.assertEqual(snap["source_meta"], p.source_meta)
+            self.assertEqual(snap["sources_json"], self._read(p.sources_index_path))
+            self.assertEqual(snap["source_yaml"], self._read(p.source_path))
+            self.assertEqual(snap["source_meta_file"], self._read(p._source_meta_path()))
+            self.assertEqual(snap["source_files"], sorted(os.listdir(p.sources_dir)),
+                             "新增失败不得残留来源文件")
+            # 失败后重试能正常导入
+            p.add_source(self._cfg("b-01", prefix="b"), "b.yaml")
+            self.assertEqual(2, len(p.sources))
+            import yaml
+            doc = yaml.safe_load(open(p.source_path, encoding="utf-8"))
+            self.assertIn("b-01", [x["name"] for x in doc["proxies"]])
+
+            # 更新来源失败：旧记录/旧文件/合并产物都要恢复
+            old_rec = copy.deepcopy(p.sources[0])
+            old_file = self._read(p._source_file(old_rec["id"]))
+            snap2 = {
+                "sources_json": self._read(p.sources_index_path),
+                "source_yaml": self._read(p.source_path),
+                "source_meta_file": self._read(p._source_meta_path()),
+            }
+            with unittest.mock.patch.object(
+                    p, "rebuild_source", side_effect=RuntimeError("merge boom")):
+                with self.assertRaises(RuntimeError):
+                    p.add_source(self._cfg("a-01", "a-03", prefix="a"), "renamed.yaml",
+                                 source_id=old_rec["id"])
+            self.assertEqual(old_rec, p._find_source(old_rec["id"]),
+                             "更新失败要恢复旧字段")
+            self.assertEqual(old_file, self._read(p._source_file(old_rec["id"])))
+            self.assertEqual(snap2["sources_json"], self._read(p.sources_index_path))
+            self.assertEqual(snap2["source_yaml"], self._read(p.source_path))
+            self.assertEqual(snap2["source_meta_file"], self._read(p._source_meta_path()))
+            p.add_source(self._cfg("a-01", "a-03", prefix="a"), "renamed.yaml",
+                         source_id=old_rec["id"])
+            self.assertIn("a-03", [x["name"] for x in yaml.safe_load(
+                open(p.source_path, encoding="utf-8"))["proxies"]])
+
+    def test_refresh_reload_failure_keeps_disk_and_memory_consistent(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_source(self._cfg("a-01", "a-02", prefix="a"), "a.yaml",
+                         url="https://sub.example/a")
+            p.reload()
+            sid = p.sources[0]["id"]
+            old_file = self._read(p._source_file(sid))
+            old_yaml = self._read(p.source_path)
+            old_meta = copy.deepcopy(p.source_meta)
+            old_meta_file = self._read(p._source_meta_path())
+            old_runtime = self._read(p.runtime_path)
+            old_sha = p.sources[0]["sha256"]
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("a-01", "a-02", "a-03", prefix="a")}
+            with unittest.mock.patch.object(
+                    p, "reload", side_effect=m.ConfigError("reload boom")):
+                res = p.refresh_url_sources(trigger="manual")
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(old_file, self._read(p._source_file(sid)),
+                             "刷新失败要恢复来源文件")
+            self.assertEqual(old_yaml, self._read(p.source_path),
+                             "刷新失败要恢复 source.yaml")
+            self.assertEqual(old_meta, p.source_meta)
+            self.assertEqual(old_meta_file, self._read(p._source_meta_path()),
+                             "刷新失败要恢复盘上 source_meta")
+            self.assertEqual(old_runtime, self._read(p.runtime_path),
+                             "刷新失败要恢复旧运行配置")
+            disk = json.load(open(p.sources_index_path, encoding="utf-8"))
+            self.assertEqual(disk, p.sources,
+                             "失败回滚后磁盘 sources.json 必须与内存一致")
+            self.assertEqual(old_sha, p.sources[0]["sha256"])
+            self.assertEqual("failed", p.sources[0]["last_status"])
+            self.assertIn("刷新后重载失败", p.sources[0]["last_error"])
+            # 正常刷新路径仍工作
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("a-01", "a-02", "a-03", prefix="a")}
+            res2 = p.refresh_url_sources(trigger="manual")
+            self.assertTrue(res2["ok"], res2)
+            self.assertIn("a-03", p.node_list)
 
 
 if __name__ == "__main__":

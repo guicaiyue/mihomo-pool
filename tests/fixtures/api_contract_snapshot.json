@@ -725,6 +725,7 @@
           "ttl_s": "number"
         },
         "ipq_ttl_s": "number",
+        "node_count": "number",
         "nodes": [
           {
             "aliases": "number",
@@ -888,9 +889,12 @@
     },
     "GET /api/v1/sources": {
       "body": {
+        "count_diff": "number",
         "delays_age_s": "number",
         "delays_ts": "number",
+        "merged_total": "number",
         "ok": "bool",
+        "runtime_node_count": "number",
         "sources": [
           {
             "alive_count": "number",

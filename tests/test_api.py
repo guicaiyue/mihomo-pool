@@ -1309,6 +1309,87 @@ class TestApi(unittest.TestCase):
         code, _ = self.req("/api/v1/config/import_url", "POST", json.dumps({"url": "ftp://x"}))
         self.assertEqual(code, 400)
 
+    @staticmethod
+    def _import_cfg(name="a-01"):
+        return (
+            "proxies:\n"
+            "  - {name: %s, type: ss, server: %s.example.com, port: 443,"
+            " cipher: aes-128-gcm, password: p}\n"
+            "rules:\n  - MATCH,DIRECT\n" % (name, name)
+        ).encode()
+
+    def _import_rollback_pool(self):
+        d = tempfile.mkdtemp(prefix="mpool-api-import-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                   log=lambda s: None)
+        p.add_source(self._import_cfg("a-01"), "a.yaml",
+                     url="https://sub.example/a")
+        return p
+
+    @staticmethod
+    def _import_snapshot(p):
+        def read(path):
+            with open(path, "rb") as fh:
+                return fh.read()
+        return {
+            "sources_json": read(p.sources_index_path),
+            "source_yaml": read(p.source_path),
+            "source_meta": read(p._source_meta_path()),
+            "files": sorted(os.listdir(p.sources_dir)),
+        }
+
+    def _assert_import_rolls_back(self, p, snap, call):
+        p.reload = mock.Mock(side_effect=m.ConfigError("reload boom"))
+        old_pool, srv.POOL = srv.POOL, p
+        try:
+            code, data = call()
+            self.assertEqual(409, code, data)
+            self.assertEqual(1, len(p.sources), "导入失败不得残留来源记录")
+            self.assertEqual(snap["sources_json"],
+                             self._import_snapshot(p)["sources_json"])
+            self.assertEqual(snap["source_yaml"],
+                             self._import_snapshot(p)["source_yaml"])
+            self.assertEqual(snap["source_meta"],
+                             self._import_snapshot(p)["source_meta"])
+            self.assertEqual(snap["files"], self._import_snapshot(p)["files"],
+                             "导入失败不得残留来源文件")
+            # 成功后正常路径仍工作
+            p.reload = mock.Mock(return_value={
+                "nodes": 2, "port_entries": 0, "skipped_entries": [],
+                "entry_reasons": {}, "listeners": [], "listener_problems": []})
+            code, data = call()
+            self.assertEqual(200, code, data)
+            self.assertTrue(data["ok"])
+            self.assertEqual(2, len(p.sources))
+        finally:
+            srv.POOL = old_pool
+
+    def test_import_url_reload_failure_rolls_back_whole_import(self):
+        p = self._import_rollback_pool()
+        snap = self._import_snapshot(p)
+        new_cfg = self._import_cfg("b-01")
+        with mock.patch.object(srv, "_fetch_source_for_pool",
+                               return_value={"data": new_cfg, "convert": None}):
+            self._assert_import_rolls_back(
+                p, snap,
+                lambda: self.req("/api/v1/config/import_url", "POST",
+                                 json.dumps({"url": "https://sub.example/new"})))
+
+    def test_import_path_reload_failure_rolls_back_whole_import(self):
+        p = self._import_rollback_pool()
+        snap = self._import_snapshot(p)
+        with tempfile.NamedTemporaryFile("wb", suffix=".yaml", delete=False) as fh:
+            fh.write(self._import_cfg("b-01"))
+            fp = fh.name
+        try:
+            self._assert_import_rolls_back(
+                p, snap,
+                lambda: self.req("/api/v1/config/import_path", "POST",
+                                 json.dumps({"path": fp})))
+        finally:
+            os.unlink(fp)
+
     def test_import_path_missing(self):
         code, _ = self.req("/api/v1/config/import_path", "POST", json.dumps({"path": "/no/such.yaml"}))
         self.assertEqual(code, 400)

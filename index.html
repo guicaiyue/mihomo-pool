@@ -1958,8 +1958,15 @@ function sourcesRealNodeTotal(src){
   if(!active)return {known:true,total:0,noSources:false};
   return {known:true,total:total};
 }
+// 节点页总节点数只认运行时实际可操作的节点数（/api/v1/nodes 的 node_count，
+// 与 dedupe=0 行数 / status.node_count 同源）；来源页「进配置」合计只用来核对，
+// 不一致时明确写出差异，绝不把未合并进 source.yaml 的来源合计当成节点数展示。
+function runtimeNodeTotal(d){
+  if(!d||typeof d.node_count!=='number'||!Number.isFinite(d.node_count))return null;
+  return d.node_count;
+}
 // 节点页计数文案：N 行 = /api/v1/nodes 返回的（合并后）表格行数；
-// M 个节点 = 来源页「进配置」合计（sourcesRealNodeTotal）。失败/缺字段/空都不写 0。
+// M 个节点 = 运行时实际可操作数。失败/缺字段/空都不写 0。
 function nodesCountText(d,src,shown,srcErr){
   if(!d||!Array.isArray(d.nodes))return '节点列表没取到（服务端没给节点数组）';
   const totalRows=d.nodes.length;
@@ -1967,22 +1974,34 @@ function nodesCountText(d,src,shown,srcErr){
   const rowsPart=totalRows
     ?(filtered?('过滤后 '+shown+' / '+totalRows+' 行'):('共 '+totalRows+' 行'))
     :'';
-  if(srcErr){
-    const why='节点数没取到：'+srcErr;
+  const runtime=runtimeNodeTotal(d);
+  if(runtime===null){
+    const why='节点数未知（服务端没给运行时节点数）';
     return (rowsPart?rowsPart+' · ':'')+why;
+  }
+  const runtimePart=runtime+' 个节点';
+  if(srcErr){
+    return (rowsPart?rowsPart+' · ':'')+runtimePart+' · 来源页：节点数没取到：'+srcErr;
   }
   const real=sourcesRealNodeTotal(src);
   if(!real.known){
     const why=real.why==='unreadable'
-      ?'节点数未知（有启用来源文件读不到）'
-      :'节点数未知（来源页没给进配置合计）';
-    return (rowsPart?rowsPart+' · ':'')+why;
+      ?'来源进配置数未知（有启用来源文件读不到）'
+      :'来源进配置数未知（来源页没给进配置合计）';
+    return (rowsPart?rowsPart+' · ':'')+runtimePart+' · '+why;
   }
-  if(!totalRows&&real.total===0)
+  if(!totalRows&&runtime===0&&real.total===0)
     return real.noSources?'还没有来源，也还没有节点':'还没有节点';
-  if(!totalRows)return '当前没有可显示的节点行 · 来源页共 '+real.total+' 个节点';
-  if(real.total===0)return rowsPart+' · 来源页没有来源记录';
-  return rowsPart+' · '+real.total+' 个节点';
+  const diff=real.total-runtime;
+  const diffText=diff>0
+    ?('来源进配置合计 '+real.total+'（差异 '+diff+'，未进运行时）')
+    :('来源进配置合计 '+real.total+'（差异 '+diff+'，运行时比来源合计多 '+Math.abs(diff)+'）');
+  if(!totalRows){
+    if(diff===0)return '当前没有可显示的节点行 · 来源页共 '+real.total+' 个节点';
+    return '当前没有可显示的节点行 · 运行时 '+runtimePart+' · '+diffText;
+  }
+  if(diff!==0)return rowsPart+' · '+runtimePart+' · '+diffText;
+  return rowsPart+' · '+runtimePart;
 }
 function paintNodesCount(d,src,shown,srcErr){
   const el=$('#nodes-count');

@@ -4,6 +4,7 @@
 一个端口 = 一条端口条目（random / sticky / specify / chain）；端口只在
 ``configs/ports.conf`` 的 ``range``（默认 20000-20999）里开，数量不随节点数增长。
 """
+import copy
 import errno
 import datetime
 import hashlib
@@ -5296,6 +5297,129 @@ class Pool:
             blob = str(sorted((str(k), str(v)) for k, v in payload.items()))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
+    # ---------- 来源事务：失败不留半套状态（item 210 退回修复） ----------
+    # 导入/刷新/启动自愈都会同时改四份东西：内存 sources、configs/sources/<id>.yaml、
+    # configs/sources.json、configs/source.yaml + runtime/source_meta.json（以及
+    # reload 会碰的 runtime/config.yaml）。任何一步失败都必须整体回到事务前——
+    # 生产上出现过「来源索引里有一条、source.yaml/运行时里没有」的半套状态，
+    # 跨重启保留下来，节点页报 298 个而实际只有 23 个。
+    @staticmethod
+    def _read_bytes_or_none(path):
+        if not path:
+            return None
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+
+    def _source_txn_snapshot(self):
+        """记录来源相关状态（内存 + 盘上文件）的快照，供失败时整体回滚。"""
+        snap = {
+            "sources": copy.deepcopy(list(getattr(self, "sources", []) or [])),
+            "source_groups": copy.deepcopy(getattr(self, "source_groups", [])),
+            "source_meta": copy.deepcopy(getattr(self, "source_meta", None)),
+            "files": {},
+            "sources_dir": None,
+        }
+        paths = [
+            getattr(self, "sources_index_path", None),
+            getattr(self, "source_path", None),
+            getattr(self, "runtime_path", None),
+        ]
+        if getattr(self, "runtime_dir", ""):
+            try:
+                paths.append(self._source_meta_path())
+            except Exception:  # noqa: BLE001 - 极简假池子没有这套路径
+                pass
+        for path in paths:
+            if path and path not in snap["files"]:
+                snap["files"][path] = self._read_bytes_or_none(path)
+        source_dir = getattr(self, "sources_dir", None)
+        if source_dir and os.path.isdir(source_dir):
+            files = {}
+            try:
+                names = os.listdir(source_dir)
+            except OSError:
+                names = []
+            for name in names:
+                full = os.path.join(source_dir, name)
+                if os.path.isfile(full):
+                    files[name] = self._read_bytes_or_none(full)
+            snap["sources_dir"] = source_dir
+            snap["source_files"] = files
+        return snap
+
+    def _source_txn_restore(self, snap, reload_old=False):
+        """把来源相关状态恢复成快照；需要时尽力用旧配置再 reload 一次。
+
+        reload 旧配置失败不抛（回滚本身不能再把调用方打断），返回旧配置的
+        reload 结果（失败或没跑时为 None）。
+        """
+        if not isinstance(snap, dict):
+            return None
+        for path, data in (snap.get("files") or {}).items():
+            try:
+                if data is None:
+                    if os.path.exists(path):
+                        os.remove(path)
+                else:
+                    self._write_state_bytes(path, data)
+            except OSError as exc:
+                logger = getattr(self, "log", None)
+                if logger:
+                    logger("source rollback file restore failed: %s (%s)" % (path, exc))
+        source_dir = snap.get("sources_dir")
+        if source_dir and os.path.isdir(source_dir):
+            old_files = snap.get("source_files") or {}
+            try:
+                current = os.listdir(source_dir)
+            except OSError:
+                current = []
+            for name in current:
+                if name in old_files:
+                    continue
+                full = os.path.join(source_dir, name)
+                try:
+                    if os.path.isfile(full):
+                        os.remove(full)
+                except OSError:
+                    pass
+            for name, data in old_files.items():
+                full = os.path.join(source_dir, name)
+                try:
+                    if data is None:
+                        if os.path.exists(full):
+                            os.remove(full)
+                    else:
+                        self._write_state_bytes(full, data)
+                except OSError as exc:
+                    logger = getattr(self, "log", None)
+                    if logger:
+                        logger("source rollback file restore failed: %s (%s)" % (full, exc))
+        live = getattr(self, "sources", None)
+        restored = copy.deepcopy(snap.get("sources") or [])
+        if isinstance(live, list):
+            live[:] = restored
+        else:
+            self.sources = restored
+        self.source_meta = copy.deepcopy(snap.get("source_meta"))
+        self.source_groups = copy.deepcopy(snap.get("source_groups") or [])
+        if not reload_old:
+            return None
+        fn = getattr(self, "reload", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - 回滚后旧配置也重载不了时只记日志
+            logger = getattr(self, "log", None)
+            if logger:
+                logger("source rollback reload old config failed: %s" % exc)
+            return None
+
     def add_source(self, data, name="upload.yaml", url="", source_id=None, merge=True,
                    cron=None):
         """导入一个配置文件/订阅作为一个来源。
@@ -5345,58 +5469,80 @@ class Pool:
         previous_url = target.get("url") if target else None
         same_content = bool(previous_sha and previous_sha == sha)
         action = "updated" if target is not None else "added"
-        if target is None:
-            target = {
-                "id": self._new_source_id(name, url=url, sha=sha),
-                "name": name,
-                "url": url,
-                "enabled": True,
-                "order": len(self.sources),
-                "cron": "",
-                "next_run": None,
-                "last_attempt": None,
-                "last_run": None,
-                "last_status": "never",
-                "last_error": "",
-                "last_diff": None,
-            }
-            self.sources.append(target)
-        else:
-            if url and not target.get("url"):
-                target["url"] = url
-            if name and name != "upload.yaml":
-                target["name"] = name
-            for key, default in self.SOURCE_SCHEDULE_DEFAULTS.items():
-                target.setdefault(key, default)
-        if cron_text:
-            target["cron"] = cron_text
-            target["next_run"] = cron_next
-        # 这一条来源的 imported_at 是**导入这一刻**算的（存进 configs/sources.json，
-        # 多来源那部分一直是对的）；与合并后的整体时刻是两件事，各自落各自的记录。
-        ts, at = self._stamp_now()
-        meta = self._source_meta(data, name,
-                                 record={"name": name, "imported_ts": ts, "imported_at": at})
-        target.update({
-            "sha256": sha,
-            "sha256_short": meta["sha256"],
-            "size": len(data),
-            "imported_at": meta["imported_at"],
-            "nodes": len(proxies or []),
-        })
-        with open(self._source_file(target["id"]), "wb") as fh:
-            fh.write(data)
-        # 留档：来源文件每次导入都进 history，可回溯。写完按上限清理（item 98）；
-        # 留档写失败不把这次导入判失败，但回执里要说出来。
-        history = self._write_history(data, name)
-        saved, write = self._save_sources()
-        self.log("source %s: %s (%d bytes, %d nodes)" % (action, target["id"], len(data), len(proxies or [])))
-        if merge:
-            self.rebuild_source()
+        snap = self._source_txn_snapshot()
+        try:
+            if target is None:
+                target = {
+                    "id": self._new_source_id(name, url=url, sha=sha),
+                    "name": name,
+                    "url": url,
+                    "enabled": True,
+                    "order": len(self.sources),
+                    "cron": "",
+                    "next_run": None,
+                    "last_attempt": None,
+                    "last_run": None,
+                    "last_status": "never",
+                    "last_error": "",
+                    "last_diff": None,
+                }
+                self.sources.append(target)
+            else:
+                if url and not target.get("url"):
+                    target["url"] = url
+                if name and name != "upload.yaml":
+                    target["name"] = name
+                for key, default in self.SOURCE_SCHEDULE_DEFAULTS.items():
+                    target.setdefault(key, default)
+            if cron_text:
+                target["cron"] = cron_text
+                target["next_run"] = cron_next
+            # 这一条来源的 imported_at 是**导入这一刻**算的（存进 configs/sources.json，
+            # 多来源那部分一直是对的）；与合并后的整体时刻是两件事，各自落各自的记录。
+            ts, at = self._stamp_now()
+            meta = self._source_meta(data, name,
+                                     record={"name": name, "imported_ts": ts, "imported_at": at})
+            target.update({
+                "sha256": sha,
+                "sha256_short": meta["sha256"],
+                "size": len(data),
+                "imported_at": meta["imported_at"],
+                "nodes": len(proxies or []),
+            })
+            with open(self._source_file(target["id"]), "wb") as fh:
+                fh.write(data)
+            # 留档：来源文件每次导入都进 history，可回溯。写完按上限清理（item 98）；
+            # 留档写失败不把这次导入判失败，但回执里要说出来。
+            history = self._write_history(data, name)
+            saved, write = self._save_sources()
+            self.log("source %s: %s (%d bytes, %d nodes)" % (action, target["id"], len(data), len(proxies or [])))
+            if merge:
+                self.rebuild_source()
+        except Exception:
+            # 新增来源不残留记录/文件；更新来源恢复旧文件与旧字段；
+            # source.yaml / source_meta / sources.json 一并回到事务前。
+            self._source_txn_restore(snap)
+            raise
         return {"source": self._source_public_dict(target), "action": action,
                 "history": history,
                 "name_changed": action == "updated" and previous_name != target.get("name"),
                 "url_changed": action == "updated" and previous_url != target.get("url"),
                 "same_content": same_content, "saved": saved, "write": write}
+
+    def add_source_and_reload(self, data, name="upload.yaml", url="", source_id=None,
+                              merge=True, cron=None):
+        """导入一个来源并立即 reload；任何一步失败都整体回滚到导入前。"""
+        snap = self._source_txn_snapshot()
+        reload_attempted = False
+        try:
+            res = self.add_source(data, name=name, url=url, source_id=source_id,
+                                  merge=merge, cron=cron)
+            reload_attempted = True
+            reload_res = self.reload()
+        except Exception:
+            self._source_txn_restore(snap, reload_old=reload_attempted)
+            raise
+        return res, reload_res
 
     def remove_source(self, source_id):
         target = self._find_source(source_id)
@@ -5521,9 +5667,38 @@ class Pool:
             item["invalid_count"] = int(a.get("invalid_count") or 0)
             item["skip_reason"] = a.get("skip_reason") or ""
             out.append(item)
+        # 来源页「进配置」合计与运行时实际节点数分开给：两者正常应一致；不一致
+        # （例如合并结果没能生效）必须能被接口直接看出来，而不是拿来源合计冒充
+        # 运行时节点数。缺字段/读不到时不编 0。
+        raw_nodes = getattr(self, "node_list", None)
+        runtime_node_count = len(raw_nodes) if isinstance(raw_nodes, list) else None
+        merged_total = 0
+        merged_known = True
+        active = 0
+        for item in out:
+            if item.get("enabled") is False:
+                continue
+            active += 1
+            if item.get("file_state") != "ok" or not isinstance(item.get("merged_count"), int):
+                merged_known = False
+            else:
+                merged_total += item["merged_count"]
+        if active == 0:
+            merged_total = 0
+        elif not merged_known:
+            merged_total = None
+        count_diff = None
+        if runtime_node_count is not None and merged_total is not None:
+            count_diff = runtime_node_count - merged_total
         return {
             "sources": out,
             "timezone": _server_timezone_label(),
+            # 运行时实际可操作节点数（与 /api/v1/nodes?dedupe=0、status.node_count 同源）。
+            "runtime_node_count": runtime_node_count,
+            # 启用且可读来源的「进配置」合计；有启用来源读不到/缺字段时为 null。
+            "merged_total": merged_total,
+            # runtime_node_count - merged_total；任何一边不知道时为 null。
+            "count_diff": count_diff,
             # 与两份视图同源同刻：时间跟着「正在用的那批数」走，不是跟着文件或此刻走。
             "delays_ts": ts if isinstance(ts, (int, float)) else None,
             "delays_age_s": self._age_since(ts),
@@ -5743,6 +5918,9 @@ class Pool:
         old_records = {}
         old_source_yaml = None
         old_source_meta = None
+        old_source_meta_bytes = None
+        old_source_groups = None
+        old_runtime_bytes = None
         try:
             with self._lock:
                 source_path = getattr(self, "source_path", None)
@@ -5752,7 +5930,14 @@ class Pool:
                 else:
                     source_path = None
                 meta = getattr(self, "source_meta", None)
-                old_source_meta = dict(meta) if isinstance(meta, dict) else None
+                old_source_meta = copy.deepcopy(meta) if isinstance(meta, dict) else None
+                old_source_groups = copy.deepcopy(getattr(self, "source_groups", None))
+                if getattr(self, "runtime_dir", ""):
+                    try:
+                        old_source_meta_bytes = self._read_bytes_or_none(self._source_meta_path())
+                    except Exception:  # noqa: BLE001
+                        old_source_meta_bytes = None
+                old_runtime_bytes = self._read_bytes_or_none(getattr(self, "runtime_path", None))
                 for p in prepared:
                     src, sid = p["src"], p["sid"]
                     try:
@@ -5821,7 +6006,39 @@ class Pool:
                                     old_source_yaml.decode("utf-8-sig", "replace"))
                             except Exception:  # noqa: BLE001
                                 pass
+                        elif source_path:
+                            try:
+                                if os.path.exists(source_path):
+                                    os.remove(source_path)
+                            except OSError:
+                                pass
                         self.source_meta = old_source_meta
+                        if getattr(self, "runtime_dir", ""):
+                            try:
+                                meta_path = self._source_meta_path()
+                                if old_source_meta_bytes is None:
+                                    if os.path.exists(meta_path):
+                                        os.remove(meta_path)
+                                else:
+                                    self._write_state_bytes(meta_path, old_source_meta_bytes)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self.source_groups = copy.deepcopy(old_source_groups or [])
+                        runtime_path = getattr(self, "runtime_path", None)
+                        if runtime_path:
+                            try:
+                                if old_runtime_bytes is None:
+                                    if os.path.exists(runtime_path):
+                                        os.remove(runtime_path)
+                                else:
+                                    self._write_state_bytes(runtime_path, old_runtime_bytes)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        # 旧配置已经还原，尽力让内核/内存运行态也回到旧配置。
+                        try:
+                            self.reload()
+                        except Exception:  # noqa: BLE001
+                            pass
                         added_all = []
                         removed_candidates = set()
                 # 清理已删节点缓存（仍存在于其他来源/合并池的不清）。
@@ -6361,19 +6578,8 @@ class Pool:
             audit[sid] = rec
         return audit
 
-    def rebuild_source(self, candidate=None):
-        """把所有启用来源合并成 source.yaml。
-
-        · 节点按内容指纹去重，同一节点只保留第一次出现的名字；
-        · 每个来源生成一个 `[来源] 名称` 分组，便于快速切换与批量启停；
-        · 再生成一个 `汇总出口` 分组，装全部存活节点；
-        · 规则原样保留，但目标已不存在的规则会被剔除，避免整份配置加载失败。
-
-        一条来源读不出来（文件被删 / YAML 坏了）只隔离它自己，**不抛异常**，别的
-        来源照常合并；但「哪条来源没了、为什么、本应有多少节点」必须进日志，不能
-        静默。收尾一行汇总 sources/dropped_sources/proxies_in/proxies_out/dedupe_*；
-        同名不同内容的冲突单独再记一句（最多列 5 条）。
-        """
+    def _compose_merged_source(self, candidate=None):
+        """按现有合并规则生成 source.yaml 文本与统计，不写盘（供重建与启动核对共用）。"""
         sources = self.sources
         if candidate is not None:
             sources = [candidate if s["id"] == candidate["id"] else s for s in sources]
@@ -6521,29 +6727,64 @@ class Pool:
             out_rules.append("MATCH,汇总出口")
         merged["rules"] = out_rules
         text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        info = {
+            "sources": len(per_source),
+            "nodes": len(all_names),
+            "groups": per_source,
+            "enabled_count": len(enabled),
+            "dropped_sources": dropped_sources,
+            "name_conflicts": name_conflicts,
+            "proxies_in": proxies_in,
+            "dedupe_fp": dedupe_fp,
+            "dedupe_name": dedupe_name,
+        }
+        return text, info
+
+    def _write_merged_source(self, text, info):
+        """把合并结果写进 source.yaml、更新 source_meta/source_groups 并记日志。"""
         # 合并结果就是内核唯一读的那份源配置：写到一半被 kill，下次启动读到的是半截 yaml。
         self._write_state_text(self.source_path, text)
         # 「合并 N 个来源」与这次合并的时刻是导入那一刻的事实，必须落盘：不落盘的话
         # 重启后只剩 `os.path.basename(source_path)`，时间是启动时现编的。
         encoded = text.encode("utf-8")
         ts, at = self._stamp_now()
-        merged_name = "合并 %d 个来源" % len(per_source)
+        merged_name = "合并 %d 个来源" % len(info.get("groups") or [])
         self.source_meta = self._source_meta(
             encoded, merged_name,
             record={"name": merged_name, "imported_ts": ts, "imported_at": at})
         self._save_source_meta(self.source_meta)
-        self.source_groups = per_source
-        dropped_text = ("(%s)" % ", ".join(dropped_sources)) if dropped_sources else ""
+        self.source_groups = info.get("groups") or []
+        dropped = info.get("dropped_sources") or []
+        dropped_text = ("(%s)" % ", ".join(dropped)) if dropped else ""
         self.log("sources=%d dropped_sources=%d%s proxies_in=%d proxies_out=%d "
                  "dedupe_fp=%d dedupe_name=%d"
-                 % (len(enabled), len(dropped_sources), dropped_text,
-                    proxies_in, len(all_names), dedupe_fp, dedupe_name))
-        for name, later, kept in name_conflicts[:5]:
+                 % (info.get("enabled_count", 0), len(dropped), dropped_text,
+                    info.get("proxies_in", 0), info.get("nodes", 0),
+                    info.get("dedupe_fp", 0), info.get("dedupe_name", 0)))
+        conflicts = info.get("name_conflicts") or []
+        for name, later, kept in conflicts[:5]:
             self.log("名字 %s 来自来源 %s 与 %s 冲突，保留 %s"
                      % (name, later, kept, kept))
-        if len(name_conflicts) > 5:
-            self.log("同名冲突其余 …共 %d 条" % len(name_conflicts))
-        return {"sources": len(per_source), "nodes": len(all_names), "groups": per_source}
+        if len(conflicts) > 5:
+            self.log("同名冲突其余 …共 %d 条" % len(conflicts))
+
+    def rebuild_source(self, candidate=None):
+        """把所有启用来源合并成 source.yaml。
+
+        · 节点按内容指纹去重，同一节点只保留第一次出现的名字；
+        · 每个来源生成一个 `[来源] 名称` 分组，便于快速切换与批量启停；
+        · 再生成一个 `汇总出口` 分组，装全部存活节点；
+        · 规则原样保留，但目标已不存在的规则会被剔除，避免整份配置加载失败。
+
+        一条来源读不出来（文件被删 / YAML 坏了）只隔离它自己，**不抛异常**，别的
+        来源照常合并；但「哪条来源没了、为什么、本应有多少节点」必须进日志，不能
+        静默。收尾一行汇总 sources/dropped_sources/proxies_in/proxies_out/dedupe_*；
+        同名不同内容的冲突单独再记一句（最多列 5 条）。
+        """
+        text, info = self._compose_merged_source(candidate=candidate)
+        self._write_merged_source(text, info)
+        return {"sources": info["sources"], "nodes": info["nodes"],
+                "groups": info["groups"]}
 
     def set_nodes_disabled(self, names, disabled):
         """批量启用/停用节点，只写一次盘，由调用方统一 reload。"""
@@ -7700,6 +7941,69 @@ class Pool:
                 for item in res["listener_problems"]))
         return res
 
+    def _startup_reconcile_source(self):
+        """启动时核对启用来源的合并结果与现有 source.yaml，不一致才重建再 reload。
+
+        生产上出现过「来源索引/来源文件都在、source.yaml 还是旧的子集」：导入时
+        source.yaml 没重建成功，跨重启一直保留，节点页报 298 个而运行时只有 23 个。
+        这里让旧状态升级后自动变成合并结果；一致时不重写、不改 imported_at；
+        启用来源文件 missing/unreadable 时不拿残缺合并覆盖现有配置；重建或 reload
+        失败回滚旧 source.yaml/source_meta/旧运行配置并继续服务。
+
+        返回 None 表示没动盘（交给 startup 的常规 reload 路径）；返回 dict 表示
+        已经处理完并记录了启动自检，startup 直接返回。
+        """
+        sources = list(getattr(self, "sources", []) or [])
+        if not sources:
+            return None
+        enabled = [s for s in sources if s.get("enabled", True)]
+        if not enabled:
+            self.log("source reconcile skipped: 没有启用的来源，保留现有 source.yaml")
+            return None
+        bad = []
+        for src in enabled:
+            _doc, state, error = self._source_doc_state(src)
+            if state != "ok":
+                bad.append("%s=%s(%s)" % (self._source_label(src), state, error))
+        if bad:
+            self.log("source reconcile skipped: 启用来源文件读不到，保留现有 "
+                     "source.yaml/运行时：%s" % "；".join(bad))
+            return None
+        try:
+            text, info = self._compose_merged_source()
+        except Exception as exc:  # noqa: BLE001 - 合并失败不能让启动路径崩掉
+            self.log("source reconcile merge failed: %s；保留现有 source.yaml" % exc)
+            return None
+        encoded = text.encode("utf-8")
+        old_bytes = self._read_bytes_or_none(getattr(self, "source_path", None))
+        if old_bytes is not None:
+            if old_bytes == encoded:
+                return None
+            try:
+                old_doc = yaml.safe_load(old_bytes.decode("utf-8-sig", "replace"))
+                new_doc = yaml.safe_load(text)
+                if old_doc == new_doc:
+                    return None
+            except Exception:  # noqa: BLE001 - 旧文件解析不了就按不一致处理
+                pass
+        snap = self._source_txn_snapshot()
+        try:
+            self._write_merged_source(text, info)
+        except Exception as exc:  # noqa: BLE001
+            self._source_txn_restore(snap)
+            self.log("source reconcile write failed: %s；已恢复旧 source.yaml/source_meta" % exc)
+            return None
+        try:
+            return self.reload()
+        except Exception as exc:  # noqa: BLE001 - 新合并 reload 失败要回滚旧配置保服务
+            self.log("source reconcile reload failed: %s；回滚旧配置并继续服务" % exc)
+            old_res = self._source_txn_restore(snap, reload_old=True)
+            if isinstance(old_res, dict):
+                self._record_startup_check(old_res)
+            else:
+                self._record_startup_check({"error": str(exc)})
+            return {"__startup_reconciled__": True}
+
     def startup(self):
         # 老部署只有单个 source.yaml，先收编成一个来源，面板才能列出来。
         try:
@@ -7715,6 +8019,16 @@ class Pool:
             self.ensure_source_scheduler()
         except Exception as exc:  # noqa: BLE001
             self.log("source cron scheduler not started: %r" % (exc,))
+        try:
+            reconciled = self._startup_reconcile_source()
+        except Exception as exc:  # noqa: BLE001 - 自愈失败不拦住启动
+            self.log("source reconcile error: %r" % (exc,))
+            reconciled = None
+        if isinstance(reconciled, dict):
+            if reconciled.get("__startup_reconciled__"):
+                return
+            self._record_startup_check(reconciled)
+            return
         if self._controller_alive():
             self.log("adopt existing mihomo on %s" % self.controller_addr)
             try:
