@@ -204,4 +204,5 @@
 - 工作区收尾：清理测试产生的 ignored `runtime/` 与 `__pycache__/`；保留 gitignored
   `bin/mihomo` 软链供门禁复跑（不提交）。`runtime/` 无唯一内容（仅测试生成的
   `local.json`/`secret`/`.portpool-claims`/`.run-all-import.lock`）。
-- PR / head SHA：创建后回填。
+- PR：https://github.com/guicaiyue/mihomo-pool/pull/147（分支 `refactor/m2-1-store-foundation`；
+  最终 head SHA 见 `git rev-parse HEAD` / worker_done 回执）。
