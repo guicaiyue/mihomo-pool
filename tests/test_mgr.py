@@ -9750,6 +9750,14 @@ class TestCronExpression(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             m.cron_next_run("0 0 31 2 *", time.time())
         self.assertIn("没有匹配时刻", str(ctx.exception))
+        # 其他永不匹配表达式同样在调度边界被拒绝；normalize 只做语法规范化，
+        # 能否调度由 cron_next_run 判定（导入/保存/接口路径都会走到这一步）。
+        for expr in ("0 0 30 2 *", "0 0 31 4 *", "0 0 31 2,4 *"):
+            with self.subTest(expr=expr):
+                norm = m.normalize_cron(expr)
+                with self.assertRaises(ValueError) as ctx:
+                    m.cron_next_run(norm, time.time())
+                self.assertIn("没有匹配时刻", str(ctx.exception))
 
     def test_weekday_and_dom_or_semantics(self):
         # 日与周都受限按 Vixie cron 取或：每月 1 号或每周一 00:00 都匹配。
@@ -9866,6 +9874,31 @@ class TestSourceScheduleAndScheduler(unittest.TestCase):
             self.assertEqual(bad["write"]["file"], "sources.json")
             self.assertEqual("", p.sources[0]["cron"], "写盘失败回滚内存")
             self.assertIn("sources.json", p.state_write_view()["last"]["file"])
+
+    def test_set_source_cron_rejects_never_matching_without_disk_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["a"])
+            sid = src["id"]
+            p.set_source_cron(sid, "*/5 * * * *")
+            with open(p.sources_index_path, "rb") as fh:
+                before_disk = fh.read()
+            before_mem = (
+                p.sources[0]["cron"], p.sources[0]["next_run"],
+                p.sources[0]["last_status"], p.sources[0]["last_error"],
+            )
+            for expr in ("0 0 31 2 *", "0 0 30 2 *", "0 0 31 4 *"):
+                with self.subTest(expr=expr):
+                    with self.assertRaises(ValueError) as ctx:
+                        p.set_source_cron(sid, expr)
+                    self.assertIn("没有匹配时刻", str(ctx.exception))
+                    self.assertEqual(
+                        (p.sources[0]["cron"], p.sources[0]["next_run"],
+                         p.sources[0]["last_status"], p.sources[0]["last_error"]),
+                        before_mem, "永不匹配的 cron 不得改原内存 cron/next_run")
+                    with open(p.sources_index_path, "rb") as fh:
+                        self.assertEqual(before_disk, fh.read(),
+                                         "永不匹配的 cron 不得落盘")
 
     def test_local_source_and_unknown_source_cron_are_rejected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -9984,6 +10017,65 @@ class TestSourceScheduleAndScheduler(unittest.TestCase):
             self.assertEqual("", p.sources[0]["last_error"])
             self.assertEqual(p.sources[0]["next_run"] - 60,
                              p.sources[0]["last_run"])
+
+    def test_source_refresh_auto_analysis_keeps_purity_ledger_when_ipq_disabled(self):
+        # 来源刷新增量分析也走 check_ip_quality(scope=...)：纯度关闭时只给新节点
+        # 写 geo/ip，不得改写旧节点纯度 info_ts、顶层 last_ok_ts/纯度 health 账本。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            src = self._source(p, ["keep"], prefix="a")
+            now = time.time()
+            p._now_fn = lambda: now
+            old_info = now - 3 * 86400
+            old_ok = now - 2 * 86400
+            p.node_quality["keep"] = {
+                "ip": "9.9.9.9", "country": "DE", "city": "Berlin",
+                "lat": 52.52, "lon": 13.405, "score": 95, "kind": "住宅",
+                "score_parts": 4, "sources": ["ip-api"],
+                "ts": old_info, "ip_ts": old_info, "info_ts": old_info,
+            }
+            p.ipq_health = {
+                "last_run_ts": old_ok,
+                "last_ok_ts": old_ok,
+                "failures": 2,
+                "last_fail": {"ts": old_ok, "reason": "旧失败原因",
+                              "source": "ip-api"},
+                "last_status": "fail",
+                "last_run": {"ts": old_ok, "status": "fail", "probed": 1,
+                             "quality_updated": False, "reason": "旧失败原因"},
+                "last_skip": {"ts": old_ok, "reason": "旧跳过原因"},
+                "sources": {"ip-api": {"ok": False, "asked": 1, "answered": 0,
+                                       "failed": 1, "reason": "旧失败原因"}},
+                "skipped_budget": 5,
+                "skipped_cap": 4,
+            }
+            top_before = json.loads(json.dumps(p.ipq_health))
+            p._geo["new-1"] = "1.1.1.1"
+            p.source_fetcher = lambda url: {
+                "data": self._cfg("keep", "new-1", prefix="a")}
+            res = p.refresh_url_sources(src["id"], trigger="manual", now=now)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(1, res["results"][0]["diff"]["analysis"]["analyzed"])
+            # 旧节点：纯度分、info_ts 原样不动，过期分不被地理刷新救活。
+            keep = p.node_quality["keep"]
+            self.assertEqual(old_info, keep["info_ts"])
+            self.assertEqual(95, keep["score"])
+            self.assertEqual(60, p._qscore("keep"))
+            # 新节点：拿到 geo/ip；纯度关闭不写纯度分。
+            fresh = p.node_quality["new-1"]
+            self.assertEqual("1.1.1.1", fresh["ip"])
+            self.assertEqual("US", fresh["country"])
+            self.assertIsNone(fresh["score"])
+            self.assertEqual(0, fresh["score_parts"])
+            self.assertEqual([], fresh["sources"])
+            # 顶层纯度账本原样保留；只有 geo 账本前进。
+            for key, val in top_before.items():
+                self.assertEqual(val, p.ipq_health[key],
+                                 "来源刷新自动分析不改纯度顶层 %s" % key)
+            g = p.ipq_health["geo"]
+            self.assertEqual("ok", g["last_status"])
+            self.assertEqual(0, g["failures"])
+            self.assertIsNotNone(g["last_ok_ts"])
 
     def test_same_source_single_flight_shares_one_fetch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -10252,6 +10344,19 @@ class TestSourceScheduleAndScheduler(unittest.TestCase):
             self.assertEqual(1, p._find_source(src_a["id"])["last_diff"]["analysis"]["requested"])
             self.assertEqual(1, p._find_source(src_b["id"])["last_diff"]["analysis"]["requested"])
             self.assertEqual(0, p._find_source(src_c["id"])["last_diff"]["analysis"]["requested"])
+            # 来源视图与刷新回执同源：每来源 last_diff.analysis 归属不变，
+            # 运行时节点数与合并合计一致（3 个来源各 2 个节点）。
+            view = p.sources_view()
+            rows = {r["id"]: r for r in view["sources"]}
+            self.assertEqual(1, rows[src_a["id"]]["last_diff"]["analysis"]["requested"])
+            self.assertEqual(1, rows[src_a["id"]]["last_diff"]["analysis"]["analyzed"])
+            self.assertEqual(1, rows[src_b["id"]]["last_diff"]["analysis"]["requested"])
+            self.assertEqual(1, rows[src_b["id"]]["last_diff"]["analysis"]["analyzed"])
+            self.assertEqual(0, rows[src_c["id"]]["last_diff"]["analysis"]["requested"])
+            self.assertEqual("none", rows[src_c["id"]]["last_diff"]["analysis"]["status"])
+            self.assertEqual(5, view["runtime_node_count"])
+            self.assertEqual(5, view["merged_total"])
+            self.assertEqual(0, view["count_diff"])
 
     def test_multi_source_partial_analysis_failure_is_attributed_per_source(self):
         with tempfile.TemporaryDirectory() as d:

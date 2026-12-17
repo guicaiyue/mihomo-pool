@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 modules = ["test_mgr", "test_api", "test_import_convert", "test_controller", "test_systemd",
            "test_docs", "test_env", "test_docker", "test_panel_js", "test_listeners_watch",
-           "test_portpool", "test_contract", "test_architecture"]
+           "test_portpool", "test_contract", "test_architecture", "test_skill_contract"]
 loader = unittest.TestLoader()
 suite = unittest.TestSuite()
 

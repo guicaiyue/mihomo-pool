@@ -17,6 +17,8 @@ from http.server import ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import quote
 
+import yaml
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -359,8 +361,9 @@ class FakePool:
         if not src.get("url"):
             raise m.PoolError("只有 URL 订阅来源支持定时刷新（本地文件/粘贴来源请手动导入）")
         norm = m.normalize_cron(cron)
+        next_run = m.cron_next_run(norm, m.time.time()) if norm else None
         src["cron"] = norm
-        src["next_run"] = m.cron_next_run(norm, m.time.time()) if norm else None
+        src["next_run"] = next_run
         view = {
             "cron": norm, "next_run": src["next_run"],
             "next_run_at": m._epoch_text(src["next_run"]),
@@ -637,6 +640,67 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIsNone(data["delays_age_s"])
         self.assertIsNone(data["delays_ts"])
+
+    def test_sources_refresh_route_and_view_keep_per_source_diff_analysis(self):
+        # 用真实 Pool 走 /api/v1/sources/refresh + /api/v1/sources：
+        # 两个来源同批各新增 1 个节点，每来源 last_diff.analysis 只统计自身新增，
+        # 顶层聚合为各来源之和，来源视图与回执一致。
+        p = self._restore_test_pool()
+        p.settings["ipq_enabled"] = 0
+        p.add_source(self._restore_test_cfg("a-keep", prefix="a"), "a.yaml",
+                     url="https://sub.example/a")
+        p.rebuild_source()
+        p.reload()
+        p.add_source(self._restore_test_cfg("b-keep", prefix="b"), "b.yaml",
+                     url="https://sub.example/b")
+        p.rebuild_source()
+        p.reload()
+        src_a, src_b = p.sources[0], p.sources[1]
+        p._exit_ip_via_probe = lambda node: {
+            "a-new": "1.1.1.1", "b-new": "2.2.2.2"}.get(node)
+
+        def fake_batch(ips):
+            return ({ip: {"query": ip, "country": "US", "city": "LA",
+                          "lat": 34.0, "lon": -118.0, "isp": "x",
+                          "as": "AS1"} for ip in ips}, None)
+
+        p._ipq_query = fake_batch
+        updates = {
+            "https://sub.example/a":
+                self._restore_test_cfg("a-keep", "a-new", prefix="a"),
+            "https://sub.example/b":
+                self._restore_test_cfg("b-keep", "b-new", prefix="b"),
+        }
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root), \
+                mock.patch.object(srv, "_fetch_source_for_pool",
+                                  side_effect=lambda url: {
+                                      "data": updates[url], "convert": None}):
+            code, data = self.req("/api/v1/sources/refresh", "POST",
+                                  json.dumps({}))
+            self.assertEqual(200, code, data)
+            self.assertTrue(data["ok"], data)
+            self.assertEqual(2, data["diff"]["analysis"]["requested"])
+            self.assertEqual(2, data["diff"]["analysis"]["analyzed"])
+            by_id = {r["id"]: r for r in data["results"]}
+            self.assertEqual(
+                1, by_id[src_a["id"]]["diff"]["analysis"]["requested"])
+            self.assertEqual(
+                1, by_id[src_a["id"]]["diff"]["analysis"]["analyzed"])
+            self.assertEqual(
+                1, by_id[src_b["id"]]["diff"]["analysis"]["requested"])
+            self.assertEqual(
+                1, by_id[src_b["id"]]["diff"]["analysis"]["analyzed"])
+            code, view = self.req("/api/v1/sources")
+        self.assertEqual(200, code, view)
+        rows = {r["id"]: r for r in view["sources"]}
+        self.assertEqual(
+            1, rows[src_a["id"]]["last_diff"]["analysis"]["requested"])
+        self.assertEqual(
+            1, rows[src_b["id"]]["last_diff"]["analysis"]["requested"])
+        self.assertEqual(4, view["runtime_node_count"])
+        self.assertEqual(4, view["merged_total"])
+        self.assertEqual(0, view["count_diff"])
 
     def test_api_requires_token(self):
         code, _ = self.req("/api/v1/status", token=None)
@@ -1399,6 +1463,171 @@ class TestApi(unittest.TestCase):
         code, _ = self.req("/api/v1/history/restore", "POST", json.dumps({"file": "../evil.yaml"}))
         self.assertEqual(code, 400)
 
+    @staticmethod
+    def _restore_test_cfg(*names, prefix="n"):
+        return ("proxies:\n" + "".join(
+            "  - {name: %s, type: ss, server: %s%d.example.com, port: 443,"
+            " cipher: aes-128-gcm, password: p}\n" % (n, prefix, i)
+            for i, n in enumerate(names)
+        ) + "rules:\n  - MATCH,DIRECT\n").encode()
+
+    def _restore_test_pool(self):
+        d = tempfile.mkdtemp(prefix="mpool-api-restore-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = m.Pool(d, os.path.join(d, "mihomo"), "127.0.0.1:9095",
+                   log=lambda s: None)
+        p.settings["auto_test_s"] = 0
+        p._ensure_autotest = lambda: None
+        p._listeners_report = lambda ports: []
+
+        class _Ctrl:
+            def __init__(self):
+                self.proxies = {}
+                self.loaded = []
+
+            def load_config(self, path, *a, **k):
+                with open(path, encoding="utf-8") as fh:
+                    doc = yaml.safe_load(fh)
+                self.proxies = {
+                    n["name"]: n for n in (doc.get("proxies") or [])}
+                self.loaded.append(path)
+
+            def nodes(self):
+                return dict(self.proxies)
+
+        p.ctrl = _Ctrl()
+        p.ensure_running = lambda: None
+        return p
+
+    @staticmethod
+    def _source_state_snapshot(p):
+        def read(path):
+            try:
+                with open(path, "rb") as fh:
+                    return fh.read()
+            except FileNotFoundError:
+                return None
+
+        files = {}
+        if os.path.isdir(p.sources_dir):
+            for name in sorted(os.listdir(p.sources_dir)):
+                files[name] = read(os.path.join(p.sources_dir, name))
+        return {
+            "sources": json.loads(json.dumps(p.sources)),
+            "source_meta": json.loads(json.dumps(p.source_meta)),
+            "sources_json": read(p.sources_index_path),
+            "source_yaml": read(p.source_path),
+            "source_meta_file": read(p._source_meta_path()),
+            "runtime": read(p.runtime_path),
+            "files": files,
+        }
+
+    def _seed_restore_history(self, p):
+        p.add_source(self._restore_test_cfg("a-01", prefix="a"), "a.yaml",
+                     url="https://sub.example/a")
+        p.rebuild_source()
+        p.reload()
+        res_b = p.add_source(self._restore_test_cfg("b-01", prefix="b"), "b.yaml",
+                             url="https://sub.example/b")
+        p.rebuild_source()
+        p.reload()
+        p.remove_source(res_b["source"]["id"])
+        p.reload()
+        self.assertEqual(["a-01"], p.node_list)
+        files = [f["file"] for f in p.history_payload()["files"]]
+        return next(f for f in files if f.endswith("-b.yaml"))
+
+    def test_history_restore_success_keeps_sources_files_runtime_and_view_in_sync(self):
+        p = self._restore_test_pool()
+        hist_b = self._seed_restore_history(p)
+        expected_b = self._restore_test_cfg("b-01", prefix="b")
+        before_loads = len(p.ctrl.loaded)
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            code, data = self.req("/api/v1/history/restore", "POST",
+                                  json.dumps({"file": hist_b}))
+        self.assertEqual(200, code, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(2, data["reload"]["nodes"])
+        # 不只是 refresh：reload 真跑了并把运行配置写成恢复后的合并结果。
+        self.assertGreater(len(p.ctrl.loaded), before_loads)
+        self.assertIn(p.ctrl.loaded[-1],
+                      (p.runtime_path, p.runtime_path + ".reload.tmp"))
+        with open(p.runtime_path, encoding="utf-8") as fh:
+            runtime_doc = yaml.safe_load(fh)
+        self.assertEqual({"a-01", "b-01"},
+                         {n["name"] for n in runtime_doc["proxies"]})
+        restored = next(s for s in p.sources if s["name"] == hist_b)
+        with open(p._source_file(restored["id"]), "rb") as fh:
+            self.assertEqual(expected_b, fh.read(),
+                             "恢复出的来源文件应与 history 文件一致")
+        with open(p.source_path, encoding="utf-8") as fh:
+            doc = yaml.safe_load(fh)
+        names = {n["name"] for n in doc["proxies"]}
+        self.assertEqual({"a-01", "b-01"}, names)
+        self.assertEqual(sorted(names), sorted(p.node_list))
+        view = p.sources_view()
+        rows = {r["id"]: r for r in view["sources"]}
+        self.assertEqual(2, len(rows))
+        self.assertEqual(2, view["runtime_node_count"])
+        self.assertEqual(2, view["merged_total"])
+        self.assertEqual(0, view["count_diff"])
+        for row in rows.values():
+            self.assertEqual(1, row["node_count"])
+            self.assertEqual(1, row["loaded_count"])
+            self.assertEqual(1, row["merged_count"])
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            code, vdata = self.req("/api/v1/sources")
+        self.assertEqual(200, code, vdata)
+        self.assertEqual(2, vdata["runtime_node_count"])
+        self.assertEqual(2, vdata["merged_total"])
+        self.assertEqual(0, vdata["count_diff"])
+
+    def test_history_restore_invalid_and_reload_failure_roll_back(self):
+        p = self._restore_test_pool()
+        hist_b = self._seed_restore_history(p)
+        before = self._source_state_snapshot(p)
+        real_reload = p.reload
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise m.ConfigError("reload boom")
+            return real_reload()
+
+        p.reload = flaky
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            code, data = self.req("/api/v1/history/restore", "POST",
+                                  json.dumps({"file": hist_b}))
+        self.assertEqual(409, code, data)
+        self.assertIn("reload boom", data.get("error", ""))
+        self.assertEqual(before, self._source_state_snapshot(p),
+                         "reload 失败必须整体回滚来源/来源文件/source.yaml/runtime")
+        self.assertEqual(["a-01"], p.node_list)
+        # 无效历史文件：拒绝且不改任何来源/磁盘状态。
+        p.reload = real_reload
+        bad_name = "bad-history.yaml"
+        with open(os.path.join(p.hist_dir, bad_name), "wb") as fh:
+            fh.write(b"proxies: [broken\n")
+        before2 = self._source_state_snapshot(p)
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            code, data = self.req("/api/v1/history/restore", "POST",
+                                  json.dumps({"file": bad_name}))
+        self.assertEqual(409, code, data)
+        self.assertEqual(before2, self._source_state_snapshot(p),
+                         "无效历史文件不得改动来源/磁盘状态")
+        # 恢复后正常恢复仍可成功。
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            code, data = self.req("/api/v1/history/restore", "POST",
+                                  json.dumps({"file": hist_b}))
+        self.assertEqual(200, code, data)
+        self.assertEqual(2, data["reload"]["nodes"])
+
     def test_config_endpoint_reports_history_usage(self):
         # 这个目录占多少、上限多少、上次清理删了什么：/api/v1/config 与 /status
         # 必须给同一份服务端视图；这里钉住路由确实把它带出来了。
@@ -1563,6 +1792,59 @@ class TestApi(unittest.TestCase):
                                json.dumps({"id": "nope", "cron": "* * * * *"}))
             self.assertEqual(409, code)
         finally:
+            FakePool.sources = old_sources
+
+    def test_cron_route_impossible_expressions_400_and_no_mutation(self):
+        # 用真实 Pool 走 route + set_source_cron + sources.json 落盘，验证
+        # 永不匹配 cron 被 400 拒绝后原 cron/next_run 与磁盘内容都不动。
+        p = self._restore_test_pool()
+        p.add_source(self._restore_test_cfg("a-01", prefix="a"), "sub.yaml",
+                     url="https://sub.example/sub")
+        sid = p.sources[0]["id"]
+        p.set_source_cron(sid, "*/5 * * * *")
+        with open(p.sources_index_path, "rb") as fh:
+            before_disk = fh.read()
+        before_mem = json.loads(json.dumps(p.sources))
+        with mock.patch.object(srv, "POOL", p), \
+                mock.patch.object(srv, "ROOT", p.root):
+            for expr in ("0 0 31 2 *", "0 0 30 2 *", "0 0 31 4 *"):
+                with self.subTest(expr=expr):
+                    code, data = self.req(
+                        "/api/v1/sources/cron", "POST",
+                        json.dumps({"id": sid, "cron": expr}))
+                    self.assertEqual(400, code, data)
+                    self.assertIn("没有匹配时刻", data["error"])
+                    self.assertEqual(before_mem, p.sources,
+                                     "永不匹配 cron 不得改原 cron/next_run")
+                    with open(p.sources_index_path, "rb") as fh:
+                        self.assertEqual(before_disk, fh.read(),
+                                         "永不匹配 cron 不得落盘")
+
+    def test_import_url_impossible_cron_keeps_existing_sources(self):
+        old_pool = srv.POOL
+        old_sources = FakePool.sources
+        try:
+            srv.POOL = FakePool()
+            FakePool.sources = [
+                {"id": "s1", "name": "sub", "url": "https://sub.example/sub",
+                 "enabled": True, "order": 0, "cron": "*/5 * * * *",
+                 "next_run": 1700000300.0}]
+            before = json.loads(json.dumps(FakePool.sources))
+            with mock.patch.object(srv, "_fetch_source_for_pool") as fetcher:
+                for expr in ("0 0 31 2 *", "0 0 30 2 *"):
+                    with self.subTest(expr=expr):
+                        code, data = self.req(
+                            "/api/v1/config/import_url", "POST",
+                            json.dumps({"url": "https://sub.example/new",
+                                        "cron": expr}))
+                        self.assertEqual(400, code, data)
+                        self.assertIn("没有匹配时刻", data["error"])
+                        self.assertEqual([], fetcher.call_args_list,
+                                         "永不匹配 cron 必须在拉取前拒绝")
+                        self.assertEqual(before, FakePool.sources,
+                                         "拒绝后不得改原来源/cron")
+        finally:
+            srv.POOL = old_pool
             FakePool.sources = old_sources
 
     def test_import_url_invalid_cron_400_without_fetch(self):
