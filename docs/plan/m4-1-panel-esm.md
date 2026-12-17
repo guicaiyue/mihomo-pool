@@ -5,6 +5,7 @@
 > 分支：`refactor/m4-1-panel-esm`（只推 `origin`，不推/不改 `master`，不 tag、不发布）。
 > PR：https://github.com/guicaiyue/mihomo-pool/pull/149
 > 范围：只改面板静态前端、对应测试/工具/冒烟脚本与本文档；不碰 Python 后端、部署/危险区、`tests/run_all.py` 模块清单、`tests/fixtures/api_contract_snapshot.json`。
+> 同步：2026-12-17 M1-1 已合并到 master（`b594731bf6cd4e13a367cbd54c10a019db19e233`）；本分支已 rebase 到 `origin/master`，保留 M1-1 的新守卫/测试与 M4-1 全部改动，见文末「M1-1 合并后同步」节。
 > item 244：claim `RUN 9f93909c-d4a6-4cac-85fe-06675706c9e8`（产品体验 v4 复验发现合并行单行测速 toast 取首个别名 853ms，与行最佳 285ms 不一致；2026-12-17 在本分支追加独立 commit 修复并补负例）。
 > 独立检查退回修复：check-m4-1.md 结论 `0 BLOCKER / 2 MAJOR / 2 MINOR / 3 NIT`，本轮修 MAJOR-1（链式 toast 名字/延迟/路径同源）、MAJOR-2（data-act ↔ 委托分支自动化守卫），并补 MINOR-1/2 与 NIT-1/2；同一分支继续追加独立 commit，不 merge/tag/push master。
 
@@ -19,6 +20,7 @@
 - 2026-12-17（M4-1 初版）：`mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`
 - 2026-12-17（item 244 追加修复轮）：`mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`（顺序与本次交棒回执一致）
 - 2026-12-17（独立检查退回修复轮）：沿用会话已加载的 `mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`（本轮无新增 skill，保持同一顺序与交棒回执一致）
+- 2026-12-17（M1-1 合并后同步轮）：沿用 `mihomopool-dev` → `pipeline-dev` → `leader` → `neat-freak`（同步 `origin/master` 与集成门禁核对）
 - 交棒前已按 `neat-freak` 清点：无未跟踪临时文件（忽略目录 `.local/` 仍为本地辅助，不入库），文档/计划与代码、门禁数字一致。
 
 ## 基线（动手前实测，2026-12-17，基线 `9722daaa86b9`）
@@ -207,3 +209,16 @@
 - [x] 8. 交棒前清场、核对 plan 与最终改动/数字一致；提交推 `origin` 分支并开 PR。
 - [x] 9. item 244：合并行单行测速 toast 改用 `nodeTestOutcome` 最佳别名/延迟（单节点原行为保留），补 `TestMergedNodeTestToast` 负例先红后绿、nodes smoke 场景，更新 plan/PR 并追加独立 commit。
 - [x] 10. 独立检查退回修复：MAJOR-1 链式 toast 同源（红→绿）、MAJOR-2 data-act/委托对账守卫（变异 4 项均红）、MINOR-1/2、NIT-1/2；追加独立 commit 并更新 PR/plan。
+
+
+## M1-1 合并后同步（2026-12-17）
+
+- **同步来源**：M1-1 合并提交 `b594731bf6cd4e13a367cbd54c10a019db19e233`（PR #148，base `9722daa`）；执行 `git fetch origin master` 后 `git rebase origin/master`，4 个本分支提交全部成功 replay（无冲突；`c9efaed`→`3b5e893`、`3ed63ff`→`d17822d`、`9715458`→`874eca2`、`1dc463e`→`165cb93`，随后本计划同步提交为新 head）。
+- **保留核对**：M1-1 的 `tests/import_guard.py`、`tests/import_probe.py`、`tests/test_architecture.py`、`tests/test_composition_root.py`、`tests/run_all.py` 模块清单（含 `test_composition_root`、模块加载不再 flock）/`tests/webfixture.py` 等原样保留（`git diff --name-status origin/master..HEAD` 对 M1-1 后端/守卫生成无改动；仅 `tests/test_mgr.py` 保留原排序基线修正）；`test_panel_js` 引用已落在 `mihomo_pool/adapters/web/handler.py`/`views.py`/`runtime/localnode.py`，`test_api` 的 `make_app`/`self.app.pool`/`make_handler` 与 `test_docs` 的 `_production_sources`/`_panel_source` 同时存在；M4-1 的 23 个 ESM、5 smoke、事件委托/data-act 守卫、item 244 最佳 toast 及检查退回修复（链式同源、主题监听）全部保留。
+- **集成门禁（rebase 后，实际输出）**：
+  - `/home/xirizhi/Projects/mihomo-pool/.venv/bin/python tests/run_all.py`：`Ran 1016 tests in 66.941s`，`OK`，`1016/1016 passed`（0 skip；较 rebase 前 1001 增加 M1-1 的 15 条架构/组合根守卫）
+  - 针对性 M1-1：`python -m unittest tests.test_architecture tests.test_composition_root`：`Ran 32 tests in 1.920s`，`OK`
+  - `tests/test_panel_js.py`：`Ran 126 tests in 3.061s`，`OK`（含 M4-1/data-act/item 244/主题监听）
+  - `node --check` 23 个 `static/js/*.js`：全部通过；`node tools/ui-audit.mjs`：`52 pass / 0 warn / 0 fail · 14 项检查域`（`ui-audit: OK`）；`node tools/contrast-check.mjs`：`42/42 过 4.5:1`
+  - 5 个 panel smoke 独立运行全 rc=0：nodes（`conflict OK` + 此前 `merged toast OK · 测速完成：slow 285ms`）、zones（`OK · 手写 1 行 / 分区 2 行`）、members（`OK`）、freshness（三态 `OK`）、auth（`OK`，4 场景）
+  - `git diff --name-status origin/master..HEAD` 无后端/API/数据/部署/danger 改动；分支保持 OPEN，未 merge/tag/push master。
