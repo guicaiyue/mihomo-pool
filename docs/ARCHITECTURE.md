@@ -123,7 +123,7 @@ domain ──> 仅 stdlib + 纯逻辑（不得反向依赖 app/adapters/runtime/
 | `server.py` 行数 | 1047 |
 | `server.py` 唯一 `/api/v1` 路径 / method+path | 35 / 36（13 GET + 23 POST，PR-D item 209 有意新增 `/api/v1/sources/cron`；PR-C 已新增 `/api/v1/nodes/chain`） |
 | `index.html` 行数 / `<script>` / 内联 `on*=` | 3472 / 4 / 57 |
-| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 883；PR-D 新增订阅 cron/调度/diff 24 条后 907，退回修复补 5 条后 912（当轮实测）；`tests/run_all.py` 加载 13 个模块） |
+| 测试总数 | 827（RFC §7 基线；M0-1 830；M0-2 854；PR-A 854；PR-B 866；PR-C 883；PR-D 新增订阅 cron/调度/diff 24 条后 907，退回修复补 5 条后 912；item 210/206 追加修复后 926；item 215 治理守卫后 938（当轮实测）；`tests/run_all.py` 加载 14 个模块） |
 
 目标预算（新增/重构代码执行；旧 `mihomo_mgr.py` 作为遗留基线由 M1/M2/M5 拆分）：
 
@@ -255,6 +255,8 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 - 状态文件清单守卫：`tests/fixtures/state_files_snapshot.json` 冻结代码文件名常量、
   `docs/STATE_MIGRATION_MATRIX.md` 必含名字与 `sources_json_schedule_fields`（item 209）；不依赖真实 `runtime/` 文件；
 - `pipeline.conf` gate 三条命令未放宽、`tests/run_all.py` 仍把 SKIP 当失败（只读断言）；
+- 项目 skill 契约守卫：`tests/test_skill_contract.py` 断言 `mihomopool-{dev,check,release}` 的必填章节/关键词（影响面清单、负例测试、不变量/反例实验、四类边界、已加载、隔离前置、worker 重试/接管），helper 负例自测保证缺项会真红；
+- 四类边界行为回归：历史恢复同步与回滚、`ipq_enabled=0` 纯度账本、多来源 `diff.analysis` 按来源归属与视图、cron 永不匹配表达式拒绝且不落盘（`tests/test_mgr.py`/`tests/test_api.py`）；
 - 未来 `mihomo_pool/` 包骨架：包存在即强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
   `domain` 无 I/O/环境/直接时钟、依赖方向、import 无模块级副作用；旧大文件只记基线快照，
   不冻结成永久上限。
