@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* panel-zones-smoke — 没有浏览器时验「端口」页的两块表。
  *
- * 用最小 DOM 跑 index.html 里的面板脚本，喂一份假 /api/v1/portentries：
+ * 真 import static/js/main.js（原生 ESM）跑面板模块（共享 panel-runtime 最小 DOM），喂一份假 /api/v1/portentries：
  * 断言手写条目表只放手写条目、国家分区表画国家/节点/阈值/端口（0 端口写「未分配」，
  * 零节点的国家整行置灰）、设置页的国家→端口绑定能解析也能回显、保存时三个新键真的发出去，
  * 以及「测通」真的从「测试中…」走到行内结果（item 150）。
@@ -10,49 +10,13 @@
  * 退出码 1 = 渲染断言失败。它在 gate 里（`tests/test_panel_js.py` 的
  * `TestPanelSmokeScripts` 以子进程真跑它），所以改面板把它跑红就合不进去；也能单独跑。
  */
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 import assert from 'node:assert';
+import { makeDocument, installRuntime, flush } from './panel-runtime.mjs';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
-const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-const code = blocks[blocks.length - 1];
-
-function makeEl(id) {
-  return {
-    id, value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
-    dataset: {}, options: [], selectedOptions: [], style: {},
-    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
-    addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
-    closest() { return { classList: { toggle() {} } }; },
-  };
-}
-const els = {};
-const el = sel => (els[sel] = els[sel] || makeEl(sel));
-
-const document = {
-  querySelector: sel => el(sel),
-  querySelectorAll: () => [],
-  getElementById: id => el('#' + id),
-  documentElement: Object.assign(makeEl('html'), {
-    getAttribute() { return 'auto'; }, setAttribute() {},
-  }),
-  addEventListener() {}, createElement: () => makeEl('created'), body: makeEl('body'),
-};
-const context = {
-  document,
-  window: {},
-  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
-  location: { search: '', pathname: '/', hash: '' },
-  history: { replaceState() {} },
-  fetch: async () => { throw new Error('unexpected fetch'); },
-  setTimeout, clearTimeout, console, URLSearchParams,
-};
-vm.createContext(context);
-vm.runInContext(code, context);
+globalThis.__MPOOL_MANUAL_BOOT__ = true;
+const doc = makeDocument();
+const el = doc.el;
+const document = doc.document;
 
 // 手写一条 20005；自动两条：JP 有 2 个成员、HK 阈值内 0 个（条目已停用、端口未分配）。
 const portentries = {
@@ -84,13 +48,22 @@ const status = {
 };
 const settings = { ok: true, settings: status.status.settings };
 
-context.__routes = { '/api/v1/portentries': portentries, '/api/v1/status': status, '/api/v1/settings': settings };
-context.__calls = [];
-vm.runInContext('__calls=[]; ' +
-  'api=async function(path,opt){__calls.push({path:path,body:opt&&opt.body});' +
-  'return __routes[path]||{ok:true};};', context);
+const routes = { '/api/v1/portentries': portentries, '/api/v1/status': status, '/api/v1/settings': settings };
+let calls = [];
+async function fakeFetch(path, opt) {
+  calls.push({ path, body: opt && opt.body });
+  let val = Object.prototype.hasOwnProperty.call(routes, path) ? routes[path] : { ok: true };
+  if (val && typeof val.then === 'function') val = await val;
+  return { ok: val.ok !== false, status: val.ok === false ? 409 : 200, json: async () => val };
+}
+installRuntime({ document, fetch: fakeFetch });
+const main = await import('../static/js/main.js');
+const ports = await import('../static/js/ports.js');
+const settingsMod = await import('../static/js/settings.js');
+const fmt = await import('../static/js/format.js');
+main.initStatic();
 
-await vm.runInContext('loadPortEntries()', context);
+await ports.loadPortEntries();
 
 const manual = el('#ports-body').innerHTML;
 assert(manual.includes('手写池'), '手写条目没画出来');
@@ -111,17 +84,17 @@ assert(hint.includes('1000ms'), '提示里没写阈值：' + hint);
 assert(hint.includes('当前 1 个国家'), '提示里的「有几个国家有端口」不对：' + hint);
 
 // item 56：关闭状态下那句提示以前让人点「立即同步」看预算——那条路径只会清条目、回 0 个国家。
-context.__routes['/api/v1/portentries'] = { ...portentries, zone_enabled: false };
-await vm.runInContext('loadPortEntries()', context);
+routes['/api/v1/portentries'] = { ...portentries, zone_enabled: false };
+await ports.loadPortEntries();
 const offHint = el('#zones-hint').textContent;
 assert(offHint.includes('下表已按这个阈值算好'), '关闭状态提示要写「表已按当前阈值算好」：' + offHint);
 assert(offHint.includes('打开「设置」页的 country_zones 才会真的建条目'),
   '关闭状态提示要写「打开开关才会真的建条目」：' + offHint);
 assert(!/立即同步[^。；]*先看会分/.test(offHint), '关闭状态提示不许再让人点「立即同步」看预算：' + offHint);
-context.__routes['/api/v1/portentries'] = portentries;
+routes['/api/v1/portentries'] = portentries;
 
 // 预览：走只读路由，toast 是验收口径原话，明细落在页面上
-context.__routes['/api/v1/zones/preview'] = {
+routes['/api/v1/zones/preview'] = {
   ok: true, enabled: false, threshold_ms: 800, entries: 2,
   ports: { HK: 20000, JP: 20001 },
   zones: [
@@ -130,9 +103,9 @@ context.__routes['/api/v1/zones/preview'] = {
   ],
 };
 el('#zone-preview-ms').value = '800';
-context.__calls = [];
-await vm.runInContext('previewZones()', context);
-const previewCall = context.__calls.find(c => c.path === '/api/v1/zones/preview');
+calls = [];
+await ports.previewZones();
+const previewCall = calls.find(c => c.path === '/api/v1/zones/preview');
 assert(previewCall, '预览没打 /api/v1/zones/preview');
 assert.deepStrictEqual(JSON.parse(previewCall.body), { threshold_ms: 800 },
   '预览要把阈值原样发出去：' + previewCall.body);
@@ -143,9 +116,9 @@ assert(detail.includes('日本（JP） 2/3 个节点 → 端口 20001'), '预览
 assert(detail.includes('香港（HK） 1/2 个节点 → 端口 20000'), '预览明细缺香港：' + detail);
 
 // 设置页：绑定回显 / 解析 / 保存时三个键都发出去
-assert.strictEqual(vm.runInContext('bindingsText({HK:20011,JP:20010})', context), 'HK=20011\nJP=20010');
+assert.strictEqual(fmt.bindingsText({ HK: 20011, JP: 20010 }), 'HK=20011\nJP=20010');
 assert.deepStrictEqual(
-  JSON.parse(JSON.stringify(vm.runInContext("parseBindings('jp=20012\\nHK:20013\\n乱写一行')", context))),
+  fmt.parseBindings('jp=20012\nHK:20013\n乱写一行'),
   { JP: 20012, HK: 20013, '乱写一行': 0 }, '绑定解析要认大小写/冒号，坏行原样留着让后端报错');
 
 el('#s-nname').value = 'home';
@@ -158,9 +131,10 @@ el('#s-ipq').value = '1';
 el('#s-zones').value = '1';
 el('#s-zone-ms').value = '1500';
 el('#s-zone-bind').value = 'JP=20010';
-context.__calls = [];
-await vm.runInContext('saveSettings()', context);
-const saved = context.__calls.find(c => c.path === '/api/v1/settings');
+calls = [];
+await settingsMod.saveSettings();
+await flush();
+const saved = calls.find(c => c.path === '/api/v1/settings');
 assert(saved, '保存设置没打 /api/v1/settings');
 const body = JSON.parse(saved.body);
 assert.strictEqual(body.country_zones, 1);
@@ -170,8 +144,8 @@ assert.deepStrictEqual(JSON.parse(JSON.stringify(body.country_bindings)), { JP: 
 // ── item 150：测通的行内三态（进行中 → 结果）──
 // 用一个自己控制的 Promise 卡住接口，才能看到「测试中…」那一帧；放行后结果留在行里。
 let resolveProbe = null;
-context.__routes['/api/v1/portentries/probe'] = new Promise(res => { resolveProbe = res; });
-const probePromise = vm.runInContext('probeEntry(20005)', context);
+routes['/api/v1/portentries/probe'] = new Promise(res => { resolveProbe = res; });
+const probePromise = ports.probeEntry(20005);
 const running = el('#ports-body').innerHTML;
 assert(/data-act="pe-probe"[^>]*disabled/.test(running),
   '点测通后这一行的按钮要禁用：' + running.slice(0, 400));
@@ -188,3 +162,4 @@ assert(done.includes('data-probe-port="20005"'), '结果元素要标端口，重
 
 console.log('panel-zones-smoke: OK · 手写 ' + (manual.match(/<tr/g) || []).length +
   ' 行 / 分区 ' + portentries.zones.length + ' 行');
+process.exit(0);
