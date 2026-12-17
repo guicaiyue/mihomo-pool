@@ -1,6 +1,7 @@
 # item 219（RFC M1-1）：组合根与去 import 副作用
 
-> 分支 `refactor/m1-1-composition-root`（从 `origin/master` `9722daa` 切出，含 postcheck 合并提交）。
+> 分支 `refactor/m1-1-composition-root`（PR #148，从 `origin/master` `9722daa` 切出，含 postcheck 合并提交）；
+> 实现提交 `c8b3a00191b6ce4a6fadc98a5c68279d745c60d7`（本计划文档随后续文档提交更新，最终 head 见 PR/回执）。
 > 只做 RFC M1-1：包骨架 + 组合根 + 去 import 副作用 + `POOL` 显式注入 + `server.py` 变薄 +
 > 测试迁移/去 import flock。不做 M1-2 领域抽取/差分，不做 M2 Store/迁移，不改 API 行为/契约/
 > 默认值/端口/路由/部署件，不 tag/不发布，不碰生产/NAS/危险区。
@@ -303,7 +304,7 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
   条件副作用；架构测试原有模块级副作用守卫、模块 ≤1000 行、函数 ≤80 行、层依赖/domain 纯度均通过。
 - 未改危险区：`start.sh`/`stop.sh`/`deploy.sh`/`Dockerfile`/`deploy/`/`.env`/`bin/mihomo`/
   `index.html`/`static/`/`pipeline.conf`/CI/仓库 `runtime/`、`configs/`、`MPOOL_TOKEN`/鉴权逻辑/
-  端口段/生产/NAS/tag 均未触碰；仅拟提交当前 worktree 分支并推 origin。
+  端口段/生产/NAS/tag 均未触碰；已提交当前 worktree 分支并推 origin（PR #148）。
 
 ### 偏差与回滚
 
