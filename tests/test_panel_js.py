@@ -5761,7 +5761,12 @@ class TestGlobeWiring(unittest.TestCase):
         self.assertIn("landDots", self.globe, "globe.js 不再读 landDots（陆地点阵）")
 
     def test_backend_gives_geo(self):
-        src = open(os.path.join(ROOT, "mihomo_mgr.py"), encoding="utf-8").read()
+        # 节点行现在由 domain 派生（item 229）：`mihomo_mgr.nodes_view` 只喂数据，
+        # 行本身的键在 `mihomo_pool/domain/views.py:node_row`。两处拼起来才是这条
+        # 断言的完整对象——判据与文案不变，只是跟着代码搬家。
+        src = "".join(
+            open(os.path.join(ROOT, rel), encoding="utf-8").read()
+            for rel in ("mihomo_mgr.py", os.path.join("mihomo_pool", "domain", "views.py")))
         self.assertIn('"geo": geo', src, "节点视图不再回 geo，地球仪拿不到坐标")
         self.assertIn('"geo_source": geo_source', src, "节点视图不再回 geo_source")
         self.assertIn("def node_geo(", src, "node_geo 被删了")

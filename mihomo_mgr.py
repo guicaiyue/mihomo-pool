@@ -26,6 +26,78 @@ import uuid
 
 import yaml
 
+# ── 纯领域（M1-2）：实现已抽到 mihomo_pool.domain.*，这里只再导出同名符号 ──────
+# 本文件内与外部（server.py / 测试 / 适配层）都继续按旧名字引用；函数体在 domain，
+# 不依赖本模块，也不做任何 IO / 时钟 / 环境读取。
+from mihomo_pool.domain import config as _domain_config  # noqa: E402
+from mihomo_pool.domain import entries as _domain_entries  # noqa: E402
+from mihomo_pool.domain import geo as _domain_geo  # noqa: E402
+from mihomo_pool.domain import listeners as _domain_listeners  # noqa: E402
+from mihomo_pool.domain import quality as _domain_quality  # noqa: E402
+from mihomo_pool.domain import sources as _domain_sources  # noqa: E402
+from mihomo_pool.domain import views as _domain_views  # noqa: E402
+from mihomo_pool.domain import zones as _domain_zones  # noqa: E402
+from mihomo_pool.domain.errors import (  # noqa: E402
+    ConfigError, ControllerError, LocalNodeUnavailable, PoolError, SourceFetchError)
+
+DEFAULT_PORT_RANGE = _domain_config.DEFAULT_PORT_RANGE
+PORT_RANGE_MIN = _domain_config.PORT_RANGE_MIN
+PORT_RANGE_MAX = _domain_config.PORT_RANGE_MAX
+DEFAULT_TEST_URL = _domain_config.DEFAULT_TEST_URL
+ENTRY_MODES = _domain_config.ENTRY_MODES
+DEFAULT_SETTINGS = _domain_config.default_settings()
+STATE_FILE_CONSEQUENCE = _domain_config.STATE_FILE_CONSEQUENCE
+POOL_PREFIX = _domain_entries.POOL_PREFIX
+COUNTRY_CENTROID = _domain_geo.COUNTRY_CENTROID
+COUNTRY_LABELS = _domain_geo.COUNTRY_LABELS
+COUNTRY_NAME_CODES = _domain_geo.COUNTRY_NAME_CODES
+COUNTRY_LABEL_CODES = {label: code for code, label in COUNTRY_LABELS.items()}
+ZONE_NAME_PREFIX = _domain_zones.ZONE_NAME_PREFIX
+PROBE_STATE_TTL_S = _domain_views.PROBE_STATE_TTL_S
+CHAIN_STATE_LABELS = _domain_views.CHAIN_STATE_LABELS
+LISTENER_OK = _domain_listeners.LISTENER_OK
+LISTENER_FOREIGN = _domain_listeners.LISTENER_FOREIGN
+LISTENER_NONE = _domain_listeners.LISTENER_NONE
+LISTENER_UNKNOWN = _domain_listeners.LISTENER_UNKNOWN
+IPQ_SOURCES = _domain_quality.IPQ_SOURCES
+IPQ_GEO_KEYS = _domain_quality.IPQ_GEO_KEYS
+_IPQ_KW = _domain_quality._IPQ_KW
+
+clean_country_bindings = _domain_config.clean_country_bindings
+parse_port_range = _domain_config.parse_port_range
+backoff_delay = _domain_config.backoff_delay
+size_text = _domain_config.size_text
+keywords_split = _domain_config.keywords_split
+keywords_match = _domain_config.keywords_match
+quality_tags = _domain_quality.quality_tags
+node_availability = _domain_quality.node_availability
+auto_test_counts = _domain_quality.auto_test_counts
+stable_index = _domain_quality.stable_index
+num_or_none = _domain_quality.num_or_none
+ipq_asn_kw = _domain_quality.ipq_asn_kw
+_ipq_scored_parts = _domain_quality.ipq_scored_parts
+ipq_score = _domain_quality.ipq_score
+ipq_score_sources = _domain_quality.ipq_score_sources
+ipq_record_sources = _domain_quality.ipq_record_sources
+ipq_info_geo_ts = _domain_quality.ipq_info_geo_ts
+ipq_geo_complete = _domain_quality.ipq_geo_complete
+ipq_risk_label = _domain_quality.ipq_risk_label
+haversine_km = _domain_geo.haversine_km
+name_region_hint = _domain_geo.name_region_hint
+country_code = _domain_geo.country_code
+country_label = _domain_geo.country_label
+_listen_note = _domain_listeners.listen_note
+
+
+def state_file_consequence(path):
+    """状态文件路径 → 读不出来时的后果一句话（basename 由这里取，domain 不碰 os）。"""
+    return _domain_config.state_file_consequence(os.path.basename(path))
+
+
+def _num_or_none(value):
+    """兼容旧私有名：数值原样返回，其余 None（见 domain.quality.num_or_none）。"""
+    return _domain_quality.num_or_none(value)
+
 IPQ_TTL = 172800
 NODE_IP_TTL = 21600
 # 每轮探测的时间/数量预算：294 个节点 × 每个多端点/每节点上限 16.5 秒会把一轮
@@ -51,17 +123,11 @@ AUTO_GEO_FOLLOWUP_MAX = 2
 GROUP_PROBE = "HUB-PROBE"
 PREFIX = "HUB-"
 # 端口条目生成的组/代理名一律用这个前缀；Controller.nodes() 不把它们当节点。
-POOL_PREFIX = "POOL-"
-ENTRY_MODES = ("random", "sticky", "specify", "chain")
-DEFAULT_PORT_RANGE = (20000, 20999)
 # 端口必须是 5 位数（10000-65535）；范围本身也在这里面校验。
-PORT_RANGE_MIN = 10000
-PORT_RANGE_MAX = 65535
 PORT_KEYS = ("port", "socks-port", "mixed-port", "redir-port", "tproxy-port")
 GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 SPECIAL_PROXIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "PASS-RULE"}
 BUILTIN_TYPES = {"Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible"}
-DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
 
 # ── 订阅来源 cron 定时刷新（item 209，stdlib 实现） ──────────────────────────
 # 支持 5 段（分 时 日 月 周）：* / 列表 , / 范围 - / 步长 /；周几 0-7（0/7=周日）。
@@ -264,86 +330,17 @@ CORE_LOG_CHECK_S = 60.0                 # _supervise() 里这条定期检查的�
 
 # 国家/地区质心（粗，够用来估 RTT）。节点名字里通常带地区前缀（AE-slow、JP-fiber…），
 # 拿不到实测地理时用它兜底；键是两位码，值是该国大致中心点。
-COUNTRY_CENTROID = {
-    "AE": (24.0, 54.0), "AR": (-34.0, -64.0), "AT": (47.5, 14.5), "AU": (-25.0, 134.0),
-    "BE": (50.8, 4.5), "BG": (42.7, 25.5), "BO": (-17.0, -65.0), "BR": (-10.0, -55.0),
-    "CA": (56.0, -106.0), "CH": (46.8, 8.2), "CL": (-33.0, -70.0), "CN": (35.0, 105.0),
-    "CO": (4.0, -73.0), "CZ": (49.8, 15.5), "DE": (51.0, 10.0), "DK": (56.0, 10.0),
-    "EE": (58.6, 25.0), "EG": (27.0, 30.0), "ES": (40.0, -4.0), "FI": (64.0, 26.0),
-    "FR": (46.0, 2.0), "GB": (54.0, -2.0), "GE": (42.0, 43.5), "GR": (39.0, 22.0),
-    "HK": (22.3, 114.2), "HR": (45.1, 15.2), "HU": (47.0, 19.5), "ID": (-2.0, 118.0),
-    "IE": (53.0, -8.0), "IL": (31.5, 34.9), "IN": (21.0, 78.0), "IR": (32.0, 53.0),
-    "IT": (42.8, 12.5), "JP": (36.2, 138.3), "KE": (0.0, 37.9), "KH": (12.6, 104.9),
-    "KR": (36.5, 127.9), "KZ": (48.0, 67.0), "LA": (19.9, 102.5), "LK": (7.9, 80.8),
-    "LT": (55.2, 23.9), "LU": (49.8, 6.1), "LV": (56.9, 24.6), "MA": (32.0, -6.0),
-    "MD": (47.4, 28.4), "MM": (19.8, 96.1), "MN": (46.9, 103.8), "MX": (23.6, -102.6),
-    "MY": (4.2, 102.0), "NG": (9.1, 8.7), "NL": (52.2, 5.3), "NO": (61.0, 8.5),
-    "NP": (28.4, 84.1), "NZ": (-41.0, 174.0), "PA": (8.5, -80.8), "PE": (-10.0, -76.0),
-    "PH": (12.9, 121.8), "PK": (30.4, 69.3), "PL": (52.0, 19.4), "PT": (39.6, -8.0),
-    "PY": (-23.4, -58.4), "QA": (25.3, 51.2), "RO": (45.9, 24.9), "RS": (44.0, 21.0),
-    "RU": (61.5, 105.0), "SA": (24.0, 45.0), "SE": (62.0, 15.0), "SG": (1.35, 103.8),
-    "SI": (46.1, 14.8), "SK": (48.7, 19.7), "TH": (15.0, 101.0), "TR": (39.0, 35.0),
-    "TW": (23.7, 121.0), "UA": (49.0, 32.0), "US": (39.0, -98.0), "UY": (-33.0, -56.0),
-    "UZ": (41.4, 64.6), "VE": (8.0, -66.0), "VN": (16.0, 108.0), "ZA": (-29.0, 24.0),
-}
 
 # 国家分区的展示名。键必须和 COUNTRY_CENTROID 一致：节点能算出地理位置才谈得上
 # 「这个国家」，两张表各写各的会造出「能分区但估不出 RTT」的幽灵国家。
-COUNTRY_LABELS = {
-    "AE": "阿联酋", "AR": "阿根廷", "AT": "奥地利", "AU": "澳大利亚", "BE": "比利时",
-    "BG": "保加利亚", "BO": "玻利维亚", "BR": "巴西", "CA": "加拿大", "CH": "瑞士",
-    "CL": "智利", "CN": "中国", "CO": "哥伦比亚", "CZ": "捷克", "DE": "德国",
-    "DK": "丹麦", "EE": "爱沙尼亚", "EG": "埃及", "ES": "西班牙", "FI": "芬兰",
-    "FR": "法国", "GB": "英国", "GE": "格鲁吉亚", "GR": "希腊", "HK": "香港",
-    "HR": "克罗地亚", "HU": "匈牙利", "ID": "印度尼西亚", "IE": "爱尔兰", "IL": "以色列",
-    "IN": "印度", "IR": "伊朗", "IT": "意大利", "JP": "日本", "KE": "肯尼亚",
-    "KH": "柬埔寨", "KR": "韩国", "KZ": "哈萨克斯坦", "LA": "老挝", "LK": "斯里兰卡",
-    "LT": "立陶宛", "LU": "卢森堡", "LV": "拉脱维亚", "MA": "摩洛哥", "MD": "摩尔多瓦",
-    "MM": "缅甸", "MN": "蒙古", "MX": "墨西哥", "MY": "马来西亚", "NG": "尼日利亚",
-    "NL": "荷兰", "NO": "挪威", "NP": "尼泊尔", "NZ": "新西兰", "PA": "巴拿马",
-    "PE": "秘鲁", "PH": "菲律宾", "PK": "巴基斯坦", "PL": "波兰", "PT": "葡萄牙",
-    "PY": "巴拉圭", "QA": "卡塔尔", "RO": "罗马尼亚", "RS": "塞尔维亚", "RU": "俄罗斯",
-    "SA": "沙特阿拉伯", "SE": "瑞典", "SG": "新加坡", "SI": "斯洛文尼亚", "SK": "斯洛伐克",
-    "TH": "泰国", "TR": "土耳其", "TW": "台湾", "UA": "乌克兰", "US": "美国",
-    "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VE": "委内瑞拉", "VN": "越南", "ZA": "南非",
-}
 
 # 纯度探测走 ip-api，它给的是英文全名（Hong Kong / Japan / United States），
 # 而名字兜底给的是两位码（HK）——不折成同一套键，同一个国家会被拆成两个分区。
-COUNTRY_NAME_CODES = {
-    "hong kong": "HK", "hongkong": "HK", "hong kong sar": "HK",
-    "japan": "JP", "singapore": "SG", "taiwan": "TW", "china": "CN",
-    "mainland china": "CN", "south korea": "KR", "korea": "KR", "republic of korea": "KR",
-    "united states": "US", "united states of america": "US", "usa": "US",
-    "united kingdom": "GB", "great britain": "GB", "england": "GB", "uk": "GB",
-    "russia": "RU", "russian federation": "RU", "ukraine": "UA",
-    "netherlands": "NL", "the netherlands": "NL", "germany": "DE", "france": "FR",
-    "italy": "IT", "spain": "ES", "portugal": "PT", "switzerland": "CH",
-    "austria": "AT", "belgium": "BE", "denmark": "DK", "sweden": "SE",
-    "norway": "NO", "finland": "FI", "poland": "PL", "czechia": "CZ",
-    "czech republic": "CZ", "slovakia": "SK", "slovenia": "SI", "hungary": "HU",
-    "romania": "RO", "bulgaria": "BG", "greece": "GR", "croatia": "HR",
-    "serbia": "RS", "estonia": "EE", "latvia": "LV", "lithuania": "LT",
-    "luxembourg": "LU", "ireland": "IE", "georgia": "GE", "moldova": "MD",
-    "canada": "CA", "mexico": "MX", "brazil": "BR", "argentina": "AR",
-    "chile": "CL", "colombia": "CO", "peru": "PE", "venezuela": "VE",
-    "uruguay": "UY", "paraguay": "PY", "bolivia": "BO", "panama": "PA",
-    "australia": "AU", "new zealand": "NZ", "india": "IN", "indonesia": "ID",
-    "malaysia": "MY", "thailand": "TH", "vietnam": "VN", "viet nam": "VN",
-    "philippines": "PH", "turkey": "TR", "turkiye": "TR", "türkiye": "TR",
-    "israel": "IL", "united arab emirates": "AE", "uae": "AE", "qatar": "QA",
-    "saudi arabia": "SA", "egypt": "EG", "morocco": "MA", "nigeria": "NG",
-    "kenya": "KE", "south africa": "ZA", "uzbekistan": "UZ", "kazakhstan": "KZ",
-    "nepal": "NP", "pakistan": "PK", "sri lanka": "LK", "cambodia": "KH",
-    "laos": "LA", "mongolia": "MN", "myanmar": "MM", "iran": "IR",
-}
-COUNTRY_LABEL_CODES = {label: code for code, label in COUNTRY_LABELS.items()}
 
 # 国家分区条目的可见状态前缀：失败写进 last_error（面板顶部与来源卡片都会显示），
 # 成功时只清自己写进去的那条，不动 reload 留下的错误。
 ZONE_ERR_PREFIX = "国家分区同步失败："
 # 自动条目的名字前缀；auto_country 才是身份，名字只是给人看的。
-ZONE_NAME_PREFIX = "自动分区 · "
 
 # 光纤往返约 100km/ms；再给每条链加一个固定握手开销（中转要再拨一次上游）。
 KM_PER_MS = 100.0
@@ -368,187 +365,11 @@ NODE_CHAIN_MAX_HOPS = 4
 
 # chain 条目的三态（面板状态列直接用）：测速不达标只落「慢但可用」，出口路径不变；
 # 「实测不通」只认「测通」明确失败，且结果要在这个秒数内（过期就退回测速口径）。
-PROBE_STATE_TTL_S = 600
-CHAIN_STATE_LABELS = {"ok": "可用", "degraded": "慢但可用", "dead": "实测不通"}
-
-
-def haversine_km(a, b):
-    """两点大圆距离（km）。a/b 都是 (lat, lon)。"""
-    from math import asin, cos, radians, sin, sqrt
-    lat1, lon1 = radians(a[0]), radians(a[1])
-    lat2, lon2 = radians(b[0]), radians(b[1])
-    dlat, dlon = lat2 - lat1, lon2 - lon1
-    h = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
-    return 2 * 6371.0 * asin(sqrt(min(1.0, h)))
-
-
-def name_region_hint(name):
-    """从节点名里猜地区码：`AE-slow`、`JP-Tokyo-h-…`、`HK-Central-h-…` 都取头两段。"""
-    token = str(name or "").strip()
-    if not token:
-        return ""
-    head = token.split("-")[0].split("_")[0].strip().upper()
-    return head if head in COUNTRY_CENTROID else ""
-
-
-def country_code(name, info=None):
-    """节点属于哪个国家（两位码，空串 = 算不出）。
-
-    实测出口国家优先、名字里的地区码兜底。三种写法都要折成同一把键：ip-api 给英文
-    全名（Hong Kong）、ipapi.is 给两位码、面板/节点名给中文名或两位码。不折的话同一个
-    国家会被拆成两个分区，端口也就白白多占一个。
-    """
-    raw = str((info or {}).get("country") or "").strip() if isinstance(info, dict) else ""
-    if raw:
-        key = raw.lower()
-        if key in COUNTRY_NAME_CODES:
-            return COUNTRY_NAME_CODES[key]
-        if raw in COUNTRY_LABEL_CODES:
-            return COUNTRY_LABEL_CODES[raw]
-        head = raw.upper()
-        if head in COUNTRY_CENTROID:
-            return head
-    return name_region_hint(name)
-
-
-def country_label(code):
-    """国家码 → 中文展示名；不认识的原样返回（两位码总比空白强）。"""
-    code = str(code or "").upper()
-    return COUNTRY_LABELS.get(code) or code
-
-
-def clean_country_bindings(raw, port_range, strict=False):
-    """国家→端口绑定：只收两位国家码 + 落在端口范围里的整数端口。
-
-    返回**新 dict**。两个调用点都要它：读 settings（宽容，坏行丢掉）与写 settings
-    （严格，坏行报错）。DEFAULT_SETTINGS 里的 {} 是模块级可变默认值，dict() 只复制
-    引用——所以任何地方都不许原地改，一律换成这里造的新 dict。
-    """
-    out = {}
-    if raw is None:
-        return out
-    if not isinstance(raw, dict):
-        if strict:
-            raise PoolError("country_bindings 要写成 {国家码: 端口}")
-        return out
-    first, last = port_range
-    for code, port in raw.items():
-        code = str(code or "").strip().upper()
-        if code not in COUNTRY_CENTROID:
-            if strict:
-                raise PoolError("country_bindings 里的国家码 %r 不认识（用两位码，如 JP）" % code)
-            continue
-        try:
-            port = int(port)
-        except (TypeError, ValueError):
-            if strict:
-                raise PoolError("country_bindings 里 %s 的端口不是整数：%r" % (code, port)) from None
-            continue
-        if not (first <= port <= last):
-            if strict:
-                raise PoolError("country_bindings 里 %s 的端口 %d 不在允许范围 %d-%d 内"
-                                % (code, port, first, last))
-            continue
-        if port in out.values() and strict:
-            # 一个端口只能属于一个国家：绑重了要么静默丢一个，要么两条 listener 撞口。
-            other = next(k for k, v in out.items() if v == port)
-            raise PoolError("country_bindings 里 %s 和 %s 都绑到了端口 %d" % (other, code, port))
-        out[code] = port
-    return out
-
-
-def backoff_delay(attempt, base_s, cap_s):
-    """第 attempt 次（从 1 开始）连续失败后等多久再试。"""
-    attempt = max(1, int(attempt))
-    return min(int(cap_s), int(base_s) * (2 ** (attempt - 1)))
-
-
-def size_text(n):
-    """把字节数写成人话（3.2 MB / 512.0 KB）。
-
-    只有给得出来的数才调用它：日志大小读不出来时 ``logs_view`` 给 ``None``，
-    面板照实说「读不出来」，这里不替它编一个 0 B。
-    """
-    n = int(n)
-    if n < 1024:
-        return "%d B" % n
-    value = n / 1024.0
-    for unit in ("KB", "MB", "GB"):
-        rounded = round(value, 1)
-        # 差一个字节时 %.1f 会印成「1024.0 KB」：单位要跟着进位，别显示一个比下一秒还大的数。
-        if rounded < 1024 or unit == "GB":
-            return "%.1f %s" % (rounded, unit)
-        value /= 1024.0
-    return "%.1f GB" % value
-
-
-DEFAULT_SETTINGS = {
-    "max_ms": 500,
-    "keywords": "",
-    "test_url": DEFAULT_TEST_URL,
-    "ttl_s": 30,
-    "node_name": "",
-    "auto_test_s": 300,
-    # 测速全部时的真实并发上限（item 221）：同时最多探测的节点数，1=严格逐个串行。
-    "test_parallel": 8,
-    "ipq_enabled": 1,
-    "ipq_ipapi_key": "",
-    # 国家分区（item 44）：开着就每轮自动测速后按国家重算自动端口条目。
-    # country_bindings 是可变对象（{}），dict(DEFAULT_SETTINGS) 只复制引用，
-    # 所以任何写入都必须整体替换成新 dict，绝不原地改——否则会污染模块默认值。
-    "country_zones": 0,
-    "country_threshold_ms": 1000,
-    "country_bindings": {},
-}
 
 
 # 状态文件读不出来时，**丢了什么**、代价是什么。以前这些文件一律 `except ...: pass`，
 # 坏掉的表现是「第一次跑的样子」：没有端口条目、默认设置、没有订阅、一套新身份。
 # 这几句是这个对话框里唯一能让人立刻明白「不是我没配，是盘上那份读不出来」的东西。
-STATE_FILE_CONSEQUENCE = {
-    "port_entries.json": "所有端口条目都按没有处理，下一次重载会把 listener 全拆掉",
-    "settings.json": "设置按出厂值启动（分区开关、门限、测速间隔都回到默认）",
-    "sources.json": "订阅来源列表按空处理；sources/ 下的文件还在，但要人工找回",
-    "local.json": "本地节点身份重新生成，之前复制到客户端里的地址会连不上",
-    "disabled_nodes.json": "禁用的节点按「都没禁用」处理，会重新参与选路",
-    "ipq.json": "出口 IP / 纯度缓存丢失，下一轮会全部重探",
-    "last_delays.json": "上一批测速结果丢失，重启后要等首轮测速才有数",
-    "secret": "控制口密钥重新生成（内核要跟着重建，面板 Token 不受影响）",
-    "source_meta.json": "合并来源的名称与导入时间丢失：重启后按文件 mtime 说时间、名字退回文件名",
-}
-
-
-def state_file_consequence(path):
-    return STATE_FILE_CONSEQUENCE.get(os.path.basename(path), "这份状态按空的处理")
-
-
-def parse_port_range(text, default=DEFAULT_PORT_RANGE):
-    """解析 ports.conf，返回 ((first, last), 是否来自文件)。
-
-    只认 ``range = 20000-20999`` 这一项；空行与 ``#`` 注释忽略。文件写坏了
-    直接报错而不是悄悄退回默认值——运维改小范围时不能让它看起来生效了。
-    """
-    first, last = default
-    found = False
-    for line in str(text or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        if key.strip() != "range":
-            continue
-        val = val.strip()
-        match = re.fullmatch(r"(\d{4,5})\s*[-~]\s*(\d{4,5})", val)
-        if not match:
-            raise ConfigError(
-                "ports.conf 的 range 要写成 <first>-<last>（如 20000-20999），实际是 %r" % val)
-        first, last = int(match.group(1)), int(match.group(2))
-        found = True
-    if not (PORT_RANGE_MIN <= first <= last <= PORT_RANGE_MAX):
-        raise ConfigError(
-            "端口范围 %d-%d 非法：两端都要是 5 位数且在 %d-%d 之间，first 不能大于 last"
-            % (first, last, PORT_RANGE_MIN, PORT_RANGE_MAX))
-    return (first, last), found
 
 
 def host_port_busy(port):
@@ -592,10 +413,6 @@ def host_port_busy(port):
     return False
 
 
-LISTENER_OK = "ok"           # 这个口上是本池内核的 mixed listener 在应答
-LISTENER_FOREIGN = "foreign"  # 有人在听，但不是我们的监听器（别人的服务占着）
-LISTENER_NONE = "none"        # 根本没人听：这条 listener 没建成
-LISTENER_UNKNOWN = "unknown"  # 判不了（连上不回话 / 超时），不据此报警
 # 一次 port_entries_view 里探 listener 的总预算（秒）：探的是 127.0.0.1，本机都是
 # 亚毫秒；只有「接得上却不回话」的端口会各花 0.5s，分区多的时候会把面板拖住。
 # 超出预算的条目留 None（面板按「没查」渲染），下一次轮询再轮到它们。
@@ -662,173 +479,8 @@ def listener_answer(port, timeout=0.5):
     return LISTENER_FOREIGN
 
 
-def _listen_note(port, state):
-    """``listener_state`` 的人话解释（空串 = 没什么要说的）。
-
-    这段文本有两个去处，都不是 Markdown 渲染：面板的 ``title`` 属性（原样显示）与
-    「测通」的 toast / 条目的 ``warn_reason``。所以这里不写 ``**加粗**``——那样只会
-    在 tooltip 里看见两个星号。
-    """
-    if state == LISTENER_NONE:
-        return ("端口 %d 上没有任何进程在监听：内核这次没建成这条 listener"
-                "（这个口在启动那一刻被别人占了，或内核还没加载完）。"
-                "看 runtime/mihomo.log 里的 `listen err`；点面板的「重载」重建 listener，"
-                "或把这条条目换个端口" % port)
-    if state == LISTENER_FOREIGN:
-        return ("端口 %d 上是别人的服务在应答（回话不是本池内核的 SOCKS5 握手）："
-                "内核这条 listener 没建成，配置却已经收下了。"
-                "先停掉占着这个口的服务，再点面板的「重载」重建 listener；"
-                "或给这条条目换个端口——"
-                "现在连到 %d 的不是本池的出口" % (port, port))
-    if state == LISTENER_UNKNOWN:
-        return ("端口 %d 没问清是谁在应答（超时或回复不认识）：可能正赶上内核重建 "
-                "listener；一直这样说明这个口上不是本池内核" % port)
-    return ""
-
-
-_IPQ_KW = (
-    "hosting", "datacenter", "data center", "vps", "vpn", "cloud",
-    "dedicated", "server", "colo", "机房", "数据中心", "托管", "云",
-    "digitalocean", "ovh", "hetzner", "linode", "vultr", "leaseweb", "contabo",
-)
-
 # 纯度分的四个数据源。名字同时用于「哪几个源参与了这个分」的标注与运行日志，
 # 所以只在这里写一遍——日志、回执、面板数的是同一份清单。
-IPQ_SOURCES = ("ip-api", "ipapi.is", "proxycheck", "stopforumspam")
-
-
-def ipq_asn_kw(info):
-    texts = []
-    for k in ("as", "isp", "org", "asn_org", "company"):
-        v = info.get(k)
-        if isinstance(v, str):
-            texts.append(v)
-        elif k == "company" and isinstance(v, dict):
-            texts.append(str(v.get("name") or ""))
-    blob = " ".join(texts).lower()
-    return sorted({kw for kw in _IPQ_KW if kw in blob})
-
-
-def _ipq_scored_parts(info):
-    """一次算分用到的 parts，**连同来源**一起给出来。
-
-    `ipq_score()` 的算法不在这里改：它原本就是把 1-4 个 part 求平均，这里只是
-    把每个 part 标上是哪一路上报的。为什么必须标（item 115）：四个源里只有 ip-api
-    批量挂了的时候，剩下 1 个源算出来的 100 与 4 个源的 100 在面板上长得一模一样，
-    而「这个 100 有几个源支撑」正是读的人当场要判断的事。
-    """
-    out = []
-    s1 = 100
-    kw_hit = bool(ipq_asn_kw(info))
-    if kw_hit:
-        s1 -= 15
-    if info.get("hosting"):
-        s1 -= 35
-    if info.get("proxy"):
-        s1 -= 25
-    if info.get("mobile"):
-        s1 = min(100, s1 + 5)
-    # 第一个 part 是 ip-api 批量那一行（含 ASN/ISP 关键词扣分）：算法里它恒在，
-    # 哪怕批量接口这次没答上来——所以覆盖度最低也是 1/4，不是 0/4。
-    out.append(("ip-api", max(0, min(100, s1))))
-    if isinstance(info.get("risk_score"), int):
-        s2 = 100 - int(info["risk_score"])
-        if info.get("is_datacenter") or info.get("is_vpn") or info.get("is_proxy") or info.get("is_tor") or info.get("is_abuser"):
-            s2 -= 15
-        out.append(("ipapi.is", max(0, min(100, s2))))
-    if isinstance(info.get("pc_risk"), int):
-        s3 = 100 - int(info["pc_risk"])
-        if str(info.get("pc_type") or "").lower() in ("vpn", "socks", "proxy", "hosting"):
-            s3 -= 15
-        out.append(("proxycheck", max(0, min(100, s3))))
-    if isinstance(info.get("sfs_appears"), int):
-        s4 = 100 - int(info["sfs_appears"]) * 25
-        out.append(("stopforumspam", max(0, min(100, s4))))
-    return out
-
-
-def ipq_score(info):
-    parts = [part for _src, part in _ipq_scored_parts(info)]
-    score = int(round(sum(parts) / len(parts)))
-    if info.get("proxy") or str(info.get("pc_type") or "").lower() in ("vpn", "socks", "proxy"):
-        kind = "代理"
-    elif info.get("hosting") or str(info.get("pc_type") or "").lower() == "hosting":
-        kind = "机房"
-    else:
-        kind = "住宅"
-    return score, kind
-
-
-def ipq_score_sources(info):
-    """这个分是哪几个源算出来的（顺序固定，与 :data:`IPQ_SOURCES` 一致）。"""
-    return [src for src, _part in _ipq_scored_parts(info)]
-
-
-def ipq_record_sources(rec):
-    """从一条已落盘的 ``node_quality`` 记录反推来源标注（老缓存补字段用）。
-
-    判据与新记录同一套：ip-api 那一路的 part 恒在；其余看这条记录里有没有
-    那一源才写得出的字段（``risk`` = ipapi.is、``pc_risk`` = proxycheck、
-    ``sfs_appears`` = stopforumspam）。旧 ``ipq.json`` 没有来源标注，但字段
-    本身还在，所以不用编一个数出来。
-    """
-    if not isinstance(rec, dict):
-        return list(IPQ_SOURCES[:1])
-    srcs = ["ip-api"]
-    if isinstance(rec.get("risk"), int):
-        srcs.append("ipapi.is")
-    if isinstance(rec.get("pc_risk"), int):
-        srcs.append("proxycheck")
-    if isinstance(rec.get("sfs_appears"), int):
-        srcs.append("stopforumspam")
-    return srcs
-
-
-IPQ_GEO_KEYS = ("country", "city", "lat", "lon", "isp", "as",
-                "proxy", "hosting", "mobile")
-
-
-def ipq_info_geo_ts(info):
-    """一条 ``ips[ip]`` 缓存里地理/位置情报是什么时候查的。
-
-    旧 ``ipq.json`` 只有 ``ts``（当时四源一起查）；解耦后纯度关闭的轮次只查
-    ip-api 地理，把它记在 ``geo_ts``，不把旧纯度情报的 ``ts`` 刷新成刚查过。
-    """
-    if not isinstance(info, dict):
-        return None
-    for key in ("geo_ts", "ts"):
-        val = info.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-    return None
-
-
-def ipq_geo_complete(info):
-    """这条 IP 情报够不够回答「出口 IP 的国家/城市与经纬度」。
-
-    旧 ``ipq.json`` 里有些记录只有 country/city、``lat/lon`` 是 null：即使 ts 还在
-    48h 内也不能算地理缓存命中，否则生产升级后这批节点永远补不齐经纬度。完全没有
-    地理字段的旧记录按原 48h 复用行为（兼容旧缓存与既有纯度用例）。
-    """
-    if not isinstance(info, dict):
-        return False
-    lat = _num_or_none(info.get("lat"))
-    lon = _num_or_none(info.get("lon"))
-    where = (str(info.get("country") or "").strip()
-             or str(info.get("city") or "").strip())
-    if where:
-        # 有国家/城市却没有经纬度：不算地理缓存命中，下一轮要补查（旧
-        # ipq.json 里这类记录很多，lat/lon 是 null）。
-        return lat is not None and lon is not None
-    # 完全没有地理字段的旧缓存记录：兼容旧行为，按 ts 的 48h 复用，
-    # 不因为这次解耦把已有纯度测试/旧文件统统判成过期。
-    return True
-
-
-def _num_or_none(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return value
-    return None
 
 
 def ipq_error_reason(exc):
@@ -851,122 +503,6 @@ def ipq_error_reason(exc):
     if isinstance(exc, json.JSONDecodeError):
         return "回执不是 JSON"
     return "%s: %s" % (type(exc).__name__, str(exc)[:60])
-
-
-def ipq_risk_label(risk_score):
-    if not isinstance(risk_score, int):
-        return None
-    if risk_score >= 75:
-        return "高风险"
-    if risk_score >= 40:
-        return "中风险"
-    return "低风险"
-
-
-class PoolError(Exception):
-    pass
-
-
-class SourceFetchError(PoolError):
-    """拉取/转换订阅失败：消息给人读，convert 保留结构化失败原因（可空）。"""
-
-    def __init__(self, message, convert=None):
-        super().__init__(str(message))
-        self.convert = convert
-
-
-class ConfigError(PoolError):
-    pass
-
-
-class LocalNodeUnavailable(PoolError):
-    """「本机当节点」这条路一个能连上的地址都给不出（没有任何人在听）。
-
-    和 ``/api/v1/pick`` 口上是别人的服务时回 409 是同一个道理：地址递出去就再也
-    收不回来——用户把它粘进客户端、粘进订阅，面板上那句「这个口上没人听」他再也
-    看不见了。所以宁可不给文件，也不给一个语法正确、永远连不上的节点。
-    """
-
-
-class ControllerError(PoolError):
-    pass
-
-
-def keywords_split(raw):
-    return [k.strip().lower() for k in re.split(r"[,，]", str(raw or "")) if k.strip()]
-
-
-def keywords_match(name, keywords):
-    kws = keywords_split(keywords)
-    if not kws:
-        return True
-    low = str(name).lower()
-    return any(k in low for k in kws)
-
-
-def quality_tags(q):
-    """把出口 IP 探测结果收敛成面板标签。
-
-    机房与家宽互斥：hosting 为真只给 hosting，否则给 residential；
-    mobile / proxy / tor 可以和它们共存。没有探测结果时返回空数组。
-    """
-    if not isinstance(q, dict):
-        return []
-    pc = str(q.get("pc_type") or "").strip().lower()
-    tags = ["hosting" if q.get("hosting") else "residential"]
-    if q.get("mobile") or pc == "mobile":
-        tags.append("mobile")
-    if q.get("proxy") or pc in ("vpn", "socks", "proxy"):
-        tags.append("proxy")
-    if q.get("tor") or pc == "tor":
-        tags.append("tor")
-    return tags
-
-
-def node_availability(delay_ms, max_ms, disabled=False, tested=False):
-    """可用性判据只有一条：未禁用、延迟存在且 ≤ max_ms。
-
-    返回值第二项是面板直接显示的原因：
-    ok / timeout（超时或超过门限）/ untested（没测过）/ disabled（已停用）。
-    """
-    if disabled:
-        return False, "disabled"
-    if not isinstance(delay_ms, int):
-        return False, "timeout" if tested else "untested"
-    if delay_ms <= int(max_ms):
-        return True, "ok"
-    return False, "timeout"
-
-
-def auto_test_counts(delays, max_ms, names=None, disabled=()):
-    """把一轮测速结果拆成两个口径：measured（测出数值）与 usable（真可用）。
-
-    `refresh_delays()` 把测速超时的节点记成字符串 "x"，只有拿到数字的才进
-    measured；usable 再叠一条门限：未停用且 delay_ms <= max_ms。两者不是一回事
-    ——2026-12-12 的线上快照是 total=301、measured=64、usable=2，把 measured
-    当 usable 读会把可用数放大 32 倍（面板「64/301 可用」就是这么来的）。
-
-    names 给了就只统计这些节点（node_list），否则按 delays 的键统计。
-    """
-    names = list(delays) if names is None else list(names)
-    off = set(disabled or ())
-    measured = usable = 0
-    limit = int(max_ms)
-    for name in names:
-        val = delays.get(name)
-        if not isinstance(val, int):
-            continue
-        measured += 1
-        if name not in off and val <= limit:
-            usable += 1
-    return measured, usable
-
-
-def stable_index(key, n):
-    if n <= 0:
-        raise PoolError("没有可用节点")
-    digest = hashlib.md5(str(key).encode("utf-8")).hexdigest()
-    return int(digest, 16) % n
 
 
 class Controller:
@@ -1616,40 +1152,8 @@ class Pool:
 
     @staticmethod
     def _normalize_entry(raw):
-        if not isinstance(raw, dict):
-            return None
-        try:
-            port = int(raw.get("port"))
-        except (TypeError, ValueError):
-            return None
-        mode = str(raw.get("mode") or "random").strip().lower()
-        members = []
-        for name in raw.get("members") or []:
-            name = str(name or "").strip()
-            if name and name not in members:
-                members.append(name)
-        users = {}
-        raw_users = raw.get("users")
-        if isinstance(raw_users, dict):
-            for acct, node in raw_users.items():
-                acct = str(acct or "").strip()
-                if acct:
-                    users[acct] = str(node or "").strip()
-        return {
-            "port": port,
-            "name": str(raw.get("name") or "").strip()[:60],
-            "mode": mode if mode in ENTRY_MODES else "random",
-            "members": members,
-            "users": users,
-            "via": str(raw.get("via") or "").strip(),
-            "note": str(raw.get("note") or "").strip()[:200],
-            "enabled": bool(raw.get("enabled", True)),
-            # 自动分区条目：两位国家码就是身份，名字只是给人看的。空串 = 手写条目。
-            # 不认识的国家码按手写处理，免得生成一条谁也同步不到的僵尸条目。
-            "auto_country": (str(raw.get("auto_country") or "").strip().upper()
-                             if str(raw.get("auto_country") or "").strip().upper() in COUNTRY_CENTROID
-                             else ""),
-        }
+        """薄委托（M1-2）：归一化规则在 `mihomo_pool.domain.entries.normalize_entry`。"""
+        return _domain_entries.normalize_entry(raw)
 
     def _load_port_entries(self):
         data, _err = self._read_state_json(self._entries_path)
@@ -2562,67 +2066,33 @@ class Pool:
             % (entry["port"], country_label(code), action))
 
     def _zone_threshold(self):
-        """阈值（毫秒）：延迟 ≤ 它的节点才进分区；配坏了退回默认 1000。"""
-        try:
-            val = int(self.settings.get("country_threshold_ms"))
-        except (TypeError, ValueError):
-            return int(DEFAULT_SETTINGS["country_threshold_ms"])
-        return val if val > 0 else int(DEFAULT_SETTINGS["country_threshold_ms"])
+        """薄委托（M1-2）：阈值归一在 `domain.zones.zone_threshold`（配坏退回默认 1000）。"""
+        return _domain_zones.zone_threshold(self.settings)
 
     def _node_country(self, name):
-        q = self.node_quality.get(name) if isinstance(getattr(self, "node_quality", None), dict) else None
-        return country_code(name, q if isinstance(q, dict) else None)
+        """薄委托（M1-2）：国家码折叠在 `domain.zones.node_country`。"""
+        return _domain_zones.node_country(name, getattr(self, "node_quality", None))
 
     def _country_groups(self, threshold=None):
-        """国家 → 阈值内成员（按延迟排）。
+        """薄委托（M1-2）：成员分组在 `domain.zones.country_groups`。
 
-        禁用 / 测速超时（`"x"`）/ 超阈值的节点都不进组：分区要的是「现在能用」的节点，
-        留一个已经挂掉的成员只会让整条分区的出口时好时坏。
+        禁用 / 测速超时（`"x"`）/ 超阈值的节点都不进组：分区要的是「现在能用」的节点。
         """
         threshold = self._zone_threshold() if threshold is None else int(threshold)
-        groups = {}
-        for name in self.node_list:
-            if name in getattr(self, "disabled_nodes", set()):
-                continue
-            delay = self.last_delays.get(name)
-            if not isinstance(delay, int) or delay > threshold:
-                continue
-            code = self._node_country(name)
-            if not code:
-                continue
-            groups.setdefault(code, []).append((delay, name))
-        return {code: [n for _, n in sorted(rows)] for code, rows in groups.items()}
+        return _domain_zones.country_groups(
+            self.node_list, getattr(self, "disabled_nodes", set()),
+            self.last_delays, getattr(self, "node_quality", None), threshold)
 
     def _country_totals(self):
-        """国家 → 节点总数（含超阈值的），面板「节点」列显示 可用/总数。"""
-        totals = {}
-        for name in self.node_list:
-            code = self._node_country(name)
-            if code:
-                totals[code] = totals.get(code, 0) + 1
-        return totals
+        """薄委托（M1-2）：国家计数在 `domain.zones.country_totals`。"""
+        return _domain_zones.country_totals(
+            self.node_list, getattr(self, "node_quality", None))
 
     def _allocate_zone_port(self, used, bindings, code):
-        """给一个国家找端口：绑定的先试（没被占就复用），否则取范围内最小的空闲口。
-
-        「空闲」是两道闸：``used``（本池已有条目 / 本轮已分配）与 ``host_port_busy()``
-        （宿主上别的进程占着）。后一道不能省：内核不会因为 listener 端口被占就回滚，
-        ``PUT /configs`` 照样回 204（见 ``host_port_busy`` 的注释），把一个别人正在应答
-        的口分给某个国家，等于让面板说谎。
-        """
-        bound = bindings.get(code)
-        if (isinstance(bound, int) and self.port_in_range(bound)
-                and bound not in used
-                # 绑定口是「上次定的口」：本池有条目在用（我们自己的 listener 让 bind
-                # 失败，那是正常的）就照用；不归我们且被别人占着才换口，换完
-                # ``_zone_plan`` 会把新口写回绑定表。
-                and (self._find_entry(bound) is not None or not host_port_busy(bound))):
-            return bound
-        first, last = self.port_range
-        for port in range(first, last + 1):
-            if port not in used and not host_port_busy(port):
-                return port
-        raise PoolError("端口范围 %d-%d 已经用满，没法定国家分区" % (first, last))
+        """薄委托（M1-2）：端口分配在 `domain.zones.allocate_zone_port`（占口探测仍由这里注入）。"""
+        entry_ports = {e["port"] for e in self.port_entries}
+        return _domain_zones.allocate_zone_port(
+            used, bindings, code, self.port_range, entry_ports, host_port_busy)
 
     def _set_zone_error(self, exc):
         line = ZONE_ERR_PREFIX + str(exc)
@@ -2654,22 +2124,8 @@ class Pool:
         totals = self._country_totals()
         bindings = dict(self.settings.get("country_bindings") or {})
         entries = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
-        rows = []
-        for code in sorted(set(totals) | set(entries) | set(bindings)):
-            entry = entries.get(code)
-            port = int(entry["port"]) if entry else int(bindings.get(code) or 0)
-            state = (listener or {}).get(code)
-            rows.append({
-                "code": code,
-                "label": country_label(code),
-                "members": len(members.get(code) or []),
-                "total": totals.get(code, 0),
-                "threshold_ms": threshold,
-                "port": port,
-                "active": bool(entry and entry.get("enabled", True) and members.get(code)),
-                "listener_state": state,
-                "listen_note": _listen_note(port, state) if state else "",
-            })
+        # 行的构造在 domain（domain.zones.zone_rows）；listener 证据由调用方传进来。
+        rows = _domain_zones.zone_rows(members, totals, bindings, entries, threshold, listener)
         ts, age = self._delays_stamp()
         return {
             "enabled": bool(int(self.settings.get("country_zones") or 0)),
@@ -2683,31 +2139,10 @@ class Pool:
         }
 
     def _zone_plan(self, wanted):
-        """只读分配：算出 wanted（国家→成员）里每个国家该占哪个端口，返回 (ports, bindings)。
-
-        sync 与 preview 共用这一份，预览报的端口就是同步真会用的那批（两处各写一份
-        迟早会出现「预览说 20001、同步却建在 20002」）。全程只读：不改 port_entries、
-        不改 settings、不调 _save_port_entries / save_settings / apply_port_entries。
-        """
-        manual = [e for e in self.port_entries if not e.get("auto_country")]
-        old_auto = {e.get("auto_country"): e for e in self.port_entries if e.get("auto_country")}
-        # 绑定表永远整体替换成新 dict：模块默认值是可变对象，原地改会污染默认值。
-        bindings = {code: int(port) for code, port in
-                    (self.settings.get("country_bindings") or {}).items() if code in wanted}
-        used = {e["port"] for e in manual}
-        ports = {}
-        for code in sorted(wanted):
-            prev = old_auto.get(code)
-            if prev is not None:
-                port = int(prev["port"])
-                if port in used:  # 手写条目或别的国家已经占了（手改过文件才会发生）
-                    port = self._allocate_zone_port(used, {}, code)
-            else:
-                port = self._allocate_zone_port(used, bindings, code)
-            used.add(port)
-            bindings[code] = port
-            ports[code] = port
-        return ports, bindings
+        """薄委托（M1-2）：只读分配在 `domain.zones.zone_plan`（sync 与 preview 共用一份）。"""
+        return _domain_zones.zone_plan(
+            wanted, self.port_entries, self.settings.get("country_bindings") or {},
+            self.port_range, host_port_busy)
 
     def preview_country_zones(self, threshold_ms=None):
         """只读预算：给定阈值下会分几个国家、每条自动条目各几个成员、预计占哪个端口。
@@ -2722,15 +2157,7 @@ class Pool:
         members = self._country_groups(threshold)
         totals = self._country_totals()
         ports, _bindings = self._zone_plan(members)
-        rows = []
-        for code in sorted(members):
-            rows.append({
-                "code": code,
-                "label": country_label(code),
-                "members": len(members[code]),
-                "total": totals.get(code, 0),
-                "port": ports.get(code, 0),
-            })
+        rows = _domain_zones.preview_rows(members, totals, ports)
         ts, age = self._delays_stamp()
         return {
             "enabled": bool(int(self.settings.get("country_zones") or 0)),
@@ -2746,14 +2173,8 @@ class Pool:
 
     @staticmethod
     def _parse_zone_threshold(value):
-        """预览传入的阈值：与设置页同一套 50-10000 校验，报错文案也同一族。"""
-        try:
-            val = int(value)
-        except (TypeError, ValueError):
-            raise PoolError("threshold_ms 需为整数（毫秒）") from None
-        if not 50 <= val <= 10000:
-            raise PoolError("threshold_ms 需在 50-10000 之间")
-        return val
+        """薄委托（M1-2）：50-10000 校验在 `domain.zones.parse_zone_threshold`。"""
+        return _domain_zones.parse_zone_threshold(value)
 
     def sync_country_zones(self):
         """按国家重算自动端口条目；自动测速之后跑（阈值只对刚测出来的延迟有意义）。
@@ -2778,20 +2199,7 @@ class Pool:
                 # （模块默认值是可变对象，原地改会污染默认值）；只留「这一轮还有条目」
                 # 的国家——国家归零就删条目、连绑定一起放掉，端口才算真的归还。
                 ports, bindings = self._zone_plan(wanted)
-                for code in sorted(wanted):
-                    members = wanted[code]
-                    port = ports[code]
-                    entries.append({
-                        "port": port,
-                        "name": ZONE_NAME_PREFIX + country_label(code),
-                        "mode": "random",
-                        "members": list(members),
-                        "users": {},
-                        "via": "",
-                        "note": "阈值 %dms 内 %d 个节点，自动维护" % (threshold, len(members)),
-                        "enabled": True,
-                        "auto_country": code,
-                    })
+                entries.extend(_domain_zones.zone_entries(wanted, ports, threshold))
                 entries.sort(key=lambda e: e["port"])
                 changed = entries != before_entries or bindings != before_bindings
                 self.port_entries = entries
@@ -3192,48 +2600,10 @@ class Pool:
             }
 
     def _node_chain_row_info(self, name):
-        """节点行里的链式字段；没配置返回 None。"""
-        config = getattr(self, "node_chains", None)
-        config = config if isinstance(config, dict) else {}
-        states = self._chain_states()
-        if name not in config and name not in states:
-            return None
-        st = states.get(name) or {}
-        rec = config.get(name) or {}
-        via = str(st.get("via") or
-                  (rec.get("via") if isinstance(rec, dict) else rec) or "").strip()
-        configured_path = list(st.get("path") or [])
-        delays = getattr(self, "chain_delays", None)
-        info = delays.get(name) if isinstance(delays, dict) else None
-        if not isinstance(info, dict):
-            info = {}
-        effective = bool(st.get("effective")) if st else False
-        error = ""
-        if st and not effective:
-            error = str(st.get("error") or "链式配置不可用")
-            status = st.get("status") or "invalid"
-            path, path_source, delay_ms, measured_ts = [], "", None, None
-        elif info:
-            status = str(info.get("status") or ("ok" if isinstance(info.get("delay_ms"), int)
-                                                else "fail"))
-            error = str(info.get("error") or (st.get("error") if st else "") or "")
-            delay_ms = info.get("delay_ms") if isinstance(info.get("delay_ms"), int) else None
-            path = list(info.get("path") or [])
-            path_source = str(info.get("path_source") or "")
-            measured_ts = info.get("measured_ts")
-        else:
-            status = "untested"
-            path = configured_path
-            path_source = ""
-            delay_ms = None
-            measured_ts = None
-        return {
-            "node": name, "via": via, "path": path, "configured_path": configured_path,
-            "effective": effective, "status": status, "error": error,
-            "delay_ms": delay_ms, "chain_delay_ms": delay_ms,
-            "path_source": path_source, "measured_ts": measured_ts,
-            "hops": max(0, len(configured_path) - 1) if configured_path else 0,
-        }
+        """薄委托（M1-2）：节点行链式字段在 `domain.views.node_chain_row`。"""
+        return _domain_views.node_chain_row(
+            name, getattr(self, "node_chains", None), self._chain_states(),
+            getattr(self, "chain_delays", None))
 
     def node_chains_view(self):
         config = getattr(self, "node_chains", None)
@@ -4869,73 +4239,38 @@ class Pool:
             return None
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
 
-    def _source_meta_record(self):
-        """读 ``runtime/source_meta.json`` 里那条记录；没有记录 = None。
+    @staticmethod
+    def _at_to_epoch(text):
+        """记录里的 ``imported_at`` 字符串 → epoch；解析不回来就是 None（不编时间）。"""
+        try:
+            return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return None
 
-        文件不存在 = 第一次跑（或这一路还没写过），退回 mtime，不是坏状态；文件在、
-        内容读不出来 = 坏状态，`_read_state_json` 会按 item 91 把原文件整份挪成
-        ``.broken-<ts>``、记进 state_errors，这里照它的结论返回 None。
-        """
+    def _source_meta_record(self):
+        """薄委托（M1-2）：记录归一在 `domain.sources.source_meta_record`（时钟仍由这里注入）。"""
         data, _err = self._read_state_json(self._source_meta_path())
-        if not isinstance(data, dict):
-            return None
-        name = data.get("name")
-        name = name.strip() if isinstance(name, str) and name.strip() else None
-        ts = data.get("imported_ts")
-        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
-            ts = None
-        at = data.get("imported_at")
-        at = at.strip() if isinstance(at, str) and at.strip() else None
-        if ts is None and at:
-            # 老记录只有字符串：从这条记录自身换回 epoch（是记录里的事实，不是现编）。
-            try:
-                ts = time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S"))
-            except (ValueError, OverflowError):
-                ts = None
-        if at is None and ts is not None:
-            at = self._meta_stamp(ts)
-        if ts is None and at is None:
-            return None
-        return {"name": name,
-                "imported_ts": float(ts) if ts is not None else None,
-                "imported_at": at}
+        return _domain_sources.source_meta_record(
+            data, self._meta_stamp, self._at_to_epoch)
 
     @staticmethod
     def _content_meta(data, name):
-        """只有「文件现在长什么样」：size / sha256 随时能重算，不冒充时间。"""
-        return {
-            "name": name,
-            "size": len(data),
-            "sha256": hashlib.sha256(data).hexdigest()[:16],
-        }
+        """薄委托（M1-2）：内容指纹在 `domain.sources.content_meta`。"""
+        return _domain_sources.content_meta(data, name)
 
     def _source_meta(self, data, name, record=None):
-        """一份来源的元信息：内容按 ``data`` 现算，时间只从 ``record`` 或文件 mtime 拿。
+        """薄委托（M1-2）：元信息与 ts_source 三态在 `domain.sources.source_meta`。
 
-        ``record`` 是导入/合并那一刻写下的记录（``_source_meta_record()`` 的形状）。
-        没有记录时退回 ``source_path`` 的 mtime；两者都给不出时刻时 ``imported_ts`` /
-        ``imported_age_s`` 是 None，**绝不写 0**（0 会被读成「刚导入的」，正是这轮要
-        修的那种假话），``ts_source`` 也照实说是哪种证据。
+        时间只从 ``record`` 或来源文件 mtime 拿；两者都给不出时刻时 ``imported_ts`` /
+        ``imported_age_s`` 是 None（绝不写 0），``ts_source`` 照实说是哪种证据。
         """
-        meta = self._content_meta(data, name)
-        if isinstance(record, dict) and (record.get("imported_ts") is not None
-                                         or record.get("imported_at")):
-            meta["name"] = record.get("name") or meta["name"]
-            meta["ts_source"] = "record"
-            meta["imported_ts"] = record.get("imported_ts")
-            meta["imported_at"] = record.get("imported_at") or self._meta_stamp(
-                record.get("imported_ts"))
-        else:
+        mtime = None
+        try:
+            mtime = os.path.getmtime(self.source_path)
+        except OSError:
             mtime = None
-            try:
-                mtime = os.path.getmtime(self.source_path)
-            except OSError:
-                mtime = None
-            meta["ts_source"] = "file" if mtime is not None else None
-            meta["imported_ts"] = float(mtime) if mtime is not None else None
-            meta["imported_at"] = self._meta_stamp(mtime)
-        meta["imported_age_s"] = self._age_since(meta["imported_ts"])
-        return meta
+        return _domain_sources.source_meta(
+            data, name, record, mtime, self._meta_stamp, self._age_since)
 
     def _save_source_meta(self, meta=None):
         """把「这份东西什么时候进来的 + 它叫什么」落盘，重启后原样读回。
@@ -4957,17 +4292,8 @@ class Pool:
             self.STATE_WRITE_CONSEQUENCE[self.SOURCE_META_FILE])
 
     def source_meta_view(self):
-        """``status.source``：内容照 ``source_meta``，年龄由 ``imported_ts`` 现算。
-
-        ``imported_ts`` 是启动时从盘上/文件上读到的那一刻，同一次启动内读几次 status
-        都是同一个数（绝不每次调用现编）；``imported_age_s`` 随时间长，所以放在这里算。
-        给不出时刻时 age 是 None（面板据此写「导入时间不明」），不是 0。
-        """
-        if not isinstance(self.source_meta, dict):
-            return None
-        view = dict(self.source_meta)
-        view["imported_age_s"] = self._age_since(view.get("imported_ts"))
-        return view
+        """薄委托（M1-2）：`status.source` 的形状在 `domain.sources.source_meta_view`。"""
+        return _domain_sources.source_meta_view(self.source_meta, self._age_since)
 
     def import_source(self, data, name="upload.yaml"):
         text = data.decode("utf-8-sig", "replace")
@@ -5086,35 +4412,15 @@ class Pool:
         return out
 
     def _source_schedule_view(self, src):
-        """来源行/回执共用的调度视图字段：空值诚实 None/空，不编 0。"""
-        cron = src.get("cron")
-        cron = cron.strip() if isinstance(cron, str) else ""
-        valid_cron = False
-        if cron:
+        """薄委托（M1-2）：调度视图字段在 `domain.sources.source_schedule_view`。"""
+        def cron_valid(cron):
             try:
                 parse_cron(cron)
-                valid_cron = True
+                return True
             except ValueError:
-                valid_cron = False
-        next_run = self._num_or_none(src.get("next_run")) if valid_cron and cron else None
-        last_attempt = self._num_or_none(src.get("last_attempt"))
-        last_run = self._num_or_none(src.get("last_run"))
-        status = src.get("last_status")
-        if status not in self.SOURCE_SCHEDULE_STATUSES:
-            status = "never"
-        last_diff = src.get("last_diff") if isinstance(src.get("last_diff"), dict) else None
-        return {
-            "cron": cron,
-            "next_run": next_run,
-            "next_run_at": _epoch_text(next_run),
-            "last_attempt": last_attempt,
-            "last_attempt_at": _epoch_text(last_attempt),
-            "last_run": last_run,
-            "last_run_at": _epoch_text(last_run),
-            "last_status": status,
-            "last_error": str(src.get("last_error") or ""),
-            "last_diff": dict(last_diff) if last_diff is not None else None,
-        }
+                return False
+        return _domain_sources.source_schedule_view(
+            src, self._num_or_none, _epoch_text, cron_valid)
 
     def _apply_schedule_fields(self, item, src):
         item.update(self._source_schedule_view(src))
@@ -5857,76 +5163,18 @@ class Pool:
         audit = self._source_merge_audit()
         out = []
         for s in self.sources:
-            item = dict(s)
-            self._apply_schedule_fields(item, s)
-            a = audit.get(str(s.get("id") or ""), {})
-            state = a.get("file_state") or "unreadable"
-            item["file_state"] = state
-            item["file_error"] = a.get("file_error") or ""
-            if state != "ok":
-                # 读不到 ≠ 0：节点数、加载数、测出数、可用数、进配置数全部是 None，
-                # 面板显示「—」并说清是文件没了/读不懂，而不是「文件里没有节点」。
-                item["node_count"] = None
-                item["loaded_count"] = None
-                item["measured_count"] = None
-                item["alive_count"] = None
-                item["usable_count"] = None
-                item["tested"] = None
-                item["merged_count"] = None
-                item["skipped_count"] = None
-                item["duplicate_count"] = None
-                item["other_source_duplicate_count"] = None
-                item["name_conflict_count"] = None
-                item["invalid_count"] = None
-                item["skip_reason"] = item["file_error"]
-                out.append(item)
-                continue
-            names = a.get("names") or []
-            item["node_count"] = len(names)
-            item["loaded_count"] = len([n for n in names if n in loaded])
-            # last_delays 的约定：整数=测通延迟，'x'=测过但超时。
-            # 只有整数才算「有测速结果」，否则超时节点也会被算进这个数。
-            delays = {}
-            for n in names:
-                val = delays_now.get(n)
-                if isinstance(val, int):
-                    delays[n] = val
-            item["measured_count"] = len(delays)
-            item["alive_count"] = len(delays)  # 老字段名，语义同上，不当可用读
-            item["usable_count"] = sum(
-                1 for n, val in delays.items() if n not in disabled and val <= max_ms)
-            item["tested"] = any(n in delays_now for n in names)
-            item["merged_count"] = int(a.get("merged_count") or 0)
-            item["skipped_count"] = int(a.get("skipped_count") or 0)
-            item["duplicate_count"] = int(a.get("duplicate_count") or 0)
-            item["other_source_duplicate_count"] = int(a.get("other_source_duplicate_count") or 0)
-            item["name_conflict_count"] = int(a.get("name_conflict_count") or 0)
-            item["invalid_count"] = int(a.get("invalid_count") or 0)
-            item["skip_reason"] = a.get("skip_reason") or ""
-            out.append(item)
+            # 行的纯派生在 domain（domain.sources.source_row）：文件三态、三个计数口径、
+            # 进配置计数。键顺序照旧：来源记录 → 调度字段 → 文件状态与计数。
+            out.append(_domain_sources.source_row(
+                s, self._source_schedule_view(s),
+                audit.get(str(s.get("id") or ""), {}), loaded, delays_now, max_ms,
+                disabled))
         # 来源页「进配置」合计与运行时实际节点数分开给：两者正常应一致；不一致
         # （例如合并结果没能生效）必须能被接口直接看出来，而不是拿来源合计冒充
         # 运行时节点数。缺字段/读不到时不编 0。
         raw_nodes = getattr(self, "node_list", None)
         runtime_node_count = len(raw_nodes) if isinstance(raw_nodes, list) else None
-        merged_total = 0
-        merged_known = True
-        active = 0
-        for item in out:
-            if item.get("enabled") is False:
-                continue
-            active += 1
-            if item.get("file_state") != "ok" or not isinstance(item.get("merged_count"), int):
-                merged_known = False
-            else:
-                merged_total += item["merged_count"]
-        if active == 0:
-            merged_total = 0
-        elif not merged_known:
-            merged_total = None
-        count_diff = None
-        if runtime_node_count is not None and merged_total is not None:
-            count_diff = runtime_node_count - merged_total
+        merged_total, count_diff = _domain_sources.sources_totals(out, runtime_node_count)
         return {
             "sources": out,
             "timezone": _server_timezone_label(),
@@ -7172,37 +6420,14 @@ class Pool:
         return dropped
 
     def _entry_password(self, port, username):
-        """条目的账号密码：由安装密钥 + 端口 + 用户名派生，重载后不变。
-
-        存进 port_entries.json 也可以，但那样密码会跟着条目到处复制；派生值
-        只在本机算得出来，重载/重启后仍然一致，客户端不用重配。
-        """
+        """薄委托（M1-2）：派生规则在 `domain.entries.entry_password`（密钥仍由本池注入）。"""
         salt = str(getattr(self, "secret", "") or "mihomo-pool")
-        raw = "%s:%d:%s" % (salt, int(port), username)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        return _domain_entries.entry_password(salt, port, username)
 
     @staticmethod
     def _specify_users(port, members):
-        """specify 条目每个成员一个用户名：u<端口>-<短名>-<hash4>。
-
-        用端口而不是条目序号：序号会随新增/删除条目变化，客户端的用户名就
-        跟着变；端口是条目的身份，永远不变。用户名只留 ASCII，避免逗号规则
-        和 Basic Auth 的编码问题。
-        """
-        out = []
-        used = set()
-        for node in members:
-            slug = re.sub(r"[^A-Za-z0-9]+", "-", str(node)).strip("-").lower()[:12].strip("-") or "node"
-            digest = hashlib.sha1(str(node).encode("utf-8")).hexdigest()[:4]
-            user = "u%d-%s-%s" % (int(port), slug, digest)
-            base = user
-            n = 2
-            while user in used:
-                user = "%s-%d" % (base, n)
-                n += 1
-            used.add(user)
-            out.append({"username": user, "node": node})
-        return out
+        """薄委托（M1-2）：用户名派生在 `domain.entries.specify_users`。"""
+        return _domain_entries.specify_users(port, members)
 
     # ── 每节点的最短路径（自动链式） ─────────────────────────────────────────
     def resolve_path(self, name, _seen=None, _depth=0):
@@ -7297,60 +6522,26 @@ class Pool:
         return key
 
     def _delay_state(self, name, batch=None):
-        """测速口径的状态：``(measured_ok, 可读片段)``，片段空串表示测速达标。
+        """薄委托（M1-2）：纯判定与文案在 `domain.entries.delay_state`。
 
-        **这不是生死判据。** 线上反证（2026-12-12）：条目 20004 的落点与 via 在
-        节点表里都是 ``delay_ms: null / availability: timeout``，实测 3.7s 仍然通，
-        出口还是落点自己的 IP。测速一次打 301 个节点、超时 3s 就记 ``"x"``，慢节点
-        很容易被记成超时——所以这里的结果只用来写「偏慢 / 未测速」的提示，不用来
-        决定要不要把 via 从拨号链里摘掉。判据与 ``resolve_path`` 的选路口径一致。
-
-        ``batch`` 是 ``(延迟, 时刻)``，由调用方一次读好传进来：文字里的
-        「timeout / 偏慢」是一个**测量结论**，而同一个结论在换订阅、重启、几小时不测速
-        之后完全可能是过期的。以前这里读 ``self.last_delays``、节点表读
-        ``_visible_delays_with_ts()``，两处各挑一份：一个节点可以在节点页显示「未测」、
-        在条目表里被判「测速 timeout」。现在同一个函数给同一批数，提示也带上这批数是
-        哪一刻的（给不出时点就写「不知道是哪次测的」，不拿此刻冒充）。
+        ``batch`` 是 (延迟, 时刻)，由调用方一次读好传进来（同一份回执里的数字与时刻
+        必须出自同一次读取）；不传就自己读一次。
         """
         delays, stamp = self._visible_delays_with_ts() if batch is None else batch
-        delays = delays or {}
-        when = self._delays_when_text(stamp)
         settings = getattr(self, "settings", None) or {}
         max_ms = int(settings.get("max_ms") or 500)
-        delay = delays.get(name)
-        disabled = name in (getattr(self, "disabled_nodes", None) or ())
-        ok, reason = node_availability(delay, max_ms, disabled, name in delays)
-        if ok:
-            return True, ""
-        if reason == "disabled":
-            return False, "已停用：%s" % name
-        if reason == "untested":
-            # 「没测过」也是这批测速说的事：它是哪一刻的，就得说哪一刻。
-            return False, "未测速：%s（这批测速里没有它的结果%s）" % (name, when)
-        if isinstance(delay, int):
-            return False, "偏慢：%s（%dms > 门限 %dms%s）" % (name, delay, max_ms, when)
-        return False, "偏慢：%s（测速 timeout，门限 %dms%s）" % (name, max_ms, when)
+        return _domain_entries.delay_state(
+            name, delays, max_ms, getattr(self, "disabled_nodes", None),
+            self._delays_when_text(stamp))
 
     def _entry_reasons(self, made, skips, skip_kinds):
-        """条目「不是纯绿」的原因清单，带 kind，面板与自动化不用猜文案。"""
-        out = []
-        for item in made:
-            if self._probe_says_ok(item["port"]):
-                continue
-            for kind, text in item.get("hints") or ():
-                out.append({"port": item["port"], "kind": kind, "reason": text})
-        for port in sorted(skip_kinds):
-            out.append({"port": port, "kind": skip_kinds[port], "reason": skips.get(port, "")})
-        return out
+        """薄委托（M1-2）：原因清单在 `domain.entries.entry_reasons`（「测通」凭据仍由这里判）。"""
+        return _domain_entries.entry_reasons(made, skips, skip_kinds, self._probe_says_ok)
 
     @staticmethod
     def _reasons_log(stats):
-        """生成结果里的提示写进日志：不开面板也能看见原因，不静默。"""
-        reasons = (stats or {}).get("entry_reasons") or []
-        if not reasons:
-            return ""
-        return "，提示 " + " | ".join(
-            "%d %s" % (r["port"], r["reason"]) for r in reasons)
+        """薄委托（M1-2）：日志短句在 `domain.entries.reasons_log`。"""
+        return _domain_entries.reasons_log(stats)
 
     def _probe_of(self, port):
         """该端口上一次「测通」的结果（本次进程内，重启就没了）。"""
@@ -7413,159 +6604,36 @@ class Pool:
         return time.time() - float(probe.get("ts") or 0) <= PROBE_STATE_TTL_S
 
     def _chain_state(self, item, probe):
-        """chain 条目的三态：``(state, 可读依据, alive)``。
-
-        · ``dead``（实测不通）：只认「测通」明确失败、且结果还在 ``PROBE_STATE_TTL_S``
-          内。这是唯一能说「这条路真的不通」的证据。
-        · ``degraded``（慢但可用）：测速超门限 / timeout / 没测过。**出口路径不变**，
-          只是把依据写出来——测速不达标不等于死（线上 20004）。
-        · ``ok``（可用）：测速达标，或「测通」成功（实测比测速可信）。
-
-        两种「测通」结果都按 TTL 判新鲜：过期的既不能判死，也不能一直冒充可用，
-        一律退回测速口径。
-        """
-        if probe:
-            age = int(max(0, time.time() - float(probe.get("ts") or 0)))
-            if age <= PROBE_STATE_TTL_S:
-                if probe.get("ok"):
-                    return "ok", "", 1
-                return "dead", "实测不通：%s（%s测的）" % (
-                    probe.get("error") or "未知原因", self._age_text(age)), 0
-        if item.get("reason"):
-            return "degraded", item["reason"], 1
-        return "ok", "", 1
+        """薄委托（M1-2）：三态判定在 `domain.views.chain_state`（当前时刻由这里注入）。"""
+        return _domain_views.chain_state(item, probe, time.time(), self._age_text)
 
     def _entry_members_state(self, entry):
-        """条目成员相对「当前池」的状态：``(缺失名单, 判得了吗)``。
-
-        判据只用 ``node_list``——reload 成功后由内核 ``/proxies`` 给出的那份，
-        并要求 ``runtime_ok``。内核还没起来 / 节点名单还没建立时，条目里的名字看起来
-        「全都不在池里」，那只是没加载，不是成员失效：这时必须答「判不了」，绝不给
-        重挑开绿灯——否则一次启动失败就能把成员表洗成空池。
-        """
-        pool = set(getattr(self, "node_list", None) or [])
-        if not getattr(self, "runtime_ok", False) or not pool:
-            return [], False
-        missing = [str(m) for m in (entry.get("members") or []) if str(m) not in pool]
-        return missing, True
+        """薄委托（M1-2）：成员状态在 `domain.views.entry_members_state`。"""
+        return _domain_views.entry_members_state(
+            entry, getattr(self, "node_list", None), getattr(self, "runtime_ok", False))
 
     @staticmethod
     def _entry_stale_users(entry):
-        """sticky 里指向成员之外节点的账号（账号映射失效，与「成员失效」是两件事）。
-
-        只回答「映射还指不指得着成员」：账号值为空是「不指定节点、走哈希兜底」，
-        属于正常用法，不算失效。
-        """
-        if entry.get("mode") != "sticky":
-            return []
-        members = {str(m) for m in (entry.get("members") or [])}
-        users = entry.get("users") or {}
-        return [str(acct) for acct in sorted(users)
-                if str(users.get(acct) or "") and str(users.get(acct)) not in members]
+        """薄委托（M1-2）：sticky 失效账号在 `domain.views.entry_stale_users`。"""
+        return _domain_views.entry_stale_users(entry)
 
     def _entry_plan(self, names=None, batch=None):
-        """把 port_entries 解析成可生成的条目：``(plan, skips, skip_kinds)``。
+        """薄委托（M1-2）：纯规划在 `domain.entries.entry_plan`（返回 plan/skips/skip_kinds）。
 
-        ``skip_kinds`` 给「没生成」的原因一个机器可读的类别（``via_dead`` /
-        ``landing_dead``，其余不记），面板与自动化不用猜文案。
-
-        chain 条目的生死判据只有一条：via 还在不在本次加载的节点名单里（不在就整条
-        跳过，原因「via 节点不可用」）。测速不达标只记提示（``hints``：「via 偏慢：
-        <节点>（测速 timeout，门限 500ms；按 10 分钟前那次测速）」），**不改出口路径**
-        ——测速 timeout 不等于死，线上 20004 就是测速说死、实测 3.8s 通的。
-
-        ``batch`` 是 ``(延迟, 时刻)``：调用方（``port_entries_view`` / ``_phase2_doc``）
-        若已经为同一份回执读过一次，就传进来，别在这里再读一次——一次回执里的数字与
-        时刻必须出自同一次读取。不传就自己读一次（一次计划只读一遍，301 个条目也是）。
+        chain 条目的生死判据只有一条：via 还在不在本次加载的节点名单里。测速不达标
+        只记提示，不改出口路径（线上 20004 反证过：测速说死、实测 3.8s 仍通）。
         """
         if batch is None:
             batch = self._visible_delays_with_ts()
         names = set(self.node_list if names is None else names)
         chain_states = (self._chain_states()
                         if getattr(self, "node_chains", None) else {})
-        chain_bad = {t: str(s.get("error") or "链式配置不可用")
-                     for t, s in chain_states.items() if not s.get("effective")}
-        first, last = self.port_range
-        plan = []
-        skips = {}
-        skip_kinds = {}
-        for entry in sorted(self.port_entries, key=lambda e: e["port"]):
-            port = entry["port"]
-            if not entry.get("enabled", True):
-                skips[port] = "已停用"
-                continue
-            if not (first <= port <= last):
-                skips[port] = "端口超出范围 %d-%d" % (first, last)
-                continue
-            mode = entry["mode"]
-            members = []
-            dropped = []
-            for name in entry["members"]:
-                if names and name not in names:
-                    dropped.append(name)
-                    continue
-                if mode == "specify" and "," in name:
-                    # 规则用逗号分隔，节点名带逗号会把 IN-USER 拆坏。
-                    dropped.append(name)
-                    continue
-                members.append(name)
-            if not members:
-                # chain 的落点没了要单独说清：和「via 挂了」是两件事。
-                if mode == "chain" and entry["members"]:
-                    skips[port] = "落点节点不可用: %s" % entry["members"][0]
-                    skip_kinds[port] = "landing_dead"
-                else:
-                    skips[port] = "成员都被禁用或不可用"
-                continue
-            via = entry.get("via") or ""
-            hints = []
-            if mode == "chain":
-                if not via and len(members) > 1:
-                    via = members[1]
-                if not via:
-                    skips[port] = "chain 缺少 via"
-                    continue
-                if names and via not in names:
-                    skips[port] = "via 节点不可用: %s" % via
-                    skip_kinds[port] = "via_dead"
-                    continue
-                if via == members[0]:
-                    skips[port] = "via 与落点节点相同"
-                    continue
-                # 节点级链式对 chain 条目的落点让位（显式 via 优先）；但显式 via
-                # 自己若配置了无效链式，作为尾链同样明确跳过，不静默退直连。
-                if via in chain_bad:
-                    skips[port] = "节点链式不可用: %s（%s）" % (via, chain_bad[via])
-                    skip_kinds[port] = "node_chain_dead"
-                    continue
-                # 只要提示文本：测速口径**不用来**决定 via 的去留（见 _delay_state）。
-                _, landing_hint = self._delay_state(members[0], batch)
-                _, via_hint = self._delay_state(via, batch)
-                if landing_hint:
-                    hints.append(("landing_slow", "落点" + landing_hint))
-                if via_hint:
-                    hints.append(("via_slow", "via " + via_hint))
-            else:
-                bad = [(m, chain_bad[m]) for m in members if m in chain_bad]
-                if bad:
-                    skips[port] = "节点链式不可用: %s" % "；".join(
-                        "%s（%s）" % (m, why) for m, why in bad)
-                    skip_kinds[port] = "node_chain_dead"
-                    continue
-            plan.append({
-                "entry": entry,
-                "port": port,
-                "mode": mode,
-                "group": POOL_PREFIX + str(port),
-                "members": members,
-                "users": dict(entry.get("users") or {}),
-                "via": via,
-                "dropped": dropped,
-                # 测速口径只写成提示文本（不改出口路径）：空 = 测速达标。
-                "hints": hints,
-                "reason": "；".join(text for _kind, text in hints),
-            })
-        return plan, skips, skip_kinds
+        settings = getattr(self, "settings", None) or {}
+        max_ms = int(settings.get("max_ms") or 500)
+        return _domain_entries.entry_plan(
+            self.port_entries, names, self.port_range, chain_states, batch[0],
+            max_ms, getattr(self, "disabled_nodes", None),
+            self._delays_when_text(batch[1]))
 
     def _phase2_doc(self, doc, names):
         """按端口条目生成组、listener、规则与链式代理。
@@ -7580,119 +6648,23 @@ class Pool:
         # 那批数的时刻跟着进回执（重载 toast / 日志说的都是同一批数）。
         batch = self._visible_delays_with_ts()
         plan, skips, skip_kinds = self._entry_plan(names, batch)
-        groups = doc.get("proxy-groups")
-        if not isinstance(groups, list):
-            groups = []
-            doc["proxy-groups"] = groups
-        groups[:] = [
-            g for g in groups
-            if not (isinstance(g, dict) and str(g.get("name") or "").startswith(POOL_PREFIX))
-        ]
-        proxies = doc.get("proxies")
-        if not isinstance(proxies, list):
-            proxies = []
-            doc["proxies"] = proxies
-        proxies[:] = [
-            p for p in proxies
-            if not (isinstance(p, dict) and str(p.get("name") or "").startswith(POOL_PREFIX))
-        ]
-        self._apply_node_chains(doc, names)
         chain_states = self._chain_states()
-        chain_bad = {n for n, st in chain_states.items() if not st.get("effective")}
-        for g in groups:
-            if isinstance(g, dict) and g.get("name") == GROUP_PROBE:
-                g["proxies"] = [n for n in names if n not in chain_bad] + ["DIRECT"]
         listeners = self._probe_listener() + self._local_listeners()
         # 每个成员节点按它的最短路径换成实际用的代理名（自动链式对使用者透明）。
-        by_name = {p.get("name"): p for p in proxies if isinstance(p, dict) and p.get("name")}
+        # by_name 要等 domain 清掉上一轮的 POOL-* 代理之后再建（惰性建一次）。
         path_cache = {}
+        built = {}
         def eff(n):
-            return self._ensure_path_proxy(n, proxies, by_name, path_cache) or n
+            if "by_name" not in built:
+                built["by_name"] = {p.get("name"): p for p in doc["proxies"]
+                                    if isinstance(p, dict) and p.get("name")}
+            return self._ensure_path_proxy(n, doc["proxies"], built["by_name"],
+                                           path_cache) or n
 
-        top_rules = []
-        made = []
-        for item in plan:
-            port = item["port"]
-            mode = item["mode"]
-            group = item["group"]
-            members = item["members"]
-            if mode == "chain":
-                src = next(
-                    (p for p in proxies if isinstance(p, dict) and p.get("name") == members[0]),
-                    None)
-                if src is None:
-                    skips[port] = "落点节点不在配置的 proxies 里（proxy-providers 不支持 chain）"
-                    continue
-                chain_name = group + "-CHAIN"
-                chained = dict(src)
-                chained["name"] = chain_name
-                # 落点节点自己也有最短路径时，把这条链接在它后面：
-                # [落点, 自动中转…] + [手写 via] → 最多 AUTO_PATH_MAX_HOPS 跳。
-                # 端口条目显式 via 优先于落点节点的节点级链式：落点配了节点级链式
-                # 时也不把落点自己的 via 塞进这条条目的路径。
-                if members[0] in chain_states:
-                    path = [members[0]]
-                else:
-                    path = self.resolve_path(members[0])
-                # 手写 via 一律照拼：测速不达标（超门限 / timeout / 没测过）**不摘它**。
-                # 线上 20004 反证过——两个节点测速都 timeout，实测 3.7s 仍通，出口还是
-                # 落点自己的 IP；摘掉 via 等于把一条能用的链静默换成别的出口路径。
-                # 只有「via 不在本次节点名单」才是确凿死，那一步在 _entry_plan 里整条跳过。
-                via_eff = eff(item["via"])
-                if via_eff not in path:
-                    path = path + [via_eff]
-                chained["dialer-proxy"] = path[1] if len(path) > 1 else item["via"]
-                proxies.append(chained)
-                groups.append({"name": group, "type": "select", "proxies": [chain_name, "DIRECT"]})
-                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
-            elif mode == "random":
-                groups.append({
-                    "name": group, "type": "load-balance",
-                    "strategy": "round-robin", "proxies": [eff(m) for m in members],
-                })
-                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "proxy": group})
-            elif mode == "sticky":
-                groups.append({
-                    "name": group, "type": "load-balance",
-                    "strategy": "consistent-hashing", "hash-key": "in-user",
-                    "proxies": [eff(m) for m in members],
-                })
-                users = [
-                    {"username": acct, "password": self._entry_password(port, acct)}
-                    for acct in item["users"]
-                ]
-                # 耦合点：listener 一旦写了 proxy，规则就不再生效（实测），
-                # pick 报的节点会和实际出口不一致。所以 sticky 的 listener 不写
-                # proxy，账号→节点用 IN-USER 钉住，组只做未映射账号的兜底；
-                # IN-PORT 把该端口的其余流量兜回这个哈希组。
-                listener = {"name": "PORT-%d" % port, "type": "mixed", "port": port}
-                if users:
-                    listener["users"] = users
-                listeners.append(listener)
-                for acct, node in item["users"].items():
-                    if node in members and "," not in node:
-                        top_rules.append("IN-USER,%s,%s" % (acct, eff(node)))
-                top_rules.append("IN-PORT,%d,%s" % (port, group))
-            elif mode == "specify":
-                groups.append({
-                    "name": group, "type": "load-balance",
-                    "strategy": "round-robin", "proxies": [eff(m) for m in members],
-                })
-                users = []
-                for pair in self._specify_users(port, members):
-                    users.append({
-                        "username": pair["username"],
-                        "password": self._entry_password(port, pair["username"]),
-                    })
-                    top_rules.append("IN-USER,%s,%s" % (pair["username"], eff(pair["node"])))
-                listeners.append({"name": "PORT-%d" % port, "type": "mixed", "port": port, "users": users})
-                top_rules.append("IN-PORT,%d,%s" % (port, group))
-            made.append(item)
-        rules = doc.get("rules")
-        if not isinstance(rules, list):
-            rules = []
-        doc["rules"] = top_rules + rules
-        doc["listeners"] = listeners
+        made = _domain_entries.phase2_doc(
+            doc, plan, skips, names, chain_states, listeners, self.resolve_path, eff,
+            self._entry_password, self._specify_users, GROUP_PROBE,
+            self._apply_node_chains)
         self.entry_skips = skips
         self.entry_groups = {item["port"]: item["group"] for item in made}
         return {
@@ -7792,71 +6764,17 @@ class Pool:
         zone_listener = {}
         for entry in sorted(self.port_entries, key=lambda e: e["port"]):
             item = by_port.get(entry["port"])
-            view = dict(entry)
-            view["group"] = item["group"] if item else ""
-            view["members_active"] = list(item["members"]) if item else []
-            view["dropped_members"] = list(item["dropped"]) if item else []
-            # 条目没生成才叫 skip；生成成功但测速不达标走 state/warn_reason，
-            # 两个概念别混——前者是「这条端口不存在」，后者是「存在但偏慢」。
-            view["skip_reason"] = skips.get(entry["port"], "")
-            # 成员轮换后的检测（item 152）：成员名单是固定名字，而订阅里的住宅节点会
-            # 换名，换完这条条目就整条不生成。三态给面板一个明确依据：
-            #   ok / partial（丢了一部分，仍生成）/ dead（一个都不在池里，不生成）；
-            #   unknown = 内核没就绪或节点名单还没建立——**判不了**，不是失效结论。
-            members_missing, members_known = self._entry_members_state(entry)
-            present = [m for m in (entry.get("members") or []) if m not in members_missing]
-            if not members_known:
-                members_state = "unknown"
-            elif not entry.get("members"):
-                members_state = "empty"
-            elif not present:
-                members_state = "dead"
-            elif members_missing:
-                members_state = "partial"
-            else:
-                members_state = "ok"
-            view["members_missing"] = members_missing
-            view["members_state"] = members_state
-            # 「内核没起来 / 名单没建立」时，这一轮的 skip_reason 是拿空池比出来的，
-            # 不能说成「成员都被禁用或不可用」——那不是这一轮的事实。
-            if not members_known:
-                if view["skip_reason"] == "成员都被禁用或不可用":
-                    view["skip_reason"] = "内核没就绪，判不了成员是否失效"
-                elif view["skip_reason"].startswith("落点节点不可用:"):
-                    view["skip_reason"] = "内核没就绪，判不了落点节点是否失效"
-            view["users_stale"] = (self._entry_stale_users(entry) if members_known else [])
-            # 手写条目才给这个动作：自动分区条目的成员由同步每轮重算，面板不该插手。
-            view["repair_available"] = bool(
-                members_known and not entry.get("auto_country")
-                and (members_missing or view["users_stale"]))
-            probe = self._probe_of(entry["port"])
-            if probe:
-                age = int(max(0, time.time() - float(probe.get("ts") or 0)))
-                view["probe"] = dict(probe, age_s=age)
-            else:
-                view["probe"] = {}
-            if item and item["mode"] == "chain":
-                state, warn_reason, alive = self._chain_state(item, probe)
-                view["state"] = state
-                view["state_label"] = CHAIN_STATE_LABELS[state]
-                # warn_reason = 「为什么这条不是纯绿」：慢但可用是黄条提示，
-                # 实测不通是红的失败依据（颜色看 state）。
-                view["warn_reason"] = warn_reason
-                view["alive"] = alive
-            else:
-                view["state"] = ""
-                view["state_label"] = ""
-                view["warn_reason"] = ""
-                view["alive"] = sum(
-                    1 for m in (view["members_active"] or []) if isinstance(fresh.get(m), int))
-            # listener 不在 /proxies 里，但它的组在；组存在就说明这一轮生成成功。
-            view["listener_ok"] = bool(item and item["group"] in proxies)
-            # 但 listener_ok 只证明「配置被内核收下了」：端口被别人占着时内核照样回 204、
+            # 行的纯派生部分在 domain（domain.views.port_entry_row）：成员三态、
+            # 测通凭据、chain 三态、凭据派生；listener 到底是谁在应答仍由这里现探。
+            view = _domain_views.port_entry_row(
+                entry, item, skips, getattr(self, "node_list", None),
+                getattr(self, "runtime_ok", False), fresh,
+                self._probe_of(entry["port"]), proxies, core_up, time.time(),
+                self._age_text, self._entry_password, self._specify_users)
+            # listener_ok 只证明「配置被内核收下了」：端口被别人占着时内核照样回 204、
             # 只在日志里打一行 listen err（见 host_port_busy）。所以要真去那个口上问一句
             # ——应答的是本池内核、别人的服务，还是根本没人听。后两种都说明这条
             # listener 没建成（start/重启那一刻口被抢走），面板不许再说「运行中」。
-            view["listener_state"] = None
-            view["bind_note"] = ""
             if item and core_up and entry.get("enabled") and probe_budget > 0:
                 started = time.time()
                 state = listener_answer(entry["port"])
@@ -7870,36 +6788,12 @@ class Pool:
                 probe_budget -= time.time() - started
             if entry.get("auto_country"):
                 zone_listener[entry["auto_country"]] = view["listener_state"]
-            now = ""
-            if item:
-                info = proxies.get(item["group"]) or {}
-                now = str(info.get("now") or "")
-                if item["mode"] == "chain" and not now:
-                    now = item["group"] + "-CHAIN"
-            view["now"] = now
-            creds = []
-            if entry["mode"] == "sticky":
-                for acct in entry["users"]:
-                    creds.append({
-                        "user": acct,
-                        "node": entry["users"].get(acct, ""),
-                        "password": self._entry_password(entry["port"], acct),
-                    })
-            elif entry["mode"] == "specify":
-                members = item["members"] if item else entry["members"]
-                for pair in self._specify_users(entry["port"], members):
-                    creds.append({
-                        "user": pair["username"],
-                        "node": pair["node"],
-                        "password": self._entry_password(entry["port"], pair["username"]),
-                    })
-            view["credentials"] = creds
             out.append(view)
         zone = self.zones_view(zone_listener)
         return {
             "range": {"first": first, "last": last, "source": self.port_range_source},
             "entries": out,
-            "skipped": [{"port": p, "reason": r} for p, r in sorted(skips.items()) if r != "已停用"],
+            "skipped": _domain_entries.entry_skip_reasons(skips),
             # 这批「有测速数值」的个数是哪一轮测速的：与节点表同源同刻，给不出就是
             # null（绝不写 0 = 刚测的）。
             "delays_ts": delays_ts if isinstance(delays_ts, (int, float)) else None,
@@ -9455,70 +8349,24 @@ class Pool:
             if not isinstance(q, dict):
                 q = None
             ip_age_s, quality_age_s = self._quality_ages(q)
-            delay = fresh.get(name)
-            if delay == "x" or not isinstance(delay, (int, type(None))):
-                # last_delays 的 "x" 与 cache 的 None 都表示「测过但超时」：
-                # 对外 delay_ms 统一给 null，不能把内部标记字符串漏给接口/面板。
-                delay = None
             geo, geo_source = self.node_geo(name)
-            lat = _num_or_none(q.get("lat")) if isinstance(q, dict) else None
-            lon = _num_or_none(q.get("lon")) if isinstance(q, dict) else None
-            ip_ts = _num_or_none(q.get("ip_ts")) if isinstance(q, dict) else None
-            info_ts = _num_or_none(q.get("info_ts")) if isinstance(q, dict) else None
             is_disabled = name in disabled
             tested = name in fresh
             source = src_map.get(name, "")
             chain_row = None
             if name in chain_states or name in (getattr(self, "node_chains", None) or {}):
                 chain_row = self._node_chain_row_info(name)
-            row = {
-                "name": name,
-                "names": [name],
-                "aliases": 1,
-                "geo": geo,
-                "geo_source": geo_source,
-                # 实测坐标与各自的时刻（item 206）：缺字段是 null，不拿质心/0 顶替。
-                "lat": lat,
-                "lon": lon,
-                "ip_ts": ip_ts,
-                "info_ts": info_ts,
-                "type": self.node_types.get(name, ""),
-                "delay_ms": delay,
-                "tested": tested,
-                "quality": q,
-                # 出口 IP / 纯度各是什么时候量的：不知道就是 None，面板据此决定说不说。
-                "ip_age_s": ip_age_s,
-                "quality_age_s": quality_age_s,
-                "disabled": is_disabled,
-                "source": source,
-                "sources": [source] if source else [],
-                "match": keywords_match(name, kw),
-                "ip": str((q or {}).get("ip") or ""),
-                # 这个纯度是哪几个源算出来的（记录里的来源标注）：1/4 源的 100
-                # 与 4/4 的 100 在格子里从此长得不一样（item 115）。别和上面的
-                # "sources"（订阅来源）混为一谈，所以这里叫 quality_sources。
-                "score_parts": (q or {}).get("score_parts"),
-                "quality_sources": list((q or {}).get("sources") or []),
-                "country": str((q or {}).get("country") or ""),
-                "city": str((q or {}).get("city") or ""),
-                "isp": str((q or {}).get("isp") or ""),
-                "as": str((q or {}).get("as") or ""),
-                "tags": quality_tags(q),
-                # 最短路径：空数组 = 直连；[节点, 中转, …] = 自动链式（端口默认就走它）
-                "path": (lambda p: p if len(p) > 1 else [])(self.resolve_path(name)),
-                # 节点级链式（item 207）：路径/延迟必须来自内核 /proxies 读回；
-                # 未配置为 null，失败时 chain_error / path_source 说明原因。
-                "chain": chain_row,
-                "chain_delay_ms": (chain_row.get("delay_ms") if chain_row else None),
-                "chain_path": (list(chain_row.get("path") or [])
-                               if chain_row and str(chain_row.get("path_source") or "")
-                               .startswith("kernel") else []),
-                "path_source": (chain_row.get("path_source") if chain_row else ""),
-                "chain_error": (chain_row.get("error") if chain_row else ""),
-            }
-            row["available"], row["availability"] = node_availability(
-                delay, max_ms, is_disabled, tested)
-            rows.append(row)
+            # 行的纯派生在 domain（domain.views.node_row）："x"/None 一律对外 null，
+            # 内部标记不漏给接口；可用性判据与 _delay_state 同一把尺。
+            rows.append(_domain_views.node_row(
+                name, self.node_types.get(name, ""), q, fresh.get(name), is_disabled,
+                tested, source, geo, geo_source,
+                _num_or_none(q.get("lat")) if isinstance(q, dict) else None,
+                _num_or_none(q.get("lon")) if isinstance(q, dict) else None,
+                _num_or_none(q.get("ip_ts")) if isinstance(q, dict) else None,
+                _num_or_none(q.get("info_ts")) if isinstance(q, dict) else None,
+                ip_age_s, quality_age_s, keywords_match(name, kw),
+                self.resolve_path(name), chain_row, quality_tags(q), max_ms))
         if dedupe:
             rows = self._dedupe_rows(rows)
         # 默认顺序：可用优先 → 纯度降序 → 延迟升序。面板不再自己重排，
@@ -9528,115 +8376,21 @@ class Pool:
 
     @staticmethod
     def _delay_rank(row):
-        delay = row.get("delay_ms")
-        return (0, delay) if isinstance(delay, int) else (1, 0)
+        """薄委托（M1-2）：延迟排序键在 `domain.views.delay_rank`。"""
+        return _domain_views.delay_rank(row)
 
     def _merge_rows(self, ip, group):
-        """同一出口 IP 的多行合并成一行：名字、延迟、测没测过都只取**启用的**那些别名。
-
-        停用的节点不参加自动测速（`refresh_delays()` 的名单是 `node_list`，停用的不在
-        里面），它手里那个延迟是**停用之前**测到的，之后再也不会更新。按「组内最优」
-        把它算进合并行，就会出现同一个出口 IP「延迟 100ms、门限内」而可用性判据说
-        超时——因为可用性要求组里有**未停用**且达标的行。一个数的来源必须和判据的来源
-        是同一批别名，否则这一行自己和自己打架（2026-12-13，item 84）。
-
-        整组都停用时没有「启用的」可取，就照旧给组内最优延迟：那时可用性写 disabled，
-        面板上这一格写「已禁用」，数字只是它上次测到的值。
-        """
-        ordered = sorted(
-            group,
-            key=lambda r: (bool(r["disabled"]), self._delay_rank(r), str(r.get("name") or "")),
-        )
-        best = ordered[0]
-        live = [r for r in group if not r["disabled"]] or list(group)
-        delays = [r["delay_ms"] for r in live if isinstance(r["delay_ms"], int)]
-        sources = []
-        for row in ordered:
-            for src in row.get("sources") or ([row.get("source")] if row.get("source") else []):
-                if src and src not in sources:
-                    sources.append(src)
-        all_disabled = all(r["disabled"] for r in group)
-        states = {r["availability"] for r in group}
-        if any(r["available"] for r in group):
-            available, availability = True, "ok"
-        elif all_disabled:
-            available, availability = False, "disabled"
-        elif "timeout" in states:
-            available, availability = False, "timeout"
-        else:
-            available, availability = False, "untested"
-        names = [r["name"] for r in ordered]
-        return {
-            "name": best["name"],
-            "names": names,
-            "aliases": len(names),
-            "type": best["type"],
-            "geo": best.get("geo"),
-            "geo_source": best.get("geo_source", ""),
-            "lat": best.get("lat"),
-            "lon": best.get("lon"),
-            "ip_ts": best.get("ip_ts"),
-            "info_ts": best.get("info_ts"),
-            "path": best.get("path", []),
-            "chain": best.get("chain"),
-            "chain_delay_ms": best.get("chain_delay_ms"),
-            "chain_path": list(best.get("chain_path") or []),
-            "path_source": best.get("path_source", ""),
-            "chain_error": best.get("chain_error", ""),
-            "delay_ms": min(delays) if delays else None,
-            "tested": any(r["tested"] for r in live),
-            "quality": best["quality"],
-            # 年龄跟着 quality/ip 走（都取自代表行）：合并行显示哪个 IP，就报那个 IP 的年龄。
-            "ip_age_s": best["ip_age_s"],
-            "quality_age_s": best["quality_age_s"],
-            # 覆盖度同理：合并行显示的是代表节点的那个纯度分，就报它来自几个源。
-            "score_parts": best.get("score_parts"),
-            "quality_sources": list(best.get("quality_sources") or []),
-            "disabled": all_disabled,
-            "source": best["source"],
-            "sources": sources,
-            "match": any(r["match"] for r in group),
-            "ip": ip,
-            "country": best["country"],
-            "city": best["city"],
-            "isp": best["isp"],
-            "as": best["as"],
-            "tags": best["tags"],
-            "available": available,
-            "availability": availability,
-        }
+        """薄委托（M1-2）：同出口 IP 合并规则在 `domain.views.merge_rows`。"""
+        return _domain_views.merge_rows(ip, group)
 
     def _dedupe_rows(self, rows):
-        groups = {}
-        order = []
-        out = [r for r in rows if not r.get("ip")]
-        for row in rows:
-            ip = row.get("ip") or ""
-            if not ip:
-                continue
-            if ip not in groups:
-                groups[ip] = []
-                order.append(ip)
-            groups[ip].append(row)
-        for ip in order:
-            group = groups[ip]
-            out.append(group[0] if len(group) == 1 else self._merge_rows(ip, group))
-        return out
+        """薄委托（M1-2）：按出口 IP 合并在 `domain.views.dedupe_rows`。"""
+        return _domain_views.dedupe_rows(rows)
 
     @staticmethod
     def _node_row_key(row):
-        quality = row.get("quality") if isinstance(row.get("quality"), dict) else {}
-        score = quality.get("score")
-        score = float(score) if isinstance(score, (int, float)) else -1.0
-        delay = row.get("delay_ms")
-        has_delay = isinstance(delay, int)
-        return (
-            0 if row.get("available") else 1,
-            -score,
-            0 if has_delay else 1,
-            delay if has_delay else 0,
-            str(row.get("name") or ""),
-        )
+        """薄委托（M1-2）：默认排序键在 `domain.views.node_row_key`。"""
+        return _domain_views.node_row_key(row)
 
     def export_config(self, names, filename="mihomo-pool-export"):
         """Build a standalone config containing only the selected nodes.
@@ -9731,12 +8485,11 @@ class Pool:
         # 个道理：不见了的东西要看得到，但不能算进现在的数）。
         cached, cached_ts = self._visible_delays_with_ts()
         names = list(self.node_list)
-        known = set(names)
-        cache_measured, cache_usable = auto_test_counts(
-            cached, int(self.settings.get("max_ms") or 500),
-            names=names, disabled=getattr(self, "disabled_nodes", None))
-        cache_fresh = sum(1 for n in names if n in cached)
-        cache_stale = sum(1 for n in cached if n not in known)
+        # 四个计数同源同刻，且都只数当前节点名单里的名字（domain.views.status_cache_counts）。
+        cache_measured, cache_usable, cache_fresh, cache_stale = (
+            _domain_views.status_cache_counts(
+                cached, names, int(self.settings.get("max_ms") or 500),
+                getattr(self, "disabled_nodes", None)))
         cache_age = None
         if isinstance(cached_ts, (int, float)):
             cache_age = int(max(0, time.time() - cached_ts))
@@ -9749,7 +8502,7 @@ class Pool:
             "port_range": {"first": first, "last": last, "source": self.port_range_source},
             "last_auto_test": self.last_auto_test,
             "node_count": len(self.node_list),
-            "port_entries": len([e for e in self.port_entries if e.get("enabled", True)]),
+            "port_entries": _domain_views.enabled_entries_count(self.port_entries),
             "settings": dict(self.settings),
             # 来源那行的时刻只来自落盘记录或文件 mtime：同一次启动内读几次 status，
             # imported_ts 都是同一个数（imported_age_s 随时间长，所以由它现算）。
