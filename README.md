@@ -742,6 +742,7 @@ tools/listeners-watch.py --base-url http://192.168.1.4:8006 \
 停用过的条目要单独查一次：停用期间那条 listener 不在内核里、端口是空着的，宿主上别的进程可以在这段时间把它占走；
 已经是启用态的条目不用查——那个口正是自己的 mihomo 在听，查了必然误报成「被外人占用」。
 - **「测通」也要先问这个口上是谁应答**：`POST /api/v1/portentries/probe` 打之前先做同一句 SOCKS5 问候（`listener_answer`），`foreign` / `none` 直接按「这条端口不存在」回并带上原因，不再往别人的服务上发 `CONNECT`——否则对方的 `400` 会被记成这条链的失败依据（`chain` 条目第三态说的也是「端口上是谁在应答」，不是 `URLError`）。判不了（`unknown`）时照旧真打，不误伤一次正常测通。这和「新建前查」「停用→启用查」「列表里问谁在应答」是同一族的三道门，缺一条就会留下一句误导人的话。
+- **上线后只读 postcheck 的端口条目 probe 基线**：`GET /api/v1/portentries` 的 `probe` 是进程内缓存（重启清空，未从面板点「测通」时合法返回 `{}`），NAS 自动上线只探一条启用条目（22001）；默认基线 `tools/prod_postcheck_baseline.json` 只对 22001 要求 `probe_ok:true`，22002/22003 在点「测通」前 `probe={}` 合法（其可达性由 `listeners/listener_state` 与 `tools/listeners-watch.py` 覆盖）；实际 `probe.ok=false`、基线要求 `probe_ok` 却缺失或 `probe.ok` 非布尔仍判 FAIL。
 - 日志：内核 `runtime/mihomo.log`，**有上限**（8 MiB，超了由面板自己 copytruncate 成 `mihomo.log.1`，见上面「内核日志」一节；多大、轮转过没有看 `GET /api/v1/status` 的 `logs`）；面板日志看起法——用 systemd 托管时在 `journalctl --user -u mihomo-pool`，用 `./start.sh` 直接起时才写 `runtime/service.log`（那是 `nohup` 的重定向，换成 unit 之后就不写了，面板也不轮转它）。
 - 测试：`.venv/bin/python tests/run_all.py`（用例数以当次输出为准；**SKIP 会让它退出 1**）；面板渲染冒烟由门禁自己跑（`tools/panel-*-smoke.mjs`，无浏览器时用最小 DOM 验页面脚本）。
 
