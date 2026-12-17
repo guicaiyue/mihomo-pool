@@ -1655,8 +1655,8 @@ class TestNodesPageCleanup(unittest.TestCase):
         head = re.search(r'<tr id="nodes-head">(.*?)</tr>', html, re.S)
         self.assertIsNotNone(head, "找不到节点表头 #nodes-head")
         ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
-        self.assertEqual(["节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
-                         "节点页列必须精简为 节点/延迟/出口 IP/地理位置/状态/操作")
+        self.assertEqual(["序号", "节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
+                         "节点页列 = 序号/节点/延迟/出口 IP/地理位置/状态/操作")
         for old in ("类型", "标签", "最短路径", "纯度", "关键词", "可用"):
             self.assertNotIn(old, ths, "旧列「%s」还没删" % old)
         for cls in ("col-type", "col-tags", "col-path", "col-qscore"):
@@ -5237,8 +5237,8 @@ class TestNodeChainPanel(unittest.TestCase):
         html = self._html()
         head = re.search(r'<tr id="nodes-head">(.*?)</tr>', html, re.S)
         ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
-        self.assertEqual(["节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
-                         "节点页仍保持 6 列，链式入口加在操作列")
+        self.assertEqual(["序号", "节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
+                         "节点页 7 列（序号在最前），链式入口加在操作列")
         for needle in ('onclick="testNodeRow(this)"', 'onclick="openNodeChain(this)"',
                        'onclick="toggleNode(this)"', 'id="nc-node"', 'id="nc-via"',
                        'onclick="saveNodeChain()"', 'onclick="clearNodeChain()"',
@@ -5927,3 +5927,204 @@ class TestSourceCronPanel(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          "来源页 cron 保存/错误断言失败：\n%s\n%s"
                          % (proc.stdout[-2000:], proc.stderr[-2000:]))
+
+
+NODE_TEST_UX_DRIVER = DRIVER_HEAD + r"""
+const mkRow = (name, extra) => Object.assign({
+  name, names:[name], aliases:1, delay_ms:null, availability:'untested',
+  tested:false, disabled:false, available:false
+}, extra || {});
+const rows = [
+  mkRow('slow', {delay_ms:400, availability:'ok', available:true, tested:true}),
+  mkRow('dead', {delay_ms:null, availability:'timeout', tested:true}),
+  mkRow('fast', {delay_ms:100, availability:'ok', available:true, tested:true}),
+  mkRow('untested'),
+  mkRow('off', {delay_ms:80, availability:'disabled', disabled:true}),
+];
+// 默认排序：有数值按延迟升序 → 未测/在测（原顺序）→ 超时/失败末尾；禁用行不抢成功组。
+const ord0 = orderNodeRows(rows, {}).map(nodeRowKey);
+check(JSON.stringify(ord0.slice(0,2)) === JSON.stringify(['n:fast','n:slow']),
+      '有数值延迟按延迟升序在前 → ' + ord0.join(','));
+check(ord0[ord0.length-1] === 'n:dead', '超时/失败排末尾 → ' + ord0.join(','));
+check(ord0.indexOf('n:off') < ord0.indexOf('n:dead'), '禁用行不占成功组，也不被当失败编造');
+
+// 在测/排队：按队列顺序保持在中段；单节点重排同样套规则。
+const state = {};
+state['n:slow'] = {status:'testing', queue:0};
+state['n:fast'] = {status:'queued', queue:1};
+state['n:dead'] = {status:'fail', error:'测速超时', queue:2};
+const ord1 = orderNodeRows(rows, state).map(nodeRowKey);
+check(ord1[0] === 'n:slow' && ord1[1] === 'n:fast',
+      '未测/在测按队列顺序（testing/queued 不按旧延迟抢前）→ ' + ord1.join(','));
+check(ord1[ord1.length-1] === 'n:dead', '失败行仍排末尾 → ' + ord1.join(','));
+
+// 结果判定：合并行按组内最优数值；链式失败排失败并保留原因；不把超时写成成功。
+const merged = nodeTestOutcome(['a','b'], {delays:{a:120, b:'x'}, chains:{}});
+check(merged.status === 'success' && merged.delay_ms === 120
+      && merged.measured.length === 1 && merged.measured[0] === 'a',
+      '合并行按组内最优数值 120ms，measured 只记有数值的 → ' + JSON.stringify(merged));
+const mergedDead = nodeTestOutcome(['a','b'], {delays:{a:'x', b:'x'}, chains:{}});
+check(mergedDead.status === 'fail', '全超时是失败不是成功');
+const chainFail = nodeTestOutcome(['a','b'], {delays:{a:120},
+  chains:{a:{status:'fail', error:'内核路径不是配置的链'}}});
+check(chainFail.status === 'fail' && chainFail.chain && chainFail.error.includes('内核路径'),
+      '链式失败排失败并保留原因 → ' + JSON.stringify(chainFail));
+const missing = nodeTestOutcome(['a'], {});
+check(missing.status === 'fail' && missing.error.includes('超时'),
+      '缺 delays 字段不能编成成功');
+
+// 加载态/序号/禁用行：spinner + 文案；禁用行不显示加载图标/不显示旧数字。
+const testingCell = nodeDelayCellHtml(rows[0], {status:'testing'}, 500);
+check(testingCell.includes('spinner') && testingCell.includes('测速中') && !testingCell.includes('400ms'),
+      '在测行显示 spinner + 测速中 且不显示旧延迟 → ' + testingCell);
+const queuedCell = nodeDelayCellHtml(rows[0], {status:'queued'}, 500);
+check(queuedCell.includes('待测') && !queuedCell.includes('400ms'), '排队行显示待测不冒充旧延迟');
+const okCell = nodeDelayCellHtml(rows[0], {status:'success', delay_ms:120, chain:false}, 500);
+check(okCell.includes('120ms') && /d-ok/.test(okCell), '成功行显示新延迟');
+const badCell = nodeDelayCellHtml(rows[0], {status:'fail', error:'测速超时', timeout:true}, 500);
+check(badCell.includes('超时') && /d-bad/.test(badCell), '失败/超时行标红并带原因 → ' + badCell);
+const offCell = nodeDelayCellHtml(rows[4], {status:'testing'}, 500);
+check(offCell.includes('已禁用') && !offCell.includes('spinner'),
+      '禁用行不显示加载态 → ' + offCell);
+check(nodeAvailCellHtml(rows[0], {status:'testing'}, 500).includes('测速中'),
+      '状态列在测时也说明测速中');
+
+// 队列：按当前可见行顺序、排除禁用行，合并行按全部真实节点计节点数。
+const q = testQueueForRows([
+  mkRow('g1', {names:['a','b'], aliases:2}),
+  mkRow('off', {disabled:true}),
+  mkRow('c'),
+]);
+check(q.length === 2 && q[0].key === 'g:' + JSON.stringify(['a','b']) && q[0].node_count === 2 && q[1].node_count === 1,
+      '队列排除禁用行、合并行记真实节点数 → ' + JSON.stringify(q));
+
+// 进度/摘要：数字来自本次实际会话，不编数；摘要不含「成功」。
+const prog = testProgressText({total_rows:4, total_nodes:6, started:2, done:1, running:1, ok:1, fail:0});
+check(prog.includes('1/4') && prog.includes('6 个节点') && prog.includes('在测 1')
+      && prog.includes('剩余 2'), '进度标明本轮行数/节点数/在测/剩余 → ' + prog);
+const sum = testSummaryText({total_rows:4, total_nodes:6, measured_nodes:3, usable_nodes:2, fail:1, fail_nodes:3});
+check(sum.includes('测出数值 3') && sum.includes('门限内 2') && sum.includes('超时/失败 3')
+      && !sum.includes('成功'), '摘要给测出数值/门限内/超时失败且不说成功 → ' + sum);
+
+// 滚动跟随：只算容器内最近位移；容器外上方/下方才滚，不越界。
+check(scrollNearestDelta(100, 500, 40, 84) === -60, '在测行在容器上方 → 向上滚 delta=-60');
+check(scrollNearestDelta(100, 500, 480, 524) === 24, '在测行在容器下方 → 向下滚 delta=24');
+check(scrollNearestDelta(100, 500, 150, 194) === 0, '已在可视区 → 不滚');
+
+// 设置并行数：合法 1-64，缺失/非法回落 8（不把 0/65 当上限）。
+check(testParallelValue({test_parallel:3}) === 3, '合法 test_parallel 直接用');
+check(testParallelValue({test_parallel:1}) === 1, 'N=1 原样保留');
+for (const bad of [{}, {test_parallel:0}, {test_parallel:65}, {test_parallel:'x'}, {test_parallel:null}]) {
+  check(testParallelValue(bad) === 8, '非法/缺失 test_parallel 回落实测默认 8 → ' + JSON.stringify(bad));
+}
+
+if (problems.length) {
+  for (const p of problems) console.error('FAIL ' + p);
+  process.exit(1);
+}
+console.log('node test ux: all checks passed');
+"""
+
+
+class TestNodeTestUx(unittest.TestCase):
+    """item 221：测速并行设置、队列/实时重排、加载态/序号/动画/滚动跟随。"""
+
+    def _html(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _css(self):
+        with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_settings_and_header_seq(self):
+        html = self._html()
+        self.assertIn('id="s-par"', html, "设置页要有测速并行数输入")
+        self.assertIn("测速全部并发上限", html, "并行数说明要写清测速全部并发上限")
+        refresh = panel_function(html, "refresh")
+        self.assertIn("$('#s-par').value=x.test_parallel??8", refresh,
+                      "刷新设置要回填 test_parallel（缺字段回落 8）")
+        save = panel_function(html, "saveSettings")
+        self.assertIn("test_parallel:+$('#s-par').value", save, "保存设置要提交 test_parallel")
+        head = re.search(r'<tr id="nodes-head">(.*?)</tr>', html, re.S)
+        ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
+        self.assertEqual(["序号", "节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths)
+        self.assertIn('colspan="7"', html, "初始加载/空行 colspan 同步成 7 列")
+        self.assertIn('id="nodes-scroll"', html, "表格滚动容器要有稳定 id")
+        self.assertIn('id="nodes-test-status"', html, "测试进度要有落点")
+        self.assertIn('id="btn-test-all"', html)
+        self.assertIn('id="btn-test-all-home"', html)
+
+    def test_test_all_queue_parallel_and_order(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("没有 node，测速状态机断言没法验（没验不算通过）。")
+        html = self._html()
+        funcs = "\n".join(panel_function(html, name) for name in (
+            "esc", "nodeNames", "nodeRowKey", "delayCellHtml", "availCell",
+            "testReasonShort", "nodeDelayCellHtml", "nodeAvailCellHtml", "nodeTestOutcome",
+            "orderNodeRows", "testQueueForRows", "testProgressText",
+            "testSummaryText", "scrollNearestDelta", "testParallelValue"))
+        script = funcs + NODE_TEST_UX_DRIVER
+        proc = subprocess.run([node, "-"], input=script, text=True,
+                              capture_output=True)
+        self.assertEqual(proc.returncode, 0,
+                         "节点测速体验断言失败：\n%s\n%s"
+                         % (proc.stdout[-2000:], proc.stderr[-2000:]))
+        self.assertIn("node test ux: all checks passed", proc.stdout)
+        # 接线：testAll 真按可见行入队、按 test_parallel 并发、即时反馈并可恢复。
+        test_all = panel_function(html, "testAll")
+        for needle in ("testQueueForRows(NODE_ROWS)", "testParallelValue(",
+                       "run.running<run.limit", "NTEST_ACTIVE", "testProgressText(",
+                       "testSummaryText(", "analyze_only:true", "NTEST_FOLLOW=true",
+                       "setTestAllButtons(true", "testSummaryText(run)"):
+            self.assertIn(needle, test_all, "testAll 缺接线：%s" % needle)
+        self.assertIn("测速被其他测速打断", test_all, "冲突失败要给可读原因并恢复")
+        # 刷新不冲掉测试态/不闪回：loadNodes 走测试顺序与行级渲染，不整表 innerHTML 重写。
+        load_nodes = panel_function(html, "loadNodes")
+        self.assertIn("applyNodeRowOrder(rows)", load_nodes)
+        self.assertIn("renderNodesTable(rows, d, {animate:false})", load_nodes)
+        self.assertNotIn("$('#nodes-body').innerHTML=", load_nodes,
+                         "loadNodes 不许整表 innerHTML 重绘（会闪屏/重启 spinner）")
+
+    def test_single_node_reorder_and_refresh_keeps_order(self):
+        html = self._html()
+        run = panel_function(html, "runNodeTest")
+        for needle in ("nodeTestOutcome(list, d)", "NTEST_STATE[key]",
+                       "NODE_TEST_FINAL_KEYS", "renderNodeTestView({animate:true,followKey:key})",
+                       "NTEST_SINGLE_ACTIVE", "loadNodes()"):
+            self.assertIn(needle, run, "runNodeTest 缺接线：%s" % needle)
+        self.assertIn("/api/v1/nodes/test", run)
+        self.assertIn("nodes", run)
+        self.assertIn("node", run)
+        render = panel_function(html, "renderNodeTestView")
+        self.assertIn("applyNodeRowOrder(rows)", render)
+        self.assertIn("followNodeRow", render)
+        # 用户之后点列头排序可显式改变排序：清掉测试顺序锁
+        set_sort = panel_function(html, "setSort")
+        self.assertIn("NODE_TEST_ORDER_LOCK=false", set_sort)
+        self.assertIn("NODE_TEST_FINAL_KEYS=null", set_sort)
+
+    def test_animation_hooks_and_reduced_motion(self):
+        css = self._css()
+        for needle in (".spinner{", "@keyframes node-spin", ".nt-enter",
+                       "tr.node-row{transition", "@media (prefers-reduced-motion: reduce)",
+                       "animation:none"):
+            self.assertIn(needle, css, "动画/减弱动效样式缺：%s" % needle)
+        html = self._html()
+        table = panel_function(html, "renderNodesTable")
+        for needle in ("getBoundingClientRect", "translateY(", "nt-move",
+                       "updateNodeRowDom", "appendChild(node)", "nodeRowFullCells("):
+            self.assertIn(needle, table, "行级 FLIP/增量渲染缺：%s" % needle)
+        self.assertNotIn("innerHTML=rows", table, "不得整表重绘")
+        self.assertIn("colspan=\"6\"", table, "别名展开行 colspan=6（加序号列共 7 列）")
+        self.assertIn("colspan=\"7\"", table, "空/错误行 colspan=7")
+
+    def test_scroll_follow_only_container_and_pauses(self):
+        html = self._html()
+        follow = panel_function(html, "followNodeRow")
+        for needle in ("#nodes-scroll", "scrollNearestDelta", "NODE_TEST_PROG_SCROLL",
+                       "NODE_TEST_SCROLL_LAST", "box.scrollTop"):
+            self.assertIn(needle, follow, "滚动跟随缺容器内实现：%s" % needle)
+        self.assertIn("NTEST_FOLLOW=false", html,
+                      "用户手动滚动后要暂停自动跟随直到下次测速")

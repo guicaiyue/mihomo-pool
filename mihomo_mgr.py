@@ -486,6 +486,8 @@ DEFAULT_SETTINGS = {
     "ttl_s": 30,
     "node_name": "",
     "auto_test_s": 300,
+    # 测速全部时的真实并发上限（item 221）：同时最多探测的节点数，1=严格逐个串行。
+    "test_parallel": 8,
     "ipq_enabled": 1,
     "ipq_ipapi_key": "",
     # 国家分区（item 44）：开着就每轮自动测速后按国家重算自动端口条目。
@@ -1201,7 +1203,9 @@ class Pool:
         # 测速 single-flight：同一范围并发共享一轮结果；不同范围/改配置时明确拒绝。
         self._measure_lock = threading.Lock()
         self._measure_guard = threading.Lock()
-        self._measure_inflight = None
+        # key -> 在途测速条目；全量 key=()，scoped key=(节点名, ...)。同一范围共享一轮，
+        # 不同 scoped 范围按 test_parallel 受控并发（item 221）。
+        self._measure_inflight = {}
         self._ipq_cache = {"ips": {}, "node_ip": {}}
         self._load_ipq()
         # 出口 IP / 纯度这条后台路的证据（``status.ipq_health``）：这条路由
@@ -3105,7 +3109,8 @@ class Pool:
         if not node:
             raise ValueError("缺少节点名（node）")
         with self._lock:
-            if getattr(self, "_measure_inflight", None) is not None:
+            inflight = getattr(self, "_measure_inflight", None)
+            if inflight:
                 raise PoolError("测速正在进行中，等这一轮结束再改链式配置")
             if not getattr(self, "runtime_ok", False):
                 raise PoolError("运行时未就绪：先导入配置并等内核起来")
@@ -4759,6 +4764,24 @@ class Pool:
                 if not 0 <= val <= 86400:
                     raise PoolError("auto_test_s 需在 0-86400 之间（0=关闭）")
                 clean["auto_test_s"] = val
+            if "test_parallel" in patch:
+                raw = patch["test_parallel"]
+                if isinstance(raw, bool):
+                    raise PoolError("test_parallel 需为 1-64 的整数")
+                if isinstance(raw, float):
+                    if not raw.is_integer():
+                        raise PoolError("test_parallel 需为 1-64 的整数")
+                    raw = int(raw)
+                elif isinstance(raw, str):
+                    text = raw.strip()
+                    if not re.fullmatch(r"[+-]?\d+", text):
+                        raise PoolError("test_parallel 需为 1-64 的整数")
+                    raw = int(text)
+                elif not isinstance(raw, int):
+                    raise PoolError("test_parallel 需为 1-64 的整数")
+                if not 1 <= raw <= 64:
+                    raise PoolError("test_parallel 需在 1-64 之间")
+                clean["test_parallel"] = raw
             if "ipq_enabled" in patch:
                 clean["ipq_enabled"] = 1 if patch["ipq_enabled"] in (1, True, "1", "true", "on") else 0
             if "ipq_ipapi_key" in patch:
@@ -8841,17 +8864,42 @@ class Pool:
                 if guard is None:
                     guard = threading.Lock()
                     self._measure_guard = guard
-        with guard:
-            cur = getattr(self, "_measure_inflight", None)
-            owner = cur is None
-            if owner:
-                entry = {"key": key, "scope": scope,
-                         "event": threading.Event(), "result": None, "error": None}
-                self._measure_inflight = entry
-            elif cur.get("key") == key:
-                entry = cur
-            else:
-                raise PoolError("测速正在进行中（正在测另一批节点），等这一轮结束再试")
+        # 受控并发（item 221）：同一范围 single-flight 共享；全量与任何 scoped 互斥；
+        # 不同 scoped 范围最多同时 test_parallel 路，超出排队（超时不无限等）。
+        # 到达上限后可在锁外等待空位，避免前端按并行数发单行请求时误 409。
+        deadline = time.time() + 60.0
+        while True:
+            with guard:
+                inflight = getattr(self, "_measure_inflight", None)
+                if not isinstance(inflight, dict):
+                    inflight = {}
+                    self._measure_inflight = inflight
+                cur = inflight.get(key)
+                if cur is not None:
+                    entry = cur
+                    owner = False
+                    break
+                if (key == () and inflight) or (key != () and () in inflight):
+                    raise PoolError("测速正在进行中（正在测另一批节点），等这一轮结束再试")
+                raw_parallel = self.settings.get("test_parallel")
+                try:
+                    parallel = int(raw_parallel)
+                except (TypeError, ValueError):
+                    parallel = int(DEFAULT_SETTINGS["test_parallel"])
+                if not 1 <= parallel <= 64:
+                    parallel = int(DEFAULT_SETTINGS["test_parallel"])
+                if len(inflight) < parallel:
+                    entry = {"key": key, "scope": scope,
+                             "event": threading.Event(), "result": None, "error": None}
+                    inflight[key] = entry
+                    owner = True
+                    break
+                parallel_full = parallel
+            if time.time() >= deadline:
+                raise PoolError(
+                    "测速正在进行中（已有 %d 路并行测速在跑，达到上限 %d），等这一轮结束再试"
+                    % (parallel_full, parallel_full))
+            time.sleep(0.02)
         if not owner:
             entry["event"].wait()
             if entry.get("error") is not None:
@@ -8870,9 +8918,32 @@ class Pool:
             raise
         finally:
             with guard:
-                if getattr(self, "_measure_inflight", None) is entry:
-                    self._measure_inflight = None
+                inflight = getattr(self, "_measure_inflight", None)
+                if isinstance(inflight, dict) and inflight.get(key) is entry:
+                    inflight.pop(key, None)
             entry["event"].set()
+
+    def analyze_delays(self, scope):
+        """测速后按需分析指定节点的出口 IP / 地理（item 221 前端逐行测速后调用）。
+
+        不重新测延迟、不触碰纯度账本（ipq_enabled=0 时只走地理子路径的既有语义由
+        check_ip_quality 负责）；只分析仍在本池里的传入节点。
+        """
+        nodes = []
+        for n in (scope or []):
+            text = str(n).strip()
+            if text and text not in nodes:
+                nodes.append(text)
+        if not nodes:
+            raise ValueError("缺少要分析的节点名")
+        with self._lock:
+            if not getattr(self, "runtime_ok", False):
+                raise PoolError("运行时未就绪，先导入配置")
+            live = set(getattr(self, "node_list", None) or [])
+            unknown = [n for n in nodes if n not in live]
+            if unknown:
+                raise PoolError("节点不在当前池里：%s" % "、".join(unknown))
+        return self.check_ip_quality(scope=nodes)
 
     def _refresh_delays_impl(self, timeout_ms, scope):
         with self._lock:

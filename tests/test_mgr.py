@@ -819,6 +819,30 @@ class TestSettings(unittest.TestCase):
             self.assertNotIn("fixed_node", p.settings)
             self.assertNotIn("listen_max", p.settings)
 
+    def test_test_parallel_default_validation_and_persist(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            self.assertEqual(p.settings["test_parallel"], 8)
+            s = p.update_settings({"test_parallel": 4})
+            self.assertEqual(s["test_parallel"], 4)
+            self.assertTrue(os.path.exists(p.settings_path))
+            with open(p.settings_path, encoding="utf-8") as fh:
+                before = fh.read()
+            for bad in (0, 65, -1, 1.5, "3.5", "", True, "abc", None):
+                with self.assertRaises(m.PoolError, msg="非法 test_parallel 应拒绝：%r" % (bad,)) as ctx:
+                    p.update_settings({"test_parallel": bad})
+                self.assertIn("test_parallel", str(ctx.exception))
+            self.assertEqual(p.settings["test_parallel"], 4, "非法值不得改内存")
+            with open(p.settings_path, encoding="utf-8") as fh:
+                after = fh.read()
+            self.assertEqual(before, after, "非法值不得落盘")
+            q = m.Pool.__new__(m.Pool)
+            q.settings_path = p.settings_path
+            q.settings = dict(m.DEFAULT_SETTINGS)
+            q._lock = __import__("threading").RLock()
+            q._load_settings()
+            self.assertEqual(4, q.settings["test_parallel"], "重启/重载保留")
+
     def test_update_auto_test_s(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._pool(d)
@@ -7723,6 +7747,52 @@ class TestNodeGeoDecoupled(unittest.TestCase):
         self.assertEqual(fresh_info, p.node_quality["fresh"]["info_ts"])
         self.assertAlmostEqual(34.0522, p.node_quality["fresh"]["lat"], places=4)
 
+    def test_analyze_delays_scope_keeps_purity_ledger_and_old_info_ts_when_off(self):
+        # item 221：测速后按需 analyze_delays(scope) 只分析传入节点；ipq_enabled=0 时
+        # 地理刷新不得推进纯度账本，也不得把旧纯度记录的 info_ts 改成现在。
+        p = self._pool(nodes=("n1",))
+        p.settings["ipq_enabled"] = 0
+        now = time.time()
+        old_info = now - 3 * 86400
+        p.node_quality = {"n1": {
+            "ip": "1.2.3.4", "kind": "住宅", "score": 95,
+            "country": "DE", "city": "Berlin", "lat": 52.52, "lon": 13.405,
+            "ts": old_info, "ip_ts": old_info, "info_ts": old_info}}
+        p._ipq_cache["ips"] = {"1.2.3.4": {
+            "query": "1.2.3.4", "country": "DE", "city": "Berlin",
+            "lat": 52.52, "lon": 13.405, "isp": "Old", "ts": old_info}}
+        p._ipq_cache["node_ip"] = {"n1": {"ip": "1.2.3.4", "ts": now - 60}}
+        old_run = now - 7200
+        old_ok = now - 3 * 86400
+        p.ipq_health = {
+            "last_run_ts": old_run,
+            "last_ok_ts": old_ok,
+            "failures": 2,
+            "last_fail": {"ts": old_run, "reason": "旧失败原因", "source": "ip-api"},
+            "last_status": "fail",
+            "last_run": {"ts": old_run, "status": "fail", "probed": 1,
+                         "quality_updated": False, "reason": "旧失败原因"},
+            "last_skip": {"ts": old_run, "reason": "旧跳过原因"},
+            "sources": {"ip-api": {"ok": False, "asked": 1, "answered": 0,
+                                   "failed": 1, "reason": "旧失败原因"}},
+            "skipped_budget": 5,
+            "skipped_cap": 4,
+        }
+        ledger_before = {k: json.loads(json.dumps(v)) for k, v in
+                         p.ipq_health.items() if k != "geo"}
+        calls = self._batch(p, calls=[])
+        res = p.analyze_delays(["n1"])
+        self.assertIn(res.get("status"), ("ok", "skip", "partial"))
+        self.assertEqual(old_info, p.node_quality["n1"]["info_ts"],
+                         "ipq_enabled=0 地理刷新不得改写旧纯度 info_ts")
+        self.assertEqual(95, p.node_quality["n1"]["score"],
+                         "ipq_enabled=0 不得改写纯度分")
+        for k, v in ledger_before.items():
+            if k == "sources":
+                continue  # 四个源计数是这一轮调用的证据，与纯度账本时间线分开
+            self.assertEqual(v, p.ipq_health.get(k),
+                             "ipq_enabled=0 不得改写纯度 health 账本字段 %s" % k)
+
     def test_geo_refresh_does_not_touch_purity_health_ledger(self):
         # 退回修复（第 2 问）：纯度关闭时地理运行只写 ipq_health.geo，不改顶层
         # 纯度账本（last_ok_ts / failures / last_run / last_fail / last_skip…）。
@@ -10708,3 +10778,148 @@ class TestSourceConsistency(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _SlowProbeKernel(_NodeChainKernel):
+    """按并行测速用例的假内核：记录同时在途的 /proxies/<name>/delay 数。"""
+
+    def __init__(self, nodes, delays=None, sleep_s=0.08, gate=None):
+        super().__init__(nodes, delays=delays)
+        self.sleep_s = sleep_s
+        self.gate = gate
+        self.active = 0
+        self.max_active = 0
+        self._active_lock = threading.Lock()
+        self._started = threading.Event()
+
+    def proxy_delay_detail(self, name, url, timeout_ms):
+        with self._active_lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.proxy_calls.append(name)
+        self._started.set()
+        try:
+            if self.gate is not None:
+                self.gate.wait(timeout=10)
+            else:
+                time.sleep(self.sleep_s)
+            val = self.delays.get(name)
+            if isinstance(val, int):
+                return {"delay": val, "error": ""}
+            return {"delay": None, "error": "timeout"}
+        finally:
+            with self._active_lock:
+                self.active -= 1
+
+
+class TestNodeTestConcurrency(unittest.TestCase):
+    """item 221：scoped 测速按 test_parallel 真实受控并发（N=1 串行），冲突语义清晰。"""
+
+    def _pool(self, d, nodes=("a", "b", "c", "d", "e"), parallel=2):
+        p = TestNodeChains._make_runtime_pool(
+            d, nodes=nodes, delays={n: 100 + i for i, n in enumerate(nodes)})
+        p.settings["test_parallel"] = parallel
+        p.settings["test_url"] = "https://probe.test/generate_204"
+        p._save_last_delays = lambda mapping: None
+        return p
+
+    def test_scoped_measures_run_concurrently_up_to_test_parallel(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, parallel=2)
+            p.ctrl = _SlowProbeKernel(("a", "b", "c", "d", "e"),
+                                      delays={"a": 100, "b": 101, "c": 102, "d": 103, "e": 104},
+                                      sleep_s=0.06)
+
+            def one(name):
+                try:
+                    p.refresh_delays(nodes=[name])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            errors = []
+            threads = [threading.Thread(target=one, args=(n,))
+                       for n in ("a", "b", "c", "d", "e")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual([], errors)
+            self.assertEqual(2, p.ctrl.max_active,
+                             "并行上限 test_parallel=2 时同时最多 2 个，实际 %s"
+                             % p.ctrl.max_active)
+            self.assertEqual(5, len(p.ctrl.proxy_calls))
+            for i, n in enumerate(("a", "b", "c", "d", "e")):
+                self.assertEqual(100 + i, p.last_delays[n])
+
+    def test_test_parallel_one_is_strictly_serial(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, parallel=1)
+            p.ctrl = _SlowProbeKernel(("a", "b", "c"), sleep_s=0.05)
+            errors = []
+
+            def one(name):
+                try:
+                    p.refresh_delays(nodes=[name])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=one, args=(n,)) for n in ("a", "b", "c")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual([], errors)
+            self.assertEqual(1, p.ctrl.max_active, "N=1 必须严格串行")
+
+    def test_scoped_conflicts_and_recovery_are_clear(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"), parallel=2)
+            gate = threading.Event()
+            p.ctrl = _SlowProbeKernel(("a", "b"), delays={"a": 100, "b": 101}, gate=gate)
+            errors = []
+
+            def run_scoped():
+                try:
+                    p.refresh_delays(nodes=["a"])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_scoped)
+            t1.start()
+            self.assertTrue(p.ctrl._started.wait(timeout=5))
+            # 全量测速与 scoped 互斥：明确 409 语义（PoolError 文案可读）
+            with self.assertRaises(m.PoolError) as ctx:
+                p.refresh_delays()
+            self.assertIn("正在进行中", str(ctx.exception))
+            with self.assertRaises(m.PoolError) as ctx:
+                p.set_node_chain("a", "b")
+            self.assertIn("正在进行中", str(ctx.exception))
+            # 另一个 scoped 节点可在上限内并发（N=2），不会 409
+            p.ctrl.gate = None
+            p.ctrl.sleep_s = 0.01
+            out = p.refresh_delays(nodes=["b"])
+            self.assertEqual(101, out["b"])
+            gate.set()
+            t1.join(timeout=5)
+            self.assertEqual([], errors)
+            self.assertEqual({}, p._measure_inflight,
+                             "测速结束后在途表必须清空，后续操作可恢复")
+            # 结束后可以配置链式与全量测速
+            p.set_node_chain("a", "b")
+            self.assertEqual("b", p.node_chains["a"]["via"])
+
+    def test_analyze_only_does_not_remeasure_or_touch_purity_ledger(self):
+        # 按需分析只针对 scope 内节点调用 check_ip_quality(scope=...)，
+        # 不重新测延迟、不改纯度 health 账本（真实实现见 check_ip_quality）。
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, nodes=("a", "b"), parallel=2)
+            p.ctrl = _SlowProbeKernel(("a", "b"))
+            called = []
+            p.check_ip_quality = lambda scope=None: called.append(
+                None if scope is None else list(scope)) or {
+                    "checked": 1, "status": "ok", "geo_enabled": True}
+            out = p.analyze_delays(["a"])
+            self.assertEqual("ok", out["status"])
+            self.assertEqual([["a"]], called,
+                             "analyze_only 只分析传入节点，不重测也不全量扫描")
+            self.assertEqual([], p.ctrl.proxy_calls, "不得重新测速")

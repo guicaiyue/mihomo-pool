@@ -21,21 +21,83 @@ const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
 const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
 const code = blocks[blocks.length - 1];
 
-function makeEl(id) {
-  return {
-    id, value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
-    dataset: {}, options: [], selectedOptions: [], style: {},
-    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
-    addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
+function makeEl(id, tag) {
+  const el = {
+    id, tagName: (tag || 'div').toUpperCase(), value: '', checked: false, disabled: false,
+    textContent: '', _innerHTML: '', children: [], parentNode: null,
+    dataset: {}, options: [], selectedOptions: [], style: {}, attrs: {}, title: '',
+    className: '',
+    get firstChild() { return this.children[0] || null; },
+    get innerHTML() {
+      if (this.children.length) return this.children.map(c => c.outerHTML).join('');
+      return this._innerHTML;
+    },
+    set innerHTML(v) {
+      this._innerHTML = String(v == null ? '' : v);
+      this.children = [];
+      const tag = String(this.tagName || '').toUpperCase();
+      if (tag === 'TR') {
+        for (const m of this._innerHTML.matchAll(/<td([^>]*)>([\s\S]*?)<\/td>/g)) {
+          const td = makeEl('', 'td');
+          const attrs = m[1] || '';
+          for (const am of attrs.matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/g)) {
+            td.attrs[am[1]] = am[2];
+          }
+          td.className = td.attrs.class || '';
+          td.title = td.attrs.title || '';
+          td._innerHTML = m[2];
+          td.parentNode = this;
+          this.children.push(td);
+        }
+      }
+    },
+    get outerHTML() {
+      const tag = String(this.tagName || 'div').toLowerCase();
+      const extra = [];
+      if (this.id && !this.id.startsWith('created')) extra.push(`id="${this.id}"`);
+      if (this.className) extra.push(`class="${this.className}"`);
+      if (this.title) extra.push(`title="${this.title}"`);
+      for (const [k, v] of Object.entries(this.attrs)) {
+        if (k === 'class' || k === 'title' || k === 'id') continue;
+        extra.push(`${k}="${v}"`);
+      }
+      return `<${tag}${extra.length ? ' ' + extra.join(' ') : ''}>${this.innerHTML}</${tag}>`;
+    },
+    classList: {
+      add(c) { const set = new Set(el.className.split(/\s+/).filter(Boolean)); set.add(c); el.className = [...set].join(' '); },
+      remove(c) { el.className = el.className.split(/\s+/).filter(x => x && x !== c).join(' '); },
+      toggle(c) { if (el.classList.contains(c)) { el.classList.remove(c); return false; } el.classList.add(c); return true; },
+      contains(c) { return el.className.split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') this.id = String(v); if (k === 'class') this.className = String(v); },
+    getAttribute(k) { if (k === 'id') return this.id; if (k === 'class') return this.className; return this.attrs[k] || ''; },
+    appendChild(c) {
+      if (c.parentNode && c.parentNode !== this) c.parentNode.removeChild(c);
+      const old = this.children.indexOf(c);
+      if (old >= 0) this.children.splice(old, 1);
+      c.parentNode = this;
+      this.children.push(c);
+      return c;
+    },
+    removeChild(c) {
+      const i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    },
+    addEventListener() {}, remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    scrollIntoView() {}, click() {},
     closest() { return { classList: { toggle() {} } }; },
   };
+  return el;
 }
 const els = {};
 const el = sel => (els[sel] = els[sel] || makeEl(sel));
 
-const ths = [...html.matchAll(/<th([^>]*)>/g)].map(m => {
+const headBlock = (/<tr id="nodes-head">([\s\S]*?)<\/tr>/.exec(html) || ['', ''])[1];
+const ths = [...headBlock.matchAll(/<th([^>]*)>([\s\S]*?)<\/th>/g)].map(m => {
   const k = /data-k="([^"]+)"/.exec(m[1]);
-  return { dataset: k ? { k: k[1] } : {}, textContent: '' };
+  return { dataset: k ? { k: k[1] } : {}, textContent: m[2].replace(/<[^>]*>/g, '').trim() };
 });
 
 const document = {
@@ -45,7 +107,7 @@ const document = {
   documentElement: Object.assign(makeEl('html'), {
     getAttribute() { return 'auto'; }, setAttribute() {},
   }),
-  addEventListener() {}, createElement: () => makeEl('created'), body: makeEl('body'),
+  addEventListener() {}, createElement: (tag) => makeEl('', tag), body: makeEl('body'),
 };
 const context = {
   document,
@@ -112,13 +174,16 @@ assert.strictEqual(paths[0], '/api/v1/nodes?dedupe=1');
 assert(paths.includes('/api/v1/sources'), 'loadNodes must fetch /api/v1/sources for the same-source count');
 const body = el('#nodes-body').innerHTML;
 for (const needle of ['别名 2', 'fast', 'slow', '1.2.3.4', 'NL · Amsterdam',
-  '52.3676, 4.9041', '可用', '未测', 'colspan="5"']) {
+  '52.3676, 4.9041', '可用', '未测', 'colspan="6"', '<td class="seq">1</td>',
+  '<td class="seq">2</td>']) {
   assert(body.includes(needle), 'missing ' + needle + ' in rendered rows');
 }
 // 只查**可见文字**：title 里解释「超过门限」是正常的，以前这条按整段 HTML 比，
 // 一行 title 就会把它骗红（真正的错是列名/徽标写着「门限」，见下一条 header 断言）。
 const visibleBody = body.replace(/<[^>]*>/g, ' ');
 assert(!visibleBody.includes('门限'), '门限 leaked into node rows: ' + visibleBody.slice(0, 300));
+const allHeads = ths.map(t => t.textContent);
+assert.deepStrictEqual(allHeads, ['序号', '节点', '延迟', '出口 IP', '地理位置', '状态', '操作']);
 const heads = ths.filter(t => t.dataset.k).map(t => t.textContent);
 assert.deepStrictEqual(heads, ['节点', '延迟', '出口 IP', '地理位置', '状态']);
 assert(!heads.includes('门限'), '门限 header still present');
@@ -175,6 +240,7 @@ context.__sources = emptySources;
 await vm.runInContext('loadNodes()', context);
 assert.strictEqual(el('#nodes-count').textContent, '还没有节点');
 assert(el('#nodes-body').innerHTML.includes('没有节点'));
+assert(el('#nodes-body').innerHTML.includes('colspan="7"'), '空列表 colspan 要同步成 7 列');
 context.__fixture = fixture;
 context.__sources = sourcesFixture;
 
@@ -202,3 +268,156 @@ console.log('panel-nodes-smoke: OK · ' + heads.join(' / '));
 console.log('  合并行 2 别名 · 经纬度与来源页计数同源 · dedupe=0/1 都验过');
 // 行数也印出来：门禁读这行，脚本被掏空成一句 OK 时这里会是空的。
 console.log('  ' + el('#nodes-count').textContent);
+
+// ── item 221：测速全部的真实并发上限 / 即时加载态 / 实时重排 / 结果摘要 ──
+// 用同一份最小 DOM 跑面板里真正在跑的 testAll()：按 test_parallel=2 并发，
+// 断言同时在途不超过 2、首屏有 spinner/进度、结果重排成功在前失败在末尾，
+// 结束后按钮恢复且旧延迟不冒充本轮结果（行级更新，不整表 innerHTML 重写）。
+{
+  const base = JSON.parse(JSON.stringify(fixture.nodes[1]));
+  const mk = (name, names, extra) => Object.assign({}, base, {
+    name, names, aliases: names.length, disabled: false,
+    delay_ms: null, tested: false, availability: 'untested', available: false,
+  }, extra || {});
+  const testFixture = {
+    ok: true, node_count: 4, delays_age_s: 180, ip_ttl_s: 21600, ipq_ttl_s: 172800,
+    nodes: [
+      mk('fast', ['fast', 'slow'], {aliases: 2, delay_ms: 500, tested: true,
+        availability: 'ok', available: true}),
+      mk('noip', ['noip']),
+      mk('extra', ['extra']),
+      mk('off', ['off'], {disabled: true, availability: 'disabled'}),
+    ],
+  };
+  context.__fixture = testFixture;
+  context.__sources = { ok: true, sources: [
+    { id: 'clash', name: 'clash', enabled: true, file_state: 'ok',
+      node_count: 4, merged_count: 4 },
+  ] };
+  context.__pending = [];
+  context.__calls = [];
+  context.__stats = { inflight: 0, max: 0 };
+  context.__failMode = false;
+  context.__responses = {
+    'fast+slow': { ok: true, delays: { fast: 250, slow: 200 }, chains: {},
+      total: 2, measured: 2, usable: 2 },
+    'noip': { ok: true, delays: { noip: 'x' }, chains: {},
+      total: 1, measured: 0, usable: 0 },
+    'extra': { ok: true, delays: { extra: 50 }, chains: {},
+      total: 1, measured: 1, usable: 1 },
+  };
+  el('#dedupe').checked = true;
+  el('#only-ok').checked = false;
+  el('#kw').value = '';
+  await vm.runInContext(`STATUS={settings:{max_ms:500,test_parallel:2}};
+    api=async function(path,opt){
+      const body=(opt&&opt.body)?JSON.parse(opt.body):{};
+      if(String(path).indexOf('/api/v1/nodes/test')===0){
+        if(body.analyze_only){ __calls.push({path:path,kind:'analyze',body:body}); return {ok:true,status:'ok'}; }
+        if(__failMode) throw new Error('测速正在进行中（正在测另一批节点），等这一轮结束再试');
+        __calls.push({path:path,kind:'test',body:body});
+        __stats.inflight++; __stats.max=Math.max(__stats.max,__stats.inflight);
+        return await new Promise(res=>{ __pending.push(function(){
+          __stats.inflight--;
+          res(__responses[body.node||body.nodes.join('+')]||{ok:true,delays:{},chains:{}});
+        }); });
+      }
+      if(String(path).indexOf('/api/v1/nodes')===0) return __fixture;
+      if(String(path).indexOf('/api/v1/sources')===0) return __sources;
+      return {ok:true};
+    };
+    refresh=async function(){};
+  `, context);
+  await vm.runInContext('loadNodes()', context);
+  const waitFor = async (fn, msg) => {
+    for (let i = 0; i < 400; i++) {
+      if (fn()) return;
+      await new Promise(r => setTimeout(r, 5));
+    }
+    throw new Error(msg);
+  };
+  const running = vm.runInContext('testAll()', context);
+  await waitFor(() => context.__pending.length === 2,
+    'test_parallel=2 时应同时启动 2 行测速');
+  assert.strictEqual(context.__stats.max, 2, '任一时刻在途不超过配置并行数');
+  assert.strictEqual(el('#btn-test-all').disabled, true, '测速开始按钮立即禁用防连点');
+  assert.strictEqual(el('#btn-test-all-home').disabled, true, '概览页同名按钮同步禁用');
+  const runningStatus = el('#nodes-test-status').textContent;
+  assert(runningStatus.includes('测速中') && runningStatus.includes('已完成'), '立即显示进度 → ' + runningStatus);
+  const duringBody = el('#nodes-body').innerHTML;
+  assert((duringBody.match(/class="spinner"/g) || []).length === 2,
+    '在测两行延迟格显示动态加载图标');
+  assert(duringBody.includes('测速中') && !duringBody.includes('500ms'),
+    '在测行不显示旧延迟 500ms');
+  // 放行第一行：立即补下一行，仍在途 2 路。
+  context.__pending.shift()();
+  await waitFor(() => context.__calls.filter(c => c.kind === 'test').length === 3,
+    '完成一行立即启动下一行');
+  await waitFor(() => context.__pending.length === 2, '补位后有 2 路在途');
+  assert.strictEqual(context.__stats.max, 2, '补位后仍不超过并行上限');
+  while (context.__pending.length || context.__calls.filter(c => c.kind === 'test').length < 3) {
+    while (context.__pending.length) context.__pending.shift()();
+    await new Promise(r => setTimeout(r, 5));
+  }
+  await waitFor(() => el('#nodes-test-status').textContent.startsWith('测速完成'),
+    '结束后输出摘要');
+  await running;
+  assert.strictEqual(context.__stats.max, 2, '全程最大在途 = 配置并行数 2');
+  assert.strictEqual(el('#btn-test-all').disabled, false, '结束后按钮恢复可点');
+  const calls = context.__calls.filter(c => c.kind === 'test');
+  assert.strictEqual(calls.length, 3, '禁用行不入队：3 行可测（合并行按真实节点 names）');
+  assert.deepStrictEqual(calls.map(c => c.body.node || c.body.nodes.join('+')),
+    ['fast+slow', 'noip', 'extra'], '按当前表格从上到下入队');
+  assert(calls[0].body.nodes && calls[0].body.nodes.join(',') === 'fast,slow',
+    '合并行按该行全部真实节点测速');
+  const finishedBody = el('#nodes-body').innerHTML;
+  const posExtra = finishedBody.indexOf('>extra<');
+  const posFast = finishedBody.indexOf('>fast<');
+  const posNoip = finishedBody.indexOf('>noip<');
+  assert(posExtra >= 0 && posFast >= 0 && posNoip >= 0, '结果行都在');
+  assert(posExtra < posFast && posFast < posNoip,
+    '结果实时重排：有延迟升序在前（50ms → 200ms）→ 失败/超时末尾');
+  assert(finishedBody.includes('50ms') && finishedBody.includes('200ms') && finishedBody.includes('超时'),
+    '行内写回本轮结果与超时徽标');
+  assert(!finishedBody.includes('500ms'), '本轮结果不闪回旧延迟');
+  const summary = el('#nodes-test-status').textContent;
+  assert(summary.includes('测出数值 3') && summary.includes('门限内 3')
+    && summary.includes('超时/失败 1') && !summary.includes('成功'),
+    '摘要数字与本次会话一致且不写「成功」 → ' + summary);
+  const analyze = context.__calls.find(c => c.kind === 'analyze');
+  assert(analyze && analyze.body.nodes.includes('fast') && analyze.body.nodes.includes('slow')
+    && analyze.body.nodes.includes('extra') && !analyze.body.nodes.includes('noip'),
+    '测速后按需对测出数值的节点触发 IPQ/地理分析 → ' + JSON.stringify(analyze && analyze.body));
+  console.log('panel-nodes-smoke: testAll OK · 并行 2 / 队列顺序 / 加载态 / 重排 / 摘要 / 按需分析');
+
+  // ── 单节点测速：同一套 spinner / 实时重排 / 刷新不闪回 ──
+  context.__responses['noip'] = { ok: true, delays: { noip: 10 }, chains: {},
+    total: 1, measured: 1, usable: 1 };
+  const one = vm.runInContext("runNodeTest(['noip'], null)", context);
+  await waitFor(() => context.__pending.length === 1, '单节点测速进入加载态');
+  const oneBody = el('#nodes-body').innerHTML;
+  assert(oneBody.includes('spinner') && oneBody.includes('测速中'), '单节点测速行显示 spinner/测速中');
+  assert(!oneBody.includes('超时：测速超时'), '单节点在测时不显示旧失败结果');
+  context.__pending.shift()();
+  await one;
+  await waitFor(() => el('#nodes-body').innerHTML.includes('10ms'),
+    '单节点结果写回延迟格');
+  const finalOne = el('#nodes-body').innerHTML;
+  assert(finalOne.indexOf('>noip<') < finalOne.indexOf('>fast<'),
+    '单节点测速也按延迟实时重排（10ms 到最前）');
+  console.log('panel-nodes-smoke: runNodeTest OK · 单节点加载态 / 实时重排 / 刷新保序');
+
+  // ── 冲突/请求失败：可读原因、按钮与行状态恢复、可重试 ──
+  context.__failMode = true;
+  const conflict = vm.runInContext('testAll()', context);
+  await waitFor(() => el('#nodes-test-status').textContent.startsWith('测速被其他测速打断'),
+    '冲突失败时状态区给出可读原因');
+  context.__failMode = false;
+  await conflict;
+  assert.strictEqual(el('#btn-test-all').disabled, false, '冲突结束后按钮恢复可点');
+  assert(el('#nodes-test-status').textContent.includes('测速正在进行中'),
+    '状态区保留冲突原因 → ' + el('#nodes-test-status').textContent);
+  assert(!el('#nodes-body').innerHTML.includes('待测'),
+    '中断后未测行不残留「待测」加载态');
+  console.log('panel-nodes-smoke: conflict OK · 冲突原因可读 / 按钮与行状态恢复');
+}
