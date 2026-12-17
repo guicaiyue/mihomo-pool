@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "description": "mihomo-pool 上线后只读 postcheck 默认基线（2026-12-17 取自 NAS 192.168.1.4:8006 的只读 /api/v1/listeners 与 /api/v1/portentries；只含端口段/端口/名称/模式/计数/健康等非敏感结构，不含订阅 URL/token/密码）。",
+  "port_range": {
+    "first": 22000,
+    "last": 22999,
+    "source": "file"
+  },
+  "listeners": [
+    {
+      "port": 22001,
+      "state": "ok"
+    },
+    {
+      "port": 22002,
+      "state": "ok"
+    },
+    {
+      "port": 22003,
+      "state": "ok"
+    }
+  ],
+  "port_entries": [
+    {
+      "port": 22001,
+      "name": "random3",
+      "mode": "random",
+      "enabled": true,
+      "member_count": 3,
+      "listener_ok": true,
+      "listener_state": "ok",
+      "probe_ok": true
+    },
+    {
+      "port": 22002,
+      "name": "sticky",
+      "mode": "sticky",
+      "enabled": true,
+      "member_count": 3,
+      "listener_ok": true,
+      "listener_state": "ok",
+      "probe_ok": true
+    },
+    {
+      "port": 22003,
+      "name": "specify",
+      "mode": "specify",
+      "enabled": true,
+      "member_count": 3,
+      "listener_ok": true,
+      "listener_state": "ok",
+      "probe_ok": true
+    }
+  ]
+}

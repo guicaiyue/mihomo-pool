@@ -191,3 +191,16 @@
   不一致时可直接看出差异，缺字段/读不到为 `null`）。节点页总节点数改读运行时实际数，来源合计只用于核对；
   启动自愈/导入事务/刷新回滚失败不留半套来源，`source.yaml`/`source_meta`/`sources.json`/来源文件/旧运行配置回到事务前。
   快照已同步新增字段，旧字段语义不变。
+- **item 217（上线后生产只读 postcheck）**：新增 `tools/prod_postcheck.py`（零依赖 stdlib、只读 GET、
+  不改任何路由/响应/契约/生产状态）与默认基线 `tools/prod_postcheck_baseline.json`（只含端口段/端口/名称/模式/计数/
+  健康等非敏感结构，不含订阅 URL/token/密码）。它按本契约与当前实测只读核对：`/health`（`ok/runtime_ok/nodes`）；
+  `/api/v1/status`（`{ok,status}` 包层取 `status`：`runtime_ok/core_alive/state_errors/node_count/port_entries/port_range/`
+  `settings.ipq_enabled/panel_version{source=image,commit,dirty=false}/ipq_health{enabled,geo_enabled,quality_records,`
+  `geo{last_status,last_run{status,reason,quality_updated},records,failures,node_failures}}`）；
+  `/api/v1/sources`（顶层 `runtime_node_count/merged_total/count_diff`、每行 `file_state/file_error/nodes/loaded_count/`
+  `merged_count/cron/next_run/last_status/last_diff.analysis`）；`/api/v1/nodes?dedupe=0`（`node_count`；有整数
+  `delay_ms` 的节点含 `availability=timeout` 必须有实测 `ip/country/city/lat/lon/geo/geo_source=measured/ip_ts/info_ts`；
+  `quality` 与 geo 计数交叉一致）；`/api/v1/listeners`（`core_up/listener_ok/listener_unknown/problems/unchecked/skipped/`
+  `listeners/range`）；`/api/v1/portentries`（`range/entries` 的端口/名称/模式/成员数/listener/listener_state/probe）。
+  端点与字段路径可经 `--profile-json`/`--field-map` 覆盖；缺字段/未知值/部分失败/超时/401 fail-closed。
+  仅加说明与链接，不改契约行为；检查项与负例红绿见 `docs/plan/item217-postcheck.md`。
