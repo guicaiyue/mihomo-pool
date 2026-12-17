@@ -3094,6 +3094,11 @@ class Pool:
         if isinstance(delays, dict):
             for target in affected:
                 delays.pop(target, None)
+        cache_obj = getattr(self, "cache", None)
+        if cache_obj is not None and callable(getattr(cache_obj, "drop", None)):
+            # 可见延迟以 last_delays 为底、cache 覆盖同名：只 pop last_delays 会让
+            # cache 里的旧值在合并后复活，必须两边一起清。
+            cache_obj.drop(affected)
         last_delays = getattr(self, "last_delays", None)
         if isinstance(last_delays, dict) and any(n in last_delays for n in affected):
             for n in affected:
@@ -5840,10 +5845,10 @@ class Pool:
         · 原有 ``measured_count`` / ``usable_count`` 口径不变：测出延迟 ≠ 可用。
         """
         loaded = set(getattr(self, "node_list", []))
-        # 这批延迟是什么时候的，以及三级来源（ttl 内结果 → 本轮结果 → 上次落盘的
-        # 记录）到底取哪一份，只由 `_visible_delays_with_ts` 判一次——节点表读的
-        # 也是它。各页各挑一份，就会出现「节点页说这个节点未测、来源页把它算进测
-        # 出延迟」；这份视图以前正是逐节点从内存缓存退回上次落盘的旧值。
+        # 这批延迟是什么时候的，以及可见结果（last_delays 打底 + 本轮缓存覆盖同名）
+        # 怎么合并，只由 `_visible_delays_with_ts` 判一次——节点表读的也是它。各页
+        # 各挑一份，就会出现「节点页说这个节点未测、来源页把它算进测出延迟」；
+        # 这份视图以前正是逐节点从内存缓存退回上次落盘的旧值。
         # 它同时给不出测量时刻时是 None，所以面板能说「不知道是哪次测的」，而不是
         # 拿此刻冒充（写 0 = 「刚测的」是最坏的一种假话）。
         delays_now, ts = self._visible_delays_with_ts()
@@ -7758,9 +7763,9 @@ class Pool:
           ``unknown`` 判不了、``None`` 没查（停用条目 / 没生成 / 内核没应答）。
           ``foreign`` 与 ``none`` 都是证据确凿的故障：面板不该说「运行中」。
         """
-        # 「成员里有测速数值的个数」和节点表是同一份数据：三级来源（ttl 内结果 →
-        # 本轮结果 → 上次落盘的记录）只由 `_visible_delays_with_ts` 判一次，时刻也由
-        # 它给。以前这里只认内存缓存，于是重启后到首轮测速之间表里一律是 0，被读成
+        # 「成员里有测速数值的个数」和节点表是同一份数据：可见延迟（last_delays 打底
+        # + 本轮缓存覆盖同名）只由 `_visible_delays_with_ts` 判一次，时刻也由它给。
+        # 以前这里只认内存缓存，于是重启后到首轮测速之间表里一律是 0，被读成
         # 「成员全死了」，而节点页同一时刻明明有数；这批数也没有任何时间说明。
         #
         # 这一份也传给 `_entry_plan`：chain 条目徽标里的「via 偏慢 / timeout」同样是
@@ -9053,6 +9058,8 @@ class Pool:
                     else:
                         out[n] = val
             if full:
+                # 全量测速是「换一批」：旧 cache 里不在本轮名单的键不能借着合并残留。
+                self.cache.clear()
                 self.cache.bulk_put({n: cache_map.get(n) for n in all_names})
             else:
                 self.cache.bulk_put({n: cache_map.get(n) for n in target_names})
@@ -9383,26 +9390,33 @@ class Pool:
     def _visible_delays_with_ts(self):
         """面板该显示的延迟，以及这批数字是什么时候测的。
 
-        三级来源：ttl 内结果 → 本轮已有结果 → 上次落盘结果。
+        来源是「上次落盘结果（last_delays）打底 + 本轮内存结果（cache）覆盖同名」：
+        scoped 单节点补测只更新目标节点，不能把其它节点的旧结果丢掉（item 228：
+        以前只要 ttl 内有 fresh 子集就只返回 fresh，其它节点会消失约 30s；重启后
+        cache 为空时 scoped 同样只剩目标节点）。cache 里含 None 的条目是「这一轮
+        测了但超时」，照样覆盖 last_delays 里的旧整数并保持 tested=true。
 
-        少了最后一级，重启后到第一次测速之间整页都是「未测」，概览那个
+        少了 last_delays 兜底，重启后到第一次测速之间整页都是「未测」，概览那个
         「门限内可用」也会是 0，而旁边「上次测速」写着 73/301 —— 两个数字
         互相打脸，看的人不知道该信谁。
 
-        但「有一批数字」不等于「知道它是哪一刻的」：第三级来自上一个进程
-        写下的文件，可能是几分钟前，也可能是几天前，而前两级都是这个进程
-        刚测的。三个来源对外长得一样（面板一律写「缓存」），所以必须把时间
+        但「有一批数字」不等于「知道它是哪一刻的」：last_delays 来自上一个进程
+        写下的文件，可能是几分钟前，也可能是几天前，而 cache 是这个进程刚测的。
+        两边对外长得一样（面板一律写「缓存」），所以必须把时间
         一起带出去，否则「2/301 可用」会被当成此刻的事实读——2026-12-13
         线上每次重启（= 每次上线）都有这段时间：那次进程里还没测过速，
         概览上「上次测速：等待首轮…」和「5/301 可用」并排出现。
+
+        时刻口径：cache 非空时取 ``cache.newest_ts()``（scoped 补测后就是刚测
+        那一刻；旧条目可能更早，但整页只报一声「按 N 前那次测速」，不逐行编造），
+        cache 为空时退回 ``last_delays_ts``；两边都没有就是 None，绝不写 0。
         """
-        fresh = self.cache.fresh(self.settings["ttl_s"])
-        if fresh:
-            return fresh, self.cache.newest_ts()
-        every = self.cache.all()
-        if every:
-            return every, self.cache.newest_ts()
-        return dict(getattr(self, "last_delays", {}) or {}), getattr(self, "last_delays_ts", None)
+        merged = dict(getattr(self, "last_delays", {}) or {})
+        cached = self.cache.all()
+        if cached:
+            merged.update(cached)
+            return merged, self.cache.newest_ts()
+        return merged, getattr(self, "last_delays_ts", None)
 
     def _visible_delays(self):
         return self._visible_delays_with_ts()[0]
@@ -9442,6 +9456,10 @@ class Pool:
                 q = None
             ip_age_s, quality_age_s = self._quality_ages(q)
             delay = fresh.get(name)
+            if delay == "x" or not isinstance(delay, (int, type(None))):
+                # last_delays 的 "x" 与 cache 的 None 都表示「测过但超时」：
+                # 对外 delay_ms 统一给 null，不能把内部标记字符串漏给接口/面板。
+                delay = None
             geo, geo_source = self.node_geo(name)
             lat = _num_or_none(q.get("lat")) if isinstance(q, dict) else None
             lon = _num_or_none(q.get("lon")) if isinstance(q, dict) else None

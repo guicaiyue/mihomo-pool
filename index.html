@@ -1432,6 +1432,18 @@ function nodeRowKey(n){
   if(names.length>1)return 'g:'+JSON.stringify(names);
   return 'n:'+(names[0]||(n&&n.name)||'');
 }
+function releaseFinishedNodeTestState(keys){
+  let changed=false;
+  const list=(keys&&keys.length)?keys:Object.keys(NTEST_STATE);
+  list.forEach(k=>{
+    const st=NTEST_STATE[k];
+    if(st&&st.status!=='testing'&&st.status!=='queued'){
+      delete NTEST_STATE[k];
+      changed=true;
+    }
+  });
+  return changed;
+}
 function nodeDomId(key){
   if(!NODE_DOM_IDS[key])NODE_DOM_IDS[key]=++NODE_DOM_SEQ;
   return NODE_DOM_IDS[key];
@@ -2337,7 +2349,10 @@ async function runNodeTest(names, btn){
       NODE_TEST_FINAL_KEYS=orderNodeRows(NODE_ROWS, NTEST_STATE).map(nodeRowKey);
       renderNodeTestView({animate:true,followKey:key});
     }
-    loadNodes().catch(()=>{});
+    await loadNodes().then(()=>{
+      if(releaseFinishedNodeTestState(row?[key]:[]))
+        renderNodeTestView({animate:false});
+    },()=>{});
     refresh();
   }catch(e){
     if(row){
@@ -2492,6 +2507,9 @@ async function loadNodes(){
   }
   let src=null,srcErr='';
   try{src=await api('/api/v1/sources')}catch(e){srcErr=(e&&e.message)||'请求失败'}
+  // 节点取数已成功：若当前没有进行中的测速，释放上一轮已完成的会话覆盖，
+  // 让后续刷新显示服务端新值；进行中/排队状态由 helper 保留，取数失败则走不到这里。
+  if(!NTEST_ACTIVE&&!NTEST_SINGLE_ACTIVE) releaseFinishedNodeTestState();
   IP_TTL=(typeof d.ip_ttl_s==='number')?d.ip_ttl_s:null;
   IPQ_TTL=(typeof d.ipq_ttl_s==='number')?d.ipq_ttl_s:null;
   const max=STATUS.settings?STATUS.settings.max_ms:500;
@@ -3423,12 +3441,17 @@ async function testAll(){
     const statusText=run.abort_reason?('测速被其他测速打断：'+run.abort_reason+' · '+text):text;
     paintTestStatus(statusText);
     toast(statusText,(run.abort_reason||(measuredCount===0&&run.fail>0))?1:0);
+    const finishedKeys=Object.keys(NTEST_STATE);
+    const refreshAfterTest=()=>loadNodes().then(()=>{
+      if(releaseFinishedNodeTestState(finishedKeys))
+        renderNodeTestView({animate:false});
+    },()=>{});
     if(run.measured_names.length){
       api('/api/v1/nodes/test',{method:'POST',
         body:JSON.stringify({nodes:run.measured_names,analyze_only:true})})
-        .catch(()=>{}).then(()=>loadNodes().catch(()=>{}));
+        .catch(()=>{}).then(refreshAfterTest);
     }
-    loadNodes().catch(()=>{});
+    refreshAfterTest();
     refresh();
   };
   const startNext=()=>{

@@ -63,7 +63,9 @@
   `docs/plan/item225-postcheck-probe-baseline.md`。后台自动测速首轮 geo 被 45s 预算截断时的有界
   跟随补齐（最多 2 次 `check_ip_quality(scope=有延迟节点)`，不重测延迟、不伪造 ok）见
   `docs/plan/item226-auto-geo-followup.md`，它让自动测速后 postcheck 的 `geo_delayed`/`geo_health`
-  不必依赖人工再点一次「测速全部」。
+  不必依赖人工再点一次「测速全部」；节点页单节点测速后其它节点延迟保持可见（可见延迟
+  `last_delays` 打底 + 本轮 `cache` 覆盖同名、全量替换整批、前端完成后释放会话覆盖并保留顺序锁）见
+  `docs/plan/item228-delay-visibility-after-scoped-test.md`。
 - **每 PR 交付要求**：PR 链接、head SHA、改动摘要、三条门禁完整数字与耗时、新增/更新测试、
  是否触及审批/危险区、回滚方式；按 `mihomopool-dev` 交棒 `mihomopool.check`（不自己 emit）。
 
