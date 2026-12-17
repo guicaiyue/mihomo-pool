@@ -150,11 +150,12 @@ curl "http://<IP>:8006/api/v1/pick?port=20001&key=账号ID" -H "X-Token: <token>
 - **停用来源后，指向它的规则自动剔除**。mihomo 遇到未知规则目标会拒绝整份配置，剔规则比改写成 DIRECT 更安全：流量落回末尾 MATCH 继续走代理，不会悄悄变成直连。
 - **节点页筛选**：节点页已移除「按来源」下拉；顶部关键词框过滤当前显示行，「只看可用」按服务端 `available` 过滤。来源管理与启停仍在「导入」页。
 - **合并结果的名字与导入时刻会落盘**（`runtime/source_meta.json`）：面板「来源」那行写的是「合并 N 个来源 · 导入于 …（N 小时前）」，重启（每次上线都会重启）后照原样读回。时间只认两种证据——落盘记录（`ts_source: "record"`）与 `configs/source.yaml` 的 mtime（没有记录时，`ts_source: "file"`）；两者都给不出时刻时 `imported_ts` / `imported_age_s` 是 `null`，面板写「导入时间不明」，**绝不拿启动那一刻冒充**（写 0 会被读成「刚导入的」）。`size` / `sha256` 照旧按当前文件重算，那是内容不是时间。
+- **来源一致性：启动自愈 + 事务回滚（item 210 退回修复）**：启动时核对启用且可读来源按合并规则得到的结果与现有 `configs/source.yaml`，不一致才重建并 reload（内容一致不重写 `source.yaml`、不改 `imported_at`）；启用来源文件 `missing`/`unreadable` 时不拿残缺合并覆盖现有配置；重建或 reload 失败回滚旧 `source.yaml`/`source_meta`/旧运行配置并继续服务。导入/刷新失败时来源记录、来源文件、`sources.json`、`source.yaml`、`source_meta` 与旧运行配置整体回到事务前，不留「来源页显示进了配置、节点表没有」的半套状态。
 
 来源相关接口：
 
 ```
-GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count / 进配置 merged_count / file_state；每行带 cron/next_run/next_run_at/last_attempt/last_run/last_status/last_error/last_diff；envelope 带 delays_ts/delays_age_s 与 timezone）
+GET  /api/v1/sources                            来源列表（节点数 / 已载入 / 测出延迟 measured_count / 门限内可用 usable_count / 进配置 merged_count / file_state；每行带 cron/next_run/next_run_at/last_attempt/last_run/last_status/last_error/last_diff；envelope 带 delays_ts/delays_age_s、timezone 与 runtime_node_count/merged_total/count_diff）
 POST /api/v1/sources/toggle {"id":"...","enabled":false}   停用/启用来源
 POST /api/v1/sources/remove {"id":"..."}        删除来源（历史版本仍留档）
 POST /api/v1/sources/refresh {"id":"可选"}      按保存的订阅地址重新拉取（只刷新有 URL 的；回执带调度字段与 diff/新增节点分析摘要）
@@ -245,7 +246,7 @@ POST /api/v1/portentries/remove              删除一条（配置不保留）
 POST /api/v1/portentries/toggle              停用/启用一条（停用只是不生成 listener，配置保留）
 POST /api/v1/portentries/probe {"port":20001[, "user":账号]} 测通：先问这个口上是谁，再真经它打一次，回出口 IP、耗时与用的账号；不带 user 时 sticky/specify 默认取第一个账号，random 结果明说本条目不区分账号
 POST /api/v1/portentries/repair {"port":20001} 显式重挑一条手写条目里已不在池里的成员（只补缺的；sticky/specify 的账号映射变化逐条进回执与日志；内核没就绪 / 名单没建立时 409——不把「没加载」当成员失效）
-GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；每行顶层带实测 lat/lon/ip_ts/info_ts，quality 里的旧字段仍兼容；dedupe 默认 1，按出口 IP 合并）
+GET  /api/v1/nodes[?keywords=&dedupe=1|0]   节点列表（出口 IP/地理/标签/可用；回执带运行时实际 node_count；每行顶层带实测 lat/lon/ip_ts/info_ts，quality 里的旧字段仍兼容；dedupe 默认 1，按出口 IP 合并）
 POST /api/v1/nodes/test {}                   立即全量测速（超时=max_ms×3；回执给 total/measured/usable 三个口径——count 是有键的节点数，超时也在里面）
 POST /api/v1/nodes/test {"node":"名字"}      单节点测速（或 {"nodes":[...]} 指定名单；{} 仍为全量兼容；走链式节点的端到端延迟并回 chains 证据）
 POST /api/v1/nodes/chain {"node":"名字","via":"中转"}  配置节点级链式（via 空或 clear:true 清除；写盘/reload 失败回滚）
@@ -339,7 +340,7 @@ POST /api/v1/history/restore {"file":"..."}  恢复历史版本（这次恢复�
 - **节点页的「状态」列**：未禁用、延迟存在且 ≤ 门限才显示「可用」，其余显示「超时 / 未测 / 已停用 / 未判」。
   **「延迟」那一列的绿/红也是这句话的结论**，只照抄服务端给的 `availability`（面板不再按 `delay_ms <= max_ms` 自己判一次）：回执少了判据时这一格只给数字、不上色，判不了就不替服务端下结论。
 - **节点页精简后的列**（item 210；item 207 操作列加测速/链式，仍 6 列）：**节点 / 延迟 / 出口 IP / 地理位置（国家 · 城市 + 经纬度）/ 状态 / 操作（测速、链式、行内启用/禁用）**。已移除勾选列、导出/批量启停/清空勾选按钮、按来源下拉，以及类型、标签、最短路径、纯度、关键词列；概览地球仪不动。经纬度优先取 `/api/v1/nodes` 每行顶层实测 `lat` / `lon`（item 206；旧服务端缺字段时回退 `quality.lat` / `quality.lon`；缺字段显示「未定位」与原因、无地理情报显示「—」，不拿国家质心或节点名编造），位置列 `title` 同时写出口 IP、纬度/经度与情报年龄。配置了链式的节点延迟格标「链式」，`title` 写内核读回路径与来源；失败显示原因，不显示成直连成功。
-- **节点页计数与来源页同源**：`共 N 行 · M 个节点` 里 N 是当前 `/api/v1/nodes` 合并后的表格行数，M 是来源页「进配置」合计（`/api/v1/sources` 里启用且文件可读来源的 `merged_count` 之和，即真实节点数）；禁用节点仍计入 M，按出口 IP 合并只减行数不减 M。来源回执缺字段写「节点数未知」、请求失败写「节点数没取到」、首次加载写「正在读取节点数…」，都不写 0；导入/刷新/启停来源/恢复历史后经 `loadSources` 重画计数（恢复历史还会重取历史与节点列表），进入/刷新节点页经 `loadNodes` 重取；渲染不触发额外 IP 分析。
+- **节点页计数与运行时一致**：`共 N 行 · M 个节点` 里 N 是当前 `/api/v1/nodes` 合并后的表格行数，M 是**运行时实际可操作的节点数**（`/api/v1/nodes` 的 `node_count`，与 `dedupe=0` 行数、`status.node_count` 同源）；禁用节点仍计入 M，按出口 IP 合并只减行数不减 M。正常时它与来源页「进配置」合计一致；不一致时明确写出差异（如 `23 个节点 · 来源进配置合计 298（差异 275，未进运行时）`），不把未合并进 `source.yaml` 的来源合计当成节点数展示。缺运行时字段/来源回执缺字段写「未知」、请求失败写「没取到」、首次加载写「正在读取节点数…」，都不写 0；导入/刷新/启停来源/恢复历史后经 `loadSources` 重画计数（恢复历史还会重取历史与节点列表），进入/刷新节点页经 `loadNodes` 重取；渲染不触发额外 IP 分析。
 - **来源页两列**：`GET /api/v1/sources` 每条的三个数别混——
   `node_count`（来源里的节点数）、`measured_count`（**有测速结果**：拿到整数延迟的节点数，测速超时的不算）、
   `usable_count`（其中**未停用且延迟 ≤ `max_ms`** 的节点数，与节点页「状态」列同一判据）。

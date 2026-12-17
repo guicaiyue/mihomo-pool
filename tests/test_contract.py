@@ -339,7 +339,10 @@ class ContractPool(FakePool):
 
     def sources_view(self):
         return {"sources": [dict(SOURCE_ITEM)], "delays_ts": 1700000000.0,
-                "delays_age_s": 30, "timezone": m._server_timezone_label()}
+                "delays_age_s": 30, "timezone": m._server_timezone_label(),
+                "runtime_node_count": len(self.node_list),
+                "merged_total": SOURCE_ITEM["merged_count"],
+                "count_diff": len(self.node_list) - SOURCE_ITEM["merged_count"]}
 
     def local_node_plan(self, public_ip, domain=""):
         ip = str(public_ip or "").strip()
