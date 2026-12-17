@@ -71,6 +71,22 @@ class TestReadmeCoversRoutes(unittest.TestCase):
         self.assertIn("/api/v1/status", routes)
 
 
+def _panel_source():
+    """面板源码：index.html 壳 + static/js/**/*.js（M4-1 后模板/文案都在模块里）。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parts = []
+    with open(os.path.join(root, "index.html"), encoding="utf-8") as fh:
+        parts.append(fh.read())
+    js_root = os.path.join(root, "static", "js")
+    for base, dirs, files in os.walk(js_root):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".js"):
+                with open(os.path.join(base, name), encoding="utf-8") as fh:
+                    parts.append(fh.read())
+    return "\n".join(parts)
+
+
 class TestZoneTableColumns(unittest.TestCase):
     """390 窄屏不许裁列：国家分区表的四列（国家/节点/阈值/端口）必须都留着。
 
@@ -81,8 +97,7 @@ class TestZoneTableColumns(unittest.TestCase):
     HEAD = "<thead><tr><th>国家</th><th>节点</th><th>阈值</th><th>端口</th></tr></thead>"
 
     def test_zone_table_keeps_all_four_columns(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = _panel_source()
         self.assertIn(self.HEAD, html)
         with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
             css = fh.read()
@@ -105,8 +120,7 @@ class TestEntryStatusBadge(unittest.TestCase):
         self.assertIn("max-width:", body)
         self.assertIn("text-overflow:ellipsis", body)
         self.assertIn("white-space:nowrap", body)
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = _panel_source()
         self.assertIn('class="badge warn clip"', html,
                       "条目状态没走限宽徽标：长原因会把表撑出屏幕")
         self.assertIn('title="\'+esc(e.skip_reason)+\'"', html,
@@ -122,8 +136,7 @@ class TestPickContractInPanelSnippet(unittest.TestCase):
     """
 
     def test_snippet_tells_the_user_pick_can_refuse(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = _panel_source()
         self.assertIn("/api/v1/pick", html)
         self.assertIn("这条会 409", html,
                       "面板的 curl 示例没提 pick 会拒绝：用户会以为任何条目都能拿到地址")

@@ -47,24 +47,159 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def panel_source():
+    """面板全部源码：index.html 壳 + static/js/**/*.js（模板与逻辑都在模块里）。
+
+    旧用例从 index.html 抽函数/片段；M4-1 后这些搬进 static/js，所以统一读这份
+    合并源码，断言强度不降（找不到函数/片段照样红）。
+    """
+    return _panel_source()
+
+
+_PANEL_SOURCE_CACHE = {}
+
+
+def _panel_source():
+    if "v" in _PANEL_SOURCE_CACHE:
+        return _PANEL_SOURCE_CACHE["v"]
+    parts = [open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()]
+    js_root = os.path.join(ROOT, "static", "js")
+    for base, dirs, files in os.walk(js_root):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".js"):
+                with open(os.path.join(base, name), encoding="utf-8") as fh:
+                    parts.append(fh.read())
+    _PANEL_SOURCE_CACHE["v"] = "\n".join(parts)
+    return _PANEL_SOURCE_CACHE["v"]
+
+
 class TestPanelScript(unittest.TestCase):
+    """M4-1：index.html 壳 + static/js 原生 ESM 的静态合同（语法/依赖图/无内联处理器）。"""
+
+    def _js_files(self):
+        js_root = os.path.join(ROOT, "static", "js")
+        out = []
+        for base, dirs, files in os.walk(js_root):
+            dirs.sort()
+            for name in sorted(files):
+                if name.endswith(".js"):
+                    out.append(os.path.join(base, name))
+        return out
+
     def test_inline_scripts_parse(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过内联脚本语法检查")
-        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
-        blocks = re.findall(r"<script>(.*?)</script>", html, re.S)
-        self.assertGreaterEqual(len(blocks), 2)
-        for i, body in enumerate(blocks):
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-                fh.write(body)
-                path = fh.name
-            try:
-                proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
-            finally:
-                os.unlink(path)
+        shell = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        blocks = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", shell, re.S)
+        # 业务脚本全搬进模块后，壳里只剩头部主题 bootstrap 这一小段 classic 内联脚本。
+        inline = [b for b in blocks if b.strip()]
+        self.assertEqual(len(inline), 1, "index.html 只该保留主题 bootstrap 一段内联脚本")
+        self.assertIn("mpool_scheme", inline[0], "主题 bootstrap 不见了（首帧会闪亮色）")
+        self.assertIn("data-scheme", inline[0], "主题 bootstrap 没先落 data-scheme")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(inline[0])
+            path = fh.name
+        try:
+            proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0,
+                         "index.html 内联主题脚本语法错误：\n%s" % proc.stderr[:800])
+
+    def test_esm_modules_parse_and_graph_is_relative(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node，跳过 ESM 语法检查")
+        files = self._js_files()
+        self.assertGreaterEqual(len(files), 18, "static/js 下的 ESM 模块数量明显偏少")
+        pkg_path = os.path.join(ROOT, "static", "js", "package.json")
+        with open(pkg_path, encoding="utf-8") as fh:
+            pkg = json.load(fh)
+        self.assertEqual(pkg.get("type"), "module", "static/js/package.json 要声明 type: module")
+        self.assertTrue(pkg.get("private"), "static/js/package.json 应为 private 零依赖")
+        root_pkg = os.path.join(ROOT, "package.json")
+        if os.path.exists(root_pkg):
+            with open(root_pkg, encoding="utf-8") as fh:
+                self.assertNotEqual(json.load(fh).get("type"), "module",
+                                    "根目录不能加 type: module（会影响 classic 的 land.js/globe.js）")
+        imports = {}
+        for path in files:
+            proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0,
-                             "index.html 第 %d 块 <script> 语法错误：\n%s" % (i + 1, proc.stderr[:800]))
+                             "ESM 语法错误 %s：\n%s" % (os.path.relpath(path, ROOT), proc.stderr[:800]))
+            with open(path, encoding="utf-8") as fh:
+                src = fh.read()
+            found = re.findall(r"""^\s*(?:import|export)\s[^\n]*?from\s+['"]([^'"]+)['"]""", src, re.M)
+            found += re.findall(r"""^\s*import\s+['"]([^'"]+)['"]""", src, re.M)
+            specs = []
+            for spec in found:
+                self.assertTrue(spec.startswith("./") or spec.startswith("../"),
+                                "%s 有裸/外网模块引用：%s" % (os.path.relpath(path, ROOT), spec))
+                target = os.path.normpath(os.path.join(os.path.dirname(path), spec))
+                self.assertTrue(target.endswith(".js") and os.path.isfile(target),
+                                "%s 的 import %s 指不到实际文件" % (os.path.relpath(path, ROOT), spec))
+                specs.append(target)
+            imports[os.path.normpath(path)] = specs
+        main_path = os.path.normpath(os.path.join(ROOT, "static", "js", "main.js"))
+        seen = {main_path}
+        todo = [main_path]
+        while todo:
+            cur = todo.pop()
+            for nxt in imports.get(cur, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        self.assertEqual(seen, set(imports), "有模块没被 main.js 的 import 图引用到（孤儿模块）")
+
+    def test_shell_and_modules_have_no_inline_handlers_and_keep_classic_scripts(self):
+        shell = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        self.assertIn('href="/static/app.css?v=2"', shell)
+        self.assertIn('<div id="app"></div>', shell)
+        self.assertIn('<script type="module" src="/static/js/main.js"></script>', shell)
+        self.assertRegex(shell, r'<script\s+defer\s+src="/static/land\.js"></script>')
+        self.assertRegex(shell, r'<script\s+defer\s+src="/static/globe\.js"></script>')
+        self.assertNotRegex(shell, r"\son[a-z]+\s*=", "index.html 壳里仍有内联 on*= 属性")
+        # 模块入口先于 defer 的 classic 地球仪脚本取执行，模板已注入 #app，globe.js 才取得到 DOM。
+        self.assertLess(shell.index('/static/js/main.js'), shell.index('/static/land.js'))
+        self.assertLess(shell.index('/static/land.js'), shell.index('/static/globe.js'))
+        combined = panel_source()
+        self.assertNotRegex(combined, r"\son(?:click|change|input|keydown|keyup|submit|load|error)\s*=",
+                            "页面模板或 JS 渲染结果里仍残留内联 on*= 处理器")
+        self.assertNotRegex(combined, r"onclick=\"[^\"]*\$\{",
+                            "渲染字符串里还在拼内联 onclick")
+        self.assertIn("SHELL_HTML", combined, "模板模块没导出页面骨架 SHELL_HTML")
+
+    def test_pure_view_modules_do_not_touch_dom_fetch_or_timers(self):
+        pure = ("format", "store", "receipts", "sources-view", "nodes-view",
+                "ports-view", "ipq", "api-snippets")
+        forbidden = re.compile(
+            r"\bdocument\.|\bfetch\s*\(|\bset(?:Timeout|Interval)\s*\("
+            r"|\bclear(?:Timeout|Interval)\s*\(|\blocalStorage\.|\blocation\.")
+        for name in pure:
+            path = os.path.join(ROOT, "static", "js", name + ".js")
+            self.assertTrue(os.path.exists(path), "缺纯模块 %s.js" % name)
+            with open(path, encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIsNone(forbidden.search(src),
+                              "%s.js 是纯 presenter/store，不许直接碰 document/fetch/定时器" % name)
+            deps = set(re.findall(r"""from\s+['"]\./([a-z0-9-]+)\.js['"]""", src))
+            self.assertLessEqual(deps, set(pure),
+                                 "%s.js 依赖了纯模块集合之外的模块：%s" % (name, deps - set(pure)))
+
+    def test_ui_audit_scans_js_modules_not_only_shell(self):
+        with open(os.path.join(ROOT, "tools", "ui-audit.mjs"), encoding="utf-8") as fh:
+            audit = fh.read()
+        self.assertIn("static/js", audit, "ui-audit 必须扫 static/js，否则模板搬走后覆盖变空")
+        self.assertIn("readdirSync", audit, "ui-audit 要递归收集 static/js 下的 .js")
+
+    def test_module_size_budget(self):
+        for path in self._js_files():
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().count("\n") + 1
+            self.assertLessEqual(lines, 1000,
+                                 "%s 有 %d 行，超过单模块 1000 行预算" % (os.path.relpath(path, ROOT), lines))
 
 
 class TestImportUrlToast(unittest.TestCase):
@@ -75,7 +210,7 @@ class TestImportUrlToast(unittest.TestCase):
     """
 
     def test_imp_url_catch_shows_server_error(self):
-        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        html = panel_source()
         body = panel_function(html, "impUrl")
         self.assertIn("catch(e)", body, "impUrl 的失败分支不见了")
         self.assertIn("e.message", body, "impUrl 的失败提示没有用服务端的 error")
@@ -242,8 +377,7 @@ class TestPanelCardText(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过面板文案断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("esc", "runClip", "cardLine", "ageText", "clockText",
                                        "autoCardText", "autoCardEmptyText", "cacheCardText"))
@@ -261,8 +395,7 @@ class TestPanelCardText(unittest.TestCase):
     def test_refresh_wires_the_cache_card(self):
         # 函数写对了但没人调用，是这类改动最容易漏的一步。
         # 用 assertTrue 而不是 assertIn：失败时别把整份 index.html 倒进日志。
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertTrue("renderCacheCard(s)" in html, "概览刷新要调 renderCacheCard")
         self.assertFalse("$('#c-fresh').textContent=s.cache_fresh" in html,
                          "缓存卡不许再直接写 cache_fresh（那是有记录数，不是可用数）")
@@ -277,8 +410,7 @@ class TestAutoTestCardWiring(unittest.TestCase):
     """
 
     def test_refresh_hands_auto_health_to_the_card(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn("renderAutoCard(at,s.auto_health)", html,
                       "「此后一直在失败」读的就是同一份 status.auto_health")
         self.assertIn("(t.subBad?' err':'')", html,
@@ -401,8 +533,7 @@ class TestPortEntriesWording(unittest.TestCase):
     """条目表「成员」列的口径：真跑 entryRows，喂假条目断言（item 53）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_entry_rows_call_members_what_they_are(self):
         node = shutil.which("node")
@@ -489,8 +620,7 @@ class TestEntryRepairUi(unittest.TestCase):
     """成员轮换的检测/动作在面板上要能看见、且内核没起时不误报（item 152）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_entry_rows_offer_repair_but_not_when_unjudgeable(self):
         node = shutil.which("node")
@@ -559,8 +689,7 @@ class TestSourcePageText(unittest.TestCase):
     """来源页两列的文案与设置页门限提示：真跑 index.html 里的函数，喂假数据断言。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_source_columns_and_threshold_hint(self):
         node = shutil.which("node")
@@ -704,8 +833,7 @@ class TestZonePreviewText(unittest.TestCase):
     """关闭状态的预算文案：真跑 index.html 里的函数，喂假数据断言（item 56）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_zones_hint_and_preview_wording(self):
         node = shutil.which("node")
@@ -735,7 +863,10 @@ class TestZonePreviewText(unittest.TestCase):
                       "「端口」页要给预览入口一个阈值输入框")
         self.assertIn('id="zone-preview-hint"', html,
                       "预览结果要落在页面上，不能只有 toast")
-        self.assertIn('onclick="previewZones()"', html, "预览入口按钮没接上 previewZones")
+        self.assertIn('data-act="preview-zones"', html, "预览入口按钮没接上 previewZones")
+        onclick = panel_function(html, "onClick")
+        self.assertIn("act==='preview-zones'", onclick)
+        self.assertIn("previewZones()", onclick)
         self.assertIn("'/api/v1/zones/preview'", html,
                       "预览要走只读路由（别调 zones/sync）")
         self.assertIn("$('#zone-preview-hint').textContent=zonePreviewRows(d)", html,
@@ -816,8 +947,7 @@ class TestZoneRowsWording(unittest.TestCase):
     """国家分区行「为什么没在跑」：真跑 index.html 的 zoneRows，按状态断言（item 59）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_zone_rows_explain_each_reason(self):
         node = shutil.which("node")
@@ -919,8 +1049,7 @@ class TestZoneRowsListenerEvidence(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过分区表 listener 证据断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name) for name in ("esc", "zoneRows"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + ZONE_LISTEN_DRIVER)
@@ -1014,8 +1143,7 @@ class TestEntryStateWording(unittest.TestCase):
     """条目状态徽标：真跑 entryState，喂四种 listener_state 断言（第三道门）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_entry_state_follows_who_answers_on_the_port(self):
         node = shutil.which("node")
@@ -1105,8 +1233,7 @@ class TestCredsDialogWording(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过连接信息文案断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                            for name in ("modeText", "credsWarn", "credsText"))
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
@@ -1199,8 +1326,7 @@ class TestReloadToastText(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过重载 toast 文案断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                            for name in ("changeSkipped", "changeListenerProblems",
                                         "changeNotApplied", "changeToastText",
@@ -1458,16 +1584,14 @@ class TestChangeReceipts(unittest.TestCase):
 
     @staticmethod
     def _html():
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
 
 class TestOverviewEntryCard(unittest.TestCase):
     """概览「端口条目」卡：真跑 entryCardText，按 listener 证据断言（item 71）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_overview_card_speaks_from_listener_evidence(self):
         node = shutil.which("node")
@@ -1638,8 +1762,7 @@ class TestNodesPageCleanup(unittest.TestCase):
     """item 210：节点页精简（无批量/导出/勾选/来源下拉/旧列）+ 计数与来源页同源。"""
 
     def _html(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_removed_controls_and_trimmed_columns(self):
         html = self._html()
@@ -1670,7 +1793,10 @@ class TestNodesPageCleanup(unittest.TestCase):
         self.assertIn("ipCellHtml(n,IP_TTL,d.ipq_health)", html,
                       "出口 IP 列照旧显示地址")
         self.assertIn("availCell(n,max)", html, "状态列照旧只认服务端 availability")
-        self.assertIn("toggleNode(this)", html, "操作列保留行内启停（单节点/同 IP 组走 bulk）")
+        self.assertIn('data-act="node-toggle"', html, "操作列保留启停入口（单节点/同 IP 组走 bulk）")
+        onclick = panel_function(html, "onClick")
+        self.assertIn("act==='node-toggle'", onclick)
+        self.assertIn("toggleNode(b)", onclick)
 
     def test_nodes_count_matches_sources_page_and_edges(self):
         node = shutil.which("node")
@@ -1731,8 +1857,7 @@ class TestNodesPageNumbers(unittest.TestCase):
     """
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_cells_and_header_say_when_the_numbers_were_measured(self):
         node = shutil.which("node")
@@ -2000,8 +2125,7 @@ class TestIpqHealthText(unittest.TestCase):
     """出口 IP / 纯度这条路的四种话术 + 纯度格覆盖度（真跑面板函数，item 115）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_health_text_and_coverage(self):
         node = shutil.which("node")
@@ -2081,8 +2205,7 @@ class TestPortsHintText(unittest.TestCase):
     """端口页提示：三态判据 + 「这些提示是哪一轮测速的」（改回旧话术就红）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_ports_hint_explains_the_three_states_and_the_round(self):
         node = shutil.which("node")
@@ -2262,8 +2385,7 @@ class TestChainSuggestText(unittest.TestCase):
     """链式推荐提示 / 空态 / 按钮：真跑 index.html 的函数，按可见文字断言（item 100）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_hint_and_empty_state_say_what_was_truncated(self):
         node = shutil.which("node")
@@ -2371,16 +2493,19 @@ class TestPanelSmokeScripts(unittest.TestCase):
         self.assertIn("ok chain edit members=", out)
 
     def test_the_smokes_render_the_real_page(self):
-        """防「脚本被掏空」：它必须真读 index.html、真跑页面里的内联脚本。
+        """防「脚本被掏空」：它必须真跑 static/js 里的 ESM 模块，不是另写一份假面板。
 
         只断言「工具能跑」是不够的——把脚本改成 `process.exit(0)` 也能通过。
-        这里钉住它读的是页面本身（`index.html`）与页面里的 `<script>`。
+        这里钉住它加载真模块入口（main.js）并用共享 runtime 注入浏览器全局，
+        不再用 vm 抽 index.html 的旧内联脚本。
         """
         for script in SMOKE_TOOLS:
             with open(os.path.join(ROOT, "tools", script), encoding="utf-8") as fh:
                 src = fh.read()
-            self.assertIn("index.html", src, "%s 必须读页面本身（index.html）" % script)
-            self.assertIn("<script>", src, "%s 必须跑页面里的内联脚本" % script)
+            self.assertIn("panel-runtime.mjs", src, "%s 要用共享的最小 DOM runtime" % script)
+            self.assertIn("static/js/main.js", src, "%s 必须加载真模块入口 main.js" % script)
+            self.assertIn("__MPOOL_MANUAL_BOOT__", src, "%s 要显式控制模块 boot 时机" % script)
+            self.assertNotIn("vm.runInContext", src, "%s 不再用 vm 抽内联脚本" % script)
 
 
 
@@ -2388,14 +2513,19 @@ class TestPortEntryMemberSelectionWiring(unittest.TestCase):
     """item 186：成员多选必须把鼠标点选同步回 PE_SELECTED，而不是只在筛选回车时更新。"""
 
     def _html(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_members_select_has_change_handler_syncing_selection(self):
         html = self._html()
         tag = re.search(r'<select[^>]*id="pe-members"[^>]*>', html)
         self.assertIsNotNone(tag, "面板缺 #pe-members 多选框")
-        self.assertIn('onchange="syncMemberSelection()"', tag.group(0),
+        self.assertNotIn('onchange=', tag.group(0), "#pe-members 不应再有内联 onchange")
+        bind = panel_function(html, "bindDelegation")
+        self.assertIn("addEventListener('change',onChange)", bind,
+                      "文档级 change 委托没接上，鼠标点选/取消不会同步")
+        on_change = panel_function(html, "onChange")
+        self.assertIn("t.id==='pe-members'", on_change)
+        self.assertIn("syncMemberSelection()", on_change,
                       "鼠标点选/取消 #pe-members 要触发 syncMemberSelection()")
         body = panel_function(html, "syncMemberSelection")
         self.assertIn("selectedOptions", body,
@@ -2441,8 +2571,7 @@ class TestPanelDoesNotRejudgeTheServer(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         script = panel_function(html, "ageText") + (
             "\nconsole.log(JSON.stringify(%s.map(s => ageText(s))));\n" % json.dumps(self.AGES))
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as fh:
@@ -2478,8 +2607,7 @@ class TestPanelDoesNotRejudgeTheServer(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         script = ("\n".join(panel_function(html, n) for n in funcs) + DRIVER_HEAD + body
                   # check() 只把失败推进 problems：漏了这句的驱动永远全绿（2026-12-13 踩过）。
                   # 放在这里而不是每个 body 末尾——驱动写不出漂绿的机会。
@@ -2517,8 +2645,7 @@ console.log('ok availability');
 
     def test_usable_filter_does_not_recompute_the_rule(self):
         """「只看可用」不许按 delay_ms ≤ max 重算（那是服务端判据的第三份实现）。"""
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn("rows=rows.filter(n=>n.available===true)", html,
                       "「只看可用」必须只用服务端给的 available")
         self.assertIn("${delayCellHtml(n)}", html,
@@ -2716,8 +2843,7 @@ class TestApiSamplesUseServerRows(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，面板文案没法验（没验不算通过）。装 node 再跑门禁。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("credsWarn", "apiSampleWarn", "apiSampleEntry",
                                        "apiSampleIntro", "apiSnippetsText"))
@@ -2812,8 +2938,7 @@ console.log('ok api samples ' + Object.keys(byPort).length);
 
     def test_build_api_asks_the_port_before_handing_an_address(self):
         """接线：示例端口必须来自 apiSampleEntry（带 listener 证据），不许再退回写死的端口。"""
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn("apiSampleEntry(got?portentries.entries:null,!got)", html,
                       "buildApi 要按 /portentries 的 listener 证据挑示例端口")
         self.assertIn("apiSnippetsText({base:b,token:t,ip:ip,host:location.hostname,sample:sample})", html,
@@ -2836,8 +2961,7 @@ console.log('ok api samples ' + Object.keys(byPort).length);
         payload 递过去。请求次数的端到端计数在 `tools/panel-freshness-smoke.mjs`（假 fetch
         记每一个路径，也在 gate 里），那条才是「数字」；这里钉的是接线形状。
         """
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         build_api = panel_function(html, "buildApi")
         self.assertNotIn("/api/v1/portentries", build_api,
                          "buildApi 不许自己再取一遍 /portentries（那等于多打一轮逐口握手）")
@@ -2866,8 +2990,7 @@ console.log('ok api samples ' + Object.keys(byPort).length);
         最想看的恰恰是这张表。`refreshAfterPortsChange()` 把两件事隔开：先取一次并画表
         （/status 成败都画），再让 `refresh({skipPorts:true})` 跳过这条请求。
         """
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         helper = panel_function(html, "refreshAfterPortsChange")
         self.assertIn("await loadPortEntries()", helper,
                       "这个入口要自己取一次（不能只靠 refresh，renderTable 会被 /status 的失败掐掉）")
@@ -2895,8 +3018,7 @@ class TestLocalPageRemoved(unittest.TestCase):
     """
 
     def _html(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_menu_page_and_frontend_functions_are_gone(self):
         html = self._html()
@@ -2924,36 +3046,33 @@ class TestLocalPageRemoved(unittest.TestCase):
         if not node:
             self.fail("没有 node，旧 #local 回落没法验（没验不算通过）。")
         driver = r"""
-const fs = require('fs'), vm = require('vm');
-const html = fs.readFileSync('index.html', 'utf8');
-const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-const code = blocks[blocks.length - 1];
+globalThis.__MPOOL_MANUAL_BOOT__ = true;
 function el() {
   return { value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
     className: '', title: '', dataset: {}, options: [], selectedOptions: [], style: {},
     classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
     addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
-    closest() { return { classList: { toggle() {} } }; } };
+    closest() { return null; } };
 }
 const document = {
   querySelector: () => el(), querySelectorAll: () => [], getElementById: () => el(),
   documentElement: Object.assign(el(), { getAttribute() { return 'auto'; }, setAttribute() {} }),
   addEventListener() {}, createElement: () => el(), body: el(),
 };
-const context = {
-  document, window: {},
-  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
-  location: { search: '', pathname: '/', hash: '#local' },
-  history: { replaceState() {} },
-  fetch: async () => { throw new Error('unexpected fetch'); },
-  setTimeout, clearTimeout, console, URLSearchParams,
-};
-vm.createContext(context);
-vm.runInContext(code, context);
+globalThis.document = document;
+globalThis.window = {};
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { search: '', pathname: '/', hash: '#local' };
+globalThis.history = { replaceState() {} };
+globalThis.fetch = async () => { throw new Error('unexpected fetch'); };
+const main = await import('./static/js/main.js');
+const { SHELL_HTML } = await import('./static/js/templates.js');
+main.initStatic();
+if (!SHELL_HTML.includes('class="page act" id="p-home"')) throw new Error('默认页丢了');
 console.log('old hash ok');
 """
-        proc = subprocess.run([node, "-"], input=driver, text=True, capture_output=True,
-                              cwd=ROOT)
+        proc = subprocess.run([node, "--input-type=module", "-"], input=driver,
+                              text=True, capture_output=True, cwd=ROOT)
         self.assertEqual(0, proc.returncode,
                          "旧 #local 打开面板时脚本报错：\n%s" % proc.stderr[:1200])
         self.assertIn("old hash ok", proc.stdout)
@@ -3040,8 +3159,7 @@ class TestStateErrorBanner(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过状态文件横幅断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("ageText", "clockText", "nowSec", "processStart",
                                        "processStartPhrase", "processStartClockBrief",
@@ -3066,8 +3184,7 @@ class TestStateErrorBanner(unittest.TestCase):
 
     def test_banner_is_wired_into_the_panel(self):
         # 光有渲染函数不算：元素要在页面上、refresh() 要真的调它，否则等于没写。
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn('id="state-errors"', html, "面板里要有这块横幅元素")
         refresh = panel_function(html, "refresh")
         self.assertIn("renderStateBanner(s)", refresh,
@@ -3263,8 +3380,7 @@ class TestCoreStateCard(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过运行状态卡断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(
             panel_function(html, name)
             for name in ("runHealth", "runClip", "runCardText", "runCardTitle", "ageText",
@@ -3286,8 +3402,7 @@ class TestCoreStateCard(unittest.TestCase):
         self._run(CORE_CARD_DRIVER)
 
     def test_card_is_wired_into_the_panel(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn('id="c-run"', html, "概览上要有运行状态卡")
         refresh = panel_function(html, "refresh")
         self.assertIn("runCardText(", refresh, "refresh() 必须用 runCardText 画那张卡")
@@ -3489,8 +3604,7 @@ class TestProcessOriginText(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，进程起点的面板断言没法验（没验不算通过）。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name) for name in self.FUNCS)
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
                                          encoding="utf-8") as fh:
@@ -3511,8 +3625,7 @@ class TestProcessOriginText(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，paintProcessOrigins 的断言没法验（没验不算通过）。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name) for name in (
             "statusReceipt", "paintProcessOrigins", "runHealth", "runClip", "runCardText",
             "runCardTitle", "ageText", "clockText", "nowSec", "processStart",
@@ -3535,8 +3648,7 @@ class TestProcessOriginText(unittest.TestCase):
 
     def test_age_repaint_reuses_the_freshness_tick(self):
         # 函数写对了但没人重画，年龄就停在服务端那次快照上（一小时后还写「2 小时前」）。
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         paint = panel_function(html, "paintFreshness")
         self.assertIn("paintProcessOrigins()", paint,
                       "起点的年龄要复用 paintFreshness 的 10 秒 tick 重画")
@@ -3609,8 +3721,7 @@ class TestPageFreshness(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，整页时刻的断言没法验（没验不算通过）。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(
             panel_function(html, name)
             for name in ("ageText", "clockText", "nowSec", "freshnessText", "dotClass"))
@@ -3629,21 +3740,20 @@ class TestPageFreshness(unittest.TestCase):
         self._run(FRESHNESS_DRIVER)
 
     def test_page_wires_the_freshness_line(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertIn('id="fresh"', html, "顶栏要有那行取数时刻")
         self.assertIn('data-act="refresh-all"', html, "那行要可点（重新取一次）")
         self.assertIn("act==='refresh-all'", html, "点击委托要接住它")
         self.assertIn("function refreshAll", html)
         refresh = panel_function(html, "refresh")
-        self.assertIn("LAST_LOAD=nowSec()", refresh, "取到 /status 要记下时刻")
-        self.assertIn("LAST_FAIL={ts:nowSec(),msg:e.message}", refresh, "取不到也要记下原因")
+        self.assertIn("setLastLoad(nowSec())", refresh, "取到 /status 要记下时刻")
+        self.assertIn("setLastFail({ts:nowSec(),msg:e.message})", refresh, "取不到也要记下原因")
         # 失败那条路自己也要重画：只在成功路径重画，失败时页面就一个字的提示都不留
         # （以前只有一个 3.2 秒的 toast）。两种都钉住，别只钉「函数里出现过」。
-        self.assertRegex(refresh, r"LAST_FAIL=\{ts:nowSec\(\),msg:e\.message\};\s*\n\s*paintFreshness\(\)",
+        self.assertRegex(refresh, r"setLastFail\(\{ts:nowSec\(\),msg:e\.message\}\);\s*\n\s*paintFreshness\(\)",
                          "失败时要记下原因并立刻重画那行")
         self.assertIn("paintFreshness()", refresh, "成败都要重画那行")
-        self.assertIn("LAST_FAIL=null", refresh, "取到之后要把「这次没取到」清掉（否则绿点永远不亮）")
+        self.assertIn("setLastFail(null)", refresh, "取到之后要把「这次没取到」清掉（否则绿点永远不亮）")
         # 绿点只许在 paintFreshness 里按 dotClass 画：refresh() 再自己拼一次，两处就又开始各说各的。
         self.assertNotIn("$('#dot')", refresh, "绿点的判据只能有一处（paintFreshness/dotClass）")
         # 设置是另一份回执，取不到不该把已经拿到的状态一起判成失败、也不该掐掉后面的请求。
@@ -3658,8 +3768,7 @@ class TestPageFreshness(unittest.TestCase):
             self.assertNotIn(call, html, "不许加定时轮询：%s" % call)
 
     def test_token_expiry_goes_back_to_the_login_layer(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         api_src = panel_function(html, "api")
         self.assertIn("r.status===401", api_src, "401 不能当成普通的「加载失败」")
         self.assertIn("tokenExpired()", api_src)
@@ -3734,8 +3843,7 @@ class TestPanelAuthBanner(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.fail("没有 node，鉴权横幅没法验（没验不算通过）。")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         body = (AUTH_BANNER_DRIVER
                 .replace("__EMPTY__", json.dumps(self.views.auth_state(""), ensure_ascii=False))
                 .replace("__EXAMPLE__", json.dumps(self.views.auth_state("changeme"), ensure_ascii=False))
@@ -3759,8 +3867,7 @@ class TestPanelAuthBanner(unittest.TestCase):
         self.assertIn("auth banner text: all checks passed", out)
 
     def test_banner_is_wired_persistent_and_red(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
             css = fh.read()
         # 横幅元素是静态的（不是每次 refresh 由整块 innerHTML 重建出来的）。
@@ -3914,8 +4021,7 @@ class TestLogCardText(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过面板文案断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name)
                           for name in ("ageText", "clockText", "nowSec", "processStart",
                                        "processStartPhrase", "processStartClockPhrase",
@@ -3943,8 +4049,7 @@ class TestLogCardWiring(unittest.TestCase):
     """
 
     def setUp(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            self.html = fh.read()
+        self.html = panel_source()
 
     def test_refresh_hands_status_logs_to_the_card(self):
         refresh = panel_function(self.html, "refresh")
@@ -4084,8 +4189,7 @@ class TestHistoryPanel(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node，跳过历史版本文案断言")
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         funcs = "\n".join(panel_function(html, name) for name in names)
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
             fh.write(funcs + DRIVER_HEAD + HISTORY_DRIVER)
@@ -4102,8 +4206,7 @@ class TestHistoryPanel(unittest.TestCase):
         self._run(("esc", "histHintText", "histRowsHtml"))
 
     def test_hint_is_above_the_table_and_wired(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            html = fh.read()
+        html = panel_source()
         self.assertLess(html.index('id="hist-hint"'), html.index('id="hist-body"'),
                         "用量提示要在历史版本表上方（卡片要求「表上方说清」）")
         self.assertIn("$('#hist-hint').textContent=histHintText(d.history_usage)", html,
@@ -4191,8 +4294,7 @@ class TestStateWriteTruth(unittest.TestCase):
 
     @staticmethod
     def _html():
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_receipts_and_banner_speak_truthfully(self):
         node = shutil.which("node")
@@ -4309,8 +4411,7 @@ class TestSourceMetaLine(unittest.TestCase):
     """「来源」那行：真跑 index.html 里的渲染函数，喂新旧两种记录与未知时间。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_old_and_new_records_render_and_unknown_time_is_not_just_now(self):
         node = shutil.which("node")
@@ -4431,8 +4532,7 @@ class TestSourceUrlMasking(unittest.TestCase):
     """item 149：默认视图与 title 都不许出现完整订阅 URL（含 token）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_default_row_and_titles_hide_the_full_url(self):
         node = shutil.which("node")
@@ -4595,8 +4695,7 @@ class TestPortProbeState(unittest.TestCase):
     """item 150：「测通」的三态禁用、行内进行中/结果、按钮可读名称。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_probe_gate_inline_state_and_rows(self):
         node = shutil.which("node")
@@ -4725,8 +4824,7 @@ class TestPortProbeAccount(unittest.TestCase):
     """带账号条目的测通要带账号；random 无账号且文案明确。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_probe_carries_account_and_random_says_none(self):
         node = shutil.which("node")
@@ -4822,8 +4920,7 @@ class TestChainProbePanel(unittest.TestCase):
     """item 162 面板：选目标 + 中转，结果留在页面上（可回看），不是弹一下就没。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_result_rendering_covers_all_four_states(self):
         node = shutil.which("node")
@@ -4851,8 +4948,12 @@ class TestChainProbePanel(unittest.TestCase):
         self.assertIn("指定中转", nodes)
         self.assertIn("端口页的「手动链路实测」", nodes)
         for needle in ('id="chain-probe-target"', 'id="chain-probe-transit"',
-                       'onclick="runChainProbe()"', 'id="chain-probe-result"'):
+                       'id="chain-probe-btn"', 'data-act="chain-probe"',
+                       'id="chain-probe-result"'):
             self.assertIn(needle, html, "手动链路实测缺 %s" % needle)
+        onclick = panel_function(html, "onClick")
+        self.assertIn("act==='chain-probe'", onclick)
+        self.assertIn("runChainProbe()", onclick)
         self.assertIn("最长 30 秒", html,
                       "面板要写清一次实测最多多久，按钮不许永远转")
 
@@ -4998,8 +5099,7 @@ class TestIpqExportStates(unittest.TestCase):
     """item 159：关闭 / 还没跑 / 失败 / 成功四态，页头与行内同一判据（真跑面板函数）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_four_states_and_empty_cells(self):
         node = shutil.which("node")
@@ -5215,8 +5315,7 @@ class TestNodeChainPanel(unittest.TestCase):
     """item 207 面板：操作列测速/链式、链式状态/失败原因与保存/清除接线。"""
 
     def _html(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_chain_status_and_delay_cell_render_truthfully(self):
         node = shutil.which("node")
@@ -5245,11 +5344,17 @@ class TestNodeChainPanel(unittest.TestCase):
         ths = re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)
         self.assertEqual(["序号", "节点", "延迟", "出口 IP", "地理位置", "状态", "操作"], ths,
                          "节点页 7 列（序号在最前），链式入口加在操作列")
-        for needle in ('onclick="testNodeRow(this)"', 'onclick="openNodeChain(this)"',
-                       'onclick="toggleNode(this)"', 'id="nc-node"', 'id="nc-via"',
-                       'onclick="saveNodeChain()"', 'onclick="clearNodeChain()"',
+        for needle in ('data-act="node-test"', 'data-act="node-chain"',
+                       'data-act="node-toggle"', 'id="nc-node"', 'id="nc-via"',
+                       'data-act="node-chain-save"', 'data-act="node-chain-clear"',
                        'id="nc-status"'):
             self.assertIn(needle, html, "节点链式入口缺 %s" % needle)
+        onclick = panel_function(html, "onClick")
+        for needle in ("act==='node-test'", "testNodeRow(b)", "act==='node-chain'",
+                       "openNodeChain(b)", "act==='node-toggle'", "toggleNode(b)",
+                       "act==='node-chain-save'", "saveNodeChain()",
+                       "act==='node-chain-clear'", "clearNodeChain()"):
+            self.assertIn(needle, onclick, "节点链式/行内操作的事件委托缺接线：%s" % needle)
         save = panel_function(html, "saveNodeChain")
         self.assertIn("/api/v1/nodes/chain", save)
         self.assertIn("actionToastText(", save)
@@ -5270,8 +5375,7 @@ class TestNodeGeoPanel(unittest.TestCase):
     """item 206：面板适配解耦后的地理健康与顶层经纬度（真跑面板函数）。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_decoupled_health_and_top_level_coords(self):
         node = shutil.which("node")
@@ -5422,8 +5526,7 @@ class TestImportFeedback(unittest.TestCase):
     """item 160：导入期间进行中态 / 防连点 / 成功与失败都留在导入区。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_busy_state_receipt_and_recovery(self):
         node = shutil.which("node")
@@ -5565,8 +5668,7 @@ class TestSourceTruth(unittest.TestCase):
     """item 161：来源文件缺失不画 0、差额可查、同 sha 导入回执。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_toggle_failure_refreshes_source_button_from_server(self):
         node = shutil.which("node")
@@ -5578,13 +5680,13 @@ class TestSourceTruth(unittest.TestCase):
             "sourceMergeCell", "sourceFileNote", "sourceRowHtml", "sourceCronCell",
             "loadSources",
             "toggleSource", "writeReceiptProblems", "writeReceiptText", "actionToastText"))
-        start = html.index("document.addEventListener('click',async e=>{")
-        handler = html[start:html.index("\n});", start)+4]
+        handler = panel_function(html, "onClick")
+        self.assertIn("act==='src-toggle'", handler)
+        self.assertIn("await toggleSource(", handler)
         driver = r'''
 const assert=require('node:assert/strict');
-let click;
-const document={addEventListener:(event,fn)=>{click=fn}};
 ''' + handler + r'''
+const click=onClick;
 const STATUS={}, list={}, $=id=>id==='#src-list'?list:null;
 let NODE_PAYLOAD=null, NODE_SHOWN_ROWS=0;
 let enabled=true, message='', reads=0;
@@ -5698,8 +5800,7 @@ class TestDedupeNote(unittest.TestCase):
     """item 159 补充：出口 IP 全缺时，「按出口 IP 合并」开关旁说明不生效。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_toggle_says_merge_will_not_apply_without_ips(self):
         node = shutil.which("node")
@@ -5737,14 +5838,21 @@ class TestGlobeWiring(unittest.TestCase):
     """
 
     def setUp(self):
-        self.html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
-        self.globe = open(os.path.join(ROOT, "static", "globe.js"), encoding="utf-8").read()
+        self.html = panel_source()
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
+            self.shell = fh.read()
+        with open(os.path.join(ROOT, "static", "globe.js"), encoding="utf-8") as fh:
+            self.globe = fh.read()
 
     def test_index_html_mounts_globe(self):
-        for needle in ('id="globe"', '<script src="/static/land.js"></script>',
-                       '<script src="/static/globe.js"></script>',
-                       '<canvas aria-label="拖动旋转地球'):
+        for needle in ('id="globe"', '<canvas aria-label="拖动旋转地球'):
             self.assertIn(needle, self.html, "概览缺少地球仪接线：%s" % needle)
+        for src in ('/static/land.js', '/static/globe.js'):
+            self.assertRegex(self.shell, r'<script\s+defer\s+src="%s"></script>' % re.escape(src),
+                             "地球仪脚本要以 classic + defer 保留：%s" % src)
+        self.assertIn('<script type="module" src="/static/js/main.js"></script>', self.shell)
+        self.assertLess(self.shell.index('/static/js/main.js'), self.shell.index('/static/land.js'),
+                        "模块入口要先执行，地球仪脚本才有 DOM")
         # 地球仪用的控件 id 必须都在页面上，否则 globe.js 取到 null 后整段不再执行
         for ctrl in ("orbit-count", "orbit-node", "orbit-port", "orbit-route",
                      "orbit-play", "orbit-phase", "orbit-origin", "orbit-place",
@@ -5882,8 +5990,7 @@ class TestSourceCronPanel(unittest.TestCase):
     """item 209：来源页 cron 输入/展示/错误与导入表单 cron 接线。"""
 
     def _index(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def test_source_cron_cell_and_wiring(self):
         node = shutil.which("node")
@@ -6036,8 +6143,7 @@ class TestNodeTestUx(unittest.TestCase):
     """item 221：测速并行设置、队列/实时重排、加载态/序号/动画/滚动跟随。"""
 
     def _html(self):
-        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as fh:
-            return fh.read()
+        return panel_source()
 
     def _css(self):
         with open(os.path.join(ROOT, "static", "app.css"), encoding="utf-8") as fh:
@@ -6132,8 +6238,11 @@ class TestNodeTestUx(unittest.TestCase):
         for needle in ("#nodes-scroll", "scrollNearestDelta", "NODE_TEST_PROG_SCROLL",
                        "NODE_TEST_SCROLL_LAST", "box.scrollTop"):
             self.assertIn(needle, follow, "滚动跟随缺容器内实现：%s" % needle)
-        self.assertIn("NTEST_FOLLOW=false", html,
+        scroll = panel_function(html, "onNodesScroll")
+        self.assertIn("setNodeTestFollow(false)", scroll,
                       "用户手动滚动后要暂停自动跟随直到下次测速")
+        setter = panel_function(html, "setNodeTestFollow")
+        self.assertIn("NTEST_FOLLOW=!!v", setter, "暂停自动跟随要写回 NTEST_FOLLOW")
 
     def test_finished_state_releases_after_successful_refresh(self):
         html = self._html()

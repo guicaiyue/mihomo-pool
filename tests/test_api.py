@@ -1689,28 +1689,46 @@ class TestApi(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = resp.read().decode()
         self.assertIn("mihomo-pool", body)
-        # The panel shows its own build next to the mihomo core version.
-        self.assertIn('id="pver"', body)
+        self.assertIn('<div id="app"></div>', body)
+        self.assertIn('<script type="module" src="/static/js/main.js"></script>', body)
+        # 面板自身版本号在模板模块里（M4-1 后页面骨架由模板模块注入 #app）。
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/static/js/templates.js" % self.port)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            tpl = resp.read().decode()
+        self.assertIn('id="pver"', tpl)
+        self.assertIn('id="p-home"', tpl)
 
     def test_panel_has_no_inline_colours(self):
         """颜色只有 :root / [data-scheme=dark] / @media 三块一个来源。
 
-        面板 HTML 里出现内联色值，等于切主题时那块停在旧色 —— 这条守的就是它。
+        页面 HTML 或模板渲染串里出现内联色值，等于切主题时那块停在旧色。
         """
         req = urllib.request.Request("http://127.0.0.1:%d/" % self.port)
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = resp.read().decode()
-        inline = re.findall(r'style="[^"]*(?:#[0-9a-fA-F]{3,6}|rgba?\()', body)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/static/js/templates.js" % self.port)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            tpl = resp.read().decode()
+        inline = re.findall(r'style="[^"]*(?:#[0-9a-fA-F]{3,6}|rgba?\()', body + tpl)
         self.assertEqual(inline, [], "内联颜色：%r" % inline[:3])
         self.assertIn("/static/app.css", body)
         # 值不许拼进 onclick 的 JS 字符串：HTML 转义管不到 JS 的引号规则。
-        # esc() 少转一个单引号就够注入了（真打过 PoC），所以这条盯的是写法本身。
-        # 静态字面量 onclick="setSort('name')" 是安全的；危险的只有插值形态，
-        # 所以扫源码里的 onclick="…${…}…"，扫渲染结果会把两者混为一谈。
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                "index.html"), encoding="utf-8").read()
+        # M4-1 后所有模板/渲染串都在 static/js/**/*.js（index.html 只剩主题 bootstrap）。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src_parts = [body]
+        js_root = os.path.join(root, "static", "js")
+        for base, _dirs, files in os.walk(js_root):
+            for name in sorted(files):
+                if name.endswith(".js"):
+                    with open(os.path.join(base, name), encoding="utf-8") as fh:
+                        src_parts.append(fh.read())
+        src = "\n".join(src_parts)
         interpolated = [m for m in re.findall(r'onclick="[^"]*"', src) if "${" in m]
         self.assertEqual(interpolated, [], "onclick 里拼了插值：%r" % interpolated[:3])
+        self.assertNotRegex(src, r"\son(?:click|change|input|keydown)\s*=",
+                            "页面源码里仍有内联事件属性")
 
     def test_static_css_and_fonts_served(self):
         """自托管字体与样式表真的能取到；字体长缓存、样式表必须回源。"""
@@ -1729,12 +1747,32 @@ class TestApi(unittest.TestCase):
                     self.assertIn("no-cache", cache, path)
 
     def test_static_rejects_traversal_and_unknown_type(self):
-        """static/ 只认白名单扩展名，且不能跳出目录。"""
-        for path in ["/static/../server.py", "/static/nope.txt", "/static/%2e%2e/server.py"]:
+        """static/ 只认白名单扩展名，且不能跳出目录（含 M4-1 的 static/js 子目录）。"""
+        for path in ["/static/../server.py", "/static/nope.txt", "/static/%2e%2e/server.py",
+                     "/static/js/../server.py", "/static/js/%2e%2e/server.py",
+                     "/static/js/missing.js", "/static/js/package.json"]:
             req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
             with self.assertRaises(urllib.error.HTTPError, msg=path) as ctx:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 404, path)
+
+    def test_static_esm_modules_served_publicly_with_js_mime(self):
+        """ESM 模块登录前就能取（页面先加载 main.js 再问 /auth），MIME 必须是 JS 且回源。"""
+        for path, needle in (("/static/js/main.js", "import"),
+                             ("/static/js/templates.js", "SHELL_HTML"),
+                             ("/static/js/format.js", "export")):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path))
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200, path)
+                ctype = resp.headers.get("Content-Type", "")
+                self.assertRegex(ctype, r"(application|text)/javascript", path)
+                self.assertIn("no-cache", resp.headers.get("Cache-Control", ""), path)
+                body = resp.read().decode()
+                self.assertIn(needle, body, path)
+        # 模块脚本不能绕过鉴权边界：未知 /api 路径仍要 token。
+        code, data = self.req("/api/v1/status", token=None)
+        self.assertEqual(code, 401)
+        self.assertFalse(data["ok"])
 
     def test_static_rejects_symlink_escape(self):
         """abspath 挡不住符号链接：static/ 里放一个指向 /etc/passwd 的 pwn.png

@@ -16,16 +16,10 @@
  * 退出码 1 = 断言失败。它在 gate 里（tests/test_panel_js.py 以子进程真跑它），
  * 所以把这条链路改回去合不进去；也能单独跑。
  */
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 import assert from 'node:assert';
+import { makeDocument, installRuntime } from './panel-runtime.mjs';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
-const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-const code = blocks[blocks.length - 1];
+globalThis.__MPOOL_MANUAL_BOOT__ = true;
 
 // 横幅正文由服务端 auth_state() 给（面板只照抄），这里用几句同形的假 reason：
 // 内容是否写到「同网段 / 四类可写操作」由 tests/test_panel_js.py 喂真 server.py 的
@@ -33,17 +27,6 @@ const code = blocks[blocks.length - 1];
 const REASON_EMPTY = '没有设置 MPOOL_TOKEN：同一网段任何人都能改端口条目、设置、重载和导入订阅。';
 const REASON_EXAMPLE = '还在用 .env.example 里的公开示例 token，等于没有 token。';
 const REASON_STRONG = '已设置 MPOOL_TOKEN：面板与 API 需要 token。';
-
-function makeEl(id) {
-  return {
-    id, value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
-    className: '', title: '',
-    dataset: {}, options: [], selectedOptions: [], style: {},
-    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
-    addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
-    closest() { return { classList: { toggle() {} } }; },
-  };
-}
 
 function baseStatus(auth) {
   return {
@@ -59,21 +42,11 @@ function baseStatus(auth) {
 
 /* 一个独立的页面上下文：store 是这台「浏览器」的 localStorage，authHttp/authPayload
  * 决定 /api/v1/auth 怎么答，statusAuth 是 /status 里那一段 auth。 */
-function makePanel({ store = {}, authHttp = 200, authPayload, statusAuth } = {}) {
-  const els = {};
-  const el = sel => (els[sel] = els[sel] || makeEl(sel));
-  const document = {
-    querySelector: sel => el(sel),
-    querySelectorAll: () => [],
-    getElementById: id => el('#' + id),
-    documentElement: Object.assign(makeEl('html'), {
-      getAttribute() { return 'auto'; }, setAttribute() {},
-    }),
-    addEventListener() {}, createElement: () => makeEl('created'), body: makeEl('body'),
-  };
+async function makePanel({ store = {}, authHttp = 200, authPayload, statusAuth } = {}) {
+  const doc = makeDocument();
+  const el = doc.el;
   const paths = [];
   const intervals = [];
-  const storeObj = Object.assign({}, store);
   const resp = (status, payload) => ({
     ok: status >= 200 && status < 300, status, json: async () => payload,
   });
@@ -92,43 +65,32 @@ function makePanel({ store = {}, authHttp = 200, authPayload, statusAuth } = {})
         zones: [], zone_enabled: false });
     }
     if (path === '/api/v1/local') return resp(200, { ok: true, local: { public_ip: '1.2.3.4' } });
-    if (path === '/api/v1/nodes') return resp(200, { ok: true, nodes: [] });
-    if (path === '/api/v1/sources') return resp(200, { ok: true, sources: [] });
+    if (String(path).startsWith('/api/v1/nodes')) return resp(200, { ok: true, nodes: [] });
+    if (String(path).startsWith('/api/v1/sources')) return resp(200, { ok: true, sources: [] });
     return resp(200, { ok: true });
   }
-  const context = {
-    document,
-    window: {},
-    localStorage: {
-      getItem: k => (k in storeObj ? storeObj[k] : null),
-      setItem: (k, v) => { storeObj[k] = String(v); },
-      removeItem: k => { delete storeObj[k]; },
-    },
-    location: {
-      search: '', pathname: '/', hash: '', origin: 'http://192.168.1.4:8006',
-      hostname: '192.168.1.4', host: '192.168.1.4:8006',
-    },
-    history: { replaceState() {} },
-    fetch: (path, opt) => fakeFetch(path, opt),
-    setTimeout, clearTimeout, console, URLSearchParams,
+  storeMod.resetStore();
+  appMod.resetRuntime();
+  const storage = installRuntime({
+    document: doc.document, store, fetch: fakeFetch,
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
-  };
-  vm.createContext(context);
-  vm.runInContext(code, context);
-  return {
-    els, el, paths, intervals, store: storeObj,
-    read: expr => vm.runInContext(expr, context),
-  };
+  });
+  await mainMod.start();
+  await flush();
+  return { els: doc.els, el, paths, intervals, store: storage };
 }
 
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 0)); };
+const mainMod = await import('../static/js/main.js');
+const appMod = await import('../static/js/app.js');
+const storeMod = await import('../static/js/store.js');
 const banner = p => p.el('#auth-banner');
 const loginShown = p => p.el('#login').style.display === 'flex';
 
 // ── 1. 没设 MPOOL_TOKEN：不弹登录层，横幅可见且 refresh() 之后还在 ──
 {
   const weak = { required: false, weak: true, reason: REASON_EMPTY };
-  const p = makePanel({ authPayload: { ok: true, auth_required: false, ...weak }, statusAuth: weak });
+  const p = await makePanel({ authPayload: { ok: true, auth_required: false, ...weak }, statusAuth: weak });
   await flush();
   assert.strictEqual(loginShown(p), false, 'no-token: 服务端不要求鉴权时不许先弹登录层');
   assert.strictEqual(banner(p).style.display, 'block', 'no-token: 进面板后要有红色横幅');
@@ -136,7 +98,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
   const probe = p.paths.find(x => x.path === '/api/v1/auth');
   assert.ok(probe, 'no-token: boot 要先不带 token 问一次 /api/v1/auth');
   assert.ok(!('X-Token' in probe.headers), 'no-token: 那一问不该带 token（先证明服务端要不要）');
-  await p.read('refresh()');
+  await appMod.refresh();
   await flush();
   assert.strictEqual(banner(p).style.display, 'block', 'no-token: refresh() 重画后横幅不许被抹掉');
   assert.ok(banner(p).textContent.includes('同一网段'), 'no-token: 重画后文字还在');
@@ -146,7 +108,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
 // ── 2. 本地存着示例 token（服务端 weak:true）：进面板，横幅点名示例值，refresh 后还在 ──
 {
   const weak = { required: true, weak: true, reason: REASON_EXAMPLE };
-  const p = makePanel({
+  const p = await makePanel({
     store: { mpool_token: 'changeme' },
     authPayload: { ok: true, auth_required: true, ...weak },
     statusAuth: weak,
@@ -155,7 +117,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
   assert.strictEqual(loginShown(p), false, 'example-token: 内嵌的示例 token 能进面板');
   assert.strictEqual(banner(p).style.display, 'block', 'example-token: 示例 token 要有横幅');
   assert.ok(banner(p).textContent.includes('示例'), 'example-token: 横幅要说这是示例值 → ' + banner(p).textContent);
-  await p.read('refresh()');
+  await appMod.refresh();
   await flush();
   assert.strictEqual(banner(p).style.display, 'block', 'example-token: refresh() 之后横幅还在');
   console.log('panel-auth-smoke: example-token OK');
@@ -164,7 +126,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
 // ── 3. 真 token（weak:false）：一条横幅都不许有（空态不许假警报）──
 {
   const strong = { required: true, weak: false, reason: REASON_STRONG };
-  const p = makePanel({
+  const p = await makePanel({
     store: { mpool_token: 's3cret-token' },
     authPayload: { ok: true, auth_required: true, ...strong },
     statusAuth: strong,
@@ -173,7 +135,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
   assert.strictEqual(loginShown(p), false, 'strong-token: 真 token 要能进面板');
   assert.strictEqual(banner(p).style.display, 'none', 'strong-token: 强 token 时一条横幅都不许有');
   assert.strictEqual(banner(p).textContent, '', 'strong-token: 横幅不许留字');
-  await p.read('refresh()');
+  await appMod.refresh();
   await flush();
   assert.strictEqual(banner(p).style.display, 'none', 'strong-token: refresh() 之后也没有横幅');
   console.log('panel-auth-smoke: strong-token OK');
@@ -181,7 +143,7 @@ const loginShown = p => p.el('#login').style.display === 'flex';
 
 // ── 4. 服务端要求鉴权、没带 token（401）：照旧显示登录层，不许误进 ──
 {
-  const p = makePanel({ authHttp: 401, authPayload: { ok: false, error: 'token 无效' } });
+  const p = await makePanel({ authHttp: 401, authPayload: { ok: false, error: 'token 无效' } });
   await flush();
   assert.strictEqual(loginShown(p), true, 'auth-required: 401 时要显示登录层');
   assert.notStrictEqual(banner(p).style.display, 'block', 'auth-required: 登录层不该挂横幅');
@@ -189,3 +151,4 @@ const loginShown = p => p.el('#login').style.display === 'flex';
 }
 
 console.log('panel-auth-smoke: OK');
+process.exit(0);

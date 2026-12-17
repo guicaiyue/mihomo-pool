@@ -16,39 +16,13 @@
  * 退出码 1 = 断言失败。它在 gate 里（tests/test_panel_js.py 以子进程真跑它），
  * 所以把这条链路改回去合不进去；也能单独跑。
  */
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 import assert from 'node:assert';
+import { makeDocument, installRuntime } from './panel-runtime.mjs';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
-const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-const code = blocks[blocks.length - 1];
-
-function makeEl(id) {
-  return {
-    id, value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
-    className: '', title: '',
-    dataset: {}, options: [], selectedOptions: [], style: {},
-    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
-    addEventListener() {}, appendChild() {}, remove() {}, scrollIntoView() {}, click() {},
-    closest() { return { classList: { toggle() {} } }; },
-  };
-}
-const els = {};
-const el = sel => (els[sel] = els[sel] || makeEl(sel));
-
-const document = {
-  querySelector: sel => el(sel),
-  querySelectorAll: () => [],
-  getElementById: id => el('#' + id),
-  documentElement: Object.assign(makeEl('html'), {
-    getAttribute() { return 'auto'; }, setAttribute() {},
-  }),
-  addEventListener() {}, createElement: () => makeEl('created'), body: makeEl('body'),
-};
+globalThis.__MPOOL_MANUAL_BOOT__ = true;
+const doc = makeDocument();
+const el = doc.el;
+const document = doc.document;
 
 // ── 假服务端：按路径回答，三道开关让用例把「取不到」摆出来 ──
 let statusError = null;   // 设成字符串时 /status 抛这个错（网络层失败）
@@ -93,86 +67,77 @@ async function fakeFetch(path) {
   if (path === '/api/v1/zones/preview') return okBody({ ok: true, zones: [] });
   if (path === '/api/v1/local') return okBody({ ok: true, local: { public_ip: '1.2.3.4' } });
   if (path === '/api/v1/nodes') return okBody({ ok: true, nodes: [] });
-  if (path === '/api/v1/sources') return okBody({ ok: true, sources: [] });
+  if (String(path).startsWith('/api/v1/nodes')) return okBody({ ok: true, nodes: [] });
+  if (String(path).startsWith('/api/v1/sources')) return okBody({ ok: true, sources: [] });
   return okBody({ ok: true });
 }
 
 const store = { mpool_token: 'tok-123' };
 const intervals = [];
-const context = {
-  document,
-  window: {},
-  localStorage: {
-    getItem: k => (k in store ? store[k] : null),
-    setItem: (k, v) => { store[k] = String(v); },
-    removeItem: k => { delete store[k]; },
-  },
-  location: { search: '', pathname: '/', hash: '', origin: 'http://192.168.1.4:8006',
-    hostname: '192.168.1.4', host: '192.168.1.4:8006' },
-  history: { replaceState() {} },
-  fetch: fakeFetch,
-  setTimeout, clearTimeout,
-  setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
-  console, URLSearchParams,
-};
-vm.createContext(context);
-vm.runInContext(code, context);
-
-const read = expr => vm.runInContext(expr, context);
+const fakeSetInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
+installRuntime({ document, store, fetch: fakeFetch, setInterval: fakeSetInterval });
+const main = await import('../static/js/main.js');
+const app = await import('../static/js/app.js');
+const freshness = await import('../static/js/freshness.js');
+const ports = await import('../static/js/ports.js');
+const storeMod = await import('../static/js/store.js');
+main.initStatic();
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0)); };
 const fresh = () => el('#fresh');
 const dot = () => el('#dot');
 
 // ── 1. 取到数：时刻写出来、绿点亮 ──
-await read('refresh()');
+await app.refresh();
 await flush();
-assert.strictEqual(read('LAST_LOAD') !== null, true, 'LAST_LOAD 没记下来（顶栏那行就没有出处）');
+assert.strictEqual(storeMod.LAST_LOAD !== null, true, 'LAST_LOAD 没记下来（顶栏那行就没有出处）');
 let text = fresh().textContent;
 assert(/^数据取于 \d\d:\d\d（刚刚）$/.test(text), '顶栏那行不对：' + text);
 assert(!/^\s*$/.test(fresh().title || ''), '那行要有点击说明（title）');
 assert.strictEqual(dot().className, 'dot on', '取到数并且内核在应答时要点绿：' + dot().className);
-const loadedAt = read('LAST_LOAD');
+const loadedAt = storeMod.LAST_LOAD;
 
 // ── 2. 这一次取不到：那行写明原因 + 上次成功的时刻；绿点不许再亮 ──
 statusError = 'connect ECONNREFUSED 127.0.0.1:9095';
-await read('refresh()');
+await app.refresh();
 await flush();
 text = fresh().textContent;
 assert(text.startsWith('这次没取到数据（上次成功 '), '失败时这行必须先说失败、再说上次成功：' + text);
 assert(text.includes('ECONNREFUSED'), '失败原因要照实写出来：' + text);
 assert(text.includes('刚刚'), '上次成功的年龄也要写（刚刚才取过）：' + text);
-assert.strictEqual(read('LAST_LOAD'), loadedAt, '失败不该把上次成功的时刻改掉');
+assert.strictEqual(storeMod.LAST_LOAD, loadedAt, '失败不该把上次成功的时刻改掉');
 assert(dot().className === 'dot stale', '取不到数时绿点必须是空心 stale：' + dot().className);
 assert(!/dot on/.test(dot().className), '取不到数时绿点不许亮——那是上一次的结论');
 assert(el('#toast').style.display === 'block', '失败也要 toast 一句（但常驻的是顶栏那行）');
 
 // 隔一会儿再画一次（定时器那条路）：年龄变长，但「上次成功」的时刻不变。
 statusError = null;
-await read(`LAST_FAIL={ts:LAST_FAIL.ts,msg:LAST_FAIL.msg}; LAST_LOAD=${loadedAt - 5400}; paintFreshness()`);
+storeMod.setLastFail({ ts: storeMod.LAST_FAIL.ts, msg: storeMod.LAST_FAIL.msg });
+storeMod.setLastLoad(loadedAt - 5400);
+freshness.paintFreshness();
 await flush();
 text = fresh().textContent;
 assert(text.includes('1 小时前'), '年龄要按服务端那把尺写（5400 秒 = 1 小时前）：' + text);
 assert(text.startsWith('这次没取到数据'), '这次没取到时不许被画成「刚取的」：' + text);
 
 // ── 3. 从来没取到过：说「还没取到」，不写「0 秒前」这种像「此刻」的字 ──
-await read('LAST_LOAD=null;LAST_FAIL=null;paintFreshness()');
+storeMod.setLastLoad(null); storeMod.setLastFail(null); freshness.paintFreshness();
 text = fresh().textContent;
 assert(text === '还没有取到数据', '还没取到过时要说清：' + text);
 assert(!/秒前|刚刚/.test(text), '不知道就是不知道，不许写「刚刚」：' + text);
 
 // ── 4. 缓过来：下一次取到就把「这次没取到」清掉，绿点重新亮 ──
 statusError = null;
-await read('refresh()');
+await app.refresh();
 await flush();
-assert(read('LAST_FAIL') === null, '取到之后要把「这次没取到」清掉：' + JSON.stringify(read('LAST_FAIL')));
+assert(storeMod.LAST_FAIL === null, '取到之后要把「这次没取到」清掉：' + JSON.stringify(storeMod.LAST_FAIL));
 assert(el('#fresh').textContent.startsWith('数据取于 '), '缓过来要写回时刻：' + el('#fresh').textContent);
 assert(dot().className === 'dot on', '缓过来绿点要重新亮：' + dot().className);
 
 // ── 5. 设置取不到，不该把已经拿到的状态一起判成失败 ──
 settingsHttp = 500; paths = [];
-await read('refresh()');
+await app.refresh();
 await flush();
-assert(read('LAST_FAIL') === null, '设置失败不该记成「这次没取到数据」：' + JSON.stringify(read('LAST_FAIL')));
+assert(storeMod.LAST_FAIL === null, '设置失败不该记成「这次没取到数据」：' + JSON.stringify(storeMod.LAST_FAIL));
 assert(el('#fresh').textContent.startsWith('数据取于 '), '状态取到了就该写时刻：' + el('#fresh').textContent);
 assert.strictEqual(dot().className, 'dot on', '状态取到了，绿点照亮：' + dot().className);
 assert(el('#ver').textContent.includes('v1.19.33'), '状态已经取到，版本号就该画出来');
@@ -182,7 +147,7 @@ assert(el('#toast').textContent.includes('设置没取到'), '设置那份要单
 // ── 6. Token 失效：回登录层、清掉本机 token，别让旧数冒充现况 ──
 settingsHttp = 200; authHttp = 401;
 el('#login').style.display = 'none';
-await read('refresh()');
+await app.refresh();
 await flush();
 assert.strictEqual(el('#login').style.display, 'flex', 'Token 失效时要回登录层');
 assert(!('mpool_token' in store), '失效的 token 要从本机清掉');
@@ -195,13 +160,13 @@ authHttp = 200;
 store.mpool_token = 'tok-123';
 el('#login').style.display = 'flex';
 paths = [];
-await read('enterPanel()');
+await app.enterPanel();
 await flush();
 assert.strictEqual(intervals.length, 1,
   '进面板时该起一个刷新文字的定时器（实际 ' + intervals.length + ' 个）');
 const tick = intervals[0];
 assert.strictEqual(tick.ms, 10000, '10 秒一次就够（这行回答的是「刚才的还是昨天的」）');
-assert.strictEqual(tick.fn, read('paintFreshness'),
+assert.strictEqual(tick.fn, freshness.paintFreshness,
   '定时器只能重画那行字：换成 refresh/loadX 就等于偷偷加了轮询，而每个 /portentries 会逐口握手');
 const before = paths.length;
 el('#fresh').textContent = '';
@@ -209,7 +174,7 @@ tick.fn();
 await flush();
 assert.strictEqual(paths.length, before, '重画那行字不该发请求（实际多发了 ' + (paths.length - before) + ' 个）');
 assert(el('#fresh').textContent.startsWith('数据取于 '), '重画之后那行还得在：' + el('#fresh').textContent);
-await read('enterPanel()');
+await app.enterPanel();
 await flush();
 assert.strictEqual(intervals.length, 1, '重复进面板不许叠出第二个定时器');
 
@@ -220,7 +185,7 @@ assert.strictEqual(intervals.length, 1, '重复进面板不许叠出第二个定
 const peCount = () => paths.filter(p => p === '/api/v1/portentries').length;
 paths = [];
 portentriesHttp = 200;
-await read('refresh()');
+await app.refresh();
 await flush();
 assert.strictEqual(peCount(), 1,
   '一次 refresh 只许取一次 /portentries（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
@@ -233,7 +198,7 @@ assert(el('#api-snippets').textContent.includes('还没有端口条目'),
 // 再打一轮（那轮同样逐口握手），也不许退回一个写死的端口。
 portentriesHttp = 500;
 paths = [];
-await read('refresh()');
+await app.refresh();
 await flush();
 assert.strictEqual(peCount(), 1,
   '取不到条目时也只许打一次（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
@@ -252,7 +217,7 @@ portentriesHttp = 200;
 statusError = null;
 paths = [];
 el('#ports-body').innerHTML = '';
-await read('toggleEntry(22000,false)');
+await ports.toggleEntry(22000, false);
 await flush();
 assert.strictEqual(peCount(), 1,
   '一次动作只许取一次 /portentries（实际 ' + peCount() + ' 次：' + paths.join(' ') + '）');
@@ -264,7 +229,7 @@ assert(el('#ports-body').innerHTML.length > 0, '端口表要按新的 listener �
 statusError = 'connect ECONNREFUSED 127.0.0.1:9095';
 paths = [];
 el('#ports-body').innerHTML = '';
-await read('toggleEntry(22001,true)');
+await ports.toggleEntry(22001, true);
 await flush();
 statusError = null;
 assert.strictEqual(peCount(), 1,
@@ -275,8 +240,9 @@ assert(el('#fresh').textContent.startsWith('这次没取到数据'),
   '/status 失败仍要如实写在顶栏那行：' + el('#fresh').textContent);
 
 // 收尾把面板恢复到「取到了」的状态，这样最后打印的那行就是正常的时刻（不是上一段的故障）。
-await read('refresh()');
+await app.refresh();
 await flush();
 
 console.log('panel-freshness-smoke: OK · 数据取于 / 这次没取到 / 还没取到 三种状态都验过');
 console.log('  ' + el('#fresh').textContent + ' · 绿点 ' + el('#dot').className);
+process.exit(0);
