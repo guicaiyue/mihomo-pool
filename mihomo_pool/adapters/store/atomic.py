@@ -122,6 +122,29 @@ def quarantine_file(path, ts):
     return None
 
 
+def write_evidence_bytes(path, data, ts):
+    """把内存里的原始字节写成 ``<path>.broken-<ts>[-n]`` 证据（0600、不覆盖）。"""
+    stamp = int(ts)
+    for i in range(1000):
+        suffix = "-%d" % i if i else ""
+        candidate = "%s.broken-%d%s" % (path, stamp, suffix)
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            return None
+        return os.path.basename(candidate)
+    return None
+
+
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 

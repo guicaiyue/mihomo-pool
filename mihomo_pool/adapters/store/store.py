@@ -97,10 +97,29 @@ def _connect(db_path):
     return conn
 
 
-def _quarantine_db_files(db_path, ts):
+def _quarantine_db_files(db_path, ts, snapshot=None):
+    """隔离主库 + 两个侧车为 ``.broken-<ts>`` 证据。
+
+    侧车若已预先读进内存（``sidecars.snapshot_sidecars``，在打开 SQLite 之前），用快照
+    原字节写证据再删原文件——SQLite 在失败前可能已改写 ``-shm`` 头，不能用当时磁盘内容。
+    """
     moved = []
-    for suffix in ("", "-wal", "-shm"):
+    name = atomic.quarantine_file(db_path, ts)
+    if name:
+        moved.append(name)
+    for suffix in sidecars.SIDECAR_SUFFIXES:
         path = db_path + suffix
+        data = (snapshot or {}).get(suffix)
+        if data is not None:
+            # 快照优先：SQLite 在失败前可能已改写甚至删掉侧车文件。
+            name = atomic.write_evidence_bytes(path, data, ts)
+            if name:
+                moved.append(name)
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            continue
         name = atomic.quarantine_file(path, ts)
         if name:
             moved.append(name)
@@ -121,8 +140,22 @@ def assert_no_broken_db_evidence(paths, allow=False):
     return evidence
 
 
-def _guard_sidecars(db_path, ts):
-    """侧车（-wal/-shm）损坏、或主库缺失却残留非空侧车：隔离成证据并 fail-closed。
+def assert_no_symlinked_state(paths):
+    """不跟随符号链接：runtime 目录/主库/侧车是符号链接就拒绝（不 chmod/不归档外部目标）。"""
+    db_path = paths.state_db_path
+    candidates = (("runtime 目录", paths.runtime_dir),
+                  ("state.sqlite3", db_path),
+                  ("state.sqlite3-wal", db_path + "-wal"),
+                  ("state.sqlite3-shm", db_path + "-shm"))
+    for label, path in candidates:
+        if os.path.islink(path):
+            raise StoreError(
+                "%s 是符号链接：拒绝打开/改权限/归档（不跟随到外部目标，%s）"
+                % (label, path))
+
+
+def _guard_state_files(db_path, ts):
+    """只读预检主库文件头 + 侧车（不打开 SQLite），异常即隔离成证据并 fail-closed。
 
     合法未 checkpoint 的 WAL（崩溃后正常恢复）不在此列，见 ``sidecars`` 的校验。
     """
@@ -135,20 +168,23 @@ def _guard_sidecars(db_path, ts):
     else:
         sidecars.quarantine_sidecars(db_path, ts)
     raise StoreCorruptionError(
-        "state.sqlite3 侧车损坏（%s）：已移为 .broken 证据，拒绝启动"
+        "state.sqlite3 预检失败（%s）：已移为 .broken 证据，拒绝启动"
         % "；".join(report["problems"]))
 
 
 def guard_db_files(paths, *, allow=False, ts=None):
-    """文件级预检：``.broken`` 证据 + 侧车一致性；异常一律 fail-closed。
+    """文件级预检：符号链接 → ``.broken`` 证据 → 主库文件头/侧车一致性。
 
-    返回侧车报告（无问题时）；``allow=True`` 表示人工显式放行，不做检查。
+    返回侧车报告（无问题时）；``allow=True`` 表示人工显式放行（跳过证据与侧车检查，
+    符号链接仍拒绝）。注意显式放行下若残留的是「合法 orphan WAL」，会按无旧状态重建空库，
+    orphan 里的数据不会自动并入——这是放行语义，需要人工先备份。
     """
+    assert_no_symlinked_state(paths)
     assert_no_broken_db_evidence(paths, allow=allow)
     if allow:
         return None
     stamp = time.time() if ts is None else float(ts)
-    return _guard_sidecars(paths.state_db_path, stamp)
+    return _guard_state_files(paths.state_db_path, stamp)
 
 
 class StateStore:
@@ -164,12 +200,6 @@ class StateStore:
         self._conn = None
         self._closed = False
         guard_db_files(paths, allow=self.allow_broken_evidence, ts=self._now())
-        for label, path in (("runtime 目录", paths.runtime_dir),
-                            ("state.sqlite3", self.db_path)):
-            if os.path.islink(path):
-                # 不跟随符号链接：chmod/os.replace 会打到外部目标上。
-                raise StoreError(
-                    "%s 是符号链接：拒绝打开/改权限（%s）" % (label, path))
         exists = os.path.exists(self.db_path)
         if exists:
             self._open_existing()
@@ -219,8 +249,10 @@ class StateStore:
             raise
 
     def _open_existing(self):
+        # SQLite 打开库时会改写 -shm 头/重放 WAL：先留快照，失败归档用原字节。
+        snapshot = sidecars.snapshot_sidecars(self.db_path)
         if os.path.getsize(self.db_path) == 0:
-            _quarantine_db_files(self.db_path, self._now())
+            _quarantine_db_files(self.db_path, self._now(), snapshot)
             raise StoreCorruptionError(
                 "state.sqlite3 为空文件：已移为 .broken 证据，拒绝自动重建")
         conn = None
@@ -239,7 +271,7 @@ class StateStore:
         except sqlite3.DatabaseError as exc:
             if conn is not None:
                 conn.close()
-            _quarantine_db_files(self.db_path, self._now())
+            _quarantine_db_files(self.db_path, self._now(), snapshot)
             raise StoreCorruptionError(
                 "state.sqlite3 损坏（%s）：已移为 .broken 证据，拒绝启动"
                 % exc) from exc

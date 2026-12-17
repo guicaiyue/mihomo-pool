@@ -439,14 +439,14 @@ def _initialize_empty_state_locked(paths, now, allow_broken_evidence=False,
                     paths,
                     allow_broken_evidence=allow_broken_evidence) as store:
                 marker = store.get_meta("legacy_import_state")
-            result = new_import_result()
-            if marker:
+            if marker in ("empty", "done"):
                 # 已有库（迁移过/已初始化过）：保留既有 marker，不改写成 empty。
+                result = new_import_result()
                 result["action"] = "already_initialized"
                 return result
             raise StoreError(
-                "state.sqlite3 已存在但 legacy_import_state 为空/未知："
-                "拒绝把它当作空库重新标记（需人工确认）")
+                "state.sqlite3 已存在但 legacy_import_state=%r 不是已知状态"
+                "（empty/done）：拒绝把它当作空库重新标记（需人工确认）" % (marker,))
         with StateStore(
                 paths, allow_broken_evidence=allow_broken_evidence) as store:
             repos = StoreRepositories(store)

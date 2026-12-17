@@ -18,9 +18,11 @@ from .paths import (LEGACY_STATE_RELATIVE_PATHS, StatePaths,
                     resolve_port_range)
 from .repositories import StoreRepositories
 from .schema import SCHEMA_VERSION
-from .sidecars import assert_sidecars_healthy, sidecar_report
+from .sidecars import (assert_sidecars_healthy, inspect_database_header,
+                       sidecar_report)
 from .startup import recover_after_rollback, startup_step
-from .store import (StateStore, assert_no_broken_db_evidence, guard_db_files)
+from .store import (StateStore, assert_no_broken_db_evidence,
+                    assert_no_symlinked_state, guard_db_files)
 
 __all__ = (
     "DEFAULT_LOCAL_PORTS", "DEFAULT_SETTINGS", "ExportError", "IPQ_TTL",
@@ -30,9 +32,10 @@ __all__ = (
     "SchemaChecksumError", "StatePaths", "StateStore", "StoreBusyError",
     "StoreCorruptionError", "StoreError", "StoreRepositories",
     "StrictImportError", "UnknownSchemaError", "assert_no_broken_db_evidence",
-    "assert_sidecars_healthy", "backup_database", "backup_legacy_state",
+    "assert_no_symlinked_state", "assert_sidecars_healthy", "backup_database", "backup_legacy_state",
     "clean_country_bindings", "detect_rollback", "export_legacy_state",
     "guard_db_files", "import_legacy_into_store", "initialize_empty_state",
+    "inspect_database_header",
     "migrate_legacy_state", "normalize_ipq", "normalize_last_delays",
     "normalize_local", "normalize_node_chains", "normalize_port_entries",
     "normalize_settings", "normalize_source_meta", "normalize_sources",

@@ -509,3 +509,114 @@ garbage -shm (valid wal)     action=StoreCorruptionError  evidence=3
 flipped frame byte           action=StoreCorruptionError  evidence=3
 orphan -wal (no db)          action=StoreCorruptionError  evidence=2
 ```
+
+## 12. 第二轮复检（W1 残留 / W2 / W3 / W4 + 变异矩阵）
+
+第二轮独立复查（head `ba152d7`）判 **BLOCK**，剩余 2 BLOCKER + 2 MAJOR + 2 MINOR：
+整帧边界截断/仅头/空 WAL 仍被当作合法 WAL 静默丢已提交行（W1）；主库 garbage + 有效侧车时
+SHM 证据不是原字节（W2）；外部合法 WAL/SHM 无法识别却宣称已防（W3）；runtime 为 symlink 时
+先归档外部文件再报错（W4）；侧车校验字段缺自动化变异覆盖 + 未知 marker 语义不一致（MINOR）。
+
+### 12.1 红 → 绿（同一探针，旧 head `ba152d7` / 新 head）
+
+```text
+                                                 旧 head                         新 head
+整帧边界截断（保留 SHM）                normal / snap=None / 0 证据   StoreCorruptionError / 3 证据
+整帧边界截断（删 SHM）                  normal / snap=None / 0 证据   StoreCorruptionError / 2 证据
+仅 WAL 头（保留 SHM）                   normal / snap=None / 0 证据   StoreCorruptionError / 3 证据
+仅 WAL 头（删 SHM）                     normal / snap=None / 0 证据   StoreCorruptionError / 2 证据
+空 WAL（保留 SHM）                      normal / snap=None / 0 证据   StoreCorruptionError / 3 证据
+空 WAL（删 SHM）                        normal / snap=None / 0 证据   StoreCorruptionError / 2 证据
+主库 garbage + 有效侧车                 WAL 原字节=True / SHM=False    WAL=True / SHM=True（原字节）
+runtime symlink + 外部坏侧车            外主库仍在=False（被移走）       StoreError / 外部主库仍在=True
+```
+
+### 12.2 W1：严格 WAL/SHM 口径（`sidecars.py`）
+
+存在 `-wal` 即必须整体自洽，否则 fail-closed：
+
+- 大小 `32 + N*(24+page_size)`（`N >= 1`）、magic/版本 `3007000`/页大小 2 的幂、头校验和 OK；
+- 逐帧：页号非 0、帧 salt 与 WAL 头一致、跨帧累加校验和与帧头记录值相等；
+- **至少 1 个已提交帧**（`db_size > 0`），**最后一帧必须是提交帧**（拒绝尾随未提交帧）；
+- 拒绝 0 字节 WAL、仅 32 字节头、帧区尾部半帧（非整数倍）；
+- `-shm` 有可用索引头时与 WAL 交叉校验：`szPage`、`aSalt`、`mxFrame`（= 帧数）、`nPage`、
+  `aFrameCksum`（末帧累加校验和）全部一致；索引头存在但 WAL 缺失/0 字节/仅头 → fail-closed；
+  全零/缺失索引允许（SQLite 会重建），**但 WAL 仍须通过上面全部严格规则**；
+- WAL 页大小与主库页大小必须一致。
+
+取舍（与其他口径一致）：SQLite 对解析不了的 WAL 会当崩溃残迹整份忽略——已提交未 checkpoint
+的行静默消失。M2-1 无法证明「哪些帧曾 durable 提交」，所以**宁可要求人工确认**（`restore_database`
+或用备份 + 显式 `allow_broken_evidence=True` 重建）；正常关闭时 SQLite checkpoint 并删除侧车，
+日常路径不受影响。M2-6 的 SQLite/WAL 生产预检仍是另一层。
+
+### 12.3 W2：打开 SQLite 之前预检 + 侧车快照（归档保持原字节）
+
+根因：主库 garbage 时 `_open_existing` 仍 `sqlite3.connect`，SQLite 失败前已改写 `-shm`
+（`iChange` 等）——归档到的 SHM 不是操作前字节。
+
+现在 `guard_db_files` 在任何连接之前完成全部只读预检（`sidecars.sidecar_report`）：
+
+1. 符号链接检查（W4，见 §12.4）；
+2. `.broken-*` 证据存在 → fail-closed（沿用）；
+3. **主库文件头**：`SQLite format 3\0`、页大小 2 的幂 512..65536、文件大小是页大小整数倍且
+   ≥ 512 字节；0 字节/垃圾/半写（非整数倍）主库**直接判损坏，不交给 SQLite**；
+4. WAL 严格校验 + `-shm` 交叉校验 + 与主库页大小一致性 + 缺主库残留侧车。
+
+判坏时**不打开 SQLite**，主库 + `-wal` + `-shm` 原样 `os.replace` 成 `.broken-<ts>`（三件字节与
+操作前完全一致，证据不覆盖，原路径不留残留）。
+
+打开前另对侧车做内存快照（`sidecars.snapshot_sidecars`）：`_open_existing` 若仍因 SQLite 报错
+（例：主库头合法但 page-1 b-tree 类型被改 → 打开后才 malformed）而隔离，侧车证据用**快照原字节**
+`atomic.write_evidence_bytes` 落盘（即使 SQLite 已改写或删除侧车文件）。
+文档已说明：该后置失败路径里 SQLite 可能已把 WAL 重放进主库，主库证据是「已恢复后的库」
+（数据不丢），侧车恒为打开前原字节；前置失败路径三者均为原字节。
+
+### 12.4 W4：`StateStore.__init__` 先查 symlink 再 guard
+
+`guard_db_files` 第一行改为 `assert_no_symlinked_state(paths)`（runtime 目录 / `state.sqlite3`
+/ `-wal` / `-shm` 任一为符号链接即 `StoreError`），在任何证据/侧车检查与归档之前；`allow=True`
+也不跳过 symlink 检查。`-wal`/`-shm` 为符号链接由 `sidecars.inspect_*` 判 corrupt（拒绝跟随、
+不动外部目标）。测试断言外部文件原字节/位置不变、外部目录无 `.broken-*`。
+
+### 12.5 W3：明确声明「不识别外部合法 WAL/SHM」
+
+WAL/SHM 格式**没有数据库身份字段**。`sidecars.py` docstring 已删除任何「区分不属于本库的侧车」
+式承诺，改为明确声明已知局限：本模块只证明「WAL/SHM 自身结构自洽且与主库页大小、索引头一致」，
+**无法识别从另一个同 schema 库复制过来的合法 WAL/SHM**（那种文件内部校验全过，SQLite 会当成
+自己的日志重放，从而覆盖目标库内容）。可靠归属校验需要库级 identity（DB 内 UUID + 外部凭据
+比对），属后续 RFC 范围，本 PR 不实现也不宣称已防。
+
+### 12.6 MINOR：未知 marker 与 `allow` 语义
+
+- `initialize_empty_state`：只有已知 marker（`empty`/`done`）返回 `already_initialized` 且不改写；
+  其余（空/未知，如 `weird`）一律 `StoreError`，不覆盖。与 §11.3 口径一致，补了用例。
+- `allow_broken_evidence=True`（人工显式放行）：跳过证据与侧车检查；若残留的是**合法 orphan WAL**
+  （主库缺失），会按无旧状态建空库，orphan 里的数据不会自动并入——这是放行语义，需先备份/恢复，
+  已在 `guard_db_files` docstring 写明，不扩大行为面。
+
+### 12.7 测试与变异矩阵
+
+`tests/test_store_sidecars.py` 17 → 52 条（新增 35 条：整帧边界截断/仅头/空 WAL 各含保留与
+删除 SHM、尾随未提交帧、帧区尾部半帧、WAL/主库页大小不一致、SHM `mxFrame`/`salt`/`nPage`/
+`aFrameCksum` 不一致、仅 SHM 无 WAL、全零 SHM 允许并恢复、4 帧合法 WAL 恢复绿例；
+W2 主库 garbage×2 / 半写 / page-1 malformed 的归档原字节；W4 symlink 外部文件不变；
+marker 未知→`StoreError`、已知→`already_initialized`；`TestSidecarFieldMutations` 逐字段变异）。
+
+逐分支变异实测（在实现里逐个去掉检查后跑 `tests.test_store_sidecars`，本机实跑）：
+
+| 去掉的检查 | 结果 |
+| --- | --- |
+| WAL 头校验和 / 帧 salt / 页号 0 / 仅头 `frames<1` / 无提交帧 / 尾随未提交帧 / 帧区整数倍 | 全 RED |
+| SHM `<136` / 头校验和 / 全零 / version / 页大小 | 全 RED |
+| 交叉校验 `mxFrame` / `nPage` / `salt` / `aFrameCksum` / WAL-主库页大小 | 全 RED |
+| 主库 magic / 页对齐 / 缺主库残留侧车 / guard 跳过侧车预检 / 不做 symlink 检查 / 不留侧车快照 | 全 RED |
+| 主库 ≥512B 下限 | 存活：与「页对齐 + magic」等价冗余（size<512 且 512..65536 的合法页大小不可能对齐），保留作显式防御 |
+
+### 12.8 门禁
+
+| 命令 | 结果 |
+| --- | --- |
+| `tests/run_all.py` | `Ran 1099 tests in 83.902s` / `OK` / `1099/1099 passed`（0 skip；1064 + 35 新增） |
+| `tests.test_store_sidecars` | 52 OK |
+| `node tools/ui-audit.mjs` / `contrast-check.mjs` / `panel-nodes-smoke.mjs` | 52 pass / 0 warn / 0 fail · 42/42 · OK |
+| 模块数 | 不变（38，无新模块；`test_composition_root` 无需改） |
