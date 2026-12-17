@@ -6,6 +6,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
+from types import MappingProxyType
 
 import mihomo_mgr as mgr_mod
 
@@ -56,14 +57,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _error(self, code, msg):
         self._json(code, {"ok": False, "error": str(msg)})
 
-    STATIC_TYPES = {
+    STATIC_TYPES = MappingProxyType({
         ".woff2": "font/woff2",
         ".woff": "font/woff",
         ".css": "text/css; charset=utf-8",
         ".js": "application/javascript; charset=utf-8",
         ".svg": "image/svg+xml",
         ".png": "image/png",
-    }
+    })
 
     def _static(self, path):
         rel = urllib.parse.unquote(path[len("/static/"):])

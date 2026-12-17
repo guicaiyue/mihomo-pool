@@ -33,6 +33,7 @@ on:
       - deploy/**
       - server.py
       - mihomo_mgr.py
+      - mihomo_pool/**
       - tests/fixtures/**
       - .github/workflows/docker.yml
   workflow_dispatch:

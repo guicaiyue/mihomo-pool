@@ -261,9 +261,11 @@ single-flight 要求：reconcile 与 HTTP reload 单飞，避免同时重启/加
 - 四类边界行为回归：历史恢复同步与回滚、`ipq_enabled=0` 纯度账本、多来源 `diff.analysis` 按来源归属与视图、cron 永不匹配表达式拒绝且不落盘（`tests/test_mgr.py`/`tests/test_api.py`）；
 - `mihomo_pool/` 包骨架（M1-1 已落地）：强制模块 ≤1000 行、新函数 ≤80 行（例外登记）、
   `domain` 无 I/O/环境/直接时钟、依赖方向、import 无模块级副作用；旧大文件只记基线快照，
-  不冻结成永久上限；`tests/test_composition_root.py` 额外钉住干净临时 cwd 导入
-  `server`/`mihomo_pool.*` 无文件/线程/子进程/git/env 副作用、无模块级 `POOL`/`ENV`/`TOKEN`
-  单例、组合根 fail-closed 注入与生命周期显式 start/stop 无泄漏。
+  不冻结成永久上限。M1-1 退回修复后静态守卫覆盖函数 decorator/default args/annotation、
+  class bases/metaclass、模块/类级可变容器；动态守卫在整棵临时仓库副本+独立 cwd 上做递归
+  hash 快照，并用 audit hook 读 sentinel `.env` 前即失败（禁写文件/起线程/网络/子进程）。
+  `tests/test_composition_root.py` 还钉住无模块级 `POOL`/`ENV`/`TOKEN` 单例、组合根
+  fail-closed 注入、生命周期 start/stop 幂等/慢停/异常与 `Server.run/shutdown` 可控关闭。
 
 后续阶段的架构约束（M1/M2 继续沿用这些守卫）：
 

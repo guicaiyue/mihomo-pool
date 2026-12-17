@@ -4,17 +4,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from types import MappingProxyType
 
 import mihomo_mgr as mgr_mod
 
-FETCH_HEADERS = {
+FETCH_HEADERS = MappingProxyType({
     "User-Agent": "clash.meta/mihomo-pool",
     "Accept": "*/*",
-}
+})
 _CONVERT_HINT = (
     "这份内容不是 Clash 配置（可能是 base64 订阅、分享链接或 HTML 挑战页）。"
     "配 MPOOL_SUBCONVERTER=<地址> 后会自动转换；未配置时请换一个直出 Clash 的订阅地址。")
-_CONVERT_HINTS = {
+_CONVERT_HINTS = MappingProxyType({
     "unreachable": (
         "已配置的 subconverter 连不上（%s）：检查转换器地址指向的服务在不在、"
         "地址写得对不对。"),
@@ -22,7 +23,7 @@ _CONVERT_HINTS = {
         "subconverter 回了 200，但内容不是 Clash 配置（可能是订阅站返回的 HTML 挑战页，"
         "或转换器自己报错）：先确认订阅 URL 能直出 Clash，再看转换器日志。"),
     "too_big": "subconverter 转出来的配置超过 10MB：换一个节点更少的订阅或分组。",
-}
+})
 
 
 def converter_is_local(base):

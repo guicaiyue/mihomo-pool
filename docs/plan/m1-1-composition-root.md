@@ -91,8 +91,8 @@ mihomopool-dev → pipeline-dev → leader → neat-freak
   `deploy/docker-smoke.sh` 调 `/health`、`/api/v1/status`；`deploy/docker-entrypoint.sh`、`deploy/nas/*`
   不动。`start.sh`/`stop.sh`/`deploy.sh`/`Dockerfile` 不修改，保持 `python3 server.py` 无参数启动等价。
 - `tools/*.mjs` 不 import server；`tools/baseline_stats.py` 需随路由迁移扩展扫描 `mihomo_pool/**`
-  （只读脚本，不改输出格式/判据）；CI `docker.yml` paths 过滤未列 `mihomo_pool/**`，本项不改
-  workflow，记为已知风险（镜像 push 变更可能不触发，需后续单独处理或在描述中提示）。
+  （只读脚本，不改输出格式/判据）；CI `docker.yml` 的 PR paths 过滤原本未列 `mihomo_pool/**`，
+  检查退回后按本次修复项补上（仅 PR paths 最小改动，不改部署/鉴权/生产，YAML 已校验）。
 
 ### 6. 状态文件/计数/刷新/错误/恢复
 
@@ -234,7 +234,8 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
   `mihomo_pool/runtime/app.py`、`mihomo_pool/runtime/server.py`。
   `domain/`、`app/`、`adapters/store/`、`adapters/mihomo/` 只放 docstring 空骨架，不写假实现或
   M1-2/M2 逻辑。
-- `server.py`：从 1168 行变薄为 32 行；仅 `main(argv=None)` 解析 `-h/--help`、显式
+- `server.py`：从 1168 行变薄为 47 行（退回修复加入 argparse 拒绝未知参数）；`main(argv=None)`
+  支持 `-h/--help` 与显式参数拒绝，显式
   `load_env(root)`/`load_config`/`create_app`/`make_server`/`server.run()`；无模块级
   `POOL/ENV/TOKEN/PANEL_VERSION/PUBLIC_IP_CACHE/ROOT`，import 无 `.env`/git/文件/线程/子进程。
   无参数启动顺序/端口/日志格式/服务行为与旧 `main()` 等价；`start.sh`/`Dockerfile`/部署件未改。
@@ -243,7 +244,8 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
 - 测试迁移与守卫：
   `tests/run_all.py`（去掉 `fcntl`/`.run-all-import.lock`，新增 `test_composition_root` 模块）、
   `tests/webfixture.py`（共享显式 app/config 夹具，固定 `FAKE_PANEL_VERSION`）、
-  `tests/test_composition_root.py`（7 条新守卫/负例）、
+  `tests/import_guard.py`（退回修复新增共享静态守卫）、`tests/import_probe.py`（退回修复新增
+  全树快照/audit hook 动态探针）、`tests/test_composition_root.py`（原 7 条 + 退回修复 7 条）、
   `tests/test_api.py`、`tests/test_contract.py`、`tests/test_env.py`、`tests/test_import_convert.py`、
   `tests/test_listeners_watch.py`、`tests/test_panel_js.py`、`tests/test_architecture.py`、`tests/test_docs.py`。
   迁移后彻底去掉 `srv.POOL/TOKEN/ROOT/SUBCONVERTER/MAX_IMPORT_BYTES/CONVERT_TIMEOUT/Handler/
@@ -256,16 +258,17 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
   `tests/test_docs.py::_routes()`、`tests/test_panel_js.py` 三处源码断言、`tools/baseline_stats.py`
   同步扫描新包/新字面量（保留同等断言强度；未放宽）。
 - 文档：`docs/ARCHITECTURE.md`、`docs/TEST_PLAN.md`、`docs/STATE_MIGRATION_MATRIX.md` 同步
-  M1-1 落地状态、路由扫描点、999 条/16 模块与旧 import 锁说明；未改 `.dsh/skills`/pipeline/规则母本。
+  M1-1 落地状态、路由扫描点、1007 条/16 模块与旧 import 锁说明；未改 `.dsh/skills`/pipeline/规则母本。
 - 未新增状态文件名常量：`tests/fixtures/state_files_snapshot.json` 不变；`local-merged.yaml` 下载头
   用整句 `Content-Disposition` 字面量，不触发新常量。
 
 ### 门禁与 smoke 实测（最终实现，2026-12-17）
 
-- `baseline_stats.py`：`server.py` 32 行；唯一 `/api/v1` 路径 35、GET 13、POST 23、method+path 36、
-  共享 `/api/v1/settings`；测试总数 999，`run_all.py` 16 个模块（原 15 + `test_composition_root`）。
-- `.venv/bin/python tests/run_all.py`：`Ran 999 tests ... OK`，`999/999 passed`，退出 0，
-  `ELAPSED=82s`（unittest 81.609s），无 SKIP。
+- `baseline_stats.py`：`server.py` 47 行；唯一 `/api/v1` 路径 35、GET 13、POST 23、method+path 36、
+  共享 `/api/v1/settings`；测试总数 1007（原 999 + 退回修复 8），`run_all.py` 16 个模块
+  （原 15 + `test_composition_root`）。
+- `.venv/bin/python tests/run_all.py`：`Ran 1007 tests in 82.525s`，`OK`，`1007/1007 passed`，
+  退出 0，无 SKIP。
 - `node tools/ui-audit.mjs`：`52 pass / 0 warn / 0 fail · 14 项检查域`，`ui-audit: OK`，42ms，退出 0。
 - `node tools/contrast-check.mjs`：`42/42 过 4.5:1`，21ms，退出 0。
 - `node tools/panel-nodes-smoke.mjs`：4 段输出全 OK（节点页/延迟/出口 IP/地理/状态；
@@ -288,7 +291,7 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
   3. 静态守卫合成负例 `tests/test_composition_root.py` 覆盖 `POOL = build_pool()`、
      mkdir、thread、open 写、环境变量写入，均判 violation；真实生产文件扫描为 []。
 - 四类边界回归：历史恢复同步/回滚、`ipq_enabled=0` 纯度账本、多来源 `diff.analysis` 归属、
-  cron 不可调度 400 均随 999 条全绿；M0-2 契约快照 9 条全绿（35/36 路由与成功/失败形状、
+  cron 不可调度 400 均随 1007 条全绿；M0-2 契约快照 9 条全绿（35/36 路由与成功/失败形状、
   鉴权/公开/静态边界不变）。
 
 ### 边界与守卫（`Pool.__init__` 隐式写盘说明）
@@ -303,8 +306,10 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
 - `server.py`/`mihomo_pool/**` 模块级 AST/静态守卫：禁止模块级 `POOL/ENV/TOKEN/...` 与调用/写文件/
   条件副作用；架构测试原有模块级副作用守卫、模块 ≤1000 行、函数 ≤80 行、层依赖/domain 纯度均通过。
 - 未改危险区：`start.sh`/`stop.sh`/`deploy.sh`/`Dockerfile`/`deploy/`/`.env`/`bin/mihomo`/
-  `index.html`/`static/`/`pipeline.conf`/CI/仓库 `runtime/`、`configs/`、`MPOOL_TOKEN`/鉴权逻辑/
-  端口段/生产/NAS/tag 均未触碰；已提交当前 worktree 分支并推 origin（PR #148）。
+  `index.html`/`static/`/`pipeline.conf`/仓库 `runtime/`、`configs/`、`MPOOL_TOKEN`/鉴权逻辑/
+  端口段/生产/NAS/tag 均未触碰（原实现轮 CI 未改；退回修复仅按检查要求给
+  `.github/workflows/docker.yml` 的 PR paths 增 `mihomo_pool/**` 一行）；已提交当前 worktree
+  分支并推 origin（PR #148）。
 
 ### 偏差与回滚
 
@@ -314,3 +319,83 @@ M1-1 全量可在一个 PR 内闭合（包骨架 + 组合根 + 测试迁移 + �
   版本来源路径的既有措辞未改，避免越界；后续如允许可单独同步）。
 - 回滚：`git revert <M1-1 提交>`（恢复旧 `server.py` 单文件实现与旧测试），不涉及数据/部署/迁移，
   无运行态副作用；或部署侧继续使用上一版镜像。
+
+## 检查退回修复（PASS-WITH-FOLLOWUP，2026-12-17）
+
+检查报告：`/home/xirizhi/.orca/bots/mihomo-pool/scratch/check-m1-1b.md`（原 head
+`23a17f2efa57e4f699584fd39212780cd9bc2658`，结论 PASS-WITH-FOLLOWUP）。本轮在同一分支
+`refactor/m1-1-composition-root` / PR #148 追加修复 commit；最终 head 见 PR/worker_done。
+不改 danger/部署件/生产/NAS，不 merge/tag/push master。
+
+### MAJOR：导入纯度/模块级副作用守卫假阴性（已修）
+
+- 共享静态守卫 `tests/import_guard.py`（`test_composition_root.py` 与 `test_architecture.py`
+  共同调用）：扫描 module/class body，覆盖 `FunctionDef`/`AsyncFunctionDef` 的 decorators
+  （拒绝 call/非白名单 decorator）、default args（含 kw/posonly）、annotations，class bases
+  与 class keywords（含 `metaclass=`）、module/class 赋值中的可变容器（list/dict/set/推导式）
+  与任意非纯调用；模块级 `POOL/ENV/...` 仍禁止。为满足可变容器规则，生产常量
+  `FETCH_HEADERS`/`_CONVERT_HINTS`/`STATIC_TYPES` 改为 `MappingProxyType(...)`（只读语义不变）。
+- 动态守卫 `tests/import_probe.py`：把整棵仓库复制到独立临时 repo（忽略真实 `.env`/runtime/
+  configs/bin/.git 等，保留 `mihomo_pool/runtime/`），在独立干净 cwd 启动子进程 `-B`
+  导入 `server` + `mihomo_mgr` + 全部 19 个包模块（共 21 模块）；repo 副本与 cwd 都做递归
+  文件树（含目录、size、mtime、SHA256）前后快照；repo/cwd 各放 sentinel `.env`
+  （`MPOOL_TOKEN=must-not-load-sentinel`）；`sys.addaudithook` 在任何 `.env` 打开（读或写）、
+  写模式 open、目录/文件变更、网络/subprocess/thread start 时立即失败；同时断言 env 不变、
+  无线程、无模块级 `POOL/ENV/TOKEN/PANEL_VERSION/PUBLIC_IP_CACHE`。
+- 负例（保留原断言不弱化）：
+  - 静态合成负例扩到 default-arg 写文件、default-arg 读 `.env`、decorator call、class base call、
+    `metaclass=evil()`、module dict/list/set cache；两个测试模块各判红。
+  - 动态负例：`tests/test_composition_root.py` 新增
+    `test_dynamic_probe_catches_default_arg_file_write`、
+    `test_dynamic_probe_catches_sentinel_env_read`（临时副本变异 → 探针非 0/报
+    `forbidden file write during import` / `forbidden .env read during import`）。
+- 红→绿证据（临时变异，不改真实 `.env`）：
+  - 旧守卫（commit `23a17f2`，3 条测试）在临时 repo 的 `views.py` 追加
+    `def _leak_probe(_=open(__file__ + '.leak_probe.txt','w').close())` 后仍 `OK`（exit 0，
+    `leak_created=True`），独立复现假阴性。
+  - 新守卫同变异：exit 1，报告 `111: impure default arg: ...` 与动态探针
+    `forbidden file write during import`；恢复 views 后 exit 0。
+  - sentinel env 读变异：直接运行动态探针 exit 1，stderr 为
+    `AssertionError: forbidden .env read during import: <temp>/repo/.env`；恢复 views 后 exit 0。
+
+### MINOR/NIT 修复
+
+- **CLI 未知参数**（`server.py`）：`_parse_args` 用 `argparse.ArgumentParser(add_help=False)`
+  拒绝未知参数并返回 exit 2；`--help`/`-h` 仍输出原 `USAGE` 退出 0；无参数行为不变；
+  拒绝发生在 `load_env`/`load_config`/`create_app` 之前，不建目录/不初始化 compose。
+  证据：临时 repo 旧 `23a17f2` 的 `server.py --bogus` timeout 退出 124 且 `runtime/=True,
+  configs/=True`；新 `server.py --bogus` exit 2、`runtime/=False, configs/=False`、stderr
+  `server.py: error: unrecognized arguments: --bogus`。测试
+  `test_server_rejects_unknown_args_exit_2_without_composing`（+ help 同时测 `-h`）。
+- **CI PR paths**（`.github/workflows/docker.yml`）：`pull_request.paths` 增 `mihomo_pool/**`
+  （最小改动；master push/tag/deploy job/鉴权/生产均未动）；`yaml.safe_load` 校验通过。
+- **Lifecycle stop**（`mihomo_pool/runtime/server.py`）：`Lifecycle` 增加 `join_timeout`、
+  `last_stop_errors`、`_stopped` 幂等状态；stop 钩子/join 异常逐条记录并 `app.log`，不静默吞；
+  `stop()` 返回 bool（有存活 worker 或停止钩子异常返回 False；有存活时保持 `_started=True`，
+  不重复拉起；已完成后再 stop 幂等返回同一结果且不再调钩子）；仍存活时记录
+  `lifecycle stop incomplete, still alive: ...`。
+  测试：`test_lifecycle_stop_logs_errors_and_is_idempotent`、
+  `test_lifecycle_slow_stop_keeps_started_and_blocks_duplicate_workers`（`join_timeout=0.05`，
+  不挂测试，释放后二次 stop 转绿）。
+- **NIT Server.run/shutdown**（同文件）：`Server.serve_forever()` 记录 `_serving` 事件，
+  `shutdown()` 仅在 serving 时调 `httpd.shutdown()`，并 `_close_httpd` 幂等关闭（`shutdown()`
+  先于 `serve_forever()` 不再阻塞在 `BaseServer.shutdown()`）；`run()` 走 `serve_forever()`
+  wrapper 并在 finally 停生命周期/关 httpd。测试：
+  `test_server_run_and_shutdown_roundtrip`（真实临时端口 `/health` → shutdown → run 线程退出）、
+  `test_shutdown_before_serve_forever_does_not_deadlock`。
+
+### 本轮门禁/smoke（修复后）
+
+- `tests/run_all.py`：`Ran 1007 tests in 82.525s`，`OK`，`1007/1007 passed`，exit 0，0 skip；
+  新增测试：`test_composition_root.py` +7（7→14），`test_architecture.py` +1（17→18），合计 +8
+  （999→1007，`baseline_stats.py` 实测）。
+- `node tools/ui-audit.mjs`：`52 pass / 0 warn / 0 fail · 14 项检查域`，exit 0，34ms。
+- `node tools/contrast-check.mjs`：`42/42 过 4.5:1`，exit 0，22ms。
+- `node tools/panel-nodes-smoke.mjs`：四段 testAll/runNodeTest/release/conflict 全 OK，
+  exit 0，3.257s。
+- 临时根启动 smoke（复制仓库到临时根，隔离端口，SIGINT）：`/health` 200
+  `{ok:true,runtime_ok:false,nodes:0}`、`/api/v1/status` 200 `ok:true`，exit 0，111ms；
+  `runtime/`/`configs/` 仅建在临时根。
+- 原通过项不回退：35 唯一路径 / 36 method+path（13 GET/23 POST）、共享 `/api/v1/settings`、
+  import 无副作用、行为 parity、契约快照 9 条、四类边界回归随 1007 条全绿；未触危险区
+  （仅新增 `.github/workflows/docker.yml` 的 PR paths 行，按检查要求明确最小改动）。

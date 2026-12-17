@@ -19,12 +19,16 @@ import ast
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (ROOT, os.path.join(ROOT, "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tests.import_guard import module_effect_violations  # noqa: E402
+from tests.import_probe import run_clean_import_probe  # noqa: E402
 SERVER = os.path.join(ROOT, "server.py")
 PIPELINE = os.path.join(ROOT, "pipeline.conf")
 RUN_ALL = os.path.join(ROOT, "tests", "run_all.py")
@@ -39,11 +43,6 @@ STATE_NAME_RE = re.compile(
     r"^\.?[A-Za-z][A-Za-z0-9_-]*\.(?:json|yaml|yml|conf|log|db|sqlite3|"
     r"metadb|dat|tmp|lock)$|^secret$"
 )
-PURE_CALLS = {
-    "set", "frozenset", "tuple", "dict", "list", "str", "int", "float",
-    "bool", "len", "range", "enumerate", "sorted", "min", "max",
-}
-PURE_ATTR_CALLS = {"re.compile", "re.escape", "re.fullmatch", "re.match"}
 FORBIDDEN_DOMAIN_IMPORTS = {
     "os", "io", "pathlib", "socket", "threading", "subprocess", "urllib",
     "urllib3", "http", "sqlite3", "tempfile", "shutil", "glob", "ssl",
@@ -155,20 +154,6 @@ def _future_package_files():
     return out
 
 
-def _tree_snapshot(root):
-    if not os.path.isdir(root):
-        return {}
-    out = {}
-    for dirpath, dirs, names in os.walk(root):
-        dirs.sort()
-        for name in sorted(names):
-            full = os.path.join(dirpath, name)
-            try:
-                st = os.stat(full)
-                out[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns)
-            except OSError:
-                out[os.path.relpath(full, root)] = None
-    return out
 
 
 def _dotted_name(node):
@@ -180,84 +165,9 @@ def _dotted_name(node):
     return ""
 
 
-def _is_pure_expr(node):
-    if isinstance(node, (ast.Constant, ast.Name)):
-        return True
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return all(_is_pure_expr(elt) for elt in node.elts)
-    if isinstance(node, ast.Dict):
-        return all((k is None or _is_pure_expr(k)) and _is_pure_expr(v)
-                   for k, v in zip(node.keys, node.values))
-    if isinstance(node, ast.BinOp):
-        return _is_pure_expr(node.left) and _is_pure_expr(node.right)
-    if isinstance(node, ast.UnaryOp):
-        return _is_pure_expr(node.operand)
-    if isinstance(node, ast.BoolOp):
-        return all(_is_pure_expr(v) for v in node.values)
-    if isinstance(node, ast.Compare):
-        return _is_pure_expr(node.left) and all(
-            _is_pure_expr(c) for c in node.comparators)
-    if isinstance(node, ast.Subscript):
-        return _is_pure_expr(node.value) and _is_pure_expr(node.slice)
-    if isinstance(node, ast.Call):
-        name = _dotted_name(node.func)
-        if name in PURE_CALLS or name in PURE_ATTR_CALLS:
-            return all(_is_pure_expr(a) for a in node.args) and all(
-                _is_pure_expr(kw.value) for kw in node.keywords)
-        return False
-    return False
-
-
-def _is_docstring_stmt(stmt):
-    return (isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str))
-
-
 def _module_level_side_effects(tree):
-    """返回在 import 时会执行的模块级可疑语句行号列表。"""
-    bad = []
-
-    def check_stmts(stmts, scope):
-        for stmt in stmts:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                continue
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if isinstance(stmt, ast.ClassDef):
-                check_stmts(stmt.body, "class")
-                continue
-            if _is_docstring_stmt(stmt):
-                continue
-            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                values = []
-                if isinstance(stmt, ast.Assign):
-                    values = [stmt.value]
-                elif stmt.value is not None:
-                    values = [stmt.value]
-                for value in values:
-                    if not _is_pure_expr(value):
-                        bad.append((stmt.lineno, ast.dump(value)[:120]))
-                continue
-            if isinstance(stmt, ast.If):
-                test_name = _dotted_name(stmt.test)
-                if "TYPE_CHECKING" in test_name or "version_info" in test_name:
-                    check_stmts(stmt.body, scope)
-                    check_stmts(stmt.orelse, scope)
-                    continue
-                bad.append((stmt.lineno, "top-level if"))
-                continue
-            if isinstance(stmt, ast.Try):
-                check_stmts(stmt.body, scope)
-                check_stmts(stmt.orelse, scope)
-                check_stmts(stmt.finalbody, scope)
-                for handler in stmt.handlers:
-                    check_stmts(handler.body, scope)
-                continue
-            bad.append((stmt.lineno, type(stmt).__name__))
-
-    check_stmts(tree.body, "module")
-    return bad
+    """Return import-time side-effect violations via the shared static guard."""
+    return module_effect_violations(tree)
 
 
 class TestRouteManifestGuard(unittest.TestCase):
@@ -581,45 +491,34 @@ class TestFuturePackageArchitectureSkeleton(unittest.TestCase):
                 self.fail("%s 存在模块级副作用/单例（import 会执行）：%r"
                           % (rel, bad[:5]))
 
+    def test_static_guard_catches_defaults_decorators_bases_and_containers(self):
+        bad_sources = {
+            "default arg write": "def f(_=open('x', 'w').close()):\n    pass\n",
+            "default arg env read": "def f(_=open('.env').read()):\n    pass\n",
+            "decorator call": "@evil()\ndef f():\n    pass\n",
+            "class base call": "class C(make_base()):\n    pass\n",
+            "metaclass call": "class C(metaclass=evil()):\n    pass\n",
+            "mutable dict": "CACHE = {}\n",
+            "mutable list": "CACHE = []\n",
+        }
+        for label, src in bad_sources.items():
+            with self.subTest(label=label):
+                self.assertTrue(_module_level_side_effects(ast.parse(src)), label)
+
     def test_import_all_modules_creates_no_threads_or_runtime_writes(self):
-        """包存在时真在子进程 import 全部模块：不新建线程、不改 runtime/configs。"""
+        """真在子进程 import server+全部包模块：全树快照、sentinel .env、audit hook。"""
         if not self.pkg_files:
             return
-        modules = []
-        for path in self.pkg_files:
-            rel = os.path.relpath(path, self.pkg).replace(os.sep, "/")
-            if rel.endswith("/__init__.py"):
-                rel = rel[:-len("/__init__.py")]
-            elif rel == "__init__.py":
-                rel = ""
-            elif rel.endswith(".py"):
-                rel = rel[:-3]
-            name = "mihomo_pool" + ("." + rel.replace("/", ".") if rel else "")
-            modules.append(name)
-        before_runtime = _tree_snapshot(os.path.join(ROOT, "runtime"))
-        before_configs = _tree_snapshot(os.path.join(ROOT, "configs"))
-        code = (
-            "import importlib, sys, threading\n"
-            "sys.path.insert(0, %r)\n"
-            "for name in %r:\n"
-            "    importlib.import_module(name)\n"
-            "assert len(threading.enumerate()) == 1, threading.enumerate()\n"
-        ) % (ROOT, modules)
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        with tempfile.TemporaryDirectory() as workdir:
-            proc = subprocess.run(
-                [sys.executable, "-c", code], cwd=workdir, env=env,
-                capture_output=True, text=True, timeout=15)
+        result = run_clean_import_probe(ROOT)
+        proc = result["proc"]
         self.assertEqual(0, proc.returncode,
-                         "import mihomo_pool 模块失败/起了线程：\n%s\n%s"
+                         "import 模块失败/有副作用：\n%s\n%s"
                          % (proc.stdout[-1000:], proc.stderr[-1000:]))
-        self.assertEqual(before_runtime,
-                         _tree_snapshot(os.path.join(ROOT, "runtime")),
-                         "import mihomo_pool 改写了 runtime/")
-        self.assertEqual(before_configs,
-                         _tree_snapshot(os.path.join(ROOT, "configs")),
-                         "import mihomo_pool 改写了 configs/")
+        self.assertEqual([], result["repo_changed"],
+                         "import 改写了临时仓库副本：%r" % (result["repo_changed"],))
+        self.assertEqual([], result["cwd_changed"],
+                         "import 改写了干净 cwd：%r" % (result["cwd_changed"],))
+        self.assertTrue(result["sentinel_unchanged"], "import 改写了 sentinel .env")
 
 
 if __name__ == "__main__":
