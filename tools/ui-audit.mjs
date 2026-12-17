@@ -8,7 +8,7 @@
  *   node tools/ui-audit.mjs --json     # 机器可读
  * 退出码 1 = 有 FAIL。
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,7 +46,22 @@ if (!existsSync(resolve(ROOT, cssPath))) {
   report();
 }
 const css = read(cssPath);
-const html = read('index.html');
+// M4-1：页面模板与渲染字符串搬到 static/js 后，HTML 相关检查必须跟着扫模块，
+// 否则模板搬走就把「无内联颜色/字号白名单/禁用色」整片审计覆盖变成空集。
+function listJs(dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const p = resolve(dir, ent.name);
+    if (ent.isDirectory()) out.push(...listJs(p));
+    else if (ent.name.endsWith('.js')) out.push(p);
+  }
+  return out.sort();
+}
+const jsFiles = listJs(resolve(ROOT, 'static/js'));
+if (!jsFiles.length) fail('结构', 'static/js 下没有可审计的 JS 模块');
+const html = read('index.html') + '\n' +
+  jsFiles.map(p => readFileSync(p, 'utf8')).join('\n');
 
 /* ── 1. 颜色只有一个来源：三块 token 表 ───────────────────────────── */
 
@@ -309,8 +324,8 @@ for (const [scheme, table] of [['亮色', light], ['暗色', dark]]) {
 /* ── 9. 页面不得自己写颜色 ───────────────────────────────────────── */
 
 const inlineColors = [...html.matchAll(/style="[^"]*(#[0-9a-fA-F]{3,6}|rgba?\([^)]*\))/g)];
-if (inlineColors.length) fail('单一来源', `index.html 有 ${inlineColors.length} 处内联颜色`, inlineColors.slice(0, 3).map(m => m[0]).join(' | '));
-else pass('单一来源', 'index.html 无内联颜色，全部走 var(--*)');
+if (inlineColors.length) fail('单一来源', `页面源码（index.html + static/js）有 ${inlineColors.length} 处内联颜色`, inlineColors.slice(0, 3).map(m => m[0]).join(' | '));
+else pass('单一来源', '页面源码无内联颜色，全部走 var(--*)');
 
 const CHART_HEX = new Set(Object.values(light).concat(Object.values(dark))
   .filter(v => /^#[0-9a-fA-F]{6}$/.test(v.trim())).map(v => v.trim().toUpperCase()));

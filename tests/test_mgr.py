@@ -6283,7 +6283,9 @@ class TestListenersSweep(unittest.TestCase):
     def test_a_port_it_could_not_check_is_unchecked_not_healthy(self):
         # 预算完不成 = 没查。让它冒充「已核对」就是这一族问题最初的样子。
         with tempfile.TemporaryDirectory() as d:
-            checked, unchecked = portpool.free_ports(2)
+            # _entry_plan 按端口升序探；free_ports 的返回受 checkout 路径哈希影响，
+            # 不保证升序，先排序再命名「先查 / 后来没预算」才稳定。
+            checked, unchecked = sorted(portpool.free_ports(2))
             p = self._reload_pool(d, [{"port": checked, "name": "a", "members": ["a"]},
                                       {"port": unchecked, "name": "b", "members": ["a"]}])
 
