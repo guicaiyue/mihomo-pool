@@ -4370,11 +4370,12 @@ class Pool:
 
     @classmethod
     def _num_or_none(cls, value):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        if value != value or value in (float("inf"), float("-inf")):
-            return None
-        return float(value)
+        """薄委托（M1-2）：时间戳口径在 `domain.quality.finite_ts_or_none`。
+
+        非数字/布尔/NaN/±inf 一律 None，其余折成 float——这一口径原先在这里和
+        领域层各写了一份（check-m1-2 的 NIT），现在只剩领域层那一份。
+        """
+        return _domain_quality.finite_ts_or_none(value)
 
     def _normalize_source_record(self, raw, now=None):
         """旧/坏字段宽容归一：缺字段=未设置/未运行，不编时间；坏 cron 保留原文但 next_run=null。"""
@@ -6635,6 +6636,14 @@ class Pool:
             max_ms, getattr(self, "disabled_nodes", None),
             self._delays_when_text(batch[1]))
 
+    def _phase2_listeners(self):
+        """phase2 的 listener 基线：`probe_listener()` + `local_listeners()`。
+
+        做成方法而不是现算：取值点必须在 domain 注入节点级链式**之后**（base 的
+        顺序），所以这里是回调——`_phase2_doc` 把函数本身传进去。
+        """
+        return self._probe_listener() + self._local_listeners()
+
     def _phase2_doc(self, doc, names):
         """按端口条目生成组、listener、规则与链式代理。
 
@@ -6648,8 +6657,12 @@ class Pool:
         # 那批数的时刻跟着进回执（重载 toast / 日志说的都是同一批数）。
         batch = self._visible_delays_with_ts()
         plan, skips, skip_kinds = self._entry_plan(names, batch)
-        chain_states = self._chain_states()
-        listeners = self._probe_listener() + self._local_listeners()
+        # chain 状态与 listener 基线都在 domain 里「注入节点级链式之后」才取：
+        # base 的顺序就是 `_apply_node_chains(doc, names)` → `_chain_states()` →
+        # 筛 HUB-PROBE → `_probe_listener() + _local_listeners()`。apply 会按
+        # 配置里的 proxies 重新判定每条链式（provider 提供的目标会变 invalid），
+        # 拿它之前的状态筛探测组，就会把一个注定连不上的节点留在组里。
+        listeners = self._phase2_listeners
         # 每个成员节点按它的最短路径换成实际用的代理名（自动链式对使用者透明）。
         # by_name 要等 domain 清掉上一轮的 POOL-* 代理之后再建（惰性建一次）。
         path_cache = {}
@@ -6662,7 +6675,7 @@ class Pool:
                                            path_cache) or n
 
         made = _domain_entries.phase2_doc(
-            doc, plan, skips, names, chain_states, listeners, self.resolve_path, eff,
+            doc, plan, skips, names, None, listeners, self.resolve_path, eff,
             self._entry_password, self._specify_users, GROUP_PROBE,
             self._apply_node_chains)
         self.entry_skips = skips

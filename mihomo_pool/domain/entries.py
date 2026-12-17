@@ -385,6 +385,16 @@ def phase2_builder(mode):
     return None
 
 
+def _resolve_listeners(listeners):
+    """listener 基线：可以是现成的列表，也可以是「去取它」的回调。
+
+    base 在 ``_apply_node_chains`` **之后**才取基线（``_probe_listener()`` +
+    ``_local_listeners()``）。这两个只读 local / ipq_port，不看 node chain，但取值点
+    放在 apply 之后才与 base 逐句对齐——同一个顺序偶合过一次就够了。
+    """
+    return list(listeners() if callable(listeners) else (listeners or ()))
+
+
 def phase2_doc(doc, plan, skips, names, chain_states, listeners, resolve_path, eff,
                entry_password_fn, specify_users_fn, probe_group, apply_node_chains=None):
     """按端口条目生成组、listener、规则与链式代理（纯文档变换）。
@@ -396,21 +406,33 @@ def phase2_doc(doc, plan, skips, names, chain_states, listeners, resolve_path, e
       · 同一个端口必须兜底到自己的池组，用 IN-PORT（全局只有一个 MATCH）。
 
     调用方负责的（都是 IO / 时钟 / 上层状态）：`apply_node_chains`、listener 基线
-    （`probe_listener()` + `local_listeners()`，作为 `listeners` 传进来）、
+    （`probe_listener()` + `local_listeners()`，作为 `listeners` 传进来，列表或回调都行）、
     `resolve_path`、`eff`（成员 → 实际代理名，必要时合成自动链式代理并 append 到
     ``doc["proxies"]``）、凭据派生。返回生成成功的条目列表（`made`）。
+
+    **两个时机，别弄反**：`apply_node_chains` 会重新评估每条节点级链式并写回上层状态，
+    它返回的那份（fresh）才是这一轮该用的；传进来的 ``chain_states`` 只是 apply 缺席
+    时（纯函数单测）的兜底。listener 基线同样在 apply 之后取。base 就是这个顺序：
+    先 apply、再取 chain_states、再筛 HUB-PROBE、最后取 listener——拿 apply 之前的
+    状态筛探测组，会把一个注定连不上的节点留在探测组里。
     """
     groups, proxies = _reset_pool_doc(doc)
     if apply_node_chains is not None:
-        apply_node_chains(doc, names)
+        fresh = apply_node_chains(doc, names)
+        if isinstance(fresh, dict):
+            chain_states = fresh
     chain_bad = {n for n, st in (chain_states or {}).items() if not st.get("effective")}
     _retarget_probe_group(groups, probe_group, names, chain_bad)
-    listeners = list(listeners or ())
+    listeners = _resolve_listeners(listeners)
     top_rules = []
     made = []
     for item in plan:
         builder = phase2_builder(item["mode"])
         if builder is None:
+            # 未知 mode：旧实现什么都不生成，但**照样把它算进 made**（统计口径与
+            # entry_groups 都按它算）。正常加载路径会折成 random，可内存里的条目、
+            # 直接调用都不走归一化——同一输入同一输出，口径不许静默变。
+            made.append(item)
             continue
         if builder(item, proxies, groups, listeners, top_rules, skips,
                    chain_states, resolve_path, eff,

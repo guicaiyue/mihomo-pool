@@ -42,18 +42,21 @@
    | `config.py` | 端口段/模式/测速 URL 常量、`STATE_FILE_CONSEQUENCE`、`default_settings()`、`clean_country_bindings`、`parse_port_range`、`backoff_delay`、`size_text`、`keywords_*` | 170 |
    | `geo.py` | `COUNTRY_*` 三张只读表（`MappingProxyType`）、`haversine_km`、`name_region_hint`、`country_code`、`country_label` | 137 |
    | `quality.py` | `quality_tags`、`node_availability`、`auto_test_counts`、`stable_index`、`num_or_none`/`finite_ts_or_none`、IPQ 一组（打分/来源标注/地理三态） | 234 |
-   | `entries.py` | `normalize_entry`、`delay_state`、`entry_plan`、`entry_password`、`specify_users`、`phase2_doc`（4 种 mode 的文档变换）、`entry_reasons`/`reasons_log`/`entry_skip_reasons` | 452 |
+   | `entries.py` | `normalize_entry`、`delay_state`、`entry_plan`、`entry_password`、`specify_users`、`phase2_doc`（4 种 mode 的文档变换）、`entry_reasons`/`reasons_log`/`entry_skip_reasons` | 474 |
    | `zones.py` | `zone_threshold`、`parse_zone_threshold`、`country_groups`、`country_totals`、`allocate_zone_port`、`zone_plan`、`zone_entry`/`zone_entries`、`preview_rows`、`zone_rows` | 184 |
    | `listeners.py` | `LISTENER_*` 四态 + `listen_note`（给面板 title / warn_reason 的人话） | 34 |
    | `sources.py` | `content_meta`、`source_meta_record`、`source_meta`（`ts_source` 三态）、`source_schedule_view`、`source_row`、`sources_totals` | 187 |
    | `views.py` | `chain_state`、`probe_view`、`entry_members_state`、`entry_stale_users`、`members_state`/`ready_note`、`entry_credentials`、`port_entry_row`、`node_row`、`node_chain_row`、`delay_rank`/`merge_rows`/`dedupe_rows`/`node_row_key`、`status_cache_counts`、`enabled_entries_count` | 416 |
 
-   合计 1844 行（含 `__init__.py` 1 行），最长函数 74 行（`views.merge_rows`），最长模块 452 行。
+   合计 1866 行（含 `__init__.py` 1 行），最长函数 74 行（`views.merge_rows`），最长模块 474 行。
 2. 旧 `mihomo_mgr.Pool` 与模块级函数改为薄委托：**返回值 / 异常类型 / 错误文案 / 排序 /
-   边界字节级不变**。`mihomo_mgr.py` 9800 → **8553** 行。
+   边界字节级不变**。`mihomo_mgr.py` 9800 → **8566** 行。
 3. domain 只收「已读出的数据 + 注入的时钟/ID/随机/端口占用探测结果」：不 import `os`/`io`/
    `pathlib`/`socket`/`threading`/`subprocess`/`urllib`/`sqlite3`/`tempfile`/`shutil`/`glob`/
-   `ssl`/`yaml` 等，不直接调 `time.*`/`open`/`os.getenv`。
+   `ssl`/`yaml`，也不 import `time`/`datetime`/`random`/`uuid`/`secrets`/`importlib`/`logging`/
+   `platform`/`getpass`/`sys`；不直接调 `time.*`/`open`/`os.getenv`/`random.*`/`uuid.uuid4`/
+   `secrets.token_hex`/`importlib.import_module`（后两组是 check-m1-2 指出的守卫缺口，本轮补上，
+   两个守卫（`tests/test_domain_m1_2.py` 与 `tests/test_architecture.py`）同步加严）。
 
 不做：不接 Store/SQLite；不改任何状态文件读写/锁/线程/网络/controller；不改 API 路由/响应
 形状/默认值/端口段；不改前端；不删旧代码/旧写路径（M5-1 才收）；不修长锁；不新增第三方依赖。
@@ -65,7 +68,7 @@
 | domain 函数 | 注入的东西 | 注入者 |
 | --- | --- | --- |
 | `entries.delay_state(..., when_text)` | 「这批测速是哪一刻的」那句后缀 | `Pool._delays_when_text(stamp)` |
-| `entries.phase2_doc(..., eff, resolve_path, apply_node_chains, chargers…)` | 最短路径、自动链式代理合成、凭据派生、listener 基线 | `Pool`（`_ensure_path_proxy` / `resolve_path` / `_entry_password` / `_specify_users` / `_probe_listener` + `_local_listeners`） |
+| `entries.phase2_doc(..., eff, resolve_path, apply_node_chains, listeners, …)` | 最短路径、自动链式代理合成、凭据派生、listener 基线（**回调**，在 apply 之后才取）、节点级链式的重算结果 | `Pool`（`_ensure_path_proxy` / `resolve_path` / `_entry_password` / `_specify_users` / `_probe_listener` + `_local_listeners` / `_apply_node_chains`） |
 | `zones.allocate_zone_port(..., busy)` | 宿主端口占用探测（`socket.bind`） | `host_port_busy` |
 | `views.chain_state(..., now_ts, age_text)` | 当前时刻与「多久前」的文案 | `time.time()` / `Pool._age_text` |
 | `views.port_entry_row(..., now_ts, age_text, entry_password_fn, specify_users_fn)` | 同上 + 凭据派生 | `Pool` |
@@ -149,35 +152,69 @@
 
 ### 4. 受影响测试（逐条说明改动）
 
-只改了两条**守卫的证据来源**，判据与文案一字未动：
+既有测试的改动只有两类：**守卫的证据来源**（判据与文案一字未动）与**domain 禁用清单的加严**
+（check-m1-2 指出的守卫缺口）。另有一批自证断言被换成独立金标/ref 差分（见下一节）。
 
 | 测试 | 改什么 | 为什么必须改 |
 | --- | --- | --- |
 | `test_panel_js.TestGlobeWiring.test_backend_gives_geo` | 读的文件从 `mihomo_mgr.py` 改为 `mihomo_mgr.py` + `mihomo_pool/domain/views.py` 拼接 | 节点行的键（`"geo"`/`"geo_source"`）随 item 229 搬到 `domain/views.py:node_row`，原文件里不再有这两个字面量。断言内容（`"geo": geo`、`"geo_source": geo_source`、`def node_geo(`）与失败文案没变 |
 | `test_composition_root.TestImportSideEffectGuards.test_import_server_and_package_in_clean_cwd_has_no_side_effects` | 期望模块数 `21` → `30` | 包内新增 9 个 domain 模块；这条断言要的是「包内每个模块在干净 cwd 里无副作用导入」，模块数只是确认探测跑过。判据（`ok: True`、无写盘、sentinel 不变）没动 |
+| `test_architecture.TestFuturePackageArchitectureSkeleton.test_domain_has_no_io_env_or_direct_clock` | `FORBIDDEN_DOMAIN_IMPORTS` 增 `time`/`datetime`/`random`/`uuid`/`secrets`/`importlib`/`logging`/`platform`/`getpass`/`sys`；`FORBIDDEN_DOMAIN_CALLS` 增 42 个（`random.*`、`uuid.uuid4`、`secrets.token_hex`、`time.*_ns`、`datetime.datetime.now`、`importlib.import_module` 等） | check-m1-2 实测 `from time import time; time()` 与 `import random; random.random()` 在加严前**全绿**——这是防线缺口（当时 domain 实际干净）。断言方式（逐文件 AST 扫）与失败文案没动 |
 
 `tests/run_all.py` 的 `modules` 列表追加 `test_domain_m1_2`（原 16 个一个没少，
-`test_architecture` 里那条「原测试模块被删」的守卫照旧通过）。
+`test_architecture` 里那条「原测试模块被删」的守卫照旧通过）；新增 `tests/diff_refs_m1_2.py`
+（改前语义的独立参考实现，只在测试里 import）。
 
-## 旧/新差分覆盖矩阵（`tests/test_domain_m1_2.py`，54 条）
+## 旧/新差分覆盖（`tests/test_domain_m1_2.py` 75 条 + `tests/diff_refs_m1_2.py`）
 
-差分做法：同一批输入同时喂给 **(a) `b594731` 语义的参考实现**（在测试内按改前源码逐字复刻的
-`_ref_*` 函数，只把 `self.xxx` 换成参数，判据/分支顺序/文案一字未改）与 **(b) domain 新函数**，
-逐项断言相等——不用新函数自己证自己，也不用 `BASE_SHA` 现场 checkout。夹具含空 / 缺字段 /
-非法 / 重复 / 越界 / 中文名 / `"x"` / 已解析的坏 JSON 数据 / 停用 / 超阈值。
+**上一版这里把「身份断言」写成了「差分」，check-m1-2 指出后已改正**（`mihomo_mgr` 把模块级
+符号原样再导出，`assertEqual(m.foo(...), d_foo.foo(...))` 是同一对象调两次，不是差分）。
+现在证据分三级，只有 ① 算差分：
 
-| 测试类 | 覆盖 | 断言什么 |
+| 级别 | 形式 | 能证明什么 |
 | --- | --- | --- |
-| `TestFixtureSanity` | 夹具自检 | 夹具真的走到停用、越界、`via_dead`、`landing_dead`、「未测速」这些分支（否则后面的差分是空转） |
-| `TestConfigAndGeoDifferential` | `parse_port_range` 11 组、`size_text` 10 组（含 `None`/`"abc"` 抛同一异常）、`backoff_delay` 5 组、`keywords_*`、`clean_country_bindings` 宽容/严格、`state_file_consequence` 整路径、`default_settings()` 每次新 dict、`COUNTRY_*` 只读且与 `mihomo_mgr` 同值、中文/两位码/英文名三种写法折同一把键 | 返回值 + 异常类型 + 文案逐项相等 |
-| `TestQualityDifferential` | `node_availability`（8 延迟 × 停用 × 测过）、`auto_test_counts`（含缓存里已删节点）、`quality_tags` 11 组、`stable_index`、`num_or_none`/`finite_ts_or_none`、IPQ 打分 14 组（含 `company` 嵌套、四源齐全、风险边界）、`ipq_record_sources`/`ipq_info_geo_ts`/`ipq_geo_complete`/`ipq_risk_label` | 同上；`ipq_score_sources` 至少 1 个源（ip-api 恒在） |
-| `TestEntriesDifferential` | `normalize_entry` 10 组（含 `mode` 大小写、成员去重、`auto_country` 白名单、超长 name/note、`enabled` 假值）、`delay_state` 全分支文案、`entry_password`/`specify_users`（中文名/重名/超长）、`entry_plan` 3 名单 × 2 停用 × 2 链式状态、chain 测速说死仍生成只记提示 | 返回值 + 键顺序（JSON 原样透出） |
-| `TestZonesDifferential` | `zone_threshold` 7 组、`parse_zone_threshold` 8 组（含 49/10001 抛同一句）、`country_groups`/`country_totals`、`allocate_zone_port`（绑定复用/他人占口/端口用满）、`zone_plan`（手工条目占口、旧自动口冲突、绑定表整体替换）、`zone_entries` 排序与身份、`preview_rows`/`zone_rows`（含 `listen_note`） | 同上 |
-| `TestViewsDifferential` | `chain_state` 7 组（TTL 内/外、测通真假）、`entry_members_state`/`ready_note`/`entry_stale_users`、`delay_rank`/`node_row_key`（整表排序逐位相同）、`merge_rows`/`dedupe_rows`（含全停用、无 IP 行不合并、item 84 延迟只取未停用别名）、`node_row`（`"x"`/None 不漏给接口）、`port_entry_row`（键顺序、`listener_state` 待回填）、`node_chain_row` | 同上 |
-| `TestSourcesDifferential` | `source_meta` 三态（`record`/`file`/`None`）、`source_meta_record`（只有字符串/解析不回来/布尔 `imported_ts`）、`source_schedule_view`（无效 cron 时 `next_run` 为 None）、`source_row`（`missing` 时 6 个计数全 None、超时不算测出）、`sources_totals`（有源读不到时合计 None） | 同上 |
-| `TestPhase2DocDifferential` | 4 种 mode 的组/listener/规则、`POOL-*` 清理不碰别人的组、listener 基线排最前、sticky 不写 `proxy` + `IN-USER`/`IN-PORT`、specify 带逗号名不进规则、chain 落点复制 + `dialer-proxy`、落点不在 `proxies` 时明确跳过、探测组剔除无效链式节点 | 整份 doc 的组/listener/规则与 `made`/`skips` |
-| `TestDelegationIsThin` | 21 个模块级符号是 domain 的那个对象（`is`）、5 个异常类身份一致、`SOURCE`/`COUNTRY_*`/`POOL_PREFIX` 共享而非复制、13 个 `Pool` 方法的源码里确实是 `_domain_*.fn` 调用 | 抽取而非复制 |
-| `TestDomainHasNoIo` | 检测器自证（`import os`/`open()`/`time.time()`/`os.getenv()`/线程/模块级 `dict`/`list`/`set`/推导式/`set()` 9 种反例都要被抓）+ 真模块全清 + domain 不许反向 import `mihomo_mgr` 或非 domain 层 | 红线 |
+| ① 独立参考实现 / 金标 | `tests/diff_refs_m1_2.py` 按 `b594731` 逐字复刻（**不 import domain 任何函数**，只 `import mihomo_mgr` 取异常类），或手算金标 | 旧/新同一输入同一输出 |
+| ② 身份断言 | `assertIs(m.foo, d_x.foo)`、异常类、`MappingProxyType` 表共享 | 是委托不是复制——**不计入差分** |
+| ③ 行为冒烟 | 固定期望值 | 只证明「没坏到这个程度」 |
+
+① 的输入矩阵（`Test*GoldenDifferential`，`tests/diff_refs_m1_2.py` 720 行）：
+
+| 类 | 覆盖（ref 对照 domain） |
+| --- | --- |
+| `TestConfigGoldenDifferential` | `parse_port_range` 17 组 × 2 个 `default`（含 `~`/`–`/注释/重复/越界/4 位/缺值，异常类型 + 文案逐字）、`size_text` 15 个值 + 进位边界（`1024*1024-1` = `1.0 MB`）+ `None`/`"abc"` 同一异常；`backoff_delay` 7×4；`keywords_split`/`keywords_match` 4×5；`clean_country_bindings` 14 组 × 宽容/严格（含重复端口、越界、非整数、非 dict）；`state_file_consequence` 9 个文件名 + 兜底 |
+| `TestGeoGoldenDifferential` | `haversine_km` 5 对（含同点、对跖点）；`name_region_hint` 10 个名字；`country_code` 7 名字 × 12 个 info（中文名/英文名/两位码/大小写/空白/无字段/非 dict）；`country_label` 7 个码 |
+| `TestQualityGoldenDifferential` | `quality_tags` 18 组（`pc_type` 各值 + 多标签共存）；`node_availability` 10×3×2×2；`auto_test_counts` 5×3；`stable_index` 5×5 + 空池异常；`ipq_asn_kw`/`ipq_scored_parts`/`ipq_score`/`ipq_score_sources` 35 组 info（`company` 嵌套、中文机房词、四源齐全、风险边界、布尔 `risk_score`）；`ipq_record_sources` 9 / `ipq_info_geo_ts` 9 / `ipq_geo_complete` 11 / `ipq_risk_label` 10；`finite_ts_or_none` 金标 + `Pool._num_or_none` 委托 |
+| `TestSourcesGoldenDifferential` | `content_meta` 3×3；`source_meta` 6 种 record × 3 种 mtime × 3 name（含 `ts_source` 三态与键顺序）；`source_meta_record` 11 组；`source_meta_view` 现算年龄；`source_schedule_view` 10 组（无效 cron 时 `next_run` None、非 str/布尔字段）；`source_row` 3 源 × 6 audit × 2 loaded × 2 disabled（`missing` 时 12 个计数全 None、超时不算测出、坏计数器同样抛）；`sources_totals` 8×3 |
+| `TestViewsRowGoldenDifferential` | `node_row` 5 种 quality × 6 种延迟 × 2 停用 × 2 测过 × 3 种 chain_row（`"x"`/None 不漏给接口、`chain_path` 只在 kernel 来源时给）；`port_entry_row` 9 个场景（sticky 失效账号、chain 三态、specify、random 丢成员、item 缺席、未知 members） × 2 名单 × 2 runtime × 2 proxies × 5 probe，**含键顺序** |
+| `TestPhase2DocGoldenDifferential` | 整份 doc 对 `ref.phase2_doc`：4 种 mode × 2 套 chain_states × 2 个 apply 回调；未知 mode；apply 时序（fresh states 覆盖传入） |
+| 既有 `_ref_*`（保留） | `node_availability`/`auto_test_counts`/`delay_state`/`entry_password`/`specify_users`/`normalize_entry`/`entry_plan`/`zone_threshold`/`parse_zone_threshold`/`country_groups`/`country_totals`/`allocate_zone_port`/`zone_plan`/`chain_state`/`entry_members_state`/`entry_stale_users`/`delay_rank`/`node_row_key`/`merge_rows`/`dedupe_rows`（`TestEntriesDifferential`/`TestZonesDifferential`/`TestViewsDifferential`/`TestQualityDifferential`） |
+
+**数据表也钉了金标**（`TestGoldenTables`）：`COUNTRY_CENTROID`/`COUNTRY_LABELS`/`COUNTRY_NAME_CODES`
+= 80/80/97 条 + 6 国中文名 + 5 个英文名 + `HK=(22.3,114.2)`；`_IPQ_KW` 18 个词、`IPQ_SOURCES`
+4 个、`IPQ_GEO_KEYS` 9 个、`CHAIN_STATE_LABELS` 3 个。ref 会读这些表，所以表被改也会红。
+
+③ 只剩：`entry_skip_reasons`/`reasons_log` 形状、`default_settings()` 每次新 dict、`source_meta_view`
+现算年龄、`members_state`/`ready_note` 文案方向、`chain_state` 全分支真值表（ref 对照的是
+`_ref_chain_state`，属 ①）。
+
+② 的清单：`TestDelegationIsThin`（21 个模块级符号 `is` domain 对象、5 个异常类身份、
+常量共享、13 个 `Pool` 方法对 `_domain_*` 引用恰好一次的 AST 检查，附反例自证）。
+
+## A / B 修复（check-m1-2 的两条硬 BLOCK）
+
+| 项 | 旧（head `e6734dc`） | 修后 |
+| --- | --- | --- |
+| **A** `_phase2_doc` 的 chain 状态时机 | wrapper 先 `_chain_states()` 再传进 domain；domain 调 `apply_node_chains` 却**丢弃其返回值**，用 apply 之前的旧状态筛 `HUB-PROBE` 与 `_build_chain` 的路径判断。`reload()` 前 `node_chain_state` 被置 `None`，是常态。 | `domain.entries.phase2_doc` 在 `apply_node_chains(doc, names)` 之后用**它返回的 fresh states**；`_entry_plan` 的读取时机仍在 apply 之前（base 如此）。wrapper 不再预读状态。同时把 listener 基线改成回调，也在 apply 之后取（与原顺序逐句对齐）。 |
+| **B** 未知 `mode` 的统计口径 | `phase2_builder(mode)` 为 `None` 时直接 `continue`，`made` 丢弃 → `port_entries=0`、`entry_groups={}`。 | `builder is None` 时 `made.append(item)` 再 `continue`（base `7690` 的 `made.append(item)` 在循环尾），`port_entries` 与 `entry_groups` 与旧实现一致，且仍不生成组/listener。 |
+
+**A/B 先红后绿**（`TestPhase2DocWrapperRegression`，走 `Pool._phase2_doc` 而不是直接喂 domain）：
+
+- 修复前（`e6734dc` 的等价行为）：`test_provider_target_is_dropped_from_probe_group_after_refresh`
+  红 —— `HUB-PROBE` 实得 `['幽灵节点', 'hk-01', 'jp-01', 'DIRECT']`，应为 `['hk-01', 'jp-01', 'DIRECT']`；
+  `test_stale_chain_state_is_recomputed_not_trusted` 红 —— 实得 `['jp-01', 'DIRECT']`，应为
+  `['hk-01', 'jp-01', 'DIRECT']`；`test_unknown_mode_entry_keeps_the_old_counting` 红 ——
+  `port_entries` 实得 `0`，应为 `1`。三条 `FAILED (failures=3)`。
+- 修复后：三条全绿；`run_fast` 102/102。
 
 ## 红→绿
 
@@ -196,17 +233,43 @@
    都会被抓」，再断言真模块一个都没有。这条在本轮开发中真的抓到了我自己的检测器漏洞
    （`CACHE = set()` 是 `Call` 不是 `Set` 字面量，第一版漏判），已补 `MUTABLE_BUILDERS`。
 
+### 变异矩阵（check-m1-2 要求的「新测试真的会红」）
+
+做法：在源码副本上逐项注入变异 → 跑 `tests/run_fast.py`（`PYTHONDONTWRITEBYTECODE=1` 避免
+`.pyc` 顶替变异前的源码）→ 记录红/绿与失败用例名 → 从备份恢复 → **再跑一次确认 102/102 绿**
+（防止「恢复不干净」把后面的结论带偏）。13 项全部红，恢复后全部绿。
+
+| 注入 | `run_fast` | 抓它的用例 |
+| --- | --- | --- |
+| `quality.ipq_score` 固定返回 `(0,"住宅")` | 100/101 红 | `test_ipq_parts_and_score_match_old_implementation` |
+| `quality.quality_tags` 提前 `return []` | 99/101 红 | `test_quality_tags_matches_old_implementation` + `test_node_row_matches_old_implementation` |
+| `config.clean_country_bindings` 严格乱抛 / 其余 `return {}` | 100/101 红 | `test_clean_country_bindings_matches_old_implementation` |
+| `config.parse_port_range` 非法范围文案加一个 `!` | 100/101 红 | `test_parse_port_range_matches_old_implementation` |
+| `quality.node_availability` `<=` → `<` | 99/101 红 | `TestQualityDifferential.test_availability_and_counts` + `test_node_availability_matches_old_implementation` |
+| `views.delay_rank` 排序反转 | 99/101 红 | `TestViewsDifferential.test_delay_rank_and_row_key` + `test_merge_and_dedupe` |
+| `entries.normalize_entry` `note` 截断 200→199 | 100/101 红 | `TestEntriesDifferential.test_normalize_entry_field_by_field` |
+| 变异 **ref 自身**（`_ref_node_availability` `<=`→`<`） | 100/101 红 | `TestQualityDifferential.test_availability_and_counts`（证明 ref 不是装饰） |
+| **A 回退**：domain 丢弃 `apply_node_chains` 的返回值 | 99/101 红 | `test_four_modes_full_doc_matches_old_implementation` + `test_provider_target_is_dropped_from_probe_group_after_refresh` |
+| **B 回退**：未知 mode 静默丢弃 | 99/101 红 | `test_unknown_mode_counts_like_old_implementation` + `test_unknown_mode_entry_keeps_the_old_counting` |
+| 守卫：`from time import time; time()` | 99/101 红 | `test_domain_modules_are_clean` + `test_architecture::test_domain_has_no_io_env_or_direct_clock` |
+| 守卫：`import random; random.random()` | 99/101 红 | 同上两条 |
+| 守卫：`importlib.import_module("os")` | 99/101 红 | 同上两条 |
+
 ## 门禁实测（改后，本 worktree 现跑）
 
 | 门禁 | 改前 | 改后 |
 | --- | --- | --- |
-| `tests/run_all.py` | 1007/1007 passed，0 skipped，82.5s | **1061/1061 passed，0 skipped，82.2s**（+54 条差分/红线） |
+| `tests/run_all.py` | 1007/1007 passed，0 skipped，82.5s | **1082/1082 passed，0 skipped，83.0s** |
 | `node tools/ui-audit.mjs` | 52 pass / 0 warn / 0 fail | 52 pass / 0 warn / 0 fail |
 | `node tools/contrast-check.mjs` | 42/42 过 4.5:1 | 42/42 过 4.5:1 |
 | `node tools/panel-nodes-smoke.mjs` | OK | OK（testAll / runNodeTest / release / conflict） |
-| `tests/run_fast.py`（新增） | — | **81/81 passed，1.45s**（≤3s 目标） |
+| `tests/run_fast.py`（新增） | — | **102/102 passed，1.29s**（≤3s 目标） |
 | `tests/test_architecture.py` | 18/18 | 18/18（含 9 个新模块的规模/依赖/无 IO） |
 | 四类边界（回归确认） | — | `TestCountryZones` / `TestIpqHealth` / `TestMultiSource` / `TestCronExpression` / `TestHistoryGrowth` / `TestSourceMetaTellsWhenItCameIn` / `TestSourceScheduleAndScheduler` / `TestSourceConsistency` 共 **128 条 OK** |
+| `tests/test_domain_m1_2.py` | — | **75 条**（独立金标/ref 差分 7 类 33 条 + wrapper 级回归 3 条 + 既有差分/红线/委托 39 条） |
+
+`run_all` 的增量：删掉 16 条自证断言（同一对象调两次，`m.foo` 与 `d.foo` 是同一函数），
+新增 33 条独立金标/ref 差分 + 3 条 wrapper 级回归 + 1 条委托检测器自证，净 +21。
 
 ## 回滚方式
 
@@ -225,16 +288,17 @@ project-owner §7「项目内可逆改动」：新增纯函数模块 + 旧入口
 `git diff --numstat`（改后，跟踪文件）：
 
 ```
-218  1465  mihomo_mgr.py
+238  1472  mihomo_mgr.py
   1     1  tests/run_all.py
+ 45     0  tests/test_architecture.py
   4     1  tests/test_composition_root.py
   6     1  tests/test_panel_js.py
 ```
 
-（`mihomo_mgr.py` 净 −1247 行：9800 → 8553。）
+（`mihomo_mgr.py` 净 −1234 行：9800 → 8566。）
 
 新增文件：`mihomo_pool/domain/{errors,config,geo,quality,entries,zones,listeners,sources,views}.py`、
-`tests/test_domain_m1_2.py`、`tests/run_fast.py`、`docs/plan/m1-2-domain.md`。
+`tests/test_domain_m1_2.py`、`tests/diff_refs_m1_2.py`、`tests/run_fast.py`、`docs/plan/m1-2-domain.md`。
 不含 `Dockerfile`/`start.sh`/`stop.sh`/`deploy.sh`/`deploy/`/`bin/mihomo`/`configs/ports.conf`/
 `configs/`/`runtime/`/`.env`/`index.html`/`static/`；`bin/`（内核软链）被 `.gitignore` 挡住，未进暂存区。
 
@@ -251,4 +315,7 @@ project-owner §7「项目内可逆改动」：新增纯函数模块 + 旧入口
 - [x] `domain/views.py` + `domain/sources.py`
 - [x] 旧入口薄委托，返回值/异常/文案/排序字节级不变（`run_all` 1061 条含全部既有断言）
 - [x] `tests/run_fast.py`（81 条 / 1.45s）并登记 `run_all.py`
-- [x] 门禁全绿 + 文档同步
+- [x] 修复轮（check-m1-2）：A（`phase2_doc` 取 fresh chain states + listener 时序）、
+      B（未知 mode 保留 `made`）、独立金标/ref 差分替换自证断言、守卫补 `time`/`random`/
+      `importlib` 等、`Pool._num_or_none` 委托 `finite_ts_or_none`、变异矩阵 13 项
+- [x] 门禁全绿 + 文档同步（`run_all` 1082、`run_fast` 102）

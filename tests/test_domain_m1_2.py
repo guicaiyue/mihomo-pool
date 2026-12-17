@@ -21,6 +21,7 @@
 import ast
 import copy
 import os
+import sys
 import unittest
 
 import mihomo_mgr as m
@@ -503,21 +504,6 @@ class TestFixtureSanity(unittest.TestCase):
 
 # ── 1) 差分：config / geo ──────────────────────────────────────────────
 class TestConfigAndGeoDifferential(unittest.TestCase):
-    def test_parse_port_range_matches_reference(self):
-        rng = d_config.DEFAULT_PORT_RANGE
-        cases = ["20000-20100", " 20000 - 20100 ", "20000", "", None, "abc",
-                 "100-50", "0-1", "65535-65536", "-1-10", "20000-20000"]
-        for text in cases:
-            try:
-                want = m.parse_port_range(text, rng)
-            except Exception as exc:  # noqa: BLE001 - 差分要连异常一起比
-                want = (type(exc), str(exc))
-            try:
-                got = d_config.parse_port_range(text, rng)
-            except Exception as exc:  # noqa: BLE001
-                got = (type(exc), str(exc))
-            self.assertEqual(want, got, "parse_port_range(%r)" % (text,))
-
     def test_state_file_consequence_takes_full_path(self):
         # 旧签名收完整路径（内部取 basename），domain 版只收 basename：
         # 包装层必须等价，且已知文件名要给得出具体后果（不是兜底那句）。
@@ -528,37 +514,6 @@ class TestConfigAndGeoDifferential(unittest.TestCase):
         self.assertIn("端口条目", m.state_file_consequence("/a/b/port_entries.json"))
         self.assertNotEqual(m.state_file_consequence("/a/b/port_entries.json"),
                             m.state_file_consequence("/a/b/未知.json"))
-
-    def test_scalar_helpers_match_reference(self):
-        self.assertEqual("0 B", d_config.size_text(0))
-        for n in (-1, 0, 1, 999, 1023, 1024, 1024 * 1024 - 1, 1024 * 1024,
-                  3.7 * 1024 ** 3, "2048"):
-            self.assertEqual(m.size_text(n), d_config.size_text(n), n)
-        # 读不出来的大小（None）两边都不许编 0 B，抛的异常也要一样。
-        for bad in (None, "abc"):
-            with self.assertRaises((TypeError, ValueError)) as a:
-                m.size_text(bad)
-            with self.assertRaises((TypeError, ValueError)) as b:
-                d_config.size_text(bad)
-            self.assertEqual(type(a.exception), type(b.exception), bad)
-            self.assertEqual(str(a.exception), str(b.exception), bad)
-        for attempt in (0, 1, 2, 5, 100):
-            self.assertEqual(m.backoff_delay(attempt, 30, 300),
-                             d_config.backoff_delay(attempt, 30, 300), attempt)
-        for text in ("", "香港, HK ,hk", ",,", None):
-            self.assertEqual(m.keywords_split(text), d_config.keywords_split(text), text)
-        for name, kw in (("香港01", "香港"), ("HK-01", "hk"), ("x", ""), ("x", "香港")):
-            self.assertEqual(m.keywords_match(name, kw), d_config.keywords_match(name, kw))
-
-    def test_clean_country_bindings_matches_reference(self):
-        raw = {"HK": 20001, "JP": "20002", "US": 99999, "": 20003, "SG": "abc", None: 20004}
-        self.assertEqual(m.clean_country_bindings(raw, PORT_RANGE),
-                         d_config.clean_country_bindings(raw, PORT_RANGE))
-        with self.assertRaises(PoolError) as a:
-            m.clean_country_bindings({"HK": 1}, PORT_RANGE, strict=True)
-        with self.assertRaises(PoolError) as b:
-            d_config.clean_country_bindings({"HK": 1}, PORT_RANGE, strict=True)
-        self.assertEqual(str(a.exception), str(b.exception))
 
     def test_default_settings_is_a_fresh_mutable_dict(self):
         s1 = d_config.default_settings()
@@ -582,22 +537,7 @@ class TestConfigAndGeoDifferential(unittest.TestCase):
         self.assertEqual(m.COUNTRY_LABELS, dict(d_geo.COUNTRY_LABELS))
         self.assertEqual(m.COUNTRY_NAME_CODES, dict(d_geo.COUNTRY_NAME_CODES))
 
-    def test_country_code_and_label_round_trip(self):
-        for code in d_geo.COUNTRY_LABELS:
-            self.assertEqual(d_geo.COUNTRY_LABELS[code], d_geo.country_label(code))
-        # 中文名 / 两位码 / 英文名三种写法都要折成同一把键。
-        for raw in ("香港", "HK", "hk", "Hong Kong"):
-            self.assertEqual("HK", d_geo.country_code("", {"country": raw}), raw)
-        for name, q in (("香港01", None), ("hk-01", None), ("x", {"country": "香港"}),
-                        ("未知", {"country": ""}), ("TW-1.5x", None), ("", None),
-                        ("JP-Tokyo-h-1", {"country": "日本"}),
-                        ("x", "不是 dict")):
-            self.assertEqual(m.country_code(name, q), d_geo.country_code(name, q), (name, q))
-        self.assertEqual("香港", d_geo.country_label("香港"))
-        self.assertEqual("ZH", d_geo.country_label("zh"), "认不出的码原样返回（大写）")
 
-
-# ── 2) 差分：quality / 纯度分 ─────────────────────────────────────────
 class TestQualityDifferential(unittest.TestCase):
     def test_availability_and_counts(self):
         for delay in (None, "x", 0, 100, 500, 501, -1, 1.5):
@@ -614,64 +554,7 @@ class TestQualityDifferential(unittest.TestCase):
         self.assertEqual(_ref_auto_test_counts(extra, 500, NODES),
                          d_quality.auto_test_counts(extra, 500, names=NODES))
 
-    def test_quality_tags_branches(self):
-        cases = [None, {}, {"hosting": True}, {"hosting": True, "mobile": True},
-                 {"proxy": True}, {"tor": True}, {"pc_type": "vpn"},
-                 {"pc_type": "mobile"}, {"pc_type": "tor"}, {"pc_type": "HOSTING"},
-                 {"hosting": False, "pc_type": "residential"}]
-        for q in cases:
-            self.assertEqual(m.quality_tags(q), d_quality.quality_tags(q), q)
 
-    def test_stable_index(self):
-        for n in (1, 2, 7, 301):
-            for key in ("", "alice", "香港-01"):
-                self.assertEqual(m.stable_index(key, n), d_quality.stable_index(key, n))
-        with self.assertRaises(PoolError):
-            d_quality.stable_index("x", 0)
-
-    def test_num_or_none_variants(self):
-        self.assertEqual(m._num_or_none(True), d_quality.num_or_none(True))
-        self.assertEqual(m._num_or_none("3"), d_quality.num_or_none("3"))
-        self.assertEqual(m._num_or_none(3), 3)
-        self.assertIsNone(d_quality.finite_ts_or_none(float("nan")))
-        self.assertIsNone(d_quality.finite_ts_or_none(float("inf")))
-        self.assertIsNone(d_quality.finite_ts_or_none(True))
-        self.assertEqual(d_quality.finite_ts_or_none(7), 7.0)
-
-    def test_ipq_score_matches_reference_shape(self):
-        samples = [
-            {}, {"hosting": True}, {"proxy": True}, {"mobile": True},
-            {"as": "OVH SAS", "isp": "OVH"}, {"as": "China Telecom", "isp": "CHINANET"},
-            {"risk_score": 80, "is_vpn": True}, {"risk_score": 10},
-            {"pc_risk": 100, "pc_type": "vpn"}, {"pc_risk": 0, "pc_type": "residential"},
-            {"sfs_appears": 3}, {"sfs_appears": 0},
-            {"hosting": True, "risk_score": 90, "pc_risk": 90, "sfs_appears": 4},
-            {"company": {"name": "Hetzner Online GmbH"}},
-        ]
-        for info in samples:
-            score, kind = m.ipq_score(info)
-            self.assertEqual((score, kind), d_quality.ipq_score(info), info)
-            self.assertEqual(m.ipq_score_sources(info), d_quality.ipq_score_sources(info))
-            self.assertEqual(m._ipq_scored_parts(info), d_quality.ipq_scored_parts(info))
-            self.assertEqual(m.ipq_asn_kw(info), d_quality.ipq_asn_kw(info))
-            self.assertEqual(len(m.ipq_score_sources(info)) >= 1, True)
-
-    def test_ipq_record_sources_and_geo_helpers(self):
-        for rec in (None, {}, {"risk": 1}, {"pc_risk": 0}, {"sfs_appears": 0},
-                    {"risk": 5, "pc_risk": 5, "sfs_appears": 1}, {"risk": "x"}):
-            self.assertEqual(m.ipq_record_sources(rec), d_quality.ipq_record_sources(rec))
-        for info in (None, {}, {"ts": 5}, {"geo_ts": 7}, {"geo_ts": "x", "ts": 5},
-                     {"geo_ts": True, "ts": 5}):
-            self.assertEqual(m.ipq_info_geo_ts(info), d_quality.ipq_info_geo_ts(info))
-        for info in (None, {}, {"lat": 1, "lon": 2}, {"country": "HK"},
-                     {"country": "HK", "lat": 1}, {"lat": 1, "lon": 2, "country": "HK"},
-                     {"city": "Tokyo", "lat": None, "lon": None}):
-            self.assertEqual(m.ipq_geo_complete(info), d_quality.ipq_geo_complete(info), info)
-        for risk in (None, 0, 39, 40, 74, 75, 100, True):
-            self.assertEqual(m.ipq_risk_label(risk), d_quality.ipq_risk_label(risk), risk)
-
-
-# ── 3) 差分：entries ──────────────────────────────────────────────────
 class TestEntriesDifferential(unittest.TestCase):
     def test_normalize_entry_field_by_field(self):
         cases = [None, [], {}, {"port": "abc"}, {"port": 20001},
@@ -752,6 +635,9 @@ class TestEntriesDifferential(unittest.TestCase):
         self.assertEqual("", d_entries.reasons_log(None))
         stats = {"entry_reasons": [{"port": 20004, "kind": "via_slow", "reason": "偏慢"}]}
         self.assertIn("20004", d_entries.reasons_log(stats))
+
+
+# ── 4) 差分：zones ────────────────────────────────────────────────────
 
 
 # ── 4) 差分：zones ────────────────────────────────────────────────────
@@ -952,43 +838,6 @@ class TestViewsDifferential(unittest.TestCase):
                       availability="disabled")]
         self.assertEqual(100, d_views.merge_rows("1.1.1.1", group)["delay_ms"])
 
-    def test_node_row_delay_leaks_no_internal_marker(self):
-        for value, expect in ((("x"), None), (None, None), (120, 120)):
-            row = d_views.node_row("n", "vmess", None, value, False, True, "s", "日本",
-                                   "name", None, None, None, None, None, None,
-                                   False, ["n"], None, [], 500)
-            self.assertEqual(expect, row["delay_ms"], value)
-        self.assertEqual("timeout",
-                         d_views.node_row("n", "vmess", None, None, False, True, "s",
-                                          "日本", "name", None, None, None, None,
-                                          None, None, False, ["n"], None, [], 500
-                                          )["availability"])
-        self.assertEqual("untested",
-                         d_views.node_row("n", "vmess", None, None, False, False, "s",
-                                          "日本", "name", None, None, None, None,
-                                          None, None, False, ["n"], None, [], 500
-                                          )["availability"])
-
-    def test_port_entry_row(self):
-        proxies = {"POOL-20001": {"now": "hk-01"}}
-        entry = {"port": 20001, "name": "x", "mode": "random", "members": ["hk-01"],
-                 "users": {}, "via": "", "note": "", "enabled": True, "auto_country": ""}
-        item = {"group": "POOL-20001", "port": 20001, "mode": "random",
-                "members": ["hk-01"], "users": {}, "via": "", "dropped": [],
-                "hints": [], "reason": ""}
-        view = d_views.port_entry_row(
-            entry, item, {}, NODES, True, {"hk-01": 120}, None, proxies, True,
-            1_700_000_000, lambda s: "；%d 秒前测的" % s,
-            lambda port, user: "pw", lambda port, members: [])
-        self.assertEqual(1, view["alive"])
-        self.assertEqual("hk-01", view["now"])
-        self.assertTrue(view["listener_ok"])
-        self.assertIsNone(view["listener_state"])
-        self.assertEqual("", view["bind_note"])
-        # 键顺序：listener_state/bind_note 在 now 之前（回执原样透出）。
-        keys = list(view)
-        self.assertLess(keys.index("listener_state"), keys.index("now"))
-
     def test_node_chain_row(self):
         self.assertIsNone(d_views.node_chain_row("x", {}, {}, {}))
         self.assertIsNone(d_views.node_chain_row("x", None, None, None))
@@ -1003,95 +852,7 @@ class TestViewsDifferential(unittest.TestCase):
         self.assertEqual("坏", bad["error"])
 
 
-# ── 6) 差分：sources（ts_source 三态） ────────────────────────────────
-class TestSourcesDifferential(unittest.TestCase):
-    def test_source_meta_three_states(self):
-        meta_stamp = lambda ts: None if ts is None else "at-%d" % int(ts)  # noqa: E731
-        age_since = lambda ts: None if ts is None else 42  # noqa: E731
-        cases = [
-            (b"abc", "clash", {"name": "clash", "imported_ts": 1000.0,
-                               "imported_at": "at-1000"}, 5000.0),
-            (b"abc", "clash", None, 5000.0),
-            (b"", "clash", None, None),
-            (b"abc", "clash", {"imported_at": "2026-01-01 00:00:00"}, None),
-            (b"abc", "clash", {"name": "  ", "imported_ts": None,
-                               "imported_at": None}, 5000.0),
-        ]
-        for data, name, record, mtime in cases:
-            got = d_sources.source_meta(data, name, record, mtime, meta_stamp, age_since)
-            if record and (record.get("imported_ts") is not None
-                           or record.get("imported_at")):
-                self.assertEqual("record", got["ts_source"])
-            elif mtime is not None:
-                self.assertEqual("file", got["ts_source"])
-            else:
-                self.assertIsNone(got["ts_source"], "给不出时刻时 ts_source 必须是 None")
-                self.assertIsNone(got["imported_ts"], "绝不写 0")
-                self.assertIsNone(got["imported_age_s"], "绝不写 0")
-
-    def test_source_meta_record(self):
-        at_to_epoch = lambda text: 1893456000.0 if text == "2030-01-01 00:00:00" else None  # noqa: E731
-        meta_stamp = lambda ts: "stamped"  # noqa: E731
-        for data in (None, [], {}, {"imported_ts": 5}, {"imported_at": "2030-01-01 00:00:00"},
-                     {"imported_at": "乱写"}, {"imported_ts": True},
-                     {"name": " s ", "imported_ts": 5}, {"imported_ts": "x"}):
-            got = d_sources.source_meta_record(data, meta_stamp, at_to_epoch)
-            if got is None:
-                continue
-            self.assertIn("imported_ts", got)
-        kept = d_sources.source_meta_record({"imported_at": "乱写"}, meta_stamp,
-                                           at_to_epoch)
-        self.assertEqual("乱写", kept["imported_at"], "记录里的事实照抄，不编也不删")
-        self.assertIsNone(kept["imported_ts"], "换不回 epoch 就是 None，不是 0")
-
-    def test_source_schedule_view(self):
-        def cron_valid(cron):
-            return cron == "*/5 * * * *"
-        src = {"cron": "*/5 * * * *", "next_run": 5, "last_attempt": 6, "last_run": 7,
-               "last_status": "ok", "last_error": "", "last_diff": {"a": 1}}
-        view = d_sources.source_schedule_view(src, m.Pool._num_or_none,
-                                              lambda ts: None if ts is None else "T",
-                                              cron_valid)
-        self.assertEqual("*/5 * * * *", view["cron"])
-        self.assertEqual(5, view["next_run"])
-        self.assertEqual("T", view["next_run_at"])
-        bad = d_sources.source_schedule_view(
-            {"cron": "乱写", "next_run": 5, "last_status": "怪"}, m.Pool._num_or_none,
-            lambda ts: None, cron_valid)
-        self.assertIsNone(bad["next_run"], "cron 无效时 next_run 必须是 None")
-        self.assertEqual("never", bad["last_status"])
-        self.assertIsNone(bad["last_diff"])
-
-    def test_source_row_states(self):
-        src = {"id": "clash", "name": "clash", "enabled": True}
-        schedule = {"cron": ""}
-        ok = d_sources.source_row(
-            src, schedule,
-            {"file_state": "ok", "names": ["a", "b", "c"],
-             "merged_count": 2, "skipped_count": 1},
-            {"a"}, {"a": 100, "b": "x"}, 500, ())
-        self.assertEqual(3, ok["node_count"])
-        self.assertEqual(1, ok["loaded_count"])
-        self.assertEqual(1, ok["measured_count"], "超时不算测出延迟")
-        self.assertEqual(1, ok["usable_count"])
-        self.assertTrue(ok["tested"])
-        missing = d_sources.source_row(src, schedule, {"file_state": "missing"},
-                                       set(), {}, 500, ())
-        for key in ("node_count", "loaded_count", "measured_count", "alive_count",
-                    "usable_count", "merged_count"):
-            self.assertIsNone(missing[key], "%s 读不到时必须为 None 而不是 0" % key)
-
-    def test_sources_totals(self):
-        rows = [{"enabled": True, "file_state": "ok", "merged_count": 2},
-                {"enabled": True, "file_state": "ok", "merged_count": 3}]
-        self.assertEqual((5, 5), d_sources.sources_totals(rows, 10))
-        broken = rows + [{"enabled": True, "file_state": "missing", "merged_count": None}]
-        self.assertEqual((None, None), d_sources.sources_totals(broken, 10))
-        self.assertEqual((0, None), d_sources.sources_totals([], None))
-        self.assertEqual((5, None), d_sources.sources_totals(rows, None))
-
-
-# ── 7) 差分：phase2 文档变换 ──────────────────────────────────────────
+# ── 6) 差分：sources（ts_source 三态）→ 见 §10 的独立金标 ────────────
 def _base_doc():
     return {
         "proxies": [{"name": "hk-01", "type": "vmess", "server": "a"},
@@ -1200,6 +961,17 @@ DELEGATED = {
 }
 
 
+def _domain_refs_of(source):
+    """一段方法源码里对 `_domain_*` 的引用（AST 级）：`[(模块别名, 属性), …]`。"""
+    import textwrap
+    refs = []
+    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id.startswith("_domain_")):
+            refs.append((node.value.id, node.attr))
+    return refs
+
+
 class TestDelegationIsThin(unittest.TestCase):
     def test_mihomo_mgr_symbols_are_the_domain_objects(self):
         for name, mod in DELEGATED.items():
@@ -1225,7 +997,11 @@ class TestDelegationIsThin(unittest.TestCase):
         self.assertEqual(m.ENTRY_MODES, d_config.ENTRY_MODES)
 
     def test_pool_methods_delegate(self):
-        # 方法体必须是一次 domain 调用（判据搬走了，这里只喂数据）：扫源码的调用目标。
+        """方法体对 domain 的引用**恰好一次**且目标正确——AST 级，不靠子串。
+
+        子串检查放得过「同时调两个 domain 函数」或「调了 A 又用 B 的结果」，而
+        「薄委托」正是 M1-2 的核心承诺（check-m1-2 建议加强）。
+        """
         import inspect
         for meth, mod, target in (
                 ("_entry_plan", "_domain_entries", "entry_plan"),
@@ -1241,9 +1017,19 @@ class TestDelegationIsThin(unittest.TestCase):
                 ("_node_chain_row_info", "_domain_views", "node_chain_row"),
                 ("_source_meta", "_domain_sources", "source_meta"),
                 ("_source_schedule_view", "_domain_sources", "source_schedule_view")):
-            src = inspect.getsource(getattr(m.Pool, meth))
-            self.assertIn("%s.%s" % (mod, target), src,
-                          "%s 没委托给 %s.%s" % (meth, mod, target))
+            refs = _domain_refs_of(inspect.getsource(getattr(m.Pool, meth)))
+            self.assertEqual([(mod, target)], refs,
+                             "%s 对 domain 的引用应恰好一次 %s.%s，实得 %r"
+                             % (meth, mod, target, refs))
+
+    def test_delegation_detector_catches_double_or_wrong_reference(self):
+        good = "def f(self):\n    return _domain_views.merge_rows(ip, group)\n"
+        self.assertEqual([("_domain_views", "merge_rows")], _domain_refs_of(good))
+        double = ("def f(self):\n    a = _domain_views.merge_rows(ip, g)\n"
+                  "    return _domain_views.dedupe_rows(a)\n")
+        self.assertEqual(2, len(_domain_refs_of(double)), "同一方法调两个 domain 函数要被抓")
+        wrong = "def f(self):\n    return _domain_entries.merge_rows(ip, group)\n"
+        self.assertNotEqual([("_domain_views", "merge_rows")], _domain_refs_of(wrong))
 
 
 # ── 红线：domain 里没有任何 IO / 时钟 / 环境 / 可变模块级容器 ──────────
@@ -1251,6 +1037,9 @@ FORBIDDEN_IMPORTS = {
     "os", "io", "pathlib", "socket", "threading", "subprocess", "urllib", "urllib3",
     "http", "sqlite3", "tempfile", "shutil", "glob", "ssl", "multiprocessing",
     "concurrent", "asyncio", "requests", "yaml",
+    # 时钟 / 随机 / 动态导入 / 环境：M1-2 的纯领域层一律注入，不许自己取。
+    "time", "datetime", "random", "uuid", "secrets", "importlib",
+    "logging", "platform", "getpass", "sys",
 }
 MUTABLE_BUILDERS = {"set", "dict", "list", "bytearray", "defaultdict", "Counter",
                     "deque", "OrderedDict"}
@@ -1260,6 +1049,48 @@ FORBIDDEN_CALLS = {
     "datetime.today", "os.getenv", "os.environ.get", "os.listdir", "os.walk",
     "os.remove", "os.unlink", "os.makedirs", "os.mkdir", "os.stat",
     "os.path.exists", "os.path.isfile", "os.path.isdir", "socket.socket",
+    "time.time_ns",
+    "time.monotonic_ns",
+    "time.process_time",
+    "time.process_time_ns",
+    "time.ctime",
+    "time.strftime",
+    "time.strptime",
+    "time.mktime",
+    "time.asctime",
+    "time.perf_counter_ns",
+    "datetime.datetime.now",
+    "datetime.datetime.utcnow",
+    "datetime.datetime.today",
+    "datetime.datetime.fromtimestamp",
+    "datetime.date.today",
+    "random.random",
+    "random.randint",
+    "random.randrange",
+    "random.choice",
+    "random.choices",
+    "random.shuffle",
+    "random.sample",
+    "random.uniform",
+    "random.seed",
+    "uuid.uuid1",
+    "uuid.uuid3",
+    "uuid.uuid4",
+    "uuid.uuid5",
+    "secrets.token_hex",
+    "secrets.token_bytes",
+    "secrets.token_urlsafe",
+    "secrets.choice",
+    "secrets.randbits",
+    "secrets.randbelow",
+    "importlib.import_module",
+    "sys.exit",
+    "os.getcwd",
+    "os.getpid",
+    "os.environ",
+    "getpass.getuser",
+    "platform.system",
+    "platform.platform",
 }
 
 
@@ -1314,9 +1145,24 @@ class TestDomainHasNoIo(unittest.TestCase):
             "module list": "CACHE = []\n",
             "module set": "CACHE = set()\n",
             "module comp": "CACHE = {k: 1 for k in (1,)}\n",
+            # check-m1-2 实测漏网的三种写法：从模块里挑名字、随机数、动态导入。
+            "from time import time": "from time import time\ndef f():\n    return time()\n",
+            "random.random()": "import random\ndef f():\n    return random.random()\n",
+            "importlib": ("import importlib\ndef f():\n"
+                          "    return importlib.import_module('os')\n"),
+            "datetime.datetime.now()": ("import datetime\ndef f():\n"
+                                        "    return datetime.datetime.now()\n"),
+            "uuid.uuid4()": "import uuid\ndef f():\n    return uuid.uuid4()\n",
+            "secrets.token_hex()": ("import secrets\ndef f():\n"
+                                    "    return secrets.token_hex()\n"),
         }
         for label, src in bad.items():
             self.assertTrue(_io_violations(src), "守卫没抓住：%s" % label)
+        # 清单本身也要钉住：上面这些反例靠的就是这张表，别哪天被删回去。
+        need = {"time", "datetime", "random", "uuid", "secrets", "importlib"}
+        self.assertEqual(set(), need - FORBIDDEN_IMPORTS)
+        self.assertEqual(set(), {"random.random", "importlib.import_module",
+                                 "datetime.datetime.now"} - FORBIDDEN_CALLS)
 
     def test_domain_modules_are_clean(self):
         paths = sorted(os.path.join(DOMAIN_DIR, n) for n in os.listdir(DOMAIN_DIR)
@@ -1354,3 +1200,723 @@ class TestDomainHasNoIo(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── 9) wrapper 级回归：`_phase2_doc` 的取值时机与未知 mode ────────────────
+# 独立检查（check-m1-2）实测的两处行为漂移：
+#   A. wrapper 在 domain 执行 apply 之前就取 chain_states，而 base 是
+#      「先 _apply_node_chains，再 _chain_states」——于是 refresh 后的状态被丢弃，
+#      HUB-PROBE 组成员与旧实现不同（reload 前 node_chain_state=None，常态可达）；
+#   B. 未知 mode 的条目在 base 里照样进 made（统计口径），新实现静默丢掉了。
+# 这两条只有走 **wrapper**（Pool._phase2_doc）才现形：直接给 domain 传 states 的
+# 差分用例看不见它们。
+class TestPhase2DocWrapperRegression(unittest.TestCase):
+    """Pool 级回归：`_phase2_doc` 与 `reload()` 的联动（不是 domain 单测）。"""
+
+    @staticmethod
+    def _pool(entries, names, chains=None, chain_state="unset"):
+        p = m.Pool.__new__(m.Pool)
+        p.secret = "sec"
+        p.controller_addr = "127.0.0.1:9090"
+        p.port_range = m.DEFAULT_PORT_RANGE
+        p.port_range_source = "default"
+        p.node_list = list(names)
+        p.node_types = {}
+        p.ipq_port = 7894
+        p.local = {"uuid": "u-1", "path": "/ws-x", "mixed_port": 7893,
+                   "vless_port": 17990, "cfws_port": 8443, "cf_base": ""}
+        p.disabled_nodes = set()
+        p.port_entries = [dict(e) for e in entries]
+        p.entry_skips = {}
+        p.entry_groups = {}
+        p.runtime_ok = False
+        p.proc = None
+        p.source_meta = None
+        p.last_error = ""
+        p.last_auto_test = None
+        p.last_delays = {"hk-01": 120, "jp-01": 200}
+        p.last_delays_ts = None
+        p.node_quality = {}
+        p.settings = dict(m.DEFAULT_SETTINGS)
+        p.log = lambda s: None
+        p.cache = m.DelayCache()
+        p._last_probes = {}
+        p.node_chains = dict(chains or {})
+        if chain_state != "unset":
+            p.node_chain_state = chain_state
+        return p
+
+    @staticmethod
+    def _entry(port, mode="random", members=("hk-01",), **kw):
+        entry = {"port": port, "name": "e%d" % port, "mode": mode,
+                 "members": list(members), "users": {}, "via": "", "note": "",
+                 "enabled": True, "auto_country": ""}
+        entry.update(kw)
+        return entry
+
+    @staticmethod
+    def _doc(proxies=("hk-01", "jp-01")):
+        return {
+            "proxies": [{"name": n, "type": "ss", "server": "%s.example" % n,
+                         "port": 443, "cipher": "aes-128-gcm", "password": "x"}
+                        for n in proxies],
+            "proxy-groups": [{"name": "HUB-PROBE", "type": "select", "proxies": []},
+                             {"name": "PROXY", "type": "select", "proxies": ["hk-01"]}],
+            "rules": ["MATCH,PROXY"],
+            "listeners": [{"name": "old", "type": "mixed", "port": 7899}],
+        }
+
+    @staticmethod
+    def _probe(doc):
+        return next(g for g in doc["proxy-groups"] if g["name"] == "HUB-PROBE")["proxies"]
+
+    def test_provider_target_is_dropped_from_probe_group_after_refresh(self):
+        """A-1：目标由 proxy-providers 提供时，apply 后的 fresh 状态必须立刻生效。
+
+        reload 前会把 `node_chain_state` 置 None，所以这里也摆 None——这正是线上
+        常态：apply 之前算出的状态认为链式「生效」，可注入时才发现目标节点在配置
+        的 proxies 里根本没有定义，于是 apply 把它改成 invalid。拿 apply 之前的
+        状态去筛 HUB-PROBE，就会把一个注定连不上的节点留在探测组里。
+        """
+        names = ["幽灵节点", "hk-01", "jp-01"]
+        p = self._pool([self._entry(20001)], names,
+                       chains={"幽灵节点": {"via": "hk-01"}}, chain_state=None)
+        doc = self._doc(proxies=("hk-01", "jp-01"))   # 幽灵节点由 provider 提供
+        p._phase2_doc(doc, names)
+        self.assertEqual(["hk-01", "jp-01", "DIRECT"], self._probe(doc))
+        self.assertFalse(p.node_chain_state["幽灵节点"]["effective"],
+                         "apply 之后状态本身是 invalid（这条与旧实现一致）")
+
+    def test_stale_chain_state_is_recomputed_not_trusted(self):
+        """A-2：残留的 stale `node_chain_state` 不能顶替这次重算的结果。
+
+        node_chains={} 时 apply 会算出 {}；若 wrapper 先把残留 dict 交给 domain，
+        一个早就修好的节点会一直被挡在 HUB-PROBE 外面。
+        """
+        names = ["hk-01", "jp-01"]
+        p = self._pool([self._entry(20001)], names, chains={},
+                       chain_state={"hk-01": {"effective": False, "error": "stale"}})
+        doc = self._doc()
+        p._phase2_doc(doc, names)
+        self.assertEqual(["hk-01", "jp-01", "DIRECT"], self._probe(doc))
+        self.assertEqual({}, p.node_chain_state)
+
+    def test_unknown_mode_entry_keeps_the_old_counting(self):
+        """B：未知 mode 的旧口径是「照样进 made，但不生成组/listener」。
+
+        正常加载路径会把它折成 random，可内存里的条目/直接调用不走归一化；抽取的
+        承诺是同一输入同一输出，统计口径不许静默变。
+        """
+        p = self._pool([self._entry(20001, mode="weird")], ["hk-01", "jp-01"], chains={})
+        doc = self._doc()
+        stats = p._phase2_doc(doc, ["hk-01", "jp-01"])
+        self.assertEqual(1, stats["port_entries"])
+        self.assertEqual({20001: "POOL-20001"}, p.entry_groups)
+        self.assertNotIn("POOL-20001", [g["name"] for g in doc["proxy-groups"]],
+                         "未知 mode 不生成组（旧实现也不生成）")
+        self.assertNotIn("PORT-20001", [x.get("name") for x in doc["listeners"]])
+
+
+# ── 10) 真差分：独立金标 / 改前语义复刻（check-m1-2 点名的伪通过） ─────────
+# 上面几节里凡 `assertEqual(m.foo(...), d_foo.foo(...))` 的写法都是**同一个对象调两次**
+# （`mihomo_mgr` 把 21 个 domain 函数原样再导出，身份相同）——那不是差分，是自证。
+# 这一节只认两种证据：
+#   · 独立 `_ref_*`：`tests/diff_refs_m1_2.py` 里按 b594731 逐字复刻的实现（不 import
+#     domain 的任何函数）；
+#   · 手算金标：异常文案、边界值、键顺序这类直接写死期望值。
+# 身份断言（`assertIs`）保留，但它只证明「薄委托」，不计入差分。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/ 下同级模块
+from diff_refs_m1_2 import (  # noqa: E402  （放在这里：与上面自证类的界线一眼可见）
+    IPQ_KW as REF_IPQ_KW,
+    IPQ_SOURCES as REF_IPQ_SOURCES,
+)
+import diff_refs_m1_2 as ref  # noqa: E402
+
+CENTROID = d_geo.COUNTRY_CENTROID
+NAME_CODES = d_geo.COUNTRY_NAME_CODES
+LABELS = d_geo.COUNTRY_LABELS
+LABEL_CODES = {label: code for code, label in LABELS.items()}   # 旧实现的最后命中语义
+
+
+class TestGoldenTables(unittest.TestCase):
+    """差分用的数据表本身要钉住：表被改了，上面那些 ref 就会跟着一起错。"""
+
+    def test_country_tables_are_pinned(self):
+        self.assertEqual(80, len(CENTROID))
+        self.assertEqual(80, len(LABELS))
+        self.assertEqual(97, len(NAME_CODES))
+        self.assertEqual(("HK", "JP", "SG", "TW" ),
+                         tuple(sorted(c for c in ("HK", "JP", "SG", "TW")
+                                      if c in CENTROID)))
+        for code, label in (("HK", "香港"), ("JP", "日本"), ("US", "美国"),
+                            ("SG", "新加坡"), ("TW", "台湾"), ("DE", "德国")):
+            self.assertEqual(label, LABELS[code])
+        self.assertEqual((22.3, 114.2), tuple(CENTROID["HK"]))
+        for raw, code in (("hong kong", "HK"), ("japan", "JP"), ("united states", "US"),
+                          ("singapore", "SG"), ("taiwan", "TW")):
+            self.assertEqual(code, NAME_CODES[raw], raw)
+        self.assertEqual("HK", LABEL_CODES["香港"])
+
+    def test_ipq_tables_are_pinned(self):
+        self.assertEqual(REF_IPQ_SOURCES, tuple(d_quality.IPQ_SOURCES))
+        self.assertEqual(REF_IPQ_KW, tuple(d_quality._IPQ_KW))
+        self.assertEqual(("country", "city", "lat", "lon", "isp", "as",
+                          "proxy", "hosting", "mobile"),
+                         tuple(d_quality.IPQ_GEO_KEYS))
+        self.assertEqual(("ok", "degraded", "dead"),
+                         tuple(d_views.CHAIN_STATE_LABELS))
+
+
+class TestConfigGoldenDifferential(unittest.TestCase):
+    def _cmp_error(self, fn_new, fn_ref, *args, **kw):
+        try:
+            got = fn_new(*args, **kw)
+        except Exception as exc:  # noqa: BLE001 - 差分要连异常类型与文案一起比
+            got = (type(exc).__name__, str(exc))
+        try:
+            want = fn_ref(*args, **kw)
+        except Exception as exc:  # noqa: BLE001
+            want = (type(exc).__name__, str(exc))
+        self.assertEqual(want, got, (args, kw))
+        return got
+
+    def test_parse_port_range_matches_old_implementation(self):
+        cases = [
+            "range = 20000-20999", "range=21000~21999", "  范围无关 = 1  ", "",
+            "# 注释\nrange = 20000-20010\n# 尾注", "range = 2000-3000",
+            "range = 30000-29999", "range = abc", "range = 20000", "range = 20000-",
+            "range = 20000 - 20010", "range = 20000–20010",
+            "range = 20000-20010\nrange = 20500-20600",
+            "range = 20000-20010\nrange = 1-2",
+            "range = 10000-65535", "range = 9999-20000", "range = 20000-65536",
+        ]
+        for text in cases:
+            self._cmp_error(d_config.parse_port_range, ref.parse_port_range, text)
+            self._cmp_error(d_config.parse_port_range, ref.parse_port_range,
+                            text, (20000, 20010))
+
+    def test_parse_port_range_non_range_keys_ignored(self):
+        got = d_config.parse_port_range("other = 1-2\nrange = 20100-20200")
+        self.assertEqual(((20100, 20200), True), got)
+
+    def test_size_text_matches_old_implementation(self):
+        values = [-1, 0, 1, 512, 999, 1023, 1024, 1025, 1536, 1024 * 1024,
+                  1024 * 1024 - 1, int(3.2 * 1024 ** 2), 1024 ** 3,
+                  1024 ** 3 - 1, int(3.7 * 1024 ** 3)]
+        for n in values:
+            self.assertEqual(ref.size_text(n), d_config.size_text(n), n)
+        # 单位进位（旧实现的取舍）：差一字节就进到下一个单位，绝不印「1024.0 KB」。
+        self.assertEqual("1.0 MB", d_config.size_text(1024 * 1024 - 1))
+        self.assertEqual("1023.9 KB", d_config.size_text(1024 * 1024 - 102))
+        for bad in (None, "abc"):
+            self._cmp_error(d_config.size_text, ref.size_text, bad)
+
+    def test_backoff_delay_matches_old_implementation(self):
+        for attempt in (0, 1, 2, 3, 5, 10, 40):
+            for base_s, cap_s in ((30, 300), (5, 60), (1, 1), ("10", "100")):
+                self.assertEqual(ref.backoff_delay(attempt, base_s, cap_s),
+                                 d_config.backoff_delay(attempt, base_s, cap_s))
+
+    def test_keywords_match_matches_old_implementation(self):
+        for raw in ("", "香港", " 香港 , HK ", "，日本,", None, "a,b"):
+            self.assertEqual(ref.keywords_split(raw), d_config.keywords_split(raw), raw)
+        for name in ("香港01", "HK-01", "x", ""):
+            for kw in ("", "香港", "hk", "香港, jp", None):
+                self.assertEqual(ref.keywords_match(name, kw),
+                                 d_config.keywords_match(name, kw), (name, kw))
+
+    def test_clean_country_bindings_matches_old_implementation(self):
+        cases = [None, {}, {"HK": 20001}, {"HK": "20001"}, {"hk": 20001},
+                 {"HK": 19999}, {"HK": 21000}, {"": 20001}, {"ZZ": 20001},
+                 {"HK": "abc"}, {"HK": 20001, "JP": 20001},
+                 {"JP": 20002, "HK": 20001}, "不是 dict", [("HK", 20001)]]
+        for raw in cases:
+            for strict in (False, True):
+                self._cmp_error(
+                    d_config.clean_country_bindings,
+                    lambda *_a, **_k: ref.clean_country_bindings(
+                        raw, (20000, 20999), strict, CENTROID),
+                    raw, (20000, 20999), strict)
+
+    def test_state_file_consequence_is_pinned(self):
+        for name in ("port_entries.json", "settings.json", "sources.json",
+                     "local.json", "disabled_nodes.json", "ipq.json",
+                     "last_delays.json", "secret", "source_meta.json"):
+            self.assertEqual(ref.state_file_consequence("/x/" + name),
+                             d_config.state_file_consequence(name), name)
+            self.assertEqual(d_config.state_file_consequence(name),
+                             m.state_file_consequence("/x/" + name))
+        self.assertEqual("这份状态按空的处理", d_config.state_file_consequence("未知.json"))
+
+
+class TestGeoGoldenDifferential(unittest.TestCase):
+    def test_haversine_matches_old_implementation(self):
+        pairs = [((22.32, 114.17), (35.68, 139.69)), ((0, 0), (0, 0)),
+                 ((90, 0), (-90, 0)), ((51.5, -0.12), (40.71, -74.0)),
+                 ((1.35, 103.8), (22.32, 114.17))]
+        for a, b in pairs:
+            self.assertAlmostEqual(ref.haversine_km(a, b),
+                                   d_geo.haversine_km(a, b), places=9, msg=(a, b))
+
+    def test_name_region_hint_matches_old_implementation(self):
+        for name in ("AE-slow", "JP-Tokyo-h-1", "HK_Central", "hk-01", "", None,
+                     "香港01", "ZZ-x", "us", " SG "):
+            self.assertEqual(ref.name_region_hint(name, CENTROID),
+                             d_geo.name_region_hint(name), name)
+
+    def test_country_code_matches_old_implementation(self):
+        infos = [None, {}, {"country": "HK"}, {"country": "hk"}, {"country": "香港"},
+                 {"country": "Hong Kong"}, {"country": "hong kong"},
+                 {"country": "Japan"}, {"country": "日本"}, {"country": ""},
+                 {"country": "Atlantis"}, {"country": "  SG  "}, "不是 dict"]
+        names = ["香港01", "hk-01", "JP-Tokyo", "x", "", "US-Los Angeles", "未知"]
+        for name in names:
+            for info in infos:
+                self.assertEqual(
+                    ref.country_code(name, info, CENTROID, NAME_CODES, LABEL_CODES),
+                    d_geo.country_code(name, info), (name, info))
+
+    def test_country_label_matches_old_implementation(self):
+        for code in ("HK", "hk", "JP", "", None, "ZZ", "香港"):
+            self.assertEqual(ref.country_label(code, LABELS),
+                             d_geo.country_label(code), code)
+
+
+class TestQualityGoldenDifferential(unittest.TestCase):
+    def test_quality_tags_matches_old_implementation(self):
+        cases = [None, {}, "不是 dict", {"hosting": True}, {"hosting": False},
+                 {"mobile": True}, {"proxy": True}, {"tor": True},
+                 {"pc_type": "mobile"}, {"pc_type": "vpn"}, {"pc_type": "socks"},
+                 {"pc_type": "proxy"}, {"pc_type": "tor"}, {"pc_type": "hosting"},
+                 {"pc_type": " HOSTING "}, {"pc_type": "residential"},
+                 {"hosting": True, "mobile": True, "proxy": True, "tor": True},
+                 {"hosting": 1, "mobile": "yes"}]
+        for q in cases:
+            self.assertEqual(ref.quality_tags(q), d_quality.quality_tags(q), q)
+
+    def test_node_availability_matches_old_implementation(self):
+        for delay in (None, "x", 0, 1, 499, 500, 501, -1, 1.5, True):
+            for max_ms in (500, 0, 1000):
+                for disabled in (False, True):
+                    for tested in (False, True):
+                        self.assertEqual(
+                            ref.node_availability(delay, max_ms, disabled, tested),
+                            d_quality.node_availability(delay, max_ms, disabled, tested))
+
+    def test_auto_test_counts_matches_old_implementation(self):
+        delays = {"a": 100, "b": 900, "c": "x", "d": None, "e": 500}
+        for names in (None, list(delays), ["a", "e"], [], ["a", "不存在"]):
+            for disabled in ((), ("a",), ("b",)):
+                self.assertEqual(
+                    ref.auto_test_counts(delays, 500, names, disabled),
+                    d_quality.auto_test_counts(delays, 500, names, disabled))
+
+    def test_stable_index_matches_old_implementation(self):
+        for key in ("", "alice", "香港-01", "bob", "x" * 40):
+            for n in (1, 2, 3, 7, 301):
+                self.assertEqual(ref.stable_index(key, n), d_quality.stable_index(key, n))
+        with self.assertRaises(PoolError) as ctx:
+            d_quality.stable_index("x", 0)
+        self.assertEqual("没有可用节点", str(ctx.exception))
+
+    def test_ipq_parts_and_score_match_old_implementation(self):
+        infos = [
+            {}, {"hosting": True}, {"proxy": True}, {"mobile": True},
+            {"hosting": True, "proxy": True, "mobile": True},
+            {"as": "AS16276 OVH SAS", "isp": "OVH"}, {"isp": "CHINANET"},
+            {"org": "Hetzner Online GmbH"}, {"asn_org": "DigitalOcean, LLC"},
+            {"company": {"name": "Leaseweb"}}, {"company": "不是 dict"},
+            {"as": "中国电信"}, {"isp": "阿里云 数据中心"},
+            {"risk_score": 0}, {"risk_score": 80}, {"risk_score": 100},
+            {"risk_score": "50"}, {"risk_score": True},
+            {"risk_score": 50, "is_datacenter": True},
+            {"risk_score": 50, "is_vpn": True}, {"risk_score": 50, "is_tor": True},
+            {"risk_score": 50, "is_abuser": True}, {"risk_score": 50, "is_proxy": True},
+            {"pc_risk": 0}, {"pc_risk": 90}, {"pc_risk": 100, "pc_type": "vpn"},
+            {"pc_risk": 100, "pc_type": "socks"}, {"pc_risk": 100, "pc_type": "hosting"},
+            {"pc_risk": 100, "pc_type": "residential"}, {"pc_risk": True},
+            {"sfs_appears": 0}, {"sfs_appears": 1}, {"sfs_appears": 4},
+            {"sfs_appears": 10},
+            {"hosting": True, "risk_score": 90, "pc_risk": 90, "sfs_appears": 4},
+            {"proxy": True, "pc_type": "vpn"},
+        ]
+        for info in infos:
+            self.assertEqual(ref.ipq_asn_kw(info), d_quality.ipq_asn_kw(info), info)
+            self.assertEqual(ref.ipq_scored_parts(info),
+                             d_quality.ipq_scored_parts(info), info)
+            self.assertEqual(ref.ipq_score(info), d_quality.ipq_score(info), info)
+            self.assertEqual(ref.ipq_score_sources(info),
+                             d_quality.ipq_score_sources(info), info)
+
+    def test_ipq_record_and_geo_helpers_match_old_implementation(self):
+        for rec in (None, {}, [], {"risk": 1}, {"risk": True}, {"pc_risk": 0},
+                    {"sfs_appears": 0}, {"risk": 5, "pc_risk": 5, "sfs_appears": 1},
+                    {"risk": "x", "pc_risk": None}):
+            self.assertEqual(ref.ipq_record_sources(rec),
+                             d_quality.ipq_record_sources(rec), rec)
+        for info in (None, {}, "不是 dict", {"ts": 5}, {"ts": 5.5}, {"geo_ts": 7},
+                     {"geo_ts": "x", "ts": 5}, {"geo_ts": True, "ts": 5},
+                     {"geo_ts": 0, "ts": 5}):
+            self.assertEqual(ref.ipq_info_geo_ts(info),
+                             d_quality.ipq_info_geo_ts(info), info)
+        for info in (None, {}, "不是 dict", {"lat": 1, "lon": 2},
+                     {"country": "HK"}, {"country": "HK", "lat": 1},
+                     {"country": "HK", "lat": 1, "lon": 2},
+                     {"city": "Tokyo", "lat": None, "lon": None},
+                     {"country": "", "city": "", "lat": 0, "lon": 0},
+                     {"country": "HK", "lat": "1", "lon": "2"},
+                     {"country": "HK", "lat": True, "lon": True}):
+            self.assertEqual(ref.ipq_geo_complete(info),
+                             d_quality.ipq_geo_complete(info), info)
+        for risk in (None, 0, 1, 39, 40, 74, 75, 100, True, "80"):
+            self.assertEqual(ref.ipq_risk_label(risk), d_quality.ipq_risk_label(risk), risk)
+
+    def test_finite_ts_or_none_rejects_non_finite_and_bool(self):
+        # 旧实现是 `Pool._num_or_none` 这个 classmethod（base 4372）：bool 不算数、
+        # nan/inf 当没有、int/float 归一成 float。手算金标钉住语义，并确认包装层
+        # 就是它（委托，不是第二份实现）。
+        for value in (None, True, False, "5", float("nan"), float("inf"),
+                      float("-inf"), 0, 7, 1.5, -3.25):
+            self.assertEqual(d_quality.finite_ts_or_none(value),
+                             m.Pool._num_or_none(value), value)
+        self.assertIsNone(d_quality.finite_ts_or_none(float("nan")))
+        self.assertIsNone(d_quality.finite_ts_or_none(float("inf")))
+        self.assertIsNone(d_quality.finite_ts_or_none(True))
+        self.assertIsNone(d_quality.finite_ts_or_none("5"))
+        self.assertIsNone(d_quality.finite_ts_or_none(None))
+        self.assertEqual(7.0, d_quality.finite_ts_or_none(7))
+        self.assertEqual(1.5, d_quality.finite_ts_or_none(1.5))
+        self.assertEqual(0.0, d_quality.finite_ts_or_none(0))
+
+
+class TestSourcesGoldenDifferential(unittest.TestCase):
+    """sources：元信息三态 / 调度视图 / 来源行 / 合计 对改前实现（ref）差分。"""
+
+    @staticmethod
+    def _meta_stamp(ts):
+        return None if ts is None else "STAMP(%s)" % ts
+
+    @staticmethod
+    def _at_to_epoch(at):
+        return 111.0 if at == "2026-01-02 03:04:05" else None
+
+    @staticmethod
+    def _age_since(ts):
+        return None if not isinstance(ts, (int, float)) else "AGE(%s)" % ts
+
+    def test_content_meta_and_source_meta_match_old_implementation(self):
+        for data in (b"", b"proxies: []", "文本".encode("utf-8")):
+            for name in ("a.yaml", "", None):
+                self.assertEqual(ref.content_meta(data, name),
+                                 d_sources.content_meta(data, name))
+                for record in (None, {}, {"imported_ts": 5}, {"imported_at": "x"},
+                               {"imported_ts": 5, "imported_at": "STAMP(5)", "name": "n"},
+                               {"imported_at": "y"}):
+                    for file_mtime in (None, 0, 12.5):
+                        want = ref.source_meta(data, name, record, file_mtime,
+                                               self._meta_stamp, self._age_since)
+                        got = d_sources.source_meta(
+                            data, name, record, file_mtime,
+                            self._meta_stamp, self._age_since)
+                        self.assertEqual(want, got, (name, record, file_mtime))
+                        self.assertEqual(list(want), list(got))
+
+    def test_source_meta_record_matches_old_implementation(self):
+        for data in (None, [], "不是 dict", {}, {"name": " a ", "imported_ts": 5},
+                     {"name": "  ", "imported_at": "2026-01-02 03:04:05"},
+                     {"imported_at": "坏格式"}, {"imported_ts": True, "imported_at": "y"},
+                     {"imported_ts": "abc"}, {"name": 3, "imported_ts": 0},
+                     {"imported_ts": 5, "imported_at": "2026-01-02 03:04:05"}):
+            self.assertEqual(
+                ref.source_meta_record(data, self._meta_stamp, self._at_to_epoch),
+                d_sources.source_meta_record(data, self._meta_stamp, self._at_to_epoch),
+                data)
+
+    def test_source_meta_view_recomputes_age(self):
+        self.assertIsNone(d_sources.source_meta_view(None, self._age_since))
+        self.assertIsNone(d_sources.source_meta_view([], self._age_since))
+        state = {"name": "a", "imported_ts": 5, "imported_age_s": "旧"}
+        got = d_sources.source_meta_view(state, self._age_since)
+        self.assertEqual("AGE(5)", got["imported_age_s"])
+        self.assertEqual("旧", state["imported_age_s"], "不许原地改调用方那份")
+
+    def test_source_schedule_view_matches_old_implementation(self):
+        def cron_valid(text):
+            return text == "*/30 * * * *"
+
+        def num_or_none(v):
+            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+        def epoch_text(ts):
+            return None if ts is None else "AT(%s)" % ts
+
+        srcs = [
+            {}, {"cron": "  */30 * * * *  "}, {"cron": "bad"}, {"cron": 3},
+            {"cron": "*/30 * * * *", "next_run": 100},
+            {"cron": "bad", "next_run": 100},
+            {"last_attempt": 5, "last_run": True, "last_status": "ok"},
+            {"last_status": "failed", "last_error": 12, "last_diff": {"a": 1}},
+            {"last_status": "running", "last_diff": "不是 dict"},
+            {"last_status": "怪", "next_run": "5"},
+        ]
+        for src in srcs:
+            want = ref.source_schedule_view(src, num_or_none, epoch_text, cron_valid)
+            got = d_sources.source_schedule_view(src, num_or_none, epoch_text, cron_valid)
+            self.assertEqual(want, got, src)
+            self.assertEqual(list(want), list(got), src)
+
+    def test_source_row_matches_old_implementation(self):
+        audit_ok = {"file_state": "ok", "file_error": "",
+                    "names": ["hk-01", "hk-02", "jp-01", "x-01"],
+                    "merged_count": 3, "skipped_count": 1, "duplicate_count": 0,
+                    "other_source_duplicate_count": 0, "name_conflict_count": 0,
+                    "invalid_count": 1, "skip_reason": ""}
+        audits = [None, {}, {"file_state": "missing", "file_error": "文件没了"},
+                  {"file_state": "unreadable", "file_error": ""}, audit_ok,
+                  dict(audit_ok, merged_count=None, skipped_count=None)]
+        srcs = [{"id": "s1", "enabled": True, "url": "http://x"},
+                {"id": "s2", "enabled": False}, {"id": "s3"}]
+        for src in srcs:
+            for audit in audits:
+                for loaded in (set(), {"hk-01", "jp-01"}):
+                    for disabled in (set(), {"hk-02"}):
+                        want = ref.source_row(src, {"cron": ""}, audit, loaded,
+                                              DELAYS, 500, disabled)
+                        got = d_sources.source_row(src, {"cron": ""}, audit, loaded,
+                                                   DELAYS, 500, disabled)
+                        self.assertEqual(want, got, (src, audit))
+                        self.assertEqual(list(want), list(got))
+
+    def test_source_row_bad_counters_fail_the_same_way(self):
+        """计数器不是整数时，新旧都给不出行（同样的异常），不许一边静默吞掉。"""
+        audit = {"file_state": "ok", "names": ["hk-01"], "merged_count": "x"}
+        got = want = None
+        try:
+            got = d_sources.source_row({"id": "s"}, {}, audit, set(), DELAYS, 500, set())
+        except Exception as exc:  # noqa: BLE001
+            got = (type(exc).__name__, str(exc))
+        try:
+            want = ref.source_row({"id": "s"}, {}, audit, set(), DELAYS, 500, set())
+        except Exception as exc:  # noqa: BLE001
+            want = (type(exc).__name__, str(exc))
+        self.assertEqual(want, got)
+
+    def test_sources_totals_matches_old_implementation(self):
+        rows_sets = [
+            [], [{"enabled": True, "file_state": "ok", "merged_count": 3}],
+            [{"enabled": True, "file_state": "ok", "merged_count": 3},
+             {"enabled": True, "file_state": "ok", "merged_count": 4}],
+            [{"enabled": False, "file_state": "ok", "merged_count": 9}],
+            [{"enabled": True, "file_state": "missing", "merged_count": None}],
+            [{"enabled": True, "file_state": "ok", "merged_count": None}],
+            [{"enabled": True, "file_state": "ok", "merged_count": 3},
+             {"enabled": True, "file_state": "unreadable", "merged_count": None}],
+            [{"enabled": False, "file_state": "missing", "merged_count": None}],
+        ]
+        for rows in rows_sets:
+            for runtime in (None, 0, 7):
+                self.assertEqual(ref.sources_totals(rows, runtime),
+                                 d_sources.sources_totals(rows, runtime), (rows, runtime))
+
+
+class TestViewsRowGoldenDifferential(unittest.TestCase):
+    """views 的行级差分：`node_row` 与 `port_entry_row` 对改前实现（ref）。"""
+
+    Q = {"ip": "1.2.3.4", "sources": ["ip-api", "ipapi.is"], "score_parts": 80,
+         "country": "香港", "city": "HK", "isp": "HKT", "as": "AS1",
+         "lat": 22.3, "lon": 114.2, "ip_ts": 100, "info_ts": 200,
+         "hosting": True, "pc_type": "hosting"}
+
+    def test_node_row_matches_old_implementation(self):
+        quality_opts = [None, "不是 dict", {}, self.Q,
+                        dict(self.Q, sources=None, score_parts=None)]
+        fresh_opts = [None, "x", 0, 120, 900, 1.5]
+        chain_opts = [None, {"delay_ms": 80, "path": ["a", "b"],
+                             "path_source": "kernel", "error": ""},
+                      {"delay_ms": None, "path": ["a"], "path_source": "config",
+                       "error": "坏"}]
+        for q in quality_opts:
+            for fresh in fresh_opts:
+                for disabled in (False, True):
+                    for tested in (False, True):
+                        for chain_row in chain_opts:
+                            want = ref.node_row(
+                                "hk-01", "ss", q, fresh, disabled, tested, "sub1",
+                                (22.3, 114.2) if q else None,
+                                "ip-api" if q else "", 22.3, 114.2, 100, None,
+                                None if q else None, None, True,
+                                ["hk-01", "jp-01"], chain_row,
+                                ref.quality_tags(q if isinstance(q, dict) else None),
+                                500)
+                            got = d_views.node_row(
+                                "hk-01", "ss", q if isinstance(q, dict) else q, fresh,
+                                disabled, tested, "sub1",
+                                (22.3, 114.2) if q else None,
+                                "ip-api" if q else "", 22.3, 114.2, 100, None,
+                                None if q else None, None, True,
+                                ["hk-01", "jp-01"], chain_row,
+                                d_quality.quality_tags(q if isinstance(q, dict) else None),
+                                500)
+                            self.assertEqual(want, got, (q, fresh, disabled, tested,
+                                                          chain_row))
+                            self.assertEqual(list(want), list(got))
+
+    def test_node_row_delay_marker_never_leaks(self):
+        row = d_views.node_row("a", "ss", None, "x", False, True, "", None, "",
+                               None, None, None, None, None, None, False, ["a"],
+                               None, d_quality.quality_tags(None), 500)
+        self.assertIsNone(row["delay_ms"])
+        self.assertEqual((False, "timeout"), (row["available"], row["availability"]))
+
+    def test_port_entry_row_matches_old_implementation(self):
+        entry_sticky = {"port": 20003, "mode": "sticky", "members": ["hk-01", "jp-01"],
+                        "users": {"u1": "hk-01", "gone": "x-01", "empty": ""},
+                        "via": "", "name": "n", "note": "", "enabled": True,
+                        "auto_country": ""}
+        entry_chain = {"port": 20004, "mode": "chain", "members": ["hk-01"],
+                       "users": {}, "via": "jp-01", "name": "c", "note": "",
+                       "enabled": True, "auto_country": ""}
+        entry_spec = {"port": 20005, "mode": "specify", "members": ["hk-01", "jp-01"],
+                      "users": {}, "via": "", "name": "s", "note": "",
+                      "enabled": True, "auto_country": "HK"}
+        entry_rand = {"port": 20001, "mode": "random", "members": ["hk-01", "已删"],
+                      "users": {}, "via": "", "name": "r", "note": "",
+                      "enabled": True, "auto_country": ""}
+        item_sticky = {"port": 20003, "mode": "sticky", "group": "POOL-20003",
+                       "members": ["hk-01", "jp-01"], "dropped": ["x-01"],
+                       "users": {"u1": "hk-01", "gone": "x-01", "empty": ""}}
+        item_chain_ok = {"port": 20004, "mode": "chain", "group": "POOL-20004",
+                         "members": ["POOL-20004-CHAIN"], "dropped": [], "reason": ""}
+        item_chain_slow = dict(item_chain_ok, reason="落点测速 timeout")
+        item_chain_missing = {"port": 20004, "mode": "chain",
+                              "group": "POOL-20004", "members": ["hk-01"],
+                              "dropped": [], "reason": "落点慢"}
+        item_spec = {"port": 20005, "mode": "specify", "group": "POOL-20005",
+                     "members": ["hk-01", "jp-01"], "dropped": []}
+        item_rand = {"port": 20001, "mode": "random", "group": "POOL-20001",
+                     "members": ["hk-01", "已删"], "dropped": ["已删"]}
+        proxies_sets = [{}, {"POOL-20004": {"now": "CHAIN-NOW"},
+                             "POOL-20001": {"now": "NODE"}}]
+        probes = [None, {}, {"ok": True, "ts": 1000, "error": ""},
+                  {"ok": False, "ts": 1000, "error": "timeout"},
+                  {"ok": False, "ts": 0, "error": "旧"}]
+        cases = [
+            (entry_sticky, item_sticky, set()),
+            (entry_chain, item_chain_ok, set()),
+            (entry_chain, item_chain_slow, set()),
+            (entry_chain, item_chain_missing, {"20004"}),
+            (entry_chain, None, {"20004"}),
+            (entry_spec, item_spec, set()),
+            (entry_rand, item_rand, set()),
+            (entry_rand, None, set()),
+            ({"port": 20001, "mode": "random", "members": [], "users": {},
+              "via": "", "name": "空", "note": "", "enabled": False,
+              "auto_country": "HK"}, item_rand, set()),
+        ]
+        for entry, item, skipped in cases:
+            for pool_names in (set(), {"hk-01", "jp-01"}):
+                for runtime_ok in (False, True):
+                    for proxies in proxies_sets:
+                        for probe in probes:
+                            want = ref.port_entry_row(
+                                entry, item,
+                                dict.fromkeys(skipped, "成员不可用"),
+                                pool_names, runtime_ok, DELAYS,
+                                probe, proxies, True, 1000.0,
+                                lambda age: "%d 秒前" % age,
+                                lambda p, u: ref.entry_password("sec", p, u),
+                                ref.specify_users,
+                                m.CHAIN_STATE_LABELS)
+                            got = d_views.port_entry_row(
+                                entry, item,
+                                dict.fromkeys(skipped, "成员不可用"),
+                                pool_names, runtime_ok, DELAYS,
+                                probe, proxies, True, 1000.0,
+                                lambda age: "%d 秒前" % age,
+                                lambda p, u: d_entries.entry_password("sec", p, u),
+                                d_entries.specify_users)
+                            self.assertEqual(want, got, (entry["port"], item, probe))
+                            self.assertEqual(list(want), list(got))
+
+
+class TestPhase2DocGoldenDifferential(unittest.TestCase):
+    """`phase2_doc` 整份文档对改前实现（ref）逐字节差分（含未知 mode 与 apply 时序）。"""
+
+    def _run(self, plan_entries, names=None, chain_states=None, chains=None,
+             extra_chains=()):
+        names = list(names or NODES)
+        plan, skips, _kinds = d_entries.entry_plan(
+            plan_entries, names, PORT_RANGE, chain_states or {}, DELAYS, 500, (),
+            "；按 10 分钟前那次测速")
+        made_plan = list(plan)
+
+        def eff(n):
+            return ("E:" + n) if n in names else ("X:" + n)
+
+        def resolve_path(n):
+            return [n, "hk-02"] if n == "hk-01" else [n]
+
+        states = {"hk-01": {"effective": True, "path": ["hk-01", "hk-02"]}}
+
+        def apply_chains(doc, _names):
+            if chains is None:
+                return None
+            return dict(states)
+
+        arg_sets = [
+            ({"chain": []}, {}),
+        ]
+        doc_new = _base_doc()
+        doc_ref = _base_doc()
+        listeners_new = []
+        listeners_ref = []
+        made_new = d_entries.phase2_doc(
+            doc_new, made_plan, dict(skips), names, chain_states,
+            list(extra_chains) + [{"name": "HUB-IN-PROBE"}],
+            resolve_path, eff,
+            lambda p, u: d_entries.entry_password("sec", p, u),
+            d_entries.specify_users, "HUB-PROBE", apply_chains)
+        made_ref = ref.phase2_doc(
+            doc_ref, made_plan, dict(skips), names, chain_states,
+            list(extra_chains) + [{"name": "HUB-IN-PROBE"}],
+            resolve_path, eff,
+            lambda p, u: ref.entry_password("sec", p, u),
+            ref.specify_users, "HUB-PROBE", apply_chains)
+        self.assertEqual(made_ref, made_new)
+        self.assertEqual(skips, dict(skips))
+        for key in ("proxies", "proxy-groups", "listeners", "rules"):
+            self.assertEqual(doc_ref[key], doc_new[key], key)
+        self.assertEqual(list(doc_ref), list(doc_new))
+
+    def test_four_modes_full_doc_matches_old_implementation(self):
+        plan = [
+            {"port": 20001, "mode": "random", "group": "POOL-20001",
+             "members": ["hk-01", "jp-01"], "users": {}},
+            {"port": 20002, "mode": "chain", "group": "POOL-20002",
+             "members": ["hk-01"], "via": "jp-01", "users": {}},
+            {"port": 20003, "mode": "sticky", "group": "POOL-20003",
+             "members": ["hk-01", "jp-01"], "users": {"u1": "hk-01", "u2": "x-01",
+                                                      "u3": "hk-01,jp-01"}},
+            {"port": 20005, "mode": "specify", "group": "POOL-20005",
+             "members": ["hk-01", "jp-01"], "users": {}},
+        ]
+        for chain_states in ({}, {"hk-01": {"effective": True,
+                                            "path": ["hk-01", "hk-02"]}}):
+            for chains in (None, {"hk-01": {"via": "hk-02"}}):
+                self._run(plan, chain_states=chain_states, chains=chains)
+
+    def test_unknown_mode_counts_like_old_implementation(self):
+        plan = [
+            {"port": 20001, "mode": "weird", "group": "POOL-20001",
+             "members": ["hk-01"], "users": {}},
+            {"port": 20002, "mode": "random", "group": "POOL-20002",
+             "members": ["hk-01"], "users": {}},
+        ]
+        self._run(plan)
+
+    def test_apply_timing_refresh_matches_old_implementation(self):
+        """apply 已返回 fresh states 时，domain 不该还用传进来的旧 states 筛探测组。"""
+        plan = [{"port": 20001, "mode": "random", "group": "POOL-20001",
+                 "members": ["hk-01"], "users": {}}]
+        for chains in (None, {"hk-01": {"via": "hk-02"}}):
+            self._run(plan, chain_states={"ghost": {"effective": False}}, chains=chains)
