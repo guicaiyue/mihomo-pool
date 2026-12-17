@@ -123,10 +123,11 @@ class TestImportSideEffectGuards(unittest.TestCase):
         result = run_clean_import_probe(ROOT)
         proc = result["proc"]
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
-        # 30 = 21（原有）+ 9 个纯领域模块（item 229：mihomo_pool/domain/*）。
+        # 47 = 21（M1-1 原有）+ 9 个纯领域模块（item 229：mihomo_pool/domain/*）
+        # + 17 个 store 模块（item 230：mihomo_pool/adapters/store/*，含侧车校验 sidecars.py）。
         # 这条断言要的是「包内每个模块在干净 cwd 里都能无副作用导入」，模块数只是
         # 用来确认探测真跑过；新增模块就跟着加，不降低任何判据。
-        self.assertEqual({"ok": True, "modules": 30}, json.loads(proc.stdout.strip()))
+        self.assertEqual({"ok": True, "modules": 47}, json.loads(proc.stdout.strip()))
         self.assertEqual([], result["repo_changed"],
                          "import wrote/deleted files in temp repo copy: %r"
                          % (result["repo_changed"],))
