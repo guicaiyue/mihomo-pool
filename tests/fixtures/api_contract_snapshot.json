@@ -882,6 +882,7 @@
           "keywords": "str",
           "max_ms": "number",
           "node_name": "str",
+          "test_parallel": "number",
           "test_url": "str",
           "ttl_s": "number"
         }
@@ -1149,6 +1150,7 @@
             "keywords": "str",
             "max_ms": "number",
             "node_name": "str",
+            "test_parallel": "number",
             "test_url": "str",
             "ttl_s": "number"
           },
@@ -1829,6 +1831,7 @@
           "keywords": "str",
           "max_ms": "number",
           "node_name": "str",
+          "test_parallel": "number",
           "test_url": "str",
           "ttl_s": "number"
         },

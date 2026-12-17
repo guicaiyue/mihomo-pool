@@ -835,6 +835,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self._error(400, "nodes 里每一项都需是非空节点名")
                     if item.strip() not in scoped:
                         scoped.append(item.strip())
+            if body.get("analyze_only"):
+                if not scoped:
+                    return self._error(400, "analyze_only 需要同时给 node 或 nodes")
+                ipq = POOL.analyze_delays(scoped)
+                return self._json(200, {"ok": True, "scope": scoped,
+                                        "ipq": ipq, "analyzed": len(scoped)})
             res = POOL.refresh_delays(nodes=scoped) if scoped else POOL.refresh_delays()
             # count 是「有键的节点数」，测速超时也在里面（值记成 "x"）——面板以前把它写成
             # 「成功 N 个」，301 个节点里只有 64 个测出数值时也照样说「成功 301 个」。

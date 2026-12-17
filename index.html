@@ -110,7 +110,7 @@
           <div class="hint" id="home-ipq-hint">加载中…</div>
         </div>
         <div class="row">
-          <button class="btn" onclick="testAll()">测速全部</button>
+          <button class="btn" id="btn-test-all-home" data-test-all="1" onclick="testAll()">测速全部</button>
           <button class="btn gray" onclick="doReload()">重载配置</button>
           <button class="btn gray" onclick="refresh()">刷新</button>
           <span id="home-msg" class="muted"></span>
@@ -167,14 +167,16 @@
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);white-space:nowrap">
             <input type="checkbox" id="only-ok" onchange="loadNodes()"> 只看可用
           </label>
-          <button class="btn" onclick="testAll()">测速全部</button>
+          <button class="btn" id="btn-test-all" data-test-all="1" onclick="testAll()">测速全部</button>
         </div>
         <div id="nodes-count" class="muted" style="font-size:12px;margin:0 0 8px">正在读取节点数…</div>
         <div id="nodes-age" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
         <div id="nodes-ipq" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
-        <div class="tbl scroll" style="max-height:60vh">
+        <div id="nodes-test-status" class="muted" style="font-size:12px;margin:-4px 0 8px"></div>
+        <div class="tbl scroll" id="nodes-scroll" style="max-height:60vh">
           <table>
             <thead><tr id="nodes-head">
+              <th class="seq">序号</th>
               <th data-k="name" onclick="setSort('name')" style="cursor:pointer">节点</th>
               <th data-k="delay_ms" onclick="setSort('delay_ms')" style="cursor:pointer">延迟</th>
               <th data-k="ip" onclick="setSort('ip')" style="cursor:pointer">出口 IP</th>
@@ -182,7 +184,7 @@
               <th data-k="available" onclick="setSort('available')" style="cursor:pointer">状态</th>
               <th>操作</th>
             </tr></thead>
-            <tbody id="nodes-body"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+            <tbody id="nodes-body"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody>
           </table>
         </div>
         <div class="box" id="node-chain-box" style="margin-top:16px">
@@ -383,6 +385,7 @@
             <label class="f">默认关键词 keywords（逗号分隔，命中任一即可，如：家庭,香港；只影响 /api/v1/nodes 的 match 标记，不筛节点、不参与 pick）<input id="s-kw" placeholder="家庭,香港"></label>
             <label class="f">缓存有效期 ttl_s（测速结果缓存秒数）<input type="number" id="s-ttl" min="5" max="600"></label>
             <label class="f">自动测速间隔 auto_test_s（服务器后台定时测全部节点，0=关闭）<input type="number" id="s-auto" min="0" max="86400"></label>
+            <label class="f"><span>测速并行数 test_parallel（测速全部并发上限，同时最多测这么多节点，1-64）</span><input type="number" id="s-par" min="1" max="64" aria-describedby="s-par-hint"><span class="muted" id="s-par-hint" style="font-size:11px;line-height:1.7;font-weight:400">测速全部并发上限：同时最多测这么多节点（1=严格逐个串行，默认 8，范围 1-64）</span></label>
             <label class="f">IP 质量检测（对节点查 ip-api 免费源，纯度高的优先）<select id="s-ipq"><option value="1">开启</option><option value="0">关闭</option></select></label>
             <label class="f">测速 URL<input id="s-url"></label>
             <label class="f">端口范围（只读，来自 configs/ports.conf 的 range）<input id="s-range" readonly></label>
@@ -612,7 +615,9 @@ document.addEventListener('click',async e=>{
   else if(act==='pe-repair')repairEntry(Number(b.dataset.port));
   if(act==='pe-creds')showCreds(Number(b.dataset.port));
   else if(act==='alias'){
-    const tr=document.getElementById('alias-'+b.dataset.i);
+    const tr=document.getElementById('alias-'+b.dataset.dom);
+    const key=b.dataset.rkey;
+    if(key)NODE_EXPANDED[key]=!NODE_EXPANDED[key];
     if(tr)tr.classList.toggle('open');
   }
 });
@@ -1367,8 +1372,9 @@ async function refresh(opts){
   // 设置是另一份回执：它取不到不该把已经拿到的状态一起判成失败。
   try{
     const st=await api('/api/v1/settings');const x=st.settings;
+    if(STATUS&&STATUS.settings)Object.assign(STATUS.settings,x);
     $('#s-max-hint').textContent=maxMsHint();
-    $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-ipq').value=String(x.ipq_enabled??1);
+    $('#s-nname').value=x.node_name||'';$('#s-max').value=x.max_ms;$('#s-kw').value=x.keywords;$('#s-ttl').value=x.ttl_s;$('#s-url').value=x.test_url;$('#s-auto').value=x.auto_test_s;$('#s-par').value=x.test_parallel??8;$('#s-ipq').value=String(x.ipq_enabled??1);
     $('#s-zones').value=String(x.country_zones??0);$('#s-zone-ms').value=x.country_threshold_ms??1000;
     previewZoneSettingHint();
     $('#s-zone-bind').value=bindingsText(x.country_bindings||{});
@@ -1399,6 +1405,409 @@ let NODE_ROWS=[];
 let NODE_CHAIN_EDIT='';
 let NODE_PAYLOAD=null;
 let NODE_SHOWN_ROWS=0;
+// ── item 221：节点页测速状态机 / 行级 DOM / 动画 / 滚动跟随 ──
+let NTEST_STATE={};
+let NTEST_ACTIVE=false;
+let NTEST_SINGLE_ACTIVE=false;
+let NTEST_RUN=null;
+let NTEST_FOLLOW=true;
+let NODE_TEST_ORDER_LOCK=false;
+let NODE_TEST_FINAL_KEYS=null;
+let NODE_TEST_PROG_SCROLL=false;
+let NODE_TEST_PROG_UNTIL=0;
+let NODE_TEST_SCROLL_LAST=null;
+let NODE_TEST_ANIM={moved:0,entered:0,keys:[]};
+let NODE_TEST_ANIM_SEQ=0;
+let NODE_DOM={};
+let NODE_DOM_IDS={};
+let NODE_DOM_SEQ=0;
+let NODE_EXPANDED={};
+function testParallelValue(settings){
+  const v=settings&&settings.test_parallel;
+  const n=(typeof v==='number')?v:Number(v);
+  return (Number.isInteger(n)&&n>=1&&n<=64)?n:8;
+}
+function nodeRowKey(n){
+  const names=nodeNames(n).filter(Boolean).slice().sort();
+  if(names.length>1)return 'g:'+JSON.stringify(names);
+  return 'n:'+(names[0]||(n&&n.name)||'');
+}
+function nodeDomId(key){
+  if(!NODE_DOM_IDS[key])NODE_DOM_IDS[key]=++NODE_DOM_SEQ;
+  return NODE_DOM_IDS[key];
+}
+function currentMaxMs(){
+  return (STATUS&&STATUS.settings&&typeof STATUS.settings.max_ms==='number')?STATUS.settings.max_ms:500;
+}
+function reducedMotion(){
+  try{return typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches}catch(e){return false}
+}
+function testQueueForRows(rows){
+  const out=[];
+  for(const n of (rows||[])){
+    if(!n||n.disabled)continue;
+    const names=nodeNames(n).filter(Boolean);
+    if(!names.length)continue;
+    out.push({key:nodeRowKey(n),names:names,node_count:names.length});
+  }
+  return out;
+}
+function testReasonShort(s){
+  const t=String(s==null?'':s).split(/\r?\n/)[0].replace(/\s+/g,' ').trim();
+  return t.length>48?t.slice(0,48)+'…':t;
+}
+function nodeDelayCellHtml(n, st, max){
+  if(!st||n&&n.disabled)return delayCellHtml(n);
+  const chainBadge=(st.chain||n&&n.chain&&n.chain.via)?'<span class="badge plain">链式</span> ':'';
+  if(st.status==='testing')
+    return '<td class="d-testing" title="正在测速，结果出来后按延迟重排"><span class="spinner" aria-hidden="true"></span>测速中</td>';
+  if(st.status==='queued')
+    return '<td class="muted" title="排队等待测速">待测</td>';
+  if(st.status==='success'&&typeof st.delay_ms==='number'){
+    const ms=st.delay_ms;
+    const cls=(typeof max==='number'&&ms>max)?'d-bad':'d-ok';
+    const tip='这一轮测出延迟 '+ms+'ms'+(st.chain?'（链式端到端）':'');
+    return `<td class="${cls}" title="${esc(tip)}">${chainBadge}${ms}ms</td>`;
+  }
+  if(st.status==='fail'){
+    const reason=testReasonShort(st.error||'测速超时');
+    const head=st.chain?'失败':(/超时/.test(reason)?'超时':'失败');
+    const text=(st.chain||st.error)?(head+'：'+reason):head;
+    return `<td class="d-bad" title="${esc(st.error||'测速超时')}">${chainBadge}${esc(text)}</td>`;
+  }
+  return delayCellHtml(n);
+}
+function nodeAvailCellHtml(n, st, max){
+  if(!st||n&&n.disabled)return availCell(n,max);
+  if(st.status==='testing')return '<td class="muted">测速中…</td>';
+  if(st.status==='queued')return '<td class="muted">待测</td>';
+  if(st.status==='success'&&typeof st.delay_ms==='number'){
+    const ok=(typeof max!=='number'||st.delay_ms<=max);
+    return ok?'<td><span class="badge on">可用</span></td>':'<td><span class="badge off">超时</span></td>';
+  }
+  if(st.status==='fail')return '<td><span class="badge off" title="'+esc(st.error||'测速超时')+'">失败</span></td>';
+  return availCell(n,max);
+}
+function nodeTestOutcome(names, d){
+  const list=(names||[]).filter(Boolean);
+  const delays=(d&&d.delays&&typeof d.delays==='object')?d.delays:{};
+  const chains=(d&&d.chains&&typeof d.chains==='object')?d.chains:{};
+  for(const nm of list){
+    const c=chains[nm];
+    if(c&&(c.error||c.status==='fail'||c.status==='invalid'||c.status==='disabled')){
+      return {status:'fail',chain:true,error:String(c.error||'链式测速失败'),timeout:false,measured:[]};
+    }
+  }
+  let best=null;
+  const measured=[];
+  for(const nm of list){
+    const v=delays[nm];
+    if(typeof v==='number'&&isFinite(v)){
+      measured.push(nm);
+      if(best===null||v<best)best=v;
+    }
+  }
+  if(best!==null){
+    const chain=list.some(nm=>chains[nm]&&chains[nm].status==='ok');
+    return {status:'success',delay_ms:best,error:'',chain:chain,timeout:false,measured:measured};
+  }
+  let why='';
+  for(const nm of list){
+    const c=chains[nm];
+    if(c&&c.error){why=String(c.error);break}
+  }
+  return {status:'fail',chain:false,error:why||'测速超时',timeout:!why,measured:[]};
+}
+function orderNodeRows(rows, state){
+  const list=(rows||[]).slice();
+  const indexed=list.map((r,i)=>({r:r,i:i}));
+  const rank=item=>{
+    const r=item.r||{};
+    const st=state&&state[nodeRowKey(r)];
+    if(st){
+      if(st.status==='success'&&typeof st.delay_ms==='number')return {g:0,v:st.delay_ms};
+      if(st.status==='fail')return {g:2,q:item.i};
+      return {g:1,q:(typeof st.queue==='number')?st.queue:item.i};
+    }
+    if(r.disabled)return {g:1,q:item.i};
+    const chain=r.chain;
+    const chainFail=!!(chain&&chain.via&&(chain.error||chain.status==='fail'||chain.status==='invalid'||chain.status==='disabled'));
+    if(chainFail)return {g:2,q:item.i};
+    if(typeof r.delay_ms==='number'&&isFinite(r.delay_ms))return {g:0,v:r.delay_ms};
+    if(r.availability==='timeout')return {g:2,q:item.i};
+    return {g:1,q:item.i};
+  };
+  return indexed.map(x=>({x:x,k:rank(x)})).sort((a,b)=>{
+    if(a.k.g!==b.k.g)return a.k.g-b.k.g;
+    if(a.k.g===0){
+      if(a.k.v!==b.k.v)return a.k.v-b.k.v;
+      return a.x.i-b.x.i;
+    }
+    if(a.k.g===1){
+      if(a.k.q!==b.k.q)return a.k.q-b.k.q;
+      return a.x.i-b.x.i;
+    }
+    return a.x.i-b.x.i;
+  }).map(x=>x.x.r);
+}
+function applyNodeRowOrder(rows){
+  let out=(rows||[]).slice();
+  if(NTEST_ACTIVE)return orderNodeRows(out, NTEST_STATE);
+  if(NODE_TEST_ORDER_LOCK){
+    const keys=NODE_TEST_FINAL_KEYS;
+    if(keys&&keys.length){
+      const pos={};
+      keys.forEach((k,i)=>{pos[k]=i});
+      return out.map((r,i)=>({r:r,i:i})).sort((a,b)=>{
+        const ak=pos[nodeRowKey(a.r)],bk=pos[nodeRowKey(b.r)];
+        if(ak!==undefined&&bk!==undefined)return ak-bk;
+        if(ak!==undefined)return -1;
+        if(bk!==undefined)return 1;
+        return a.i-b.i;
+      }).map(x=>x.r);
+    }
+    return orderNodeRows(out, NTEST_STATE);
+  }
+  return out;
+}
+function testProgressText(run){
+  const total=run.total_rows||0;
+  const remain=Math.max(0,total-(run.started||0));
+  return '测速中：已完成 '+(run.done||0)+'/'+total+' 行（'+(run.total_nodes||0)
+    +' 个节点） · 在测 '+(run.running||0)+' · 剩余 '+remain
+    +' · 有延迟 '+(run.ok||0)+' · 超时/失败 '+(run.fail||0);
+}
+function testSummaryText(run){
+  const measured=(run&&typeof run.measured_nodes==='number')?run.measured_nodes:null;
+  const usable=(run&&typeof run.usable_nodes==='number')?run.usable_nodes:null;
+  if(measured===null||usable===null)
+    return '测速完成：回执没给测出数值/门限内个数，不编数';
+  const failed=(run&&typeof run.fail_nodes==='number')?run.fail_nodes:(run.fail||0);
+  return '测速完成：'+(run.total_rows||0)+' 行（'+(run.total_nodes||0)
+    +' 个节点），测出数值 '+measured+' 个，门限内 '+usable
+    +' 个，超时/失败 '+failed+' 个节点';
+}
+function scrollNearestDelta(containerTop, containerBottom, rowTop, rowBottom){
+  if(rowTop<containerTop)return rowTop-containerTop;
+  if(rowBottom>containerBottom)return rowBottom-containerBottom;
+  return 0;
+}
+function tdOuterToParts(full){
+  const m=/^<td([^>]*)>([\s\S]*)<\/td>$/.exec(String(full||''));
+  if(!m)return {attrs:'',html:String(full||'')};
+  return {attrs:m[1],html:m[2]};
+}
+function nodeRowFullCells(n, idx, max, d, st, key){
+  d=d||{};
+  const names=nodeNames(n);
+  const alias=n.aliases>1
+    ?` <span class="badge plain alias-toggle" data-act="alias" data-i="${idx}" data-dom="${nodeDomId(key)}" data-rkey="${esc(key)}" title="${esc(names.join('、'))}">别名 ${n.aliases}</span>`
+    :'';
+  const nameCell=`<span class="nm" title="${esc(n.name)}">${esc(n.name)}</span>${alias}`
+    +(n.disabled?' <span class="badge off">已禁用</span>':'');
+  const multi=names.length>1;
+  const toggleBtn=n.disabled
+    ? `<button class="btn mini gray" onclick="toggleNode(this)" data-i="${idx}" data-d="0"${multi?` title="启用该出口 IP 下的 ${names.length} 个节点"`:''}>启用</button>`
+    : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
+  const testBtn=`<button class="btn mini gray" onclick="testNodeRow(this)" data-i="${idx}" title="测${n.chain&&n.chain.via?'这条链式路径':'该节点'}的端到端延迟">测速</button>`;
+  const chainBtn=`<button class="btn mini gray" onclick="openNodeChain(this)" data-i="${idx}" title="查看/配置该节点链式（目标 ← 中转）">链式</button>`;
+  const delaySt=st?nodeDelayCellHtml(n, st, max):'';
+  const delayFull=delaySt||`${delayCellHtml(n)}`;
+  const availFull=st?nodeAvailCellHtml(n, st, max):`<td>${availCell(n,max)}</td>`;
+  const geo=geoCellHtml(n,IPQ_TTL,d.ipq_health);
+  const ip=ipCellHtml(n,IP_TTL,d.ipq_health);
+  return [
+    `<td class="seq">${idx+1}</td>`,
+    `<td class="name">${nameCell}</td>`,
+    delayFull,
+    `<td class="ip">${ip}</td>`,
+    `<td class="geo">${geo}</td>`,
+    availFull,
+    `<td class="act">${testBtn}${chainBtn}${toggleBtn}</td>`,
+  ];
+}
+function updateNodeRowDom(ent, fullCells){
+  if(!ent.tr._ready||!ent.cells||ent.cells.length!==fullCells.length){
+    ent.tr.innerHTML=fullCells.join('');
+    ent.cells=Array.from(ent.tr.children||[]);
+    ent.tr._ready=true;
+    fullCells.forEach((f,i)=>{if(ent.cells[i])ent.cells[i]._html=f});
+    return;
+  }
+  fullCells.forEach((f,i)=>{
+    const cell=ent.cells[i];
+    if(!cell||cell._html===f)return;
+    const p=tdOuterToParts(f);
+    const cm=/class="([^"]*)"/.exec(p.attrs);
+    const tm=/title="([^"]*)"/.exec(p.attrs);
+    cell.className=cm?cm[1]:'';
+    cell.title=tm?tm[1]:'';
+    cell.innerHTML=p.html;
+    cell._html=f;
+  });
+}
+function removeDomNode(node){
+  if(!node)return;
+  if(node.parentNode&&typeof node.parentNode.removeChild==='function')node.parentNode.removeChild(node);
+  else if(typeof node.remove==='function')node.remove();
+}
+function renderNodesTable(rows, d, opts){
+  opts=opts||{};
+  const tbody=$('#nodes-body');
+  if(!tbody)return;
+  const list=(rows||[]).slice();
+  const max=currentMaxMs();
+  const seen={};
+  const desired=[];
+  for(let idx=0;idx<list.length;idx++){
+    const n=list[idx];
+    const key=nodeRowKey(n);
+    seen[key]=true;
+    const st=NTEST_STATE[key];
+    let ent=NODE_DOM[key];
+    const isNew=!ent;
+    if(isNew){
+      const tr=document.createElement('tr');
+      ent={tr:tr,detail:null};
+      NODE_DOM[key]=ent;
+      if(typeof tr.setAttribute==='function')tr.setAttribute('data-rkey',key);
+    }
+    ent.tr.className='node-row'+(n.disabled?' node-disabled':'')+(st&&st.status==='testing'?' node-testing':'')+(st&&st.status==='success'?' node-success':'');
+    if(isNew&&!reducedMotion()&&ent.tr.classList&&ent.tr.classList.add){
+      ent.tr.classList.add('nt-enter');
+      NODE_TEST_ANIM.entered++;
+    }
+    updateNodeRowDom(ent, nodeRowFullCells(n, idx, max, d, st, key));
+    desired.push(ent.tr);
+    const names=nodeNames(n);
+    if(names.length>1){
+      if(!ent.detail){
+        ent.detail=document.createElement('tr');
+      }
+      const domId=nodeDomId(key);
+      const detailHtml=`<td class="seq"></td><td colspan="6" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td>`;
+      ent.detail.id='alias-'+domId;
+      if(typeof ent.detail.setAttribute==='function')ent.detail.setAttribute('data-alias-for',key);
+      ent.detail.className='alias-row'+(NODE_EXPANDED[key]?' open':'');
+      if(!ent.detail._ready||ent.detail._html!==detailHtml){
+        ent.detail.innerHTML=detailHtml;
+        ent.detail._html=detailHtml;
+        ent.detail._ready=true;
+      }
+      desired.push(ent.detail);
+    }
+  }
+  for(const key of Object.keys(NODE_DOM)){
+    if(seen[key])continue;
+    const ent=NODE_DOM[key];
+    removeDomNode(ent.tr);removeDomNode(ent.detail);
+    delete NODE_DOM[key];
+  }
+  let empty=tbody._emptyRow||null;
+  if(!list.length){
+    if(!empty){empty=document.createElement('tr');empty.className='empty-row';tbody._emptyRow=empty;}
+    empty.innerHTML='<td colspan="7" class="muted">'+((d&&Array.isArray(d.nodes)&&d.nodes.length)?'没有匹配的节点':'没有节点')+'</td>';
+    desired.push(empty);
+  }else if(empty){
+    removeDomNode(empty);
+  }
+  // FLIP：先记旧位置，重排后按位移做 transform 动画（减弱动效/无布局能力时跳过）
+  const before={};
+  if(!reducedMotion()){
+    for(const node of desired){
+      if(node.parentNode!==tbody)continue;
+      if(typeof node.getBoundingClientRect==='function'){
+        const r=node.getBoundingClientRect();
+        if(r&&typeof r.top==='number'){
+          const aid=node.__animId||(node.__animId=++NODE_TEST_ANIM_SEQ);
+          before[aid]=r.top;
+        }
+      }
+    }
+  }
+  const keep=new Set(desired);
+  const kids=Array.from(tbody.children||tbody.childNodes||[]);
+  for(const child of kids){if(!keep.has(child))removeDomNode(child);}
+  for(const node of desired)tbody.appendChild(node);
+  NODE_TEST_ANIM.moved=0;
+  if(!reducedMotion()){
+    const raf=(typeof requestAnimationFrame==='function')?requestAnimationFrame:(fn=>setTimeout(fn,0));
+    for(const node of desired){
+      if(typeof node.getBoundingClientRect!=='function')continue;
+      const aid=node.__animId;
+      if(aid===undefined||before[aid]===undefined)continue;
+      const r=node.getBoundingClientRect();
+      if(!r||typeof r.top!=='number')continue;
+      const dy=before[aid]-r.top;
+      if(Math.abs(dy)>0.5&&node.style){
+        NODE_TEST_ANIM.moved++;
+        NODE_TEST_ANIM.keys.push(node.getAttribute?node.getAttribute('data-rkey')||'':'');
+        node.style.transform='translateY('+dy+'px)';
+        node.style.transition='none';
+        if(node.classList&&node.classList.add)node.classList.add('nt-move');
+        raf(()=>{
+          node.style.transition='';
+          node.style.transform='';
+          if(node.classList&&node.classList.remove)node.classList.remove('nt-move');
+        });
+      }
+    }
+  }
+}
+function renderNodeTestView(opts){
+  opts=opts||{};
+  let rows=(NODE_ROWS||[]).slice();
+  rows=applyNodeRowOrder(rows);
+  NODE_ROWS=rows;
+  renderNodesHead();
+  renderNodesTable(rows, NODE_PAYLOAD, opts);
+  if(opts.followKey&&NTEST_FOLLOW){
+    const ent=NODE_DOM[opts.followKey];
+    if(ent&&ent.tr)followNodeRow(ent.tr, opts.followKey);
+  }
+}
+function followNodeRow(tr, key){
+  const box=$('#nodes-scroll'); if(!box)return;
+  let delta=0;
+  if(typeof tr.getBoundingClientRect==='function'&&typeof box.getBoundingClientRect==='function'){
+    const ib=box.getBoundingClientRect(),rb=tr.getBoundingClientRect();
+    if(ib&&rb)delta=scrollNearestDelta(ib.top,ib.bottom,rb.top,rb.bottom);
+  }else if(typeof tr.offsetTop==='number'){
+    const top=tr.offsetTop,h=tr.offsetHeight||44,view=box.clientHeight||0;
+    const st=Number(box.scrollTop||0);
+    if(top<st)delta=top-st;
+    else if(top+h>st+view)delta=top+h-(st+view);
+  }
+  if(delta!==0){
+    NODE_TEST_PROG_SCROLL=true;
+    NODE_TEST_PROG_UNTIL=Date.now()+800;
+    const target=Number(box.scrollTop||0)+delta;
+    if(!reducedMotion()&&typeof box.scrollTo==='function')box.scrollTo({top:target,behavior:'smooth'});
+    else box.scrollTop=target;
+    setTimeout(()=>{NODE_TEST_PROG_SCROLL=false;},800);
+  }
+  NODE_TEST_SCROLL_LAST={key:key||'',delta:delta};
+}
+function setTestAllButtons(active,label){
+  ['#btn-test-all','#btn-test-all-home'].forEach(sel=>{
+    const b=$(sel);if(!b)return;
+    b.disabled=!!active;
+    if(label)b.textContent=label;
+  });
+}
+function paintTestStatus(text){
+  const el=$('#nodes-test-status');
+  if(el)el.textContent=text||'';
+}
+function findNodeRowByNames(names){
+  const want=(names||[]).filter(Boolean);
+  if(!want.length)return null;
+  for(const row of (NODE_ROWS||[])){
+    const names0=nodeNames(row);
+    if(want.every(n=>names0.includes(n)))return row;
+  }
+  return null;
+}
 // 两套缓存的复用窗口（服务端给；给不出就 null，文案里就不提窗口，绝不自己编一个数）。
 let IP_TTL=null;
 let IPQ_TTL=null;
@@ -1891,6 +2300,19 @@ function openNodeChain(btn){
 async function runNodeTest(names, btn){
   const list=(names||[]).filter(Boolean);
   if(!list.length){toast('先选择节点',1);return}
+  const row=findNodeRowByNames(list);
+  if(row&&row.disabled){toast('该节点已停用：不参与测速',1);return}
+  if(NTEST_ACTIVE){toast('测速全部正在进行中，等这一轮结束再测单个节点',1);return}
+  if(NTEST_SINGLE_ACTIVE){toast('已有单个节点正在测速，等它结束',1);return}
+  const key=row?nodeRowKey(row):null;
+  if(row){
+    NTEST_SINGLE_ACTIVE=true;
+    NODE_TEST_ORDER_LOCK=true;NODE_TEST_FINAL_KEYS=null;
+    NTEST_STATE[key]={status:'testing'};
+    NTEST_FOLLOW=true;
+    setTestAllButtons(true,'测速中…');
+    renderNodeTestView({animate:true,followKey:key});
+  }
   if(btn)btn.disabled=true;
   try{
     const body=list.length>1?{nodes:list}:{node:list[0]};
@@ -1910,9 +2332,25 @@ async function runNodeTest(names, btn){
         toast('测速完成，但没有测出延迟',1);
       }
     }
-    loadNodes();refresh();
-  }catch(e){toast(e.message,1)}
-  finally{if(btn)btn.disabled=false}
+    if(row){
+      NTEST_STATE[key]=Object.assign({queue:0}, nodeTestOutcome(list, d));
+      NODE_TEST_FINAL_KEYS=orderNodeRows(NODE_ROWS, NTEST_STATE).map(nodeRowKey);
+      renderNodeTestView({animate:true,followKey:key});
+    }
+    loadNodes().catch(()=>{});
+    refresh();
+  }catch(e){
+    if(row){
+      NTEST_STATE[key]={status:'fail',queue:0,error:(e&&e.message)||'请求失败',timeout:false,chain:false};
+      NODE_TEST_FINAL_KEYS=orderNodeRows(NODE_ROWS, NTEST_STATE).map(nodeRowKey);
+      renderNodeTestView({animate:true,followKey:key});
+    }
+    toast(e.message,1);
+  }finally{
+    NTEST_SINGLE_ACTIVE=false;
+    if(btn)btn.disabled=false;
+    setTestAllButtons(false,'测速全部');
+  }
 }
 function testNodeRow(btn){
   const row=NODE_ROWS[Number(btn.dataset.i)]; if(!row)return;
@@ -1955,7 +2393,9 @@ function availCell(n,max){
   return '<span class="badge plain" title="服务端没给可用性判据（这不等于可用）">未判</span>';
 }
 function setSort(k){
+  if(NTEST_ACTIVE||NTEST_SINGLE_ACTIVE){toast('测速进行中，等结束后再改排序',1);return}
   if(NSORT.k===k)NSORT.dir=-NSORT.dir;else{NSORT.k=k;NSORT.dir=1}
+  NODE_TEST_ORDER_LOCK=false;NODE_TEST_FINAL_KEYS=null;
   renderNodesHead();loadNodes().catch(()=>{});
 }
 function renderNodesHead(){
@@ -2080,6 +2520,8 @@ async function loadNodes(){
     });
   }
   // 不排序时保持服务端顺序：可用 → 纯度 → 延迟，面板不再自己重排。
+  // 测速进行中/完成后按测试态顺序渲染，刷新不冲掉测试结果也不闪回旧延迟。
+  rows=applyNodeRowOrder(rows);
   NODE_ROWS=rows;
   NODE_PAYLOAD=d;
   NODE_SHOWN_ROWS=rows.length;
@@ -2094,27 +2536,7 @@ async function loadNodes(){
   // /status 的 STATUS（Pool 构造只发生一次，started_ts 不会变，所以它仍是同一个
   // 真相源）。这里显式把它当参数传进去，函数里不读全局 STATUS。
   if(ipqEl){const t=ipqHealthText(d.ipq_health,STATUS);ipqEl.textContent=t;ipqEl.style.display=t?'':'none';}
-  $('#nodes-body').innerHTML=rows.length?rows.map((n,idx)=>{
-    const names=nodeNames(n);
-    const alias=n.aliases>1
-      ?` <span class="badge plain alias-toggle" data-act="alias" data-i="${idx}" title="${esc(names.join('、'))}">别名 ${n.aliases}</span>`
-      :'';
-    const nameCell=`<span class="nm" title="${esc(n.name)}">${esc(n.name)}</span>${alias}`
-      +(n.disabled?' <span class="badge off">已禁用</span>':'');
-    const multi=names.length>1;
-    const toggleBtn=n.disabled
-      ? `<button class="btn mini gray" onclick="toggleNode(this)" data-i="${idx}" data-d="0"${multi?` title="启用该出口 IP 下的 ${names.length} 个节点"`:''}>启用</button>`
-      : `<button class="btn mini plain col-toggle" onclick="toggleNode(this)" data-i="${idx}" data-d="1"${multi?` title="禁用该出口 IP 下的 ${names.length} 个节点"`:''}>禁用</button>`;
-    const testBtn=`<button class="btn mini gray" onclick="testNodeRow(this)" data-i="${idx}" title="测${n.chain&&n.chain.via?'这条链式路径':'该节点'}的端到端延迟">测速</button>`;
-    const chainBtn=`<button class="btn mini gray" onclick="openNodeChain(this)" data-i="${idx}" title="查看/配置该节点链式（目标 ← 中转）">链式</button>`;
-    const geo=geoCellHtml(n,IPQ_TTL,d.ipq_health);
-    const ip=ipCellHtml(n,IP_TTL,d.ipq_health);
-    const tr=`<tr class="${n.disabled?'node-disabled':''}"><td class="name">${nameCell}</td>${delayCellHtml(n)}<td class="ip">${ip}</td><td class="geo">${geo}</td><td>${availCell(n,max)}</td><td class="act">${testBtn}${chainBtn}${toggleBtn}</td></tr>`;
-    const detail=multi
-      ?`<tr class="alias-row" id="alias-${idx}"><td></td><td colspan="5" class="muted">${names.map(nm=>esc(nm)).join(' · ')}</td></tr>`
-      :'';
-    return tr+detail;
-  }).join(''):'<tr><td colspan="6" class="muted">'+(d.nodes.length?'没有匹配的节点':'没有节点')+'</td></tr>';
+  renderNodesTable(rows, d, {animate:false});
 }
 // 行内启停：合并行作用到组内全部真实节点，走 bulk 一次请求、只 reload 一次。
 async function toggleNode(btn){
@@ -2970,17 +3392,101 @@ function showCreds(port){
 // （超时记字符串 "x"），于是 301 个节点里只有 64 个测出数值时它也写「成功 301 个」。
 // 两个口径由服务端给（与概览卡同一个 auto_test_counts），面板照抄，不自己再数一遍。
 async function testAll(){
-  try{const d=await api('/api/v1/nodes/test',{method:'POST',body:'{}'});
-    const total=(typeof d.total==='number')?d.total:(typeof d.count==='number'?d.count:0);
-    const measured=(typeof d.measured==='number')?d.measured:null;
-    const usable=(typeof d.usable==='number')?d.usable:null;
-    const limit=(typeof d.max_ms==='number')?d.max_ms:null;
-    const text=(measured===null)
-      ?('测速完成：'+total+' 个节点参与了这一轮（回执没给「测出数值」的个数）')
-      :('测速完成：'+measured+'/'+total+' 个测出数值，其中 '+usable+' 个在门限内'
-        +(limit!==null?('（≤'+limit+'ms）'):''));
-    toast(text, (usable===0 && measured>0)?1:0);
-    loadNodes();refresh()}catch(e){toast(e.message,1)}
+  if(NTEST_ACTIVE){toast('测速全部正在进行中，请等这一轮结束',1);return}
+  if(NTEST_SINGLE_ACTIVE){toast('已有单个节点正在测速，等它结束再测全部',1);return}
+  const queue=testQueueForRows(NODE_ROWS);
+  if(!queue.length){toast('当前没有可测速的节点行',1);return}
+  const totalNodes=queue.reduce((s,q)=>s+q.node_count,0);
+  NTEST_ACTIVE=true;NTEST_FOLLOW=true;
+  NODE_TEST_ORDER_LOCK=true;NODE_TEST_FINAL_KEYS=null;
+  NTEST_STATE={};
+  queue.forEach((q,i)=>{NTEST_STATE[q.key]={status:'queued',queue:i}});
+  const max=currentMaxMs();
+  const run={queue:queue,next:0,started:0,running:0,done:0,ok:0,fail:0,
+    total_rows:queue.length,total_nodes:totalNodes,
+    measured_nodes:0,usable_nodes:0,fail_nodes:0,measured_names:[],
+    limit:testParallelValue(STATUS&&STATUS.settings),max_ms:max,
+    aborted:false,abort_reason:''};
+  NTEST_RUN=run;
+  setTestAllButtons(true,'测速中…');
+  paintTestStatus(testProgressText(run));
+  renderNodeTestView({animate:false});
+  const measured=()=>run.measured_nodes;
+  const usable=()=>run.usable_nodes;
+  const finish=()=>{
+    NTEST_ACTIVE=false;
+    NTEST_RUN=null;
+    const measuredCount=measured(),usableCount=usable();
+    NODE_TEST_FINAL_KEYS=orderNodeRows(NODE_ROWS,NTEST_STATE).map(nodeRowKey);
+    setTestAllButtons(false,'测速全部');
+    const text=testSummaryText(run);
+    const statusText=run.abort_reason?('测速被其他测速打断：'+run.abort_reason+' · '+text):text;
+    paintTestStatus(statusText);
+    toast(statusText,(run.abort_reason||(measuredCount===0&&run.fail>0))?1:0);
+    if(run.measured_names.length){
+      api('/api/v1/nodes/test',{method:'POST',
+        body:JSON.stringify({nodes:run.measured_names,analyze_only:true})})
+        .catch(()=>{}).then(()=>loadNodes().catch(()=>{}));
+    }
+    loadNodes().catch(()=>{});
+    refresh();
+  };
+  const startNext=()=>{
+    while(run.running<run.limit&&run.next<run.queue.length&&!run.aborted){
+      const item=run.queue[run.next++];
+      item.queue=run.queue.indexOf(item);
+      run.started++;run.running++;
+      NTEST_STATE[item.key]={status:'testing',queue:item.queue};
+      renderNodeTestView({animate:true,followKey:item.key});
+      paintTestStatus(testProgressText(run));
+      (async()=>{
+        try{
+          const body=item.names.length>1?{nodes:item.names}:{node:item.names[0]};
+          const d=await api('/api/v1/nodes/test',{method:'POST',body:JSON.stringify(body)});
+          const out=nodeTestOutcome(item.names,d);
+          NTEST_STATE[item.key]=Object.assign({queue:item.queue},out);
+          run.done++;
+          if(out.status==='success'){
+            run.ok++;
+            run.measured_nodes+=out.measured.length;
+            run.fail_nodes+=Math.max(0,item.node_count-out.measured.length);
+            for(const nm of out.measured)if(!run.measured_names.includes(nm))run.measured_names.push(nm);
+            let usableN=0;
+            for(const nm of out.measured){
+              const v=(d.delays||{})[nm];
+              if(typeof v==='number'&&v<=run.max_ms)usableN++;
+            }
+            run.usable_nodes+=usableN;
+          }else{
+            run.fail++;
+            run.fail_nodes+=item.node_count;
+          }
+          renderNodeTestView({animate:true,followKey:item.key});
+        }catch(e){
+          const msg=(e&&e.message)||'请求失败';
+          run.done++;run.fail++;run.fail_nodes+=item.node_count;
+          NTEST_STATE[item.key]={status:'fail',queue:item.queue,error:msg,timeout:false,chain:false};
+          renderNodeTestView({animate:true,followKey:item.key});
+          if(/测速正在进行中|并行上限/.test(msg)){
+            run.aborted=true;run.abort_reason=msg;
+          }
+        }finally{
+          run.running--;
+          if(run.aborted){
+            for(let i=run.next;i<run.queue.length;i++)delete NTEST_STATE[run.queue[i].key];
+            run.next=run.queue.length;
+          }
+          paintTestStatus(testProgressText(run));
+          if(run.running===0&&(run.next>=run.queue.length||run.aborted)){
+            finish();
+          }else{
+            startNext();
+          }
+        }
+      })();
+    }
+  };
+  startNext();
 }
 // 下面这一族说的是同一件事：**每一次「改一下」都会把全部 listener 拆了重建**（导入订阅、
 // 恢复历史、启停来源、启停节点、存/启停/删条目、分区同步、保存设置、重载），而重建的结果
@@ -3516,7 +4022,7 @@ function parseBindings(text){
 }
 async function saveSettings(){
   try{
-    const d=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});
+    const d=await api('/api/v1/settings',{method:'POST',body:JSON.stringify({node_name:$('#s-nname').value,max_ms:+$('#s-max').value,test_parallel:+$('#s-par').value,keywords:$('#s-kw').value,ttl_s:+$('#s-ttl').value,test_url:$('#s-url').value.trim(),auto_test_s:+$('#s-auto').value,ipq_enabled:+$('#s-ipq').value,country_zones:+$('#s-zones').value,country_threshold_ms:+$('#s-zone-ms').value,country_bindings:parseBindings($('#s-zone-bind').value)})});
     // 三个分区设置一动，服务端就当场重算自动条目（开/关开关、改阈值、改绑定）——
     // 这一步会建/删 listener，失败也只写服务端 last_error。以前 toast 只有「已保存」，
     // 于是「打开 country_zones 却一个分区都没建起来」在面板上看起来是保存成功。
@@ -3653,6 +4159,16 @@ async function buildApi(portentries){
   const sample=apiSampleEntry(got?portentries.entries:null,!got);
   $('#api-snippets').textContent=apiSnippetsText({base:b,token:t,ip:ip,host:location.hostname,sample:sample});
 }
+// 节点表滚动跟随：用户手动滚动后暂停自动跟随，直到下次测速/新一轮（item 221）。
+(function(){
+  const box=document.getElementById('nodes-scroll');
+  if(box&&typeof box.addEventListener==='function'){
+    box.addEventListener('scroll',()=>{
+      if(NODE_TEST_PROG_SCROLL||Date.now()<(NODE_TEST_PROG_UNTIL||0))return;
+      if(NTEST_ACTIVE||NTEST_SINGLE_ACTIVE)NTEST_FOLLOW=false;
+    });
+  }
+})();
 // 初始加载由 boot() 负责（先验 token 再拉数据）；这里只准备静态内容，
 // 未登录就发请求会在控制台留下一串 401。
 syncPortForm();

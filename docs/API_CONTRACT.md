@@ -46,7 +46,7 @@
     `state_history`、`core_health`、`auto_health`、`ipq_health`、`process`、`port_range`、
     `panel_version`，以及当前基线实际存在的 `logs`（内核日志健康；RFC §6.1 写作 `log_health`，
     见 §4 现状核对记录）、`history_usage`、`source`、`cache_*`、`runtime_ok`、`core_alive` 等；
-  - `settings` 的 11 键与 `settings.ipq_ipapi_key` 原文返回；
+  - `settings` 的 12 键（item 221 新增 `test_parallel`，默认 8、范围 1-64）与 `settings.ipq_ipapi_key` 原文返回；
   - `portentries` 条目的键集合（`port/name/mode/members/users/via/note/enabled/auto_country` 及
     视图追加字段）；
   - `sources` 字段（`id/name/url/enabled/order/sha256/sha256_short/size/imported_at/nodes` 等）；
@@ -79,7 +79,7 @@
 | 5 | `GET /api/v1/zones` | 无 | `{"ok":true, **zones_view()}`；含 `enabled`, `threshold_ms`, `bindings`, `delays_ts/delays_age_s`, `zones[{code,label,members,total,threshold_ms,port,active,listener_state,listen_note}]`（单独调用无 listener 证据，后两字段为 `null`/`""`） | 只读 |
 | 6 | `GET /api/v1/pick` | `?port=<端口>&key=<账号>`；`keywords`/`max_ms` 非空 -> 400 | `{"ok":true,"port","node","user","password","mode","sticky","proxy_url"}`；`proxy_url` 带凭据 `http://user:pass@host:port` | 409：无可用条目/端口不存在、端口条目不可用、口上 `foreign`/`none`（不给 `proxy_url`）、sticky 无账号/账号非法、运行时未就绪等；`unknown` 不拦截 |
 | 7 | `GET /api/v1/assign` | 同 `pick`（旧兼容名） | 同 `pick` 参数和返回 | 同 `pick` |
-| 8 | `GET /api/v1/settings` | 无 | `{"ok":true,"settings":{11 键原始值}}` | `ipq_ipapi_key` 保持原文返回（v1 契约，不擅自脱敏） |
+| 8 | `GET /api/v1/settings` | 无 | `{"ok":true,"settings":{12 键原始值}}`（含 `test_parallel`） | `ipq_ipapi_key` 保持原文返回（v1 契约，不擅自脱敏） |
 | 9 | `GET /api/v1/local` | 无（依赖 `Host`/`X-Forwarded-Proto`） | `{"ok":true,"local":{mixed_port,vless_port,cfws_port,uuid,node_name,public_ip,public_ip_ts,public_ip_age_s,domain,subscription_url,vmess_urls,snippets,nodes,note}}` | 解析不了公网 IP 时给空串/`null`，不编 0 |
 | 10 | `GET /api/v1/config` | 无 | `{"ok":true,"source":source_meta_view(),"runtime_ok":bool,"last_error":str,"history":[files],"history_usage":{...}}` | 只读；最近 50 个历史（`HISTORY_LIST_LIMIT=50`）；不触发清理 |
 | 11 | `GET /api/v1/sources` | 无 | `{"ok":true, **sources_view()}`；来源列表 + 节点数/进配置/测出延迟/门限内可用/文件状态 + `cron/next_run/next_run_at/last_attempt/last_attempt_at/last_run/last_run_at/last_status/last_error/last_diff` + `delays_ts/delays_age_s` + `timezone` + 顶层 `runtime_node_count`（运行时实际可操作节点数）/ `merged_total`（启用且可读来源的「进配置」合计；有启用来源读不到或缺字段为 `null`）/ `count_diff`（`runtime_node_count - merged_total`；任一边未知为 `null`）（空值诚实 null/空；旧记录缺字段宽容） | 只读 |
@@ -90,9 +90,9 @@
 
 | # | 方法+路径 | 请求体/字段 | 成功响应关键字段 | 错误/语义 |
 | --- | --- | --- | --- | --- |
-| 1 | `POST /api/v1/nodes/test` | `{}`、`{"node":"<名>"}` 或 `{"nodes":["<名>",...]}`（可选单节点/名单过滤） | `{"ok":true,"delays":{node:ms\|"x"},"count":len,"ipq":{...},"total","measured","usable","max_ms","delays_ts","delays_age_s","scope":[...],"chains":{...}}` | 立即全量（`{}`）或指定节点测速；`count` 是有键数（含超时 `"x"`），`measured`/`usable` 分开口径；`scope` 为本轮请求名单、`chains` 为链式测速/内核路径证据；非法/空名单 400，未知/停用节点 409；同一范围并发 single-flight，不同范围并发/配置变更 409；内部失败映射 409/500 |
+| 1 | `POST /api/v1/nodes/test` | `{}`、`{"node":"<名>"}`、`{"nodes":["<名>",...]}`，或加 `"analyze_only":true`（配合 node/nodes，只做 IPQ/地理分析不重测） | 常规回执 `{"ok":true,"delays":{node:ms\|"x"},"count":len,"ipq":{...},"total","measured","usable","max_ms","delays_ts","delays_age_s","scope":[...],"chains":{...}}`；`analyze_only` 回执 `{"ok":true,"scope":[...],"ipq":{...},"analyzed":len}` | 立即全量（`{}`，group_delay + IPQ）或指定节点 scoped 测速（逐节点 `proxy_delay_detail`）；`count` 是有键数（含超时 `"x"`），`measured`/`usable` 分开口径；`scope` 为本轮请求名单、`chains` 为链式测速/内核路径证据；非法/空名单 400，未知/停用节点 409；同一范围并发 single-flight 共享，不同 scoped 范围按 `settings.test_parallel` 受控并发（达到上限排队，等待超时 409），全量与任何 scoped 互斥 409，配置变更 409；`analyze_only` 缺 node/nodes 400；内部失败映射 409/500 |
 | 2 | `POST /api/v1/nodes/disable` | `{"node":<str>,"disabled":<bool,默认 true>}` | `{"ok":true,"node","disabled","reload":{...},"saved":bool,"write":...}` | 缺 `node` -> 400；节点不存在/全禁用等 -> 409；重载失败回滚启用状态 |
-| 3 | `POST /api/v1/settings` | settings 覆盖键（同 11 键，含 `country_bindings`） | `{"ok":true,"settings":{...},"zone_sync":<null\|{...}>,"saved":bool,"write":...}` | 校验失败（阈值/绑定/端口范围等）`PoolError` -> 409、非法值 `ValueError` -> 400；改分区设置会当场同步自动条目，`zone_sync` 说明结果；未动分区为 `null` |
+| 3 | `POST /api/v1/settings` | settings 覆盖键（同 12 键，含 `test_parallel`、`country_bindings`） | `{"ok":true,"settings":{...},"zone_sync":<null\|{...}>,"saved":bool,"write":...}` | 校验失败（阈值/绑定/端口范围等）`PoolError` -> 409、非法值 `ValueError` -> 400；改分区设置会当场同步自动条目，`zone_sync` 说明结果；未动分区为 `null` |
 | 4 | `POST /api/v1/portentries/save` | 条目 patch：`port,name,mode,members,users,via,note,enabled`（端口为身份） | `{"ok":true, **res}`（含条目/apply/saved/write 等） | 端口越界/被宿主占用（新建或停用→启用）/模式非法/成员不存在/自动条目手写 -> 409；保存/apply 失败恢复旧 entries 再保存；非法端口值 -> 400 |
 | 5 | `POST /api/v1/chains/apply` | `{"plans":[...],"name_prefix":"链式","try_each":true}` 或 `{"pairs":[{"target","transit"}],"name_prefix":...}` | `{"ok":true, **res}`（建链式条目结果；后续用 `portentries/probe` 实测） | `plans`/`pairs` 至少一个，否则 400；成员/端口等非法 -> 409 |
 | 6 | `POST /api/v1/chains/probe` | `{"target":<str>,"transit":<str>}` | `{"ok":true, **res}`；含 `reachable,status,latency_ms,path,path_source,path_note,temp,max_s,...`；`ok:true` 仅表示请求执行完，通不通看 `reachable/status` | 缺 target/transit -> 400；目标/中转不存在或停用 -> 400；无法受理条件（目标无测速值/中转不可用/内核不可用/配置拒绝）-> 409；不建条目、不写 port_entries/sources.json |

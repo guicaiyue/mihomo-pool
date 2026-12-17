@@ -410,3 +410,20 @@ pre{
 @media(max-width:760px){.orbit{grid-template-columns:minmax(0,1fr);gap:8px}}
 #orbit-place[aria-pressed="true"]{background:var(--brand);color:var(--on-brand)}
 @media(max-width:760px){.orbit-panel form{flex-wrap:wrap}.orbit-panel label{flex-basis:100%}}
+
+/* ─── 节点页测速体验（item 221）：序号、加载 spinner、行重排动画 / 减弱动效 ─── */
+.tbl th.seq,.tbl td.seq{width:56px;text-align:right;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.tbl tr.node-row{transition:transform .18s ease,opacity .18s ease}
+.tbl tr.node-row.nt-move{will-change:transform}
+.tbl tr.node-row.nt-enter{animation:node-enter .18s ease both}
+@keyframes node-enter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+.tbl td.d-testing{color:var(--ink-2)}
+.spinner{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-2px;
+  border:2px solid var(--line-strong);border-top-color:var(--ink-2);border-radius:50%;
+  animation:node-spin .8s linear infinite}
+@keyframes node-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){
+  .tbl tr.node-row{transition:none}
+  .tbl tr.node-row.nt-enter{animation:none}
+  .spinner{animation:none}
+}

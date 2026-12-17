@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import inspect
 import json
 import os
@@ -2223,3 +2224,98 @@ class TestDesignGuards(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class TestNodeTestParallelApi(unittest.TestCase):
+    """item 221：settings test_parallel 与 nodes/test analyze_only 路由契约。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mpool-api-221-")
+        self.root = self.tmp
+        self.pool = ContractPoolFor221()
+        self.old_pool = getattr(srv, "POOL", None)
+        self.old_token = getattr(srv, "TOKEN", None)
+        srv.POOL = self.pool
+        srv.TOKEN = ""
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+        srv.POOL = self.old_pool
+        srv.TOKEN = self.old_token
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _req(self, path, method="GET", body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Content-Type": "application/json"}
+        conn.request(method, path, body=body, headers=headers)
+        r = conn.getresponse()
+        raw = r.read().decode("utf-8")
+        conn.close()
+        return r.status, json.loads(raw)
+
+    def test_settings_get_and_invalid_test_parallel(self):
+        code, data = self._req("/api/v1/settings")
+        self.assertEqual(200, code)
+        self.assertEqual(8, data["settings"]["test_parallel"])
+        code, data = self._req("/api/v1/settings", "POST",
+                               json.dumps({"test_parallel": 4}))
+        self.assertEqual(200, code, data)
+        self.assertEqual(4, data["settings"]["test_parallel"])
+        code, data = self._req("/api/v1/settings", "POST",
+                               json.dumps({"test_parallel": 0}))
+        self.assertEqual(409, code)
+        self.assertIn("test_parallel", data.get("error", ""))
+        code, data = self._req("/api/v1/settings", "POST",
+                               json.dumps({"test_parallel": "x"}))
+        self.assertEqual(400, code)
+        self.assertIn("test_parallel", data.get("error", ""))
+
+    def test_nodes_test_analyze_only_scopes_ipq_without_measuring(self):
+        before = len(self.pool.proxy_calls)
+        code, data = self._req("/api/v1/nodes/test", "POST",
+                               json.dumps({"nodes": ["a", "b"], "analyze_only": True}))
+        self.assertEqual(200, code, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(["a", "b"], data["scope"])
+        self.assertEqual(0, len(self.pool.proxy_calls) - before, "analyze_only 不得重测延迟")
+        self.assertEqual({"scope": ["a", "b"]}, self.pool.ipq_scope_kwargs)
+        self.assertEqual("ok", data["ipq"]["status"])
+        code, data = self._req("/api/v1/nodes/test", "POST",
+                               json.dumps({"analyze_only": True}))
+        self.assertEqual(400, code)
+        self.assertIn("analyze_only", data.get("error", ""))
+
+
+class ContractPoolFor221(FakePool):
+    """带 settings 校验与 analyze_only 记录的假池子。"""
+
+    def __init__(self):
+        self.settings = dict(m.DEFAULT_SETTINGS)
+        self.proxy_calls = []
+        self.ipq_scope_kwargs = None
+
+    def update_settings_with_report(self, patch):
+        if "test_parallel" in patch:
+            val = patch["test_parallel"]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError("test_parallel 需为整数（1-64）")
+            if not 1 <= val <= 64:
+                raise m.PoolError("test_parallel 需在 1-64 之间")
+            self.settings["test_parallel"] = val
+        return {"settings": dict(self.settings), "zone_sync": None,
+                "saved": True, "write": None}
+
+    def refresh_delays(self, nodes=None):
+        if nodes:
+            self.proxy_calls.extend(list(nodes))
+        return {n: 100 for n in (nodes or self.node_list)}
+
+    def analyze_delays(self, scope):
+        self.ipq_scope_kwargs = {"scope": list(scope)}
+        return {"checked": 1, "status": "ok", "geo_enabled": True}
